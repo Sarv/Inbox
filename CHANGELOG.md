@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **macOS no longer asks to let "Electron" find devices on your local
+  network.** On a network whose DNS server is a local device, such as an office
+  router, the app looked up names by asking that server directly, so macOS
+  asked for Local Network access, and named the request after a part of the app
+  that was still called "Electron". Names are now looked up through macOS
+  itself, which needs no such permission, and every part of the app carries the
+  Sarv Inbox name. If macOS does ask, for the app's own checks of senders
+  against spam blocklists, the request now says Sarv Inbox and why.
+
 ## [1.5.0] - 2026-11-25
 
 ### Added
