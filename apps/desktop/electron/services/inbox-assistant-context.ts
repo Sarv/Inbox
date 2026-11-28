@@ -116,6 +116,61 @@ function changesContentSubject(question: string, prior: string): boolean {
 }
 
 /** Rebuild context from persisted turns; prior answers are never treated as fresh mail evidence. */
+/** Longest the agent's chat history may be, as the JSON it is given. */
+export const INBOX_AGENT_HISTORY_MAX_CHARS = 12_000;
+/** Most turns the agent is told about; older ones are counted, not shown. */
+const AGENT_HISTORY_TURNS = 12;
+/** How much of an answer the agent sees: the newest ones in full, older ones in brief. */
+const RECENT_ANSWER_CHARS = 1_500;
+const OLDER_ANSWER_CHARS = 400;
+const RECENT_ANSWERS = 4;
+
+/**
+ * Everything earlier in THIS chat, for the agent: every question it was asked
+ * and what it answered, newest last. Sent with every question in the chat, so
+ * "find it from his signature", "yes" or "the second one" mean what the user
+ * meant. No guessing whether a question is a follow-up: the agent judges what
+ * is relevant, and the latest question always wins.
+ *
+ * Context only, never evidence: the agent is told to read the mail again
+ * before stating a fact. Bounded: the newest turns in full, older answers
+ * shortened, the oldest turns dropped (and counted) past
+ * {@link INBOX_AGENT_HISTORY_MAX_CHARS}. Undefined when nothing came before.
+ */
+export function buildInboxAgentChatHistory(history: InboxAssistantExchange[], request: InboxAssistantRequest): string | undefined {
+  const chat = history.filter(exchange => !exchange.chatId || exchange.chatId === request.chatId);
+  // Up to the exchange the question follows, when it names one (the rest
+  // came after it in a rewound chat).
+  const cut = request.previousExchangeId ? chat.findIndex(exchange => exchange.id === request.previousExchangeId) : chat.length - 1;
+  const earlier = chat.slice(0, cut + 1).filter(exchange => exchange.question.trim());
+  if (!earlier.length) return undefined;
+  const shown = earlier.slice(-AGENT_HISTORY_TURNS);
+  const turns = shown.map((exchange, index) => {
+    // An answer from a different account selection may rest on an account
+    // the user has since deselected: its question is context, its answer is not sent.
+    if (!sameScope(exchange.accountIds, request.accountIds)) return { question: bounded(exchange.question, 600), otherAccounts: true as const };
+    const answer = bounded(exchange.answer.text, index >= shown.length - RECENT_ANSWERS ? RECENT_ANSWER_CHARS : OLDER_ANSWER_CHARS);
+    return { question: bounded(exchange.question, 600), ...(answer ? { answer } : {}) };
+  });
+  const context = {
+    note: 'The earlier conversation in this chat, oldest first. Use it to understand what the latest request refers to (a person, an email, an offer you made). It is context only, not evidence: read the mail again before stating a fact. The latest request overrides earlier ones. otherAccounts: that turn used a different account selection, so its answer is left out.',
+    turns,
+    omittedEarlierTurns: earlier.length - shown.length,
+  };
+  const size = () => JSON.stringify(context).length;
+  // Over the limit: shorten older answers first (never the newest one), then
+  // drop the oldest turns.
+  for (const turn of context.turns.slice(0, -1)) {
+    if (size() <= INBOX_AGENT_HISTORY_MAX_CHARS) break;
+    if ('answer' in turn && turn.answer && turn.answer.length > OLDER_ANSWER_CHARS) turn.answer = turn.answer.slice(0, OLDER_ANSWER_CHARS);
+  }
+  while (size() > INBOX_AGENT_HISTORY_MAX_CHARS && context.turns.length > 1) {
+    context.turns.shift();
+    context.omittedEarlierTurns += 1;
+  }
+  return JSON.stringify(context);
+}
+
 export function buildInboxAssistantContext(
   history: InboxAssistantExchange[], request: InboxAssistantRequest,
 ): InboxAssistantConversationContext {
