@@ -92,6 +92,7 @@ import { getExternalOpenService } from './services/external-open-service';
 import { wireFolderCountBroadcast } from './services/folder-count-broadcast';
 import { startFollowUpChecker, stopFollowUpChecker } from './services/follow-up-checker';
 import { startHeaderBackfill, stopHeaderBackfill } from './services/header-backfill';
+import { useSystemHostResolver } from './services/host-resolver';
 import { startLocalCalendarReminders, stopLocalCalendarReminders } from './services/local-calendar-reminders';
 import { initializeLocalDataReset, isLocalDataResetRestarting } from './services/local-data-reset';
 import { offerMoveToApplications } from './services/mac-install-location';
@@ -1042,6 +1043,11 @@ app.whenReady().then(async () => {
   // down, so this guard is what actually prevents the duplicate footprint.
   if (!gotSingleInstanceLock) return;
   try {
+    // First, before anything can make a request: Chromium resolves names
+    // through the OS, not by sending DNS packets to a server that may be on the
+    // local network (macOS would ask for Local Network access). See host-resolver.ts.
+    useSystemHostResolver(app, logger);
+
     // PROD: now that we own the lock, publish our liveness heartbeat so the NEXT
     // launch can tell us apart from a wedged primary (see evaluateLockContention).
     // Stopped + removed on teardown. Dev has no lock, so no heartbeat.

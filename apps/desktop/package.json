@@ -182,6 +182,9 @@
       "entitlements": "build/entitlements.mac.plist",
       "entitlementsInherit": "build/entitlements.mac.plist",
       "notarize": false,
+      "extendInfo": {
+        "NSLocalNetworkUsageDescription": "Sarv Inbox checks the senders of your email, for example against spam blocklists, by asking your network's DNS server. On some networks that server is a device on your local network."
+      },
       "protocols": [
         {
           "name": "Sarv Inbox email",

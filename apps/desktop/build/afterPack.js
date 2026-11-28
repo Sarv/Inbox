@@ -17,6 +17,7 @@ const { rm, readdir, stat } = require('node:fs/promises')
 const { join } = require('node:path')
 
 const { buildKeychainHelper } = require('./keychain-helper.js')
+const { brandMacHelperNames } = require('./mac-helper-names.js')
 
 // Directory names that node-gyp leaves behind and nothing loads at runtime.
 const DEAD_BUILD_DIRS = new Set(['obj.target', 'obj', '.deps'])
@@ -62,6 +63,12 @@ exports.default = async (context) => {
     await buildKeychainHelper({
       directory: join(appOutDir, `${appName}.app`, 'Contents', 'MacOS'),
       arch: context.arch,
+    })
+    // Helpers keep Electron's CFBundleName unless renamed here, and macOS shows
+    // it in prompts ("Allow "Electron" to find devices…"). Before signing.
+    await brandMacHelperNames({
+      frameworksDir: join(appOutDir, `${appName}.app`, 'Contents', 'Frameworks'),
+      productFilename: appName,
     })
   }
 
