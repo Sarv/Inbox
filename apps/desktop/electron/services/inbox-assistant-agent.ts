@@ -15,6 +15,7 @@ import {
   inboxAssistantCoverageWarnings, jsonObject, MAX_FACT_QUOTES, MAX_FACT_SOURCES, verifyInboxAssistantFacts,
 } from './inbox-assistant-answer';
 import { INBOX_AGENT_CHANGE_LIMITS } from './inbox-assistant-change-sets';
+import { INBOX_AGENT_HISTORY_MAX_CHARS } from './inbox-assistant-context';
 import type { AssistantResearchDeps, InboxAssistantResearch } from './inbox-assistant-retrieval';
 
 /**
@@ -150,7 +151,7 @@ function earlierChanges(changes: InboxAgentChangeContext): string[] {
 
 function userPrompt(input: InboxAgentInput): string {
   return [
-    input.historyContext ? `Earlier in this chat (context only, not evidence): ${JSON.stringify(input.historyContext.slice(0, 6_000))}` : '',
+    input.historyContext ? `Earlier in this chat (context only, not evidence): ${JSON.stringify(input.historyContext.slice(0, INBOX_AGENT_HISTORY_MAX_CHARS))}` : '',
     `User request: ${input.question.trim().slice(0, 4_000)}`,
   ].filter(Boolean).join('\n\n');
 }

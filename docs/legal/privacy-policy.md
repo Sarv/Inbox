@@ -148,9 +148,11 @@ one.**
   - your search query, for AI search;
   - a contact's name, address and signature details, for contact details;
   - for the Inbox Agent, what it looks up to answer your request: your
-    question (in a follow-up, also your earlier questions in that
-    conversation, short parts of its latest answers, and the subjects and
-    senders of the emails they cited); the names and addresses of the
+    question, with the earlier questions in that conversation and its answers
+    to them (the newest answers up to 1,500 characters each, older ones
+    shorter; an answer that drew on accounts you have since deselected is
+    left out) and, in a follow-up, the subjects and senders of the emails
+    those answers cited; the names and addresses of the
     accounts you selected, and your time zone; the messages it finds or
     lists, each with its sender, recipients, subject, date, folder, flags and
     up to 200 characters of its text; the text of each message it reads (up to

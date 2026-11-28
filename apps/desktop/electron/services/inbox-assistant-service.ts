@@ -13,7 +13,7 @@ import type { InboxAgentChangeContext } from './inbox-assistant-agent-tools';
 import { INBOX_ASSISTANT_OUTPUT_TOKENS, planInboxAssistantSearch } from './inbox-assistant-answer';
 import type { InboxAgentChangeJournal } from './inbox-assistant-change-journal';
 import { applyChangeSet, cancelChangeSet, changeCounts, INBOX_AGENT_CHANGE_LIMITS, openApprovalWindow, undoChangeSet, type HeldChangeSet, type InboxAgentEmailReader, type InboxAgentMailActions } from './inbox-assistant-change-sets';
-import { buildInboxAssistantContext } from './inbox-assistant-context';
+import { buildInboxAgentChatHistory, buildInboxAssistantContext } from './inbox-assistant-context';
 import { inboxAssistantDegradedStages, inboxAssistantRunSummary } from './inbox-assistant-diagnostics';
 import { generateInboxAssistantDraft } from './inbox-assistant-draft';
 import type { InboxAssistantHistoryStore } from './inbox-assistant-history';
@@ -787,8 +787,12 @@ export class InboxAssistantService {
     if (request.previousExchangeId && !history.some(exchange => exchange.id === request.previousExchangeId)) {
       throw new Error('The previous message does not belong to this chat or is no longer available.');
     }
+    // Search pinning (the planner keeps an earlier topic, people and sources)
+    // only for what reads as a follow-up; the conversation itself goes to the
+    // agent with every question in the chat.
     const context = buildInboxAssistantContext(history, request);
     const { historyContext } = context;
+    const chatHistory = buildInboxAgentChatHistory(history, request);
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(Object.assign(new Error('Search took too long. Narrow the question or date range and try again.'), { code: 'ASSISTANT_TIMEOUT' })), 300_000);
     timeout.unref?.();
@@ -821,7 +825,7 @@ export class InboxAssistantService {
       const timeZone = researchTimeZone(this.deps);
       const nowMs = this.deps.now?.() ?? Date.now();
       const identity = this.deps.providerIdentity?.() ?? 'default';
-      if (historyContext) report({ stage: 'context', status: 'done', message: 'Loaded conversation context', detail: 'Earlier questions supply context; original emails and attachments are checked again for facts.' });
+      if (chatHistory) report({ stage: 'context', status: 'done', message: 'Loaded conversation context', detail: 'Earlier questions and answers in this chat supply context; original emails and attachments are checked again for facts.' });
       report({ stage: 'search', status: 'running', message: 'Working on your request', detail: `Using ${selected.length} selected ${selected.length === 1 ? 'account' : 'accounts'}.` });
       const now = () => this.deps.now?.() ?? Date.now();
       knownCards = this.cardExchanges(request.chatId);
@@ -842,7 +846,7 @@ export class InboxAssistantService {
       } : undefined;
       if (changes) run.changes = changes;
       const result = await runInboxAgent({
-        question: request.question, ...(historyContext ? { historyContext } : {}), accounts: selected, timeZone, nowMs,
+        question: request.question, ...(chatHistory ? { historyContext: chatHistory } : {}), accounts: selected, timeZone, nowMs,
         signal: controller.signal, protocol: this.agentProtocols.get(identity), diagnostics, ...(changes ? { changes } : {}),
         deps: {
           research: this.deps,

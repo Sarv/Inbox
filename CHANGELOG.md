@@ -28,6 +28,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   itself, which needs no such permission, and every part of the app carries the
   Sarv Inbox name. If macOS does ask, for the app's own checks of senders
   against spam blocklists, the request now says Sarv Inbox and why.
+- **Inbox Agent remembers the conversation.** Every question in a chat now
+  carries the earlier questions and answers of that chat. Before, it did so
+  only when the question looked like a follow-up, so a reply such as "find it
+  from the email signature" or "yes" lost track of who you were asking about.
+  Answers that drew on accounts you have since deselected are still left out.
 
 ## [1.5.0] - 2026-11-25
 

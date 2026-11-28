@@ -590,6 +590,20 @@ describe('turns that go wrong', () => {
     expect(harness.agentTurns.at(-1)!.messages[1]!.content).toMatch(/^Earlier in this chat \(context only, not evidence\): .*What did Acme send\?/s);
   });
 
+  // Breaks: a reply that names no one reaches the agent without the
+  // conversation (the reported chat: "find from email signature" after a
+  // question about Tapas was answered with someone else's signature).
+  it('passes the conversation with a reply that names no one', async () => {
+    script(answer([], 'I found Tapas Burman Swain in the address book, but no phone number. Should I check their emails?'));
+    harness.newChat();
+    const first = await harness.ask('what is mobile number of tapas');
+    script(answer([], 'Second.'));
+    await harness.ask('find from email signature', { previousExchangeId: first.id });
+    const prompt = harness.agentTurns.at(-1)!.messages[1]!.content;
+    expect(prompt).toMatch(/^Earlier in this chat \(context only, not evidence\): .*what is mobile number of tapas.*Tapas Burman Swain/s);
+    expect(prompt).toMatch(/User request: find from email signature$/);
+  });
+
   // Breaks: a malformed call crashes the run instead of being shown to the model to correct.
   it('shows malformed calls back to the model', async () => {
     script(

@@ -523,6 +523,8 @@ afterEach(async () => {
 describe('Inbox Agent with real account databases', () => {
   // Breaks: a greeting the agent answered without reading mail becomes the
   // "topic" of the next question, so a new search is narrowed to "hello".
+  // (The agent is still TOLD about the greeting: every question in a chat
+  // carries the conversation so far. Only the search is never pinned to it.)
   it.each(['Hello', 'Help'])('keeps %s out of the next quotation research scope', async question => {
     const research = researcher();
     deps.callAIChat = vi.fn(async (chatRequest: AIChatRequest) => userRequest(chatRequest) === question
@@ -535,8 +537,8 @@ describe('Inbox Agent with real account databases', () => {
     const result = await service.ask(request({ requestId: 'after-guidance', question: 'Find the latest quotation I sent', previousExchangeId: guidance.id }));
     expect(result.answer.sourceStatus).toBe('verified');
     expect(result.answer.text).toContain(NEW_QUOTE);
-    expect(result.activities?.some(item => item.stage === 'context')).toBe(false);
-    expect(agentText()).not.toContain('Earlier in this chat');
+    expect(agentText()).toContain('Earlier in this chat');
+    expect(agentText()).toContain(question);
   });
 
   // Breaks: mail that was read but supports no verified fact is presented as an answer.

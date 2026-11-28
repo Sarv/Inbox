@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 
 import { fallbackInboxAssistantSearchPlan, planInboxAssistantSearch } from '../../../../electron/services/inbox-assistant-answer';
-import { buildInboxAssistantContext } from '../../../../electron/services/inbox-assistant-context';
+import { buildInboxAgentChatHistory, buildInboxAssistantContext, INBOX_AGENT_HISTORY_MAX_CHARS } from '../../../../electron/services/inbox-assistant-context';
 import type { InboxAssistantExchange, InboxAssistantRequest, InboxAssistantSource } from '../../../../src/types/inbox-assistant';
 
 const request = (overrides: Partial<InboxAssistantRequest> = {}): InboxAssistantRequest => ({
@@ -294,5 +294,65 @@ describe('Inbox Agent persisted conversation context', () => {
     expect(context.participantTerms).toEqual(['Prakash']);
     expect(context.topicTerms).toEqual(['EPFO']);
     expect(JSON.parse(context.historyContext!).turns).toHaveLength(20);
+  });
+});
+
+describe('the conversation the agent is told about', () => {
+  const tapas = exchange({ id: 'tapas', question: 'what is mobile number of tapas',
+    answer: { text: 'I found Tapas Burman Swain in the address book, but no phone number was included. Would you like me to check their emails for a mobile number?', sources: [], coverage: [], warnings: [] } });
+  const turns = (json: string | undefined) => (JSON.parse(json!) as { turns: Array<{ question: string; answer?: string; otherAccounts?: true }> }).turns;
+
+  // Breaks: a reply that names no one ("find from email signature", "yes")
+  // reaches the agent without the conversation, so it answers about whoever
+  // it happens to find (the reported Tapas chat answered with someone else's
+  // signature).
+  it.each(['find from email signature', 'yes', 'the second one', 'find it from his email signature', 'Find the latest invoice'])
+  ('carries the earlier question and answer with %j', question => {
+    const json = buildInboxAgentChatHistory([tapas], request({ question, previousExchangeId: 'tapas' }));
+    expect(turns(json)).toEqual([{ question: 'what is mobile number of tapas', answer: expect.stringContaining('Tapas Burman Swain') }]);
+    expect(JSON.parse(json!).note).toMatch(/context only, not evidence/);
+  });
+
+  // Breaks: a first question, or one in a new chat, is sent another chat's
+  // conversation.
+  it('is absent when nothing came before in this chat', () => {
+    expect(buildInboxAgentChatHistory([], request({ previousExchangeId: undefined }))).toBeUndefined();
+    expect(buildInboxAgentChatHistory([{ ...tapas, chatId: 'other-chat' }], request({ previousExchangeId: undefined }))).toBeUndefined();
+  });
+
+  // Breaks: after a rewind, the turns the user took back are still sent.
+  it('stops at the exchange the question follows', () => {
+    const saved = [tapas, exchange({ id: 'later', question: 'later question' })];
+    expect(turns(buildInboxAgentChatHistory(saved, request({ previousExchangeId: 'tapas' }))).map(turn => turn.question)).toEqual(['what is mobile number of tapas']);
+    expect(turns(buildInboxAgentChatHistory(saved, request({ previousExchangeId: undefined }))).map(turn => turn.question)).toEqual(['what is mobile number of tapas', 'later question']);
+  });
+
+  // Breaks: an answer that rests on an account the user has since deselected
+  // is sent to the provider with a question about the other accounts.
+  it('sends only the question of a turn with a different account selection', () => {
+    expect(turns(buildInboxAgentChatHistory([exchange({ id: 'one', accountIds: ['primary'] })], request({ previousExchangeId: 'one' }))))
+      .toEqual([{ question: 'What quote did I send to TCS?', otherAccounts: true }]);
+    expect(turns(buildInboxAgentChatHistory([exchange({ id: 'one' })], request({ previousExchangeId: 'one' }))))
+      .toEqual([{ question: 'What quote did I send to TCS?', answer: 'The TCS quote had two revisions.' }]);
+  });
+
+  // Breaks: a long chat sends an unbounded prompt (cost, provider limits), or
+  // the bound cuts the newest turns instead of the oldest.
+  it('keeps the newest turns in full and stays within its size', () => {
+    const long = 'x'.repeat(5_000);
+    const saved = Array.from({ length: 30 }, (_, index) => exchange({ id: `t${index}`, question: `question ${index} ${long}`,
+      answer: { text: `answer ${index} ${long}`, sources: [], coverage: [], warnings: [] } }));
+    const json = buildInboxAgentChatHistory(saved, request({ previousExchangeId: 't29' }))!;
+    expect(json.length).toBeLessThanOrEqual(INBOX_AGENT_HISTORY_MAX_CHARS);
+    const context = JSON.parse(json) as { turns: Array<{ question: string; answer?: string }>; omittedEarlierTurns: number };
+    expect(context.turns.at(-1)!.question).toMatch(/^question 29 /);
+    expect(context.turns.at(-1)!.answer!.length).toBe(1_500);
+    expect(context.omittedEarlierTurns + context.turns.length).toBe(30);
+  });
+
+  // Breaks: a model's hidden reasoning saved in an answer is sent back to it.
+  it('drops reasoning blocks from earlier answers', () => {
+    const json = buildInboxAgentChatHistory([exchange({ id: 'one', answer: { text: '<think>secret plan</think>Visible answer', sources: [], coverage: [], warnings: [] } })], request({ previousExchangeId: 'one' }));
+    expect(turns(json)[0]!.answer).toBe('Visible answer');
   });
 });
