@@ -14,6 +14,9 @@ const h = vi.hoisted(() => ({
   otherSave: vi.fn((batch: unknown[]) => batch.length),
   fetch: vi.fn(),
   save: vi.fn((batch: unknown[]) => batch.length),
+  /** The account's enabled filter rules (the bulk run asks before sending). */
+  rules: vi.fn(async (_owner: string): Promise<unknown[]> => []),
+  gaveUp: vi.fn(),
 }));
 vi.mock('../../../../electron/shared', () => ({
   getMainWindow: () => null,
@@ -24,7 +27,8 @@ vi.mock('../../../../electron/shared', () => ({
     getEmail: async (id: string) => { const result = rows.get(id); h.onRead?.(owner); return result; },
     getEligibleEmailsForAI: () => [...rows.values()],
     getUnprocessedEmailCount: () => h.count(),
-    getRepositories: () => ({ agent: { getUnreadReviewSenderContextBatch: (senders: string[]) => h.history(owner, senders) }, prompts: { getContent: () => h.template(owner) } }),
+    getRepositories: () => ({ agent: { getUnreadReviewSenderContextBatch: (senders: string[]) => h.history(owner, senders), markAgentGaveUp: (id: string) => h.gaveUp(owner, id) }, prompts: { getContent: () => h.template(owner) } }),
+    getEnabledFilterRules: () => h.rules(owner),
     getFolders: async () => [{ path: '[Gmail]/Correo no deseado', specialUse: '\\Junk' }],
     getFolder: async (id: string) => id === 'junk' ? { path: '[Gmail]/Correo no deseado', specialUse: '\\Junk' } : { path: 'INBOX' },
     getEnabledCategoryDefinitions: () => [{ slug: 'important', name: 'Important', prompt: 'urgent' }, { slug: 'promotions', name: 'Promotions', prompt: 'marketing' }],
@@ -42,6 +46,7 @@ beforeEach(() => {
   h.owner = 'primary'; h.onRead = undefined; h.otherEmails.clear(); h.otherSave.mockClear();
   h.history.mockReset().mockReturnValue({}); h.template.mockReset().mockReturnValue(null); h.count.mockReset().mockResolvedValue(1);
   h.emails.clear(); h.save.mockClear(); h.fetch.mockReset();
+  h.rules.mockReset().mockResolvedValue([]); h.gaveUp.mockReset();
   h.fetch.mockResolvedValue(response());
 });
 
@@ -191,5 +196,36 @@ describe('standalone categorization authority', () => {
     await new AICategorizationService().start(config, 'realtime', { emailIds: ['plain'] });
     expect(h.fetch).toHaveBeenCalledTimes(1);
     expect(h.save).not.toHaveBeenCalled();
+  });
+});
+
+describe('a filter with "Skip AI checks" in a bulk run', () => {
+  const skipRule = {
+    id: 'r', name: 'Deals', enabled: true, priority: 0, matchType: 'all',
+    conditions: [{ field: 'from', operator: 'contains', value: 'deals@shop.test' }],
+    actions: [{ type: 'skipAI' }], stopProcessing: false, createdAt: 1, updatedAt: 1,
+  };
+
+  // Breaks: the bulk run sends filtered mail to the AI provider, or leaves it
+  // pending so every later run selects it again.
+  it('never sends matching mail, marks it handled, and still sends the rest', async () => {
+    h.emails.set('deal', emailRecord({ id: 'deal', fromAddress: 'deals@shop.test', rawBody: 'DEAL_BODY', tags: '|INBOX|' }) as unknown as Record<string, unknown>);
+    h.emails.set('plain', emailRecord({ id: 'plain', fromAddress: 'friend@example.com', rawBody: 'PLAIN_BODY', tags: '|INBOX|' }) as unknown as Record<string, unknown>);
+    h.rules.mockResolvedValue([skipRule]);
+    await new AICategorizationService().start(config, 'realtime', { emailIds: ['deal', 'plain'], userEmail: 'primary@example.com' });
+    const prompt = JSON.parse(h.fetch.mock.calls[0][1].body).messages.map((m: { content: string }) => m.content).join('\n');
+    expect(prompt).toContain('PLAIN_BODY');
+    expect(prompt).not.toContain('DEAL_BODY');
+    expect(h.gaveUp).toHaveBeenCalledExactlyOnceWith('primary', 'deal');
+  });
+
+  // Breaks: an unreadable rule table sends the mail anyway, or marks it
+  // handled so it is never sorted once the rules read again.
+  it('neither sends nor marks mail while the rules cannot be read', async () => {
+    h.emails.set('deal', emailRecord({ id: 'deal', fromAddress: 'deals@shop.test', rawBody: 'DEAL_BODY', tags: '|INBOX|' }) as unknown as Record<string, unknown>);
+    h.rules.mockRejectedValue(Object.assign(new Error('busy'), { code: 'SQLITE_BUSY' }));
+    await new AICategorizationService().start(config, 'realtime', { emailIds: ['deal'], userEmail: 'primary@example.com' });
+    expect(h.fetch).not.toHaveBeenCalled();
+    expect(h.gaveUp).not.toHaveBeenCalled();
   });
 });

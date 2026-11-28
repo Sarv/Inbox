@@ -383,6 +383,15 @@ Established shared helpers (extend this list as you add more):
   the email's own flags and content, then its sender (VIP) and conversation (the user's
   recent reply, a colleague). A failed lookup protects. Use both for any new path that
   changes mail on the agent's behalf.
+- `filterAiVerdict(storage, email)` — `apps/desktop/electron/services/filter-ai-skip.ts`
+  (built on core `filterSkipsAI(email, rules)`). Whether a user filter's "Skip AI
+  checks" keeps the background AI away from an email: `skip`, `run`, or `unknown`
+  when the rules could not be read (neither send nor mark handled). Every path
+  that sends an email to the AI or copies an AI verdict onto one asks it first.
+- `openFilterEditor(draft)` / `filterDraftFromSender(address)` —
+  `apps/desktop/src/utils/filter-draft-bridge.ts`. Open Settings → Filters with a
+  pre-filled filter, and the draft for one sender. Use them for any new
+  "create a filter from here" entry point.
 - `isAllowedArchiveEntry(path, entry)` —
   `apps/desktop/electron/services/extension-archive-rules.mjs`. What may come out of
   an extension archive (allowlisted paths, plain files and the expected folders,

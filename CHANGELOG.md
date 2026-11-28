@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **"Filter messages like this" works.** On an email's menu it used to say the
+  feature was coming; it now opens Settings → Filters with a new filter for
+  that sender, ready to save.
+- **Filters can keep the AI away from the mail they match.** A new **Skip AI
+  checks** option on each filter stops the AI from sorting matching emails
+  into categories, scoring their priority, judging them as spam, acting on them
+  or drafting replies to them. It is ticked for every new filter, including
+  one made with "Filter messages like this", and can be unticked. Filters you
+  already have are unchanged until you tick it. A filter can do only this, and
+  Inbox Agent can set it up when you ask.
+
 ## [1.5.0] - 2026-11-25
 
 ### Added

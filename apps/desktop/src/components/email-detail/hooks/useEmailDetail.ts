@@ -26,6 +26,7 @@ import { useEmailStore } from '../../../store/email-store';
 import type { LocalCalendarAvailability } from '../../../types/local-calendar';
 import { needsAttachmentMetadata } from '../../../utils/attachment-metadata';
 import { collapseDuplicateMessages } from '../../../utils/duplicate-messages';
+import { filterDraftFromSender, openFilterEditor } from '../../../utils/filter-draft-bridge';
 import { toForwardSource } from '../../../utils/forward-quote';
 import { paneAccountOf } from '../../../utils/pane-account';
 import { savedDraftContent } from '../../../utils/saved-draft-content';
@@ -1560,9 +1561,11 @@ export function useEmailDetail(options: EmailReaderOptions = {}): EmailDetailCon
     }
   };
 
+  // Open Settings → Filters with a new filter for this sender, "Skip AI
+  // checks" ticked; the user picks any other action and saves.
   const handleFilterLikeThis = (email: any) => {
-    if (!email) return;
-    alert(`Create filter for emails from: ${email.fromAddress}\n\nThis feature will be available in a future update.`);
+    const draft = filterDraftFromSender(email?.fromAddress);
+    if (draft) openFilterEditor(draft);
   };
 
   const handleTranslate = (email: any) => {
