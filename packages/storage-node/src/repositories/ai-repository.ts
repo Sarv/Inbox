@@ -16,6 +16,7 @@ import type {
 import { hasBodyClause, notExcludedByTagsClause, notInExcludedFolderClause } from './agent-eligibility';
 import { BaseRepository, type DatabaseAccessor } from './base-repository';
 import { addTag, removeTag, parseTags, hasTag } from './email-repository';
+import { conversationFoldersIn, threadMetaSharedSql } from './thread-sql';
 const logger = createLogger('ai-repository');
 
 type SpamFolderRecord = { id: string; path: string; specialUse: string | null };
@@ -486,7 +487,16 @@ export class AIRepository extends BaseRepository {
         ${folderCondition}`, params, limit, offset);
   }
 
+  /**
+   * One page of a category tab, whole conversations at a time. The rows carry
+   * the same conversation metadata as the folder list and search
+   * ({@link threadMetaSharedSql}): the "(N)", the senders, and the "Draft"
+   * label and star of the conversation. Without it, a conversation with a
+   * draft reply showed "Draft" in the inbox and in search but not in its
+   * category tab.
+   */
   private pageCategoryThreads(where: string, params: any[], limit: number, offset: number): EmailRecord[] {
+    const threadMeta = threadMetaSharedSql(conversationFoldersIn(this.db));
     const rows = this.db.prepare(`
       WITH matching AS (
         SELECT id, COALESCE(NULLIF(thread_id, ''), id) AS conversation_id, date
@@ -497,7 +507,7 @@ export class AIRepository extends BaseRepository {
         ORDER BY latest_date DESC, conversation_id DESC
         LIMIT ? OFFSET ?
       )
-      SELECT ${this.emailSelect()} FROM emails
+      SELECT ${this.emailSelect()}, ${threadMeta} FROM emails
       INNER JOIN matching ON matching.id = emails.id
       INNER JOIN page ON page.conversation_id = matching.conversation_id
       ORDER BY page.latest_date DESC, page.conversation_id DESC, emails.date DESC, emails.id DESC

@@ -36,7 +36,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **"Draft" shows on every conversation that has one.** A conversation with
   an unsent reply, including one the AI drafted, showed the red "Draft" label
   in the inbox list but not in search results or in category tabs such as
-  Needs Response. It now shows in all of them, as does the star of a
+  Needs Response. It now shows in all of them, on every page of a tab, as does the star of a
   conversation starred on another copy. A draft kept in your provider's own
   Drafts folder (for example `INBOX.Drafts`) now counts too.
 

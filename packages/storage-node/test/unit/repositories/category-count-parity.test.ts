@@ -21,6 +21,9 @@ function newDb(): Database.Database {
     CREATE TABLE emails (
       id TEXT PRIMARY KEY, thread_id TEXT, tags TEXT NOT NULL DEFAULT '||',
       date INTEGER NOT NULL DEFAULT 0, ai_processed_at INTEGER,
+      -- The page's rows carry the conversation's first and last sender, as the
+      -- folder list's do, so the sender columns of the real table are needed.
+      from_name TEXT, from_address TEXT,
       -- Emptied since migration 73 but still the COALESCE fallback every body
       -- read names, so the columns have to exist even where no test sets them.
       clean_body TEXT NOT NULL DEFAULT '', raw_body TEXT NOT NULL DEFAULT ''

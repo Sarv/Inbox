@@ -3,16 +3,19 @@ import type Database from 'better-sqlite3';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import { ReadModelMaintainer } from '../../../src/read-model-maintainer';
+import { AIRepository } from '../../../src/repositories/ai-repository';
 import { EmailRepository } from '../../../src/repositories/email-repository';
 import { SearchRepository } from '../../../src/repositories/search-repository';
 import { newMigratedDb } from '../../../src/test-support/test-db';
 
 // What breaks if this file fails: a conversation shows "Draft" (or its star)
 // in the inbox list but not in a search result or a category tab such as
-// "Needs Response", or the other way round. Category tabs load through
-// SearchRepository, which used to carry only the "(N)" and the senders, so a
-// thread with a draft reply (the AI's own included) lost its "Draft" label
-// everywhere but the plain folder list. One SQL block now serves both.
+// "Needs Response", or the other way round. A category tab loads through
+// SearchRepository when a quick filter is on and through AIRepository's
+// category pager when none is; search used to carry only the "(N)" and the
+// senders, and the pager no conversation metadata at all, so a thread with a
+// draft reply (the AI's own included) lost its "Draft" label everywhere but the
+// plain folder list. One SQL block now serves all three.
 
 const NOW = 1_800_000_000;
 const CATEGORY = 'needs-response';
@@ -94,11 +97,13 @@ describe('conversation flags agree between the list, search and category tabs', 
   let db: Database.Database;
   let repo: EmailRepository;
   let search: SearchRepository;
+  let ai: AIRepository;
 
   beforeEach(async () => {
     db = newDb();
     repo = new EmailRepository(() => db);
     search = new SearchRepository(() => db, (row) => repo.rowToRecord(row));
+    ai = new AIRepository(() => db, (row) => repo.rowToRecord(row));
     await seed(repo, db, FIXTURE);
   });
   afterEach(() => db.close());
@@ -122,6 +127,18 @@ describe('conversation flags agree between the list, search and category tabs', 
     assertFlags(search.search({ query: 'flags', limit: 200, collapseThreads: true }), 'text search by conversation');
     assertFlags(search.search({ query: '', aiCategory: CATEGORY, limit: 200, collapseThreads: true }), 'category tab');
     assertFlags(search.search({ query: '', aiCategory: CATEGORY, folderId: 'f-inbox', limit: 200, collapseThreads: true }), 'category tab in INBOX');
+  });
+
+  // Breaks: the category tab with no quick filter on (how it opens) loses the
+  // "Draft" label, the star and the "(N)": it pages through AIRepository, not
+  // search. This is the view the user saw without the label.
+  it('carries them on the category tab with no quick filter on', async () => {
+    assertFlags(await ai.getEmailsByDynamicCategory(CATEGORY, { limit: 200 }), 'category pager');
+    assertFlags(await ai.getEmailsByDynamicCategory(CATEGORY, { limit: 200, folderId: 'f-inbox' }), 'category pager in INBOX');
+    const rows = await ai.getEmailsByDynamicCategory(CATEGORY, { limit: 200 });
+    // The row's "(N)" is the conversation's, as the folder list shows it.
+    const listed = new Map((await repo.getByFolder('f-inbox', { limit: 200, offset: 0 })).map((r) => [r.id, r.threadMessageCount]));
+    for (const row of rows) expect([row.id, row.threadMessageCount]).toEqual([row.id, listed.get(row.id)]);
   });
 
   // Breaks: the thread-paginated inbox (read model) hydrates its rows without
@@ -160,11 +177,13 @@ describe('conversation flags per account (multi-account)', () => {
         await seed(repo, db, FIXTURE.filter((s) => s.thread === 'providerdraft').map((s) => ({ ...s, folderId: undefined })));
         const listed = inboxRows(await repo.getByFolder('f-inbox', { limit: 50, offset: 0 })).get('providerdraft');
         const tab = inboxRows(search.search({ query: '', aiCategory: CATEGORY, limit: 50, collapseThreads: true })).get('providerdraft');
-        result[name] = [listed?.draft, tab?.draft];
+        const ai = new AIRepository(() => db, (row) => repo.rowToRecord(row));
+        const pager = inboxRows(await ai.getEmailsByDynamicCategory(CATEGORY, { limit: 50 })).get('providerdraft');
+        result[name] = [listed?.draft, tab?.draft, pager?.draft];
       } finally {
         db.close();
       }
     }
-    expect(result).toEqual({ A: [true, true], B: [false, false] });
+    expect(result).toEqual({ A: [true, true, true], B: [false, false, false] });
   });
 });
