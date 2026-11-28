@@ -33,6 +33,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   only when the question looked like a follow-up, so a reply such as "find it
   from the email signature" or "yes" lost track of who you were asking about.
   Answers that drew on accounts you have since deselected are still left out.
+- **"Draft" shows on every conversation that has one.** A conversation with
+  an unsent reply, including one the AI drafted, showed the red "Draft" label
+  in the inbox list but not in search results or in category tabs such as
+  Needs Response. It now shows in all of them, as does the star of a
+  conversation starred on another copy. A draft kept in your provider's own
+  Drafts folder (for example `INBOX.Drafts`) now counts too.
 
 ## [1.5.0] - 2026-11-25
 
