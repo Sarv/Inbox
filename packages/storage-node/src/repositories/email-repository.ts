@@ -23,7 +23,6 @@ import {
   parseCategorySelection,
   NATIVE_PROVIDER_CATEGORY_SLUGS,
   providerCategorySelection,
-  type ConversationFolders,
   type FirstSplitKey,
 } from '@sarvinbox/core';
 import type Database from 'better-sqlite3';
@@ -346,27 +345,6 @@ const THREAD_HAS_IMPORTANT_UNREAD = threadTagExists(
   'tiu1', `instr(tiu1.tags, '|important|') > 0 AND instr(tiu1.tags, '|read|') = 0`
 );
 
-/**
- * Thread metadata subqueries appended to SELECT * for list views: the shared
- * block (count, first/last sender — per account, see `threadMetaSharedSql`)
- * followed by these list-only tag aggregates.
- */
-const threadMetaSql = (folders: ConversationFolders): string => `
-  ${threadMetaSharedSql(folders)},
-  -- True if ANY email in the thread has the |starred| tag, regardless of which folder it lives in.
-  -- Lets the list-view star icon and the Starred section both reflect the thread's real state when
-  -- the user is viewing INBOX (Gmail puts starred emails in the separate [Gmail]/Starred folder
-  -- with no |INBOX| tag — without this, the loaded INBOX subset reports isStarred=false even
-  -- though the thread truly has a starred message).
-  ${threadTagExists('e5', `instr(e5.tags, '|starred|') > 0`)} as thread_is_starred,
-  ${threadTagExists('e6', `instr(e6.tags, '|important|') > 0`)} as thread_is_important,
-  -- True if ANY email in the thread is a genuine UNSENT draft — i.e. tagged
-  -- |draft| AND living in a Drafts folder. Requiring Drafts membership matters:
-  -- a sent message can retain a stale |draft| tag (|Sent|draft|), and a deleted
-  -- draft moves to Trash (|draft|Trash|); neither is an unsent draft, so the
-  -- "Draft" badge must not count them.
-  ${threadTagExists('e7', `instr(e7.tags, '|draft|') > 0 AND (instr(e7.tags, '|Drafts|') > 0 OR instr(e7.tags, '|[Gmail]/Drafts|') > 0)`)} as thread_has_draft
-`;
 
 /**
  * Repository for email operations — tags-based, zero JOINs
@@ -446,7 +424,7 @@ export class EmailRepository extends BaseRepository {
    * account's Drafts or Sent folders change.
    */
   private threadMeta(): string {
-    return threadMetaSql(conversationFoldersIn(this.db));
+    return threadMetaSharedSql(conversationFoldersIn(this.db));
   }
 
   /**
