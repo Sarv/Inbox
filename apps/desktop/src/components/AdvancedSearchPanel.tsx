@@ -3,7 +3,7 @@ import { Filter as FilterIcon, Paperclip, X } from 'lucide-react';
 import { useState, useEffect, useRef, useCallback } from 'react';
 
 import { useEmailStore } from '../store/email-store';
-import { setPendingFilterDraft } from '../utils/filter-draft-bridge';
+import { openFilterEditor } from '../utils/filter-draft-bridge';
 
 interface Contact {
   id: string;
@@ -316,8 +316,7 @@ export function AdvancedSearchPanel({ isOpen, onClose, onSearch, initialQuery = 
   // Turn the current criteria into a new filter: stash a pre-filled draft and
   // deep-link to Settings → Filters, where the user picks the actions and saves.
   const handleCreateFilter = () => {
-    setPendingFilterDraft({ name: '', matchType: 'all', conditions: buildFilterConditions() });
-    document.dispatchEvent(new CustomEvent('sarvinbox:open-settings', { detail: { tab: 'filters' } }));
+    openFilterEditor({ name: '', matchType: 'all', conditions: buildFilterConditions() });
     onClose();
   };
 

@@ -24,7 +24,7 @@ import {
 
 const FIELDS: readonly FilterCondition['field'][] = ['from', 'to', 'cc', 'subject', 'body', 'domain'];
 const OPERATORS: readonly FilterCondition['operator'][] = ['contains', 'notContains', 'equals', 'startsWith', 'endsWith'];
-const ACTION_TYPES: readonly FilterAction['type'][] = ['markRead', 'star', 'archive', 'delete', 'moveToSpam', 'moveToFolder', 'applyLabel'];
+const ACTION_TYPES: readonly FilterAction['type'][] = ['markRead', 'star', 'archive', 'delete', 'moveToSpam', 'moveToFolder', 'applyLabel', 'skipAI'];
 /** At most one of these per filter: a message can only end up in one place. */
 const PLACING = new Set<FilterAction['type']>(['archive', 'delete', 'moveToSpam', 'moveToFolder']);
 /** Existing mail a filter or block never touches: the user's own mail, and mail already gone. */
@@ -38,7 +38,7 @@ const CONDITION_SCHEMA = { type: 'object', additionalProperties: false, required
   field: { type: 'string', enum: [...FIELDS] }, operator: { type: 'string', enum: [...OPERATORS] }, value: { type: 'string' },
 } };
 const ACTION_SCHEMA = { type: 'object', additionalProperties: false, required: ['type'], properties: {
-  type: { type: 'string', enum: [...ACTION_TYPES], description: 'delete moves to Trash.' },
+  type: { type: 'string', enum: [...ACTION_TYPES], description: 'delete moves to Trash. skipAI keeps the background AI (categorizing, priority, automatic actions, drafted replies) away from matching mail.' },
   value: { type: 'string', description: 'moveToFolder: a folder from list_folders. applyLabel: the label name (created if missing).' },
 } };
 const RULE_PROPERTIES = {
@@ -127,6 +127,8 @@ function mailActionFor(action: FilterAction, folders: FolderRecord[], checked: C
     case 'delete': return { action: 'trash' };
     case 'applyLabel': return { action: 'add_label', labelName: action.value! };
     case 'moveToFolder': return { action: 'move', folder: checked.folders.get(action.value!)! };
+    // Nothing to change on existing mail: the AI checks the filter when it would run.
+    case 'skipAI': return undefined;
     case 'moveToSpam': {
       const spam = roleFolders(folders, 'spam')[0];
       return spam ? { action: 'move', folder: spam } : undefined;

@@ -19,7 +19,14 @@ export type FilterActionType =
   | 'delete'
   | 'moveToSpam'
   | 'moveToFolder'
-  | 'applyLabel';
+  | 'applyLabel'
+  /**
+   * Keep the background AI away from matching mail: no categorizing, priority,
+   * AI spam verdict, automatic action or drafted reply. Changes nothing on the
+   * email itself, so it is checked when the AI would run (see filterSkipsAI),
+   * not applied at sync time.
+   */
+  | 'skipAI';
 
 export interface FilterAction {
   type: FilterActionType;

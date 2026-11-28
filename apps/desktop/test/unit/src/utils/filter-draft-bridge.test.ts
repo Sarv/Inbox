@@ -1,7 +1,8 @@
-import { describe, it, expect, beforeEach } from 'vitest';
+// @vitest-environment happy-dom
+import { describe, it, expect, beforeEach, vi } from 'vitest';
 
 import type { PendingFilterDraft } from '../../../../src/utils/filter-draft-bridge';
-import { consumePendingFilterDraft, setPendingFilterDraft } from '../../../../src/utils/filter-draft-bridge';
+import { consumePendingFilterDraft, filterDraftFromSender, openFilterEditor, setPendingFilterDraft } from '../../../../src/utils/filter-draft-bridge';
 
 const draft = (name: string): PendingFilterDraft => ({
   name,
@@ -47,5 +48,42 @@ describe('filter-draft-bridge', () => {
     const got = consumePendingFilterDraft();
     expect(got?.matchType).toBe('any');
     expect(got?.conditions).toHaveLength(1);
+  });
+});
+
+describe('filterDraftFromSender', () => {
+  // Breaks: "Filter messages like this" opens a filter that matches the wrong
+  // mail, or starts with an action the user never chose.
+  it('matches mail from the sender, with no action chosen yet', () => {
+    expect(filterDraftFromSender('  noreply@email.alibaba.com ')).toEqual({
+      name: 'From noreply@email.alibaba.com',
+      matchType: 'all',
+      conditions: [{ field: 'from', operator: 'contains', value: 'noreply@email.alibaba.com' }],
+      actions: [],
+    });
+  });
+
+  // Breaks: an email with no sender opens a filter that matches every email
+  // (an empty "contains" condition), or the menu item throws.
+  it.each([[''], ['   '], [null], [undefined], [42]])('gives no draft for %p', (value) => {
+    expect(filterDraftFromSender(value as string)).toBeNull();
+  });
+});
+
+describe('openFilterEditor', () => {
+  // Breaks: the menu item and Advanced Search's "Create filter" stash a draft
+  // but never open Settings → Filters, or open it without the draft.
+  it('stashes the draft and asks the app to open Settings → Filters', () => {
+    const opened = vi.fn();
+    const listener = (event: Event) => opened((event as CustomEvent).detail);
+    document.addEventListener('sarvinbox:open-settings', listener);
+    try {
+      const d = draft('Billing');
+      openFilterEditor(d);
+      expect(opened).toHaveBeenCalledWith({ tab: 'filters' });
+      expect(consumePendingFilterDraft()).toBe(d);
+    } finally {
+      document.removeEventListener('sarvinbox:open-settings', listener);
+    }
   });
 });

@@ -18,7 +18,10 @@ const OPERATOR_LABELS: Record<FilterOperator, string> = {
 const ACTION_LABELS: Record<FilterActionType, string> = {
   markRead: 'Mark as read', star: 'Star', archive: 'Archive', delete: 'Delete (move to Trash)',
   moveToSpam: 'Move to Spam', moveToFolder: 'Move to folder', applyLabel: 'Apply label',
+  skipAI: 'Skip AI checks',
 };
+/** The actions offered in the "Then" rows. "Skip AI checks" is its own tickbox. */
+const ROW_ACTION_TYPES = (Object.keys(ACTION_LABELS) as FilterActionType[]).filter(t => t !== 'skipAI');
 
 const emptyCondition = (): FilterCondition => ({ field: 'from', operator: 'contains', value: '' });
 const emptyAction = (): FilterAction => ({ type: 'markRead' });
@@ -31,11 +34,22 @@ interface DraftRule {
   actions: FilterAction[];
   stopProcessing: boolean;
   applyToExisting: boolean;
+  /** Keep the background AI away from matching mail (a `skipAI` action when saved). */
+  skipAI: boolean;
 }
 
 const emptyDraft = (): DraftRule => ({
   name: '', matchType: 'all', conditions: [emptyCondition()], actions: [emptyAction()], stopProcessing: false, applyToExisting: false,
+  // On by default for every new filter: mail the user set a filter for is
+  // mail they have decided about, and the AI leaves it alone.
+  skipAI: true,
 });
+
+/** The actions a draft saves: its rows, plus `skipAI` when ticked. */
+const draftActions = (draft: Pick<DraftRule, 'actions' | 'skipAI'>): FilterAction[] => [
+  ...draft.actions.filter(a => a.type !== 'skipAI'),
+  ...(draft.skipAI ? [{ type: 'skipAI' as const }] : []),
+];
 
 const summarize = (rule: FilterRule): string => {
   const conds = rule.conditions
@@ -84,6 +98,7 @@ export function FiltersTab() {
       name: seed.name,
       matchType: seed.matchType,
       conditions: seed.conditions.length ? seed.conditions : [emptyCondition()],
+      ...(seed.actions ? { actions: seed.actions } : {}),
     });
   }, []);
 
@@ -111,7 +126,8 @@ export function FiltersTab() {
   const saveDraft = async () => {
     if (!draft) return;
     const cleanConditions = draft.conditions.filter(c => c.value.trim());
-    if (!draft.name.trim() || cleanConditions.length === 0 || draft.actions.length === 0) return;
+    const actions = draftActions(draft);
+    if (!draft.name.trim() || cleanConditions.length === 0 || actions.length === 0) return;
     setSaving(true);
     const wantApply = draft.applyToExisting;
     try {
@@ -119,7 +135,7 @@ export function FiltersTab() {
         name: draft.name.trim(),
         matchType: draft.matchType,
         conditions: cleanConditions,
-        actions: draft.actions,
+        actions,
         stopProcessing: draft.stopProcessing,
       };
       const res = draft.id
@@ -167,9 +183,11 @@ export function FiltersTab() {
       name: rule.name,
       matchType: rule.matchType,
       conditions: rule.conditions.length ? rule.conditions : [emptyCondition()],
-      actions: rule.actions.length ? rule.actions : [emptyAction()],
+      // A filter that only skips the AI opens with no action rows.
+      actions: rule.actions.filter(a => a.type !== 'skipAI'),
       stopProcessing: rule.stopProcessing,
       applyToExisting: false,
+      skipAI: rule.actions.some(a => a.type === 'skipAI'),
     });
   };
 
@@ -322,7 +340,7 @@ export function FiltersTab() {
                 <div key={i} className="flex items-center gap-2">
                   <select value={a.type} onChange={(e) => patchAction(i, { type: e.target.value as FilterActionType, value: undefined })}
                     className="px-2 py-1.5 border border-border rounded-md bg-background text-sm">
-                    {(Object.keys(ACTION_LABELS) as FilterActionType[]).map(t => <option key={t} value={t}>{ACTION_LABELS[t]}</option>)}
+                    {ROW_ACTION_TYPES.map(t => <option key={t} value={t}>{ACTION_LABELS[t]}</option>)}
                   </select>
                   {a.type === 'moveToFolder' && (
                     <select value={a.value ?? ''} onChange={(e) => patchAction(i, { value: e.target.value })}
@@ -345,7 +363,7 @@ export function FiltersTab() {
                   <Tooltip content="Remove action" delayMs={40}>
                     <button
                       onClick={() => setDraft({ ...draft, actions: draft.actions.filter((_, idx) => idx !== i) })}
-                      disabled={draft.actions.length === 1}
+                      disabled={draft.actions.length === 1 && !draft.skipAI}
                       className="p-1.5 text-muted-foreground hover:text-destructive disabled:opacity-30"
                       aria-label="Remove action"
                     >
@@ -358,6 +376,21 @@ export function FiltersTab() {
                 className="text-xs text-primary hover:underline flex items-center gap-1">
                 <Plus className="h-3 w-3" /> Add action
               </button>
+              <label className="flex items-start gap-2 pt-1 text-sm">
+                <input
+                  type="checkbox"
+                  className="mt-0.5"
+                  checked={draft.skipAI}
+                  disabled={draft.skipAI && draft.actions.length === 0}
+                  onChange={(e) => setDraft({ ...draft, skipAI: e.target.checked })}
+                />
+                <span>
+                  Skip AI checks
+                  <span className="block text-xs text-muted-foreground">
+                    The AI won't categorize, prioritize, act on or draft replies to matching emails.
+                  </span>
+                </span>
+              </label>
             </div>
 
             <div className="flex items-end justify-between gap-4 border-t border-border pt-3">
@@ -382,7 +415,7 @@ export function FiltersTab() {
               </div>
               <button
                 onClick={saveDraft}
-                disabled={saving || !draft.name.trim() || !draft.conditions.some(c => c.value.trim())}
+                disabled={saving || !draft.name.trim() || !draft.conditions.some(c => c.value.trim()) || draftActions(draft).length === 0}
                 className="shrink-0 px-4 py-2 bg-primary text-primary-foreground rounded-md text-sm font-medium hover:bg-primary/90 disabled:opacity-50 flex items-center gap-2"
               >
                 {saving && <Loader2 className="h-4 w-4 animate-spin" />}

@@ -69,6 +69,7 @@ import { isAIEndpointRefusedError, prepareAIProviderConfig, reportAIConfigRefuse
 import { runClassificationMutation } from './classification-actions';
 import { refreshContactClassifications, startContactClassificationRefresh, stopContactClassificationRefresh } from './contact-classification-service';
 import { getMeta, setMeta } from './core-db';
+import { filterAiVerdict } from './filter-ai-skip';
 import { ensureGmailLabelColor, renameGmailLabel, deleteGmailLabelsUnder } from './gmail-label-api';
 import { chromiumFetch } from './net-fetch';
 import { notifyNewMail } from './notification-service';
@@ -336,7 +337,7 @@ async function isStoredSpam(storage: any, email: any): Promise<boolean> {
   return isSpamProtectedEmail(email, folder, await storage.getFolders?.());
 }
 
-function propagateCategoriesToLinkedAccounts(messageId: string | undefined, categories: string[], sourceStorage: any, priority?: PropagatePriority): void {
+async function propagateCategoriesToLinkedAccounts(messageId: string | undefined, categories: string[], sourceStorage: any, priority?: PropagatePriority): Promise<void> {
   if (!messageId || categories.length === 0) return;
   const now = Math.floor(Date.now() / 1000);
   const cats = categories.map((slug) => ({ slug, confidence: 0.9 }));
@@ -357,6 +358,11 @@ function propagateCategoriesToLinkedAccounts(messageId: string | undefined, cate
       // let a propagation clobber categories that copy already had.
       const ownCategorySlugs = extractCategorySlugs(row.tags || '', getCategorySlugSet(rt.storage));
       if (ownCategorySlugs.length > 0) continue;
+      // A filter in THIS copy's account with "Skip AI checks" keeps the AI's
+      // verdict off it too, even one reached in another account. Unreadable
+      // rules: leave the copy to its own pipeline, which asks again.
+      const linkedEmail = await (rt.storage as any).getEmail?.(row.id);
+      if (!linkedEmail || await filterAiVerdict(rt.storage as any, linkedEmail) !== 'run') continue;
       const oRepos = (rt.storage as any).getRepositories();
       // Back-fill this copy AND mark it done — even if it's still unread + pending.
       // A dual-delivered message is identical content, so it must be categorized
@@ -1018,6 +1024,17 @@ async function runPipeline2(emailId: string, storage: any = getStorage()): Promi
       return;
     }
 
+    // A filter with "Skip AI checks" keeps every AI step below away from this
+    // email: categorizing, priority, the AI's spam verdict, automatic actions
+    // and drafted replies. Marked handled so neither trigger returns to it;
+    // unreadable rules leave it pending for the next pass.
+    const filterVerdict = await filterAiVerdict(storage, email);
+    if (filterVerdict === 'unknown') return;
+    if (filterVerdict === 'skip') {
+      (storage as any).getRepositories()?.agent?.markAgentGaveUp?.(emailId, {});
+      return;
+    }
+
     // Skip emails without body — can't categorize or score content without it
     const hasBody = (email.cleanBody && email.cleanBody.length > 0) || (email.rawBody && email.rawBody.length > 0);
     if (!hasBody) {
@@ -1260,7 +1277,7 @@ async function runPipeline2(emailId: string, storage: any = getStorage()): Promi
         // Copy this categorization to the same message in other accounts, so a
         // dual-delivered mail shows the same badge everywhere — free.
         if (categories.length > 0) {
-          propagateCategoriesToLinkedAccounts((email as any).messageId, categories, storage, {
+          await propagateCategoriesToLinkedAccounts((email as any).messageId, categories, storage, {
             priorityScore, priorityTier, priorityReasoning, recommendedAction,
           });
         }
@@ -2989,7 +3006,7 @@ function startPollingTrigger(): void {
           )?.all() as Array<{ mid: string; aiCategories: string | null }> | undefined;
           for (const r of rows || []) {
             const cats = mirrorableCategories(r.aiCategories, slugs);
-            if (cats?.length) propagateCategoriesToLinkedAccounts(r.mid, cats, storage);
+            if (cats?.length) await propagateCategoriesToLinkedAccounts(r.mid, cats, storage);
             // Yield to the event loop periodically — a large sweep is up to
             // accounts×500 propagations, each a synchronous scan of every
             // account's DB, so without this it blocks the main thread in one

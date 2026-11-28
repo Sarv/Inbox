@@ -788,3 +788,117 @@ describe('the per-email P2 lines name no category', () => {
     expect(logs.containing('[Pipeline:P2] ✓ custom-b ')).toEqual([expect.stringMatching(/ cats=1 action=/)]);
   });
 });
+
+describe('a filter with "Skip AI checks" keeps matching mail from the AI', () => {
+  const SENDER = 'noreply@deals.example.test';
+  /** New mail from SENDER (the harness's default sender is someone else). */
+  async function deliverFrom(s: Session, accountId: string, id: string, via: 'event' | 'poll'): Promise<string> {
+    const storage = h.accounts.find((a) => a.id === accountId)!.storage;
+    const email = mail(id, `Subject of ${id}`);
+    email.fromAddress = SENDER;
+    await storage.insertEmail(email);
+    if (via === 'event') {
+      s.core.getEventBus().emit(s.core.createEvent.emailSynced(email, 'INBOX', true));
+      s.core.getEventBus().emit(s.core.createEvent.emailBodyReady(id));
+    }
+    return email.subject!;
+  }
+  const skipFilter = (accountId: string, extra: Partial<{ enabled: boolean; actions: Array<{ type: string; value?: string }> }> = {}) =>
+    h.accounts.find((a) => a.id === accountId)!.storage.createFilterRule({
+      name: 'Deals', matchType: 'all', conditions: [{ field: 'from', operator: 'contains', value: SENDER }],
+      actions: [{ type: 'skipAI' }], ...extra,
+    });
+
+  // Breaks: matching mail still reaches the AI provider (by the real-time
+  // trigger or the poll), or is left pending and sent on a later pass; or mail
+  // the filter does not match stops being sorted.
+  it('never sends matching mail, marks it handled, and still sorts the rest', async () => {
+    seedMirror(established(true));
+    await skipFilter('acct-a');
+    const s = await launch();
+    const event = await deliverFrom(s, 'acct-a', 'deal-event', 'event');
+    const polled = await deliverFrom(s, 'acct-a', 'deal-poll', 'poll');
+    const other = await deliver(s, 'acct-a', 'ordinary', 'event');
+    await pollTick();
+    await until(decided([['acct-a', 'deal-event'], ['acct-a', 'deal-poll'], ['acct-a', 'ordinary']]), 'all three to be decided');
+    await until(() => wasSent(other), 'the unfiltered email to be sorted');
+    await pollTick();
+    expect(wasSent(event)).toBe(false);
+    expect(wasSent(polled)).toBe(false);
+    expect(row('acct-a', 'deal-event').ai_categories).toBeNull();
+    expect(row('acct-a', 'deal-poll').ai_categories).toBeNull();
+  });
+
+  // Breaks: one account's filter keeps another account's mail from the AI.
+  it('applies only in the account that has the filter', async () => {
+    seedMirror(established(true));
+    await skipFilter('acct-a');
+    const s = await launch();
+    const inB = await deliverFrom(s, 'acct-b', 'deal-in-b', 'event');
+    await until(() => wasSent(inB), 'the other account\'s mail to be sorted');
+  });
+
+  // Breaks: a turned-off filter, or a filter without the option, still keeps
+  // mail from the AI.
+  it.each([
+    ['turned off', { enabled: false }],
+    ['without the option', { actions: [{ type: 'applyLabel', value: 'Deals' }] }],
+  ] as const)('does nothing when the filter is %s', async (_name, extra) => {
+    seedMirror(established(true));
+    await skipFilter('acct-a', extra as never);
+    const s = await launch();
+    const subject = await deliverFrom(s, 'acct-a', 'deal', 'event');
+    await until(() => wasSent(subject), 'the email to be sorted');
+  });
+
+  // Breaks: an unreadable filter table is read as "no filters" and the mail is
+  // sent, or as "skip" and the mail is marked handled for good.
+  it('leaves mail pending while the filters cannot be read, and decides once they can', async () => {
+    seedMirror(established(true));
+    const storage = h.accounts[0].storage;
+    const read = vi.spyOn(storage, 'getEnabledFilterRules').mockRejectedValue(Object.assign(new Error('SQLITE_BUSY'), { code: 'SQLITE_BUSY' }));
+    const s = await launch();
+    const subject = await deliverFrom(s, 'acct-a', 'deal', 'event');
+    await until(() => read.mock.calls.length > 0, 'the filters to be asked');
+    await pollTick();
+    expect(wasSent(subject)).toBe(false);
+    expect(row('acct-a', 'deal').agent_status).toBe('pending');
+    read.mockRestore();
+    await pollTick();
+    await until(() => wasSent(subject), 'the email to be sorted once the filters read');
+  });
+
+  // Breaks: the AI's verdict on a copy in another account (the same message
+  // delivered twice) is copied onto this account's filtered copy.
+  it('keeps a linked account\'s AI verdict off the filtered copy', async () => {
+    seedMirror(established(true));
+    await skipFilter('acct-b');
+    const s = await launch();
+    const dual = async (accountId: string, id: string) => {
+      const email = mail(id, `Subject of ${id}`);
+      email.fromAddress = SENDER;
+      email.messageId = '<dual-deal@example.test>';
+      await h.accounts.find((a) => a.id === accountId)!.storage.insertEmail(email);
+      return email;
+    };
+    const copyB = await dual('acct-b', 'dual-b');
+    const copyA = await dual('acct-a', 'dual-a');
+    const provider = vi.spyOn(h, 'provider').mockImplementation(async (_url: string, init?: RequestInit) => {
+      const prompt = (JSON.parse(String(init?.body ?? '{}')).messages ?? []).map((m: { content: string }) => m.content).join('\n');
+      h.sent.push({ url: _url, prompt });
+      const content = JSON.stringify([{ emailId: copyA.id, categories: ['promotions'], is_spam: false, confidence: 0.9, reasoning: 'test' }]);
+      return new Response(JSON.stringify({ choices: [{ message: { content } }] }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    });
+    try {
+      s.core.getEventBus().emit(s.core.createEvent.emailSynced(copyA, 'INBOX', true));
+      await until(decided([['acct-a', copyA.id]]), 'the first copy to be sorted');
+      await until(() => row('acct-a', copyA.id).ai_categories !== null, 'its verdict to be saved');
+      s.core.getEventBus().emit(s.core.createEvent.emailSynced(copyB, 'INBOX', true));
+      await until(decided([['acct-b', copyB.id]]), 'the filtered copy to be decided');
+    } finally {
+      provider.mockRestore();
+    }
+    expect(row('acct-b', copyB.id).ai_categories).toBeNull();
+    expect((await h.accounts[1].storage.getEmail(copyB.id)).tags).not.toContain('promotions');
+  });
+});
