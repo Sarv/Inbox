@@ -1,8 +1,12 @@
-import { OutgoingMimeError, isTransientSendError } from '@sarvinbox/core';
+import { inspect } from 'node:util';
+
+import { OutgoingMimeError, failureCause, getLogLevel, isTransientSendError, setLogLevel, setLogSink } from '@sarvinbox/core';
 import {
   detectPgpMime,
   generateKeyPair,
   openPgpMime,
+  PGP_FAILURE_MESSAGE,
+  PGP_UNLOCK_THEN_RETRY_MESSAGE,
   parseAutocryptHeader,
   readAnyKey,
   readUnlockedPrivateKey,
@@ -13,13 +17,9 @@ import MailComposer from 'nodemailer/lib/mail-composer';
 import * as openpgp from 'openpgp';
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 
+import { captureLogs } from '../../../../../../packages/core/src/test-support/log-capture';
 import { PgpKeyringError } from '../../../../electron/services/pgp-keyring';
-import {
-  encryptDraftMime,
-  PGP_OPERATION_FAILED_REASON,
-  pgpOutgoingTransform,
-  type OutgoingKeyring,
-} from '../../../../electron/services/pgp-outgoing';
+import { encryptDraftMime, pgpOutgoingTransform, type OutgoingKeyring } from '../../../../electron/services/pgp-outgoing';
 
 vi.mock('electron', () => ({ safeStorage: {} }));
 
@@ -125,51 +125,110 @@ describe('pgpOutgoingTransform', () => {
     expect((await openPgpMime(out, await keysFor(bob))).signature.status).toBe('valid');
   });
 
+  // Changed deliberately (CASA 4.1.4): this refusal used to name the recipients without a key
+  // (the composer names them before the send instead).
   // Breaks: an encrypted send to a keyless recipient went out in plaintext, or the outbox retried it forever.
   it('refuses to encrypt when a recipient has no key, permanently', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     const transform = pgpOutgoingTransform(fakeKeyring(), { request: { encrypt: true, sign: false }, preferEncrypt: true });
     const error = await transform(raw, context(['bob@example.org', 'Carol <carol@example.org>'])).catch((e) => e);
     expect(error).toBeInstanceOf(OutgoingMimeError);
-    expect(error.message).toContain('carol@example.org');
-    expect(error.message).not.toContain('bob@');
+    expect(error.message).toBe(PGP_FAILURE_MESSAGE);
     expect(isTransientSendError(error)).toBe(false);
   });
 
-  // Breaks: a send that asked to be signed went out unsigned.
+  // Changed deliberately (CASA 4.1.4): these refusals used to say "No OpenPGP key for <address>" and
+  // "Could not encrypt the message: … locked"; a locked key now says what to do, with its code.
+  // Breaks: a send that asked to be signed went out unsigned, or was retried
+  // automatically — or a queued send that met a locked key dead-ends in the
+  // Outbox with nothing saying the fix is to unlock it and retry.
   it('refuses to sign without a key or with a locked one', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     const noKey = pgpOutgoingTransform(fakeKeyring({ signingKeyFor: async () => null }), {
       request: { encrypt: false, sign: true },
       preferEncrypt: false,
     });
-    await expect(noKey(raw, context())).rejects.toThrow(/No OpenPGP key for me@example.org/);
+    await expect(noKey(raw, context())).rejects.toMatchObject({ transient: false, message: PGP_FAILURE_MESSAGE, code: undefined });
     const locked = pgpOutgoingTransform(
-      fakeKeyring({ signingKeyFor: async () => { throw new PgpKeyringError('The key for me@example.org is locked', 'locked'); } }),
+      fakeKeyring({ signingKeyFor: async () => { throw new PgpKeyringError('locked'); } }),
       { request: { encrypt: true, sign: true }, preferEncrypt: false },
     );
     const error = await locked(raw, context()).catch((e) => e);
     expect(error).toBeInstanceOf(OutgoingMimeError);
-    expect(error.message).toMatch(/Could not encrypt the message: .*locked/);
-    expect(error.transient).toBe(false);
+    expect(error).toMatchObject({ transient: false, message: PGP_UNLOCK_THEN_RETRY_MESSAGE, code: 'locked' });
+    // The send result's failure kind, and so the Outbox log line, says `locked`.
+    expect(failureCause(error)).toBe('locked');
     const noFrom = pgpOutgoingTransform(fakeKeyring({ signingKeyFor: async () => null }), {
       request: { encrypt: false, sign: true },
       preferEncrypt: false,
     });
-    await expect(noFrom(raw, { fromHeader: '', recipients: [] })).rejects.toThrow(/this sender/);
+    await expect(noFrom(raw, { fromHeader: '', recipients: [] })).rejects.toMatchObject({ message: PGP_FAILURE_MESSAGE });
   });
 
+  // Breaks: Retry from the Outbox after the key was unlocked still fails — the
+  // queued send must go out signed once the keyring opens the key.
+  it('sends a send refused for a locked key once the key is unlocked and it is retried', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    let unlocked = false;
+    const transform = pgpOutgoingTransform(
+      fakeKeyring({
+        signingKeyFor: async (email) => {
+          if (!unlocked) throw new PgpKeyringError('locked');
+          return email === 'me@example.org' ? readUnlockedPrivateKey(me.armoredPrivateKey) : null;
+        },
+      }),
+      { request: { encrypt: false, sign: true }, preferEncrypt: false },
+    );
+    await expect(transform(raw, context())).rejects.toMatchObject({ message: PGP_UNLOCK_THEN_RETRY_MESSAGE });
+    unlocked = true;
+    expect(detectPgpMime(await transform(raw, context()))).toBe('signed');
+  });
+
+  // Changed deliberately (CASA 4.1.4): the log line used to carry the thrown text.
   // Breaks: an openpgp failure mid-wrap (bad key material) escaped as a transient error and was retried.
-  // Changed deliberately (CASA 4.1.4): the reason no longer quotes the thrown text; it is logged instead.
   it('wraps unexpected failures as permanent', async () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     const transform = pgpOutgoingTransform(
       fakeKeyring({ encryptionKeysFor: async () => { throw 'boom'; } }),
       { request: { encrypt: true, sign: false }, preferEncrypt: false },
     );
-    await expect(transform(raw, context())).rejects.toMatchObject({
-      transient: false,
-      message: `Could not encrypt the message: ${PGP_OPERATION_FAILED_REASON}`,
-    });
-    expect(warn.mock.calls.map((call) => call.join(' '))).toEqual([expect.stringContaining('boom')]);
+    await expect(transform(raw, context())).rejects.toMatchObject({ transient: false, message: PGP_FAILURE_MESSAGE });
+    // The thrown value's type, never the value: `{ name: 'string' }`.
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(inspect(warn.mock.calls[0])).toContain("name: 'string'");
+    expect(inspect(warn.mock.calls[0])).not.toContain('boom');
+  });
+
+  // Breaks (CASA 4.1.4): a refusal's cause — the recipients without a key, the
+  // sender's address, a library message — reaches app.log. The log keeps the
+  // class and the code, and nothing else.
+  it('logs every refusal by class and code only', async () => {
+    const SENTINEL = 'sentinel-recipient@example.org';
+    const logs = captureLogs({ setLogSink, setLogLevel, getLogLevel });
+    try {
+      const encrypting = { request: { encrypt: true, sign: false }, preferEncrypt: false };
+      await pgpOutgoingTransform(fakeKeyring(), encrypting)(raw, context([SENTINEL])).catch(() => undefined);
+      await pgpOutgoingTransform(fakeKeyring({ signingKeyFor: async () => null }), { request: { encrypt: false, sign: true }, preferEncrypt: false })(
+        raw,
+        context(),
+      ).catch(() => undefined);
+      const crafted = Object.assign(new Error(`Could not find valid encryption key packet in key for ${SENTINEL}`), { code: 'ERR_CRAFTED' });
+      await pgpOutgoingTransform(fakeKeyring({ encryptionKeysFor: async () => { throw crafted; } }), encrypting)(raw, context()).catch(() => undefined);
+      await pgpOutgoingTransform(fakeKeyring({ ownPublicKeyFor: async () => { throw new TypeError(`db gone for ${SENTINEL}`); } }), { preferEncrypt: false })(
+        raw,
+        context(),
+      );
+
+      expect(logs.containing(SENTINEL)).toEqual([]);
+      expect(logs.lines).toEqual([
+        expect.stringContaining("Could not encrypt an outgoing message { name: 'PgpSendRefusal', code: 'no-recipient-key' }"),
+        expect.stringContaining("Could not sign an outgoing message { name: 'PgpSendRefusal', code: 'no-signing-key' }"),
+        expect.stringContaining("Could not encrypt an outgoing message { name: 'Error', code: 'ERR_CRAFTED' }"),
+        expect.stringContaining("Autocrypt header skipped { name: 'TypeError' }"),
+      ]);
+    } finally {
+      logs.stop();
+    }
   });
 });
 
@@ -180,29 +239,44 @@ describe('OpenPGP library failures (CASA 4.1.4)', () => {
   const signOnlyKey = async () =>
     (await openpgp.generateKey({ type: 'ecc', curve: 'curve25519Legacy', userIDs: [{ email: 'bob@example.org' }], subkeys: [], format: 'object' })).publicKey;
 
+  // Changed deliberately (CASA 4.1.4): the send used to read "Could not encrypt the message: <reason>" and log openpgp.js's text.
   // Breaks: a send fails with openpgp.js's own text ("Could not find valid
-  // encryption key packet in key …"), which varies with the failure — the
-  // user reads one sentence, the log keeps the library's reason.
-  it('shows our reason for an OpenPGP failure on send, and logs the library one', async () => {
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+  // encryption key packet in key …"), which varies with the failure, or that
+  // text reaches app.log. The user reads one sentence, the log class and code.
+  it('answers an OpenPGP failure on send with the one sentence, and logs no library text', async () => {
     const bobSignOnly = await signOnlyKey();
-    const transform = pgpOutgoingTransform(
-      fakeKeyring({ encryptionKeysFor: async () => ({ keys: [bobSignOnly], missing: [] }) }),
-      { request: { encrypt: true, sign: false }, preferEncrypt: false },
-    );
-    const error = await transform(raw, context()).catch((e) => e);
-    expect(error).toBeInstanceOf(OutgoingMimeError);
-    expect(error).toMatchObject({ transient: false, message: `Could not encrypt the message: ${PGP_OPERATION_FAILED_REASON}` });
-    expect(warn.mock.calls.map((call) => call.join(' '))).toEqual([expect.stringMatching(/Could not encrypt an outgoing message: .*encryption key/i)]);
+    const libraryText = await openpgp
+      .encrypt({ message: await openpgp.createMessage({ text: 'x' }), encryptionKeys: bobSignOnly })
+      .then(() => 'encrypted', (error: Error) => error.message);
+    expect(libraryText).toMatch(/encryption key/i);
+    const logs = captureLogs({ setLogSink, setLogLevel, getLogLevel });
+    try {
+      const transform = pgpOutgoingTransform(
+        fakeKeyring({ encryptionKeysFor: async () => ({ keys: [bobSignOnly], missing: [] }) }),
+        { request: { encrypt: true, sign: false }, preferEncrypt: false },
+      );
+      const error = await transform(raw, context()).catch((e) => e);
+      expect(error).toBeInstanceOf(OutgoingMimeError);
+      expect(error).toMatchObject({ transient: false, message: PGP_FAILURE_MESSAGE });
+      expect(logs.lines).toEqual([expect.stringContaining("Could not encrypt an outgoing message { name: 'Error' }")]);
+      expect(logs.containing('encryption key')).toEqual([]);
+    } finally {
+      logs.stop();
+    }
   });
 
-  // Breaks: a draft that cannot be encrypted shows openpgp.js's text in the composer, or loses its reason from the log.
-  it('shows our reason when a draft cannot be encrypted, and logs the library one', async () => {
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+  // Changed deliberately (CASA 4.1.4): encryptDraftMime used to map and log the failure itself, as
+  // "the OpenPGP operation failed" and "No OpenPGP key for <address> …". Its caller now answers the
+  // one sentence and logs class and code (see draft-encryption.test.ts).
+  // Breaks: a draft with no key of its own, or one openpgp.js will not encrypt
+  // to, is saved anyway — the only other thing to save is the plaintext.
+  it('refuses a draft it cannot encrypt, naming no address', async () => {
     const ownSignOnly = await signOnlyKey();
-    const error = await encryptDraftMime(raw, 'me@example.org', { ownPublicKeyFor: async () => ownSignOnly } as never).catch((e) => e);
-    expect(error).toBeInstanceOf(Error);
-    expect(error.message).toBe(PGP_OPERATION_FAILED_REASON);
-    expect(warn.mock.calls.map((call) => call.join(' '))).toEqual([expect.stringMatching(/Could not encrypt a draft: .*encryption key/i)]);
+    await expect(encryptDraftMime(raw, 'me@example.org', { ownPublicKeyFor: async () => ownSignOnly } as never)).rejects.toBeInstanceOf(Error);
+    const noKey = await encryptDraftMime(raw, 'me@example.org', { ownPublicKeyFor: async () => null }).catch((e) => e);
+    expect(noKey).toBeInstanceOf(PgpKeyringError);
+    expect(noKey).toMatchObject({ code: 'not-found', message: PGP_FAILURE_MESSAGE });
+    const noFrom = await encryptDraftMime(raw, '', { ownPublicKeyFor: async () => null }).catch((e) => e);
+    expect(noFrom).toMatchObject({ code: 'not-found', message: PGP_FAILURE_MESSAGE });
   });
 });

@@ -8,7 +8,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 
 import { folderLogLabel, SMTPClient, emailContentHash, resolveStandardFolder, providerAutoSavesSentCopy, isAuthTokenError, isStarttlsRefusedError, withFolderSelected, messageIdKey, parseAddresses, STARTTLS_UNAVAILABLE, type SMTPConfig, type SendEmailOptions, createLogger } from '@sarvinbox/core';
-import { PGP_ENCRYPTED_PLACEHOLDER } from '@sarvinbox/core/pgp';
+import { PGP_ENCRYPTED_PLACEHOLDER, PGP_FAILURE_MESSAGE } from '@sarvinbox/core/pgp';
 import { UPSERT_BODY_SQL, bodyLengthFromParam, relocateBodyForInsert, writeImageLinks, writeThreadKey } from '@sarvinbox/storage-node';
 import { ipcMain, dialog } from 'electron';
 
@@ -18,7 +18,8 @@ import { seedAttachmentCache } from '../services/attachment-cache';
 import { CalendarInvitationValidationError, getLocalCalendarInvitationService } from '../services/local-calendar-invitations';
 import { getAccessTokenForMailHost } from '../services/oauth-service';
 import { getOutboxQueue, drainOutbox, getOutboxQueueForAccount, drainOutboxForAccount, notifyOutboxChanged } from '../services/outbox-service';
-import { sendTransformFor } from '../services/pgp-service';
+import { lockedSigningKeyFor } from '../services/pgp-failure';
+import { getPgpKeyring, sendTransformFor } from '../services/pgp-service';
 import { pokeReadModel } from '../services/read-model-poke';
 import { getPipelineUserName } from '../services/unified-pipeline-service';
 import { narrowSavedTransport, resolveVaultPassword, vaultIdCandidates, vaultRefusalMessage, withSavedPassword, type VaultPasswordFound } from '../services/vault-credentials';
@@ -245,6 +246,22 @@ export function registerSmtpHandlers(): void {
       ? getOutboxQueueForAccount(accountId)
       : getOutboxQueue();
 
+  // A send that asks to be signed with a key still locked this session is
+  // refused BEFORE it is queued, with the `locked` prompt code: the composer
+  // is still open to ask for the passphrase, and the queued send would only
+  // fail after the undo window. The From address is the one the send will
+  // write (sendEmailFromMain → SMTPClient.sendEmail): the chosen alias, else
+  // the sending account's SMTP identity — and, before that client is
+  // connected (no config yet, or a failed verify), the account's address.
+  const refuseLockedSend = async (options: SendEmailOptions) => {
+    const client = options.accountId && options.accountId !== getCurrentAccountId() ? getSmtpClientFor(options.accountId) : getSmtpClient();
+    const config = client?.getConfig();
+    const fromHeader = options.from || config?.from || config?.username || registryAccountEmail(options.accountId ?? getCurrentAccountId());
+    return (await lockedSigningKeyFor(options.pgp, fromHeader, getPgpKeyring))
+      ? { success: false as const, error: PGP_FAILURE_MESSAGE, code: 'locked' as const }
+      : null;
+  };
+
   // Persist-first undo-send: write the mail to the outbox NOW (durable), held for
   // the undo window. The renderer commits it when the window elapses, or cancels
   // it on Undo. A crash during the window can only DELAY delivery (the outbox
@@ -252,6 +269,8 @@ export function registerSmtpHandlers(): void {
   // memory only, so a quit within 5s destroyed the whole email.
   ipcMain.handle('smtp:sendWithUndo', async (_event, options: SendEmailOptions, undoDelayMs: number) => {
     try {
+      const locked = await refuseLockedSend(options);
+      if (locked) return locked;
       const { id } = await queueFor(options.accountId).enqueueHeld(options, undoDelayMs);
       notifyOutboxChanged();
       return { success: true, id };
@@ -284,6 +303,8 @@ export function registerSmtpHandlers(): void {
    */
   ipcMain.handle('smtp:scheduleSend', async (_event, options: SendEmailOptions, sendAt: number) => {
     try {
+      const locked = await refuseLockedSend(options);
+      if (locked) return locked;
       const { id } = await queueFor(options.accountId).scheduleSend(options, sendAt);
       notifyOutboxChanged();
       return { success: true, id };

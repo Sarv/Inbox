@@ -668,6 +668,16 @@ describe('SMTPClient.sendEmail — what reaches the log', () => {
     expect(logs.containing('Failed to send email (OutgoingMimeError, reply code none, transient=false)')).toHaveLength(1);
   });
 
+  // Breaks: a send refused for a key locked this session reaches the outbox as
+  // an anonymous OutgoingMimeError, so nothing downstream (log, outbox row) can
+  // tell the one cause the user can act on — unlock, then retry.
+  it('carries a transform refusal\'s code as the failure kind', async () => {
+    const result = await client.sendEmail(recipients(), async () => {
+      throw new OutgoingMimeError('Unlock your key in Settings → Encryption, then retry.', false, 'locked');
+    });
+    expect(result).toMatchObject({ success: false, transient: false, failure: 'locked', error: 'Unlock your key in Settings → Encryption, then retry.' });
+  });
+
   // Breaks: a server's 5xx recipient rejection (nodemailer's message and its
   // `response` quote the reply, which names the recipient) is logged whole.
   it('logs the code of a server rejection, not the reply that names the recipient', async () => {

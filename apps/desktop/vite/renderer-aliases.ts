@@ -194,6 +194,9 @@ function coreSubpathAliases(desktopDir: string): Record<string, string> {
     // Pure (zero imports) — the OpenPGP lookup / auto-encrypt preferences, read
     // by the Encryption tab with the same function main decides lookups with.
     '@sarvinbox/core/pgp-prefs': resolve(desktopDir, '../../packages/core/src/pgp/prefs.ts'),
+    // Pure (zero imports) — the one sentence every OpenPGP failure shows, so the
+    // reader and the Encryption tab say exactly what main answers (CASA 4.1.4).
+    '@sarvinbox/core/pgp-failure': resolve(desktopDir, '../../packages/core/src/pgp/failure.ts'),
     // Pure (error-class-name only) — what a failure WAS ({ name, code, status })
     // and nothing it was working on, so a renderer catch can log a provider or
     // parse failure without the mail text its message quotes.

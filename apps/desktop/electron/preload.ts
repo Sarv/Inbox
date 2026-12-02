@@ -698,6 +698,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
     deleteContactKey: (email: string, fingerprint: string) => ipcRenderer.invoke('pgp:deleteContactKey', email, fingerprint),
     resolveRecipients: (emails: string[]) => ipcRenderer.invoke('pgp:resolveRecipients', emails),
     composeDefaults: (fromEmail: string) => ipcRenderer.invoke('pgp:composeDefaults', fromEmail),
+    signingKeyLocked: (fromEmail: string) => ipcRenderer.invoke('pgp:signingKeyLocked', fromEmail),
     open: (emailId: string, accountId?: string) => ipcRenderer.invoke('pgp:open', emailId, accountId),
     openDraft: (emailId: string, accountId?: string) => ipcRenderer.invoke('pgp:openDraft', emailId, accountId),
     saveAttachment: (emailId: string, accountId: string | undefined, index: number) =>
@@ -1670,10 +1671,11 @@ export interface ElectronAPI {
     disconnect: () => Promise<{ success: boolean; error?: string }>;
     isConnected: () => Promise<{ success: boolean; data?: boolean; error?: string }>;
     send: (options: SendEmailOptions) => Promise<{ success: boolean; queued?: boolean; messageId?: string; error?: string }>;
-    sendWithUndo: (options: SendEmailOptions, undoDelayMs: number) => Promise<{ success: boolean; id?: number; error?: string }>;
+    /** `code` 'locked': the send asked to be signed with a key still locked this session; nothing was queued. */
+    sendWithUndo: (options: SendEmailOptions, undoDelayMs: number) => Promise<{ success: boolean; id?: number; error?: string; code?: 'locked' }>;
     commitSend: (id: number, accountId?: string) => Promise<{ success: boolean; failed?: number; deferred?: boolean }>;
     cancelSend: (id: number, accountId?: string) => Promise<{ success: boolean; cancelled: boolean; error?: string }>;
-    scheduleSend: (options: SendEmailOptions, sendAt: number) => Promise<{ success: boolean; id?: number; error?: string }>;
+    scheduleSend: (options: SendEmailOptions, sendAt: number) => Promise<{ success: boolean; id?: number; error?: string; code?: 'locked' }>;
     rescheduleSend: (id: number, sendAt: number, accountId?: string) => Promise<{ success: boolean; moved: boolean; error?: string }>;
   };
   unsubscribe: {
@@ -1698,6 +1700,8 @@ export interface ElectronAPI {
     deleteContactKey: (email: string, fingerprint: string) => Promise<PgpIpcResult<boolean>>;
     resolveRecipients: (emails: string[]) => Promise<PgpIpcResult<RecipientKeyStatus[]>>;
     composeDefaults: (fromEmail: string) => Promise<PgpIpcResult<PgpComposeDefaults>>;
+    /** Whether the key for this From address is locked this session — the composer's unlock prompt re-checks with it. */
+    signingKeyLocked: (fromEmail: string) => Promise<PgpIpcResult<boolean>>;
     open: (emailId: string, accountId?: string) => Promise<PgpViewResult>;
     openDraft: (emailId: string, accountId?: string) => Promise<PgpDraftResult>;
     saveAttachment: (emailId: string, accountId: string | undefined, index: number) => Promise<PgpIpcResult<{ saved: boolean; filePath?: string; notScanned?: boolean }>>;

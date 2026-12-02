@@ -7,7 +7,7 @@
 import { basename } from 'path';
 
 import { folderLogLabel, emailContentHash, errorDiagnostic, resolveStandardFolder, createLogger, messageIdKey, withFolderSelected } from '@sarvinbox/core';
-import { PGP_ENCRYPTED_PLACEHOLDER } from '@sarvinbox/core/pgp';
+import { PGP_ENCRYPTED_PLACEHOLDER, PGP_FAILURE_MESSAGE } from '@sarvinbox/core/pgp';
 import { UPSERT_BODY_SQL, accountDraftRowSql, bodyLengthFromParam, cleanBodyExpression, rawBodyExpression, rawBodyForStorage, relocateBodyForInsert, writeImageLinks, writeThreadKey } from '@sarvinbox/storage-node';
 import { ipcMain, type IpcMainInvokeEvent } from 'electron';
 import MailComposer from 'nodemailer/lib/mail-composer';
@@ -17,6 +17,7 @@ import type { LocalCalendarAvailability } from '../../src/types/local-calendar';
 import { requireAccountStorage, requireTargetAccountId, resolveAccountTarget, resolveNamedOrActiveAccountTarget } from '../services/account-target';
 import { seedAttachmentCache } from '../services/attachment-cache';
 import { deleteDraftCalendarAvailability, readDraftCalendarAvailability, saveDraftCalendarAvailability, validateDraftCalendarAvailability } from '../services/draft-calendar-metadata';
+import { logPgpFailure } from '../services/pgp-failure';
 import { encryptDraftMime } from '../services/pgp-outgoing';
 import { getPgpKeyring } from '../services/pgp-service';
 import { pokeReadModel } from '../services/read-model-poke';
@@ -339,14 +340,16 @@ export async function saveDraftToIMAP(draft: {
 
   // An encrypted draft that cannot be encrypted is not saved at all: the only
   // other thing to save is the plaintext, which is what the user turned off.
+  // Whatever failed (no key for the address, the keyring, openpgp.js), the
+  // answer is the one OpenPGP sentence and the log the error's class and code.
   const encrypted = draft.pgp?.encrypt === true;
   let rawMessage = builtMessage;
   if (encrypted) {
     try {
       rawMessage = await encryptDraftMime(builtMessage, draft.accountEmail || '', getPgpKeyring());
     } catch (err) {
-      logger.warn('[Drafts] Encrypted draft not saved:', (err as Error)?.message ?? String(err));
-      return { success: false, error: `The draft could not be encrypted, so it was not saved: ${(err as Error)?.message ?? String(err)}` };
+      logPgpFailure(logger, '[Drafts] Encrypted draft not saved', err);
+      return { success: false, error: PGP_FAILURE_MESSAGE };
     }
   }
 

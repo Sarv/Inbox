@@ -85,7 +85,8 @@ describe('the shared composer sending account', () => {
     expect(view.container.textContent).toContain('sales@example.com');
     expect(h.autosave).toHaveBeenCalledWith(expect.objectContaining({ accountId: 'sales' }));
     expect(h.signature).toHaveBeenCalledWith('new', 'sales');
-    expect(h.pgp).toHaveBeenCalledWith('sales@example.com', ['buyer@example.com'], false);
+    // The 4th argument is the request a send refused for a locked key restores; none here.
+    expect(h.pgp).toHaveBeenCalledWith('sales@example.com', ['buyer@example.com'], false, undefined);
     expect(h.send).not.toHaveBeenCalled();
     fire(view.all('button').find(button => button.textContent === 'Send') ?? null, 'click');
     await settle();
@@ -97,7 +98,7 @@ describe('the shared composer sending account', () => {
     fire(view.all('button').find(button => button.textContent === 'Send') ?? null, 'click');
     await settle();
     expect(h.send).toHaveBeenCalledWith(expect.objectContaining({ accountId: undefined }));
-    expect(h.pgp).toHaveBeenCalledWith('work@example.com', ['buyer@example.com'], false);
+    expect(h.pgp).toHaveBeenCalledWith('work@example.com', ['buyer@example.com'], false, undefined);
   });
 
   it('does not send from the active mailbox when the draft account was removed', async () => {

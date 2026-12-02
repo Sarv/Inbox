@@ -7,6 +7,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+- **OpenPGP failures no longer say what went wrong inside.** When an
+  encrypted message cannot be opened, a key cannot be imported, created,
+  unlocked or backed up, or a message or draft cannot be encrypted or signed,
+  the app now always says "The OpenPGP operation could not be completed."
+  Before, the wording changed with the cause (a wrong passphrase, a missing
+  key, a damaged or altered message, the system keychain), which could tell
+  whoever sent a crafted message how far decryption got, and the encryption
+  library's own explanation was written to the app's log file. The log now
+  records only the kind of failure. A locked key still offers its passphrase
+  prompt, and Settings → Encryption still asks for a passphrase when a key
+  needs one and offers to unlock a key before backing it up. A message that
+  cannot be opened now offers **Try again** and the same tip whatever the
+  reason: if it was encrypted to a key you haven't added, import that key in
+  Settings → Encryption. Recipients without a key are still named in the
+  composer before you send.
+- **Sending a signed message with a locked key asks for its passphrase.**
+  When a message you sign needs a key that is still locked this session, the
+  composer now comes back with your message and asks for the key's
+  passphrase; once it is unlocked, press **Send** again. It comes back with
+  the address you chose to send from, so the message is still encrypted and
+  signed as that address. A message already waiting in the Outbox that needs
+  a locked key (a scheduled send after you restarted the app) now says
+  "Unlock your key in Settings → Encryption, then retry."; **Retry** sends it
+  once the key is unlocked. Before, such a message failed with no way to tell
+  what to do.
+
 ## [1.5.0] - 2026-11-25
 
 ### Added

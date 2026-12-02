@@ -12,22 +12,28 @@
 import { writeFile } from 'fs/promises';
 import path from 'path';
 
-import { createLogger, waitForAbortableOperation } from '@sarvinbox/core';
-import { PGP_ENCRYPTED_PLACEHOLDER, PgpKeyError } from '@sarvinbox/core/pgp';
+import { createLogger, errorDiagnostic, waitForAbortableOperation } from '@sarvinbox/core';
+import { PGP_ENCRYPTED_PLACEHOLDER, PGP_FAILURE_MESSAGE, type PgpFlowCode } from '@sarvinbox/core/pgp';
 import { dialog, ipcMain } from 'electron';
 
 import { requireTargetAccountId, resolveAccountTarget } from '../services/account-target';
 import { attachmentScanRequired, getAttachmentOperationProtection, writeProtectedAttachment, type ProtectedAttachmentOperation } from '../services/attachment-download-protection';
 import { markDownloadedFromInternet } from '../services/mark-downloaded';
-import { pgpUserMessage } from '../services/pgp-failure';
-import { PgpKeyringError, type PgpKeyring } from '../services/pgp-keyring';
-import { PgpReader, type StoredSource } from '../services/pgp-reader';
+import { lockedSigningKeyFor, logPgpFailure, pgpFlowCode } from '../services/pgp-failure';
+import type { PgpKeyring } from '../services/pgp-keyring';
+import { PgpReader, pgpOpenFailure, type StoredSource } from '../services/pgp-reader';
 import { getPgpKeyring, readPgpPrefsFromSettings } from '../services/pgp-service';
 import { getExtensionManager, getMainWindow } from '../shared';
 
 const logger = createLogger('pgp-handlers');
 
-export type PgpIpcResult<T> = { success: true; data: T } | { success: false; error: string; code?: string };
+/**
+ * A key operation's answer. On failure `error` is PGP_FAILURE_MESSAGE for
+ * every OpenPGP cause (CASA 4.1.4) — PGP_FILE_WRITE_FAILED_MESSAGE is the one
+ * other sentence, for a key file the filesystem would not write — and `code`
+ * is set only for a prompt the renderer may open (see PgpFlowCode).
+ */
+export type PgpIpcResult<T> = { success: true; data: T } | { success: false; error: string; code?: PgpFlowCode };
 
 export interface PgpComposeDefaults {
   /** The From address has a usable key of its own — encrypting and signing are possible. */
@@ -61,40 +67,44 @@ export interface PgpHandlerDeps {
 const ok = <T>(data: T): PgpIpcResult<T> => ({ success: true, data });
 
 /**
- * A refusal of this layer's own — a missing argument, a file that would not
- * write — whose sentence the user reads as written. Everything else a key
- * operation throws that is not one of our typed OpenPGP errors is the
- * library's (or the platform's) own account, and the renderer never sees it.
+ * A request the renderer sent without what it needs (a key, a passphrase, an
+ * address). It is answered like every other OpenPGP failure; its code is for
+ * the log.
  */
 class PgpRequestError extends Error {
-  constructor(message: string) {
-    super(message);
+  readonly code = 'missing-argument';
+  constructor() {
+    super(PGP_FAILURE_MESSAGE);
     this.name = 'PgpRequestError';
   }
 }
-
-/**
- * What the renderer reads when a key operation fails for a reason that is not
- * ours: openpgp.js refusing a key the user imported, generating one, or
- * re-protecting one for a backup. The library's reason is logged (CASA 4.1.4).
- */
-export const PGP_REQUEST_FAILED_MESSAGE = 'The OpenPGP operation could not be completed.';
 
 /** What a key backup or public-key export says when the chosen file cannot be written. */
 export const PGP_FILE_WRITE_FAILED_MESSAGE = 'The file could not be saved. Choose another location and try again.';
 
 /**
- * A key operation's failure, for the renderer. Our own sentences keep their
- * words — a keyring or key refusal its code too, so the UI can ask for the
- * passphrase, and a keychain refusal (SealError) its guidance; anything else
- * is logged and answered with {@link PGP_REQUEST_FAILED_MESSAGE}.
+ * The chosen key file would not write. Not an OpenPGP failure — the user can
+ * pick another folder — so it keeps its own sentence.
+ */
+class PgpFileWriteError extends Error {
+  constructor() {
+    super(PGP_FILE_WRITE_FAILED_MESSAGE);
+    this.name = 'PgpFileWriteError';
+  }
+}
+
+/**
+ * A key operation's failure, for the renderer: PGP_FAILURE_MESSAGE whatever
+ * the cause (CASA 4.1.4) — a key that will not read, a wrong passphrase, a
+ * public key imported as private, a keychain that will not open, an
+ * openpgp.js error, a missing argument — plus a code only for a prompt
+ * (`locked`, `passphrase-required`). The log gets the class and code.
  */
 const failure = (error: unknown): PgpIpcResult<never> => {
-  if (error instanceof PgpRequestError) return { success: false, error: error.message };
-  const message = pgpUserMessage(error, PGP_REQUEST_FAILED_MESSAGE, logger, 'OpenPGP request failed');
-  return error instanceof PgpKeyringError || error instanceof PgpKeyError
-    ? { success: false, error: message, code: error.code }
-    : { success: false, error: message };
+  if (error instanceof PgpFileWriteError) return { success: false, error: PGP_FILE_WRITE_FAILED_MESSAGE };
+  logPgpFailure(logger, 'OpenPGP request failed', error);
+  const code = pgpFlowCode(error);
+  return code ? { success: false, error: PGP_FAILURE_MESSAGE, code } : { success: false, error: PGP_FAILURE_MESSAGE };
 };
 
 /**
@@ -102,9 +112,10 @@ const failure = (error: unknown): PgpIpcResult<never> => {
  * worded it ("Download blocked: …", "Download cancelled."). Those sentences
  * are the user's guidance, and no OpenPGP operation runs in a save: the
  * plaintext was decrypted, and its errors mapped, when the message was opened.
+ * The log gets the error's class and code — a write error's text names the path.
  */
 const saveFailure = (error: unknown): PgpIpcResult<never> => {
-  logger.warn(`OpenPGP request failed: ${(error as Error)?.message ?? String(error)}`);
+  logger.warn('OpenPGP attachment save failed', errorDiagnostic(error));
   return { success: false, error: (error as Error)?.message ?? String(error) };
 };
 
@@ -118,8 +129,8 @@ const guarded =
     }
   };
 
-const requireText = (value: unknown, what: string): string => {
-  if (typeof value !== 'string' || !value.trim()) throw new PgpRequestError(`${what} is required`);
+const requireText = (value: unknown): string => {
+  if (typeof value !== 'string' || !value.trim()) throw new PgpRequestError();
   return value;
 };
 
@@ -149,7 +160,7 @@ export function createPgpHandlers(deps: PgpHandlerDeps) {
       // Not an OpenPGP failure, so not the vague OpenPGP sentence: the user can
       // pick another folder. The code only — fs messages carry the path.
       logger.warn(`Could not write an OpenPGP key file (${(error as NodeJS.ErrnoException)?.code ?? 'error'})`);
-      throw new PgpRequestError(PGP_FILE_WRITE_FAILED_MESSAGE);
+      throw new PgpFileWriteError();
     }
     return { saved: true as const, filePath };
   };
@@ -160,42 +171,49 @@ export function createPgpHandlers(deps: PgpHandlerDeps) {
     'pgp:generateKey': guarded((input: { name?: string; email?: string; passphrase?: string }) =>
       deps.keyring().generateOwnKey({
         name: typeof input?.name === 'string' ? input.name.trim() : '',
-        email: requireText(input?.email, 'An email address').trim(),
+        email: requireText(input?.email).trim(),
         passphrase: input?.passphrase || undefined,
       }),
     ),
     'pgp:importOwnKey': guarded((armored: string, passphrase?: string) =>
-      deps.keyring().importOwnKey(requireText(armored, 'A key'), passphrase || undefined),
+      deps.keyring().importOwnKey(requireText(armored), passphrase || undefined),
     ),
     'pgp:unlock': guarded((fingerprint: string, passphrase: string) =>
-      deps.keyring().unlockOwnKey(requireText(fingerprint, 'A key'), requireText(passphrase, 'A passphrase')),
+      deps.keyring().unlockOwnKey(requireText(fingerprint), requireText(passphrase)),
     ),
     'pgp:exportOwnKey': guarded(async (fingerprint: string, passphrase: string) => {
-      const armored = await deps.keyring().exportOwnKey(requireText(fingerprint, 'A key'), passphrase);
+      const armored = await deps.keyring().exportOwnKey(requireText(fingerprint), passphrase);
       return saveTo(keyFileName(fingerprint, 'secret'), armored, ASC_FILTER);
     }),
     'pgp:exportPublicKey': guarded((fingerprint: string) =>
-      saveTo(keyFileName(fingerprint, 'public'), deps.keyring().exportOwnPublicKey(requireText(fingerprint, 'A key')), ASC_FILTER),
+      saveTo(keyFileName(fingerprint, 'public'), deps.keyring().exportOwnPublicKey(requireText(fingerprint)), ASC_FILTER),
     ),
     'pgp:deleteOwnKey': guarded((fingerprint: string) => {
-      const deleted = deps.keyring().deleteOwnKey(requireText(fingerprint, 'A key'));
+      const deleted = deps.keyring().deleteOwnKey(requireText(fingerprint));
       // What that key opened must not stay readable.
       deps.reader.forget();
       return deleted;
     }),
     'pgp:setSignByDefault': guarded((fingerprint: string, on: boolean) =>
-      deps.keyring().setSignByDefault(requireText(fingerprint, 'A key'), on === true),
+      deps.keyring().setSignByDefault(requireText(fingerprint), on === true),
     ),
     'pgp:listContactKeys': guarded(() => deps.keyring().listContactKeys()),
-    'pgp:importContactKeys': guarded((armored: string) => deps.keyring().importContactKeys(requireText(armored, 'A key'))),
+    'pgp:importContactKeys': guarded((armored: string) => deps.keyring().importContactKeys(requireText(armored))),
     'pgp:deleteContactKey': guarded((email: string, fingerprint: string) =>
-      deps.keyring().deleteContactKey(requireText(email, 'An address'), requireText(fingerprint, 'A key')),
+      deps.keyring().deleteContactKey(requireText(email), requireText(fingerprint)),
     ),
     'pgp:resolveRecipients': guarded((emails: unknown) =>
       deps.keyring().resolveRecipients(
         Array.isArray(emails) ? emails.filter((email): email is string => typeof email === 'string') : [],
         { discover: true },
       ),
+    ),
+    // The composer's unlock prompt asks whether the key for the address it
+    // sends as is still locked — `locked` is the one cause it may know (a
+    // prompt); every other answer is false, and the send decides.
+    'pgp:signingKeyLocked': guarded(
+      async (fromEmail: string) =>
+        (await lockedSigningKeyFor({ encrypt: false, sign: true }, typeof fromEmail === 'string' ? fromEmail : '', deps.keyring)) === 'locked',
     ),
     'pgp:composeDefaults': guarded(async (fromEmail: string): Promise<PgpComposeDefaults> => {
       const ring = deps.keyring();
@@ -205,14 +223,15 @@ export function createPgpHandlers(deps: PgpHandlerDeps) {
         : [null, false];
       return { hasOwnKey: ownKey !== null, signByDefault: ownKey !== null && signByDefault, autoEncrypt: deps.autoEncrypt() };
     }),
-    // Returns the reader's own result shape: a refusal ("locked", "no-key") is
-    // a state the reader shows, not an IPC failure.
+    // Returns the reader's own result shape: a refusal ("locked", "failed") is
+    // a state the reader shows, not an IPC failure. A missing id reads like
+    // any other failure to open.
     'pgp:open': async (emailId: string, accountId?: string) => {
-      if (typeof emailId !== 'string' || !emailId) return { ok: false, code: 'unavailable', error: 'No message' } as const;
+      if (typeof emailId !== 'string' || !emailId) return pgpOpenFailure();
       return deps.reader.open(emailId, accountId);
     },
     'pgp:openDraft': async (emailId: string, accountId?: string) => {
-      if (typeof emailId !== 'string' || !emailId) return { ok: false, code: 'unavailable', error: 'No draft' } as const;
+      if (typeof emailId !== 'string' || !emailId) return pgpOpenFailure();
       return deps.reader.openDraft(emailId, accountId);
     },
     'pgp:saveAttachment': guarded(async (emailId: string, accountId: string | undefined, index: number) => {

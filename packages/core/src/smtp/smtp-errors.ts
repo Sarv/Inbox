@@ -40,6 +40,11 @@ export class OutgoingMimeError extends Error {
   constructor(
     message: string,
     public readonly transient: boolean,
+    /**
+     * A machine code for the kind of refusal, when it is one the user can act
+     * on (OpenPGP's `locked`). It becomes the send result's `failure` token.
+     */
+    public readonly code?: string,
   ) {
     super(message);
     this.name = 'OutgoingMimeError';

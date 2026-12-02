@@ -93,6 +93,8 @@
       // Same: pure OpenPGP preference reader, shared so the Encryption tab
       // shows exactly which lookups main makes.
       "@sarvinbox/core/pgp-prefs": ["../../packages/core/src/pgp/prefs.ts"],
+      // Same: the one sentence every OpenPGP failure shows (CASA 4.1.4).
+      "@sarvinbox/core/pgp-failure": ["../../packages/core/src/pgp/failure.ts"],
       // Same: what a failure was, without the text its message quotes.
       "@sarvinbox/core/error-diagnostic": ["../../packages/core/src/utils/error-diagnostic.ts"],
       // Same: where a Sarv token may be sent (the Blocklists tab's reputation warning).

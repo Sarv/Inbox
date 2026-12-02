@@ -15,6 +15,16 @@ export { shortFingerprint };
 
 type KeyState = Pick<OwnKeySummary, 'isExpired' | 'isRevoked'> & { unlocked?: boolean };
 
+/**
+ * The two prompts main may ask for (its `code`), worded once and the same
+ * whatever led to them. A failure itself always reads main's one sentence
+ * (PGP_FAILURE_MESSAGE); these only say what to do next (CASA 4.1.4).
+ */
+/** Under the unlock field, also when a backup of a locked key opened it. */
+export const UNLOCK_HINT = 'Enter the passphrase of this key. It stays unlocked until you quit.';
+/** Under an import's passphrase field once main answered `passphrase-required`. */
+export const IMPORT_PASSPHRASE_HINT = 'A passphrase is needed for this key. Enter it, then import again.';
+
 /** Short warnings for a key row, most serious first. Empty for a key that is fine to use. */
 export function keyWarnings(key: KeyState): string[] {
   return [

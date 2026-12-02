@@ -1,5 +1,5 @@
 import { hasGlobalDomParser } from '@sarv-in/email-chat-view/transform';
-import type { EmailRecord } from '@sarvinbox/core';
+import type { EmailRecord, SendPgpRequest } from '@sarvinbox/core';
 import {
   compareConversationOrder,
   conversationFoldersOf,
@@ -209,13 +209,13 @@ export function useEmailDetail(options: EmailReaderOptions = {}): EmailDetailCon
   // written for. Composers get it only on that message (see inlineReplyDraft
   // below); moving the composer elsewhere does NOT drop it, so coming back to
   // that message brings the draft (and its stored Message-ID) back with it.
-  const [inlineReplySeed, setInlineReplySeed] = useState<ComposerSeed<{ to: string; cc: string; subject?: string; htmlContent: string; attachments: any[]; draftMessageId?: string; unsaved?: boolean; isAIDraft?: boolean; aiReasoning?: string; agentDecisionId?: string; pgpEncrypted?: boolean; calendarAvailability?: LocalCalendarAvailability }> | undefined>(undefined);
+  const [inlineReplySeed, setInlineReplySeed] = useState<ComposerSeed<{ to: string; cc: string; subject?: string; htmlContent: string; attachments: any[]; draftMessageId?: string; unsaved?: boolean; isAIDraft?: boolean; aiReasoning?: string; agentDecisionId?: string; pgpEncrypted?: boolean; calendarAvailability?: LocalCalendarAvailability; pgpUnlock?: SendPgpRequest }> | undefined>(undefined);
   const inlineReplyHandlerRef = useRef<(mode: 'reply' | 'replyAll') => void>(() => { });
   const consumedReplyRequestRef = useRef<number | null>(null);
   const [showInlineForward, setShowInlineForward] = useState(false);
   const [forwardingEmail, setForwardingEmail] = useState<any | null>(null);
   // The forward's seed (what Undo send restored), on the same terms as the reply's.
-  const [inlineForwardSeed, setInlineForwardSeed] = useState<ComposerSeed<{ to: string; cc: string; htmlContent: string; attachments: any[]; draftMessageId?: string; unsaved?: boolean; calendarAvailability?: LocalCalendarAvailability }> | undefined>(undefined);
+  const [inlineForwardSeed, setInlineForwardSeed] = useState<ComposerSeed<{ to: string; cc: string; htmlContent: string; attachments: any[]; draftMessageId?: string; unsaved?: boolean; calendarAvailability?: LocalCalendarAvailability; pgpUnlock?: SendPgpRequest }> | undefined>(undefined);
   const inlineForwardHandlerRef = useRef<() => void>(() => { });
   // What each open composer is handed: its seed, only when the seed was written
   // for the message that composer is open on — never another message's.
@@ -1125,6 +1125,8 @@ export function useEmailDetail(options: EmailReaderOptions = {}): EmailDetailCon
         draftMessageId: restoreDraft.draftMessageId,
         unsaved: restoreDraft.unsaved,
         ...(restoreDraft.calendarAvailability ? { calendarAvailability: restoreDraft.calendarAvailability } : {}),
+        // A send refused for a locked signing key reopens with the unlock prompt.
+        ...(restoreDraft.pgpUnlock ? { pgpUnlock: restoreDraft.pgpUnlock } : {}),
       });
       setShowInlineReply(true);
       setShowInlineForward(false);
@@ -1140,6 +1142,7 @@ export function useEmailDetail(options: EmailReaderOptions = {}): EmailDetailCon
         draftMessageId: restoreDraft.draftMessageId,
         unsaved: restoreDraft.unsaved,
         ...(restoreDraft.calendarAvailability ? { calendarAvailability: restoreDraft.calendarAvailability } : {}),
+        ...(restoreDraft.pgpUnlock ? { pgpUnlock: restoreDraft.pgpUnlock } : {}),
       });
       setShowInlineForward(true);
       setShowInlineReply(false);

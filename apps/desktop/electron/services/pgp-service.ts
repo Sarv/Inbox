@@ -12,9 +12,10 @@ import {
   type OutgoingMimeTransform,
   type SendPgpRequest,
 } from '@sarvinbox/core';
-import { readPgpPrefs, type PgpPrefs } from '@sarvinbox/core/pgp';
+import { PGP_FAILURE_MESSAGE, readPgpPrefs, type PgpPrefs } from '@sarvinbox/core/pgp';
 
 import { readAppSetting } from './core-db';
+import { logPgpFailure } from './pgp-failure';
 import { lookupPublicKey } from './pgp-key-lookup';
 import { getPgpKeyStore } from './pgp-key-store';
 import { PgpKeyring } from './pgp-keyring';
@@ -62,10 +63,10 @@ export function sendTransformFor(
   try {
     ring = (deps.keyring ?? getPgpKeyring)();
   } catch (error) {
-    logger.warn(`OpenPGP keyring unavailable for this send: ${(error as Error).message}`);
+    logPgpFailure(logger, 'OpenPGP keyring unavailable for this send', error);
     if (!wantsPgp) return undefined;
     return async () => {
-      throw new OutgoingMimeError('The OpenPGP keyring could not be opened, so the message was not sent', false);
+      throw new OutgoingMimeError(PGP_FAILURE_MESSAGE, false);
     };
   }
   let preferEncrypt = false;

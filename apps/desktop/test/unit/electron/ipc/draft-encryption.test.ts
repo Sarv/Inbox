@@ -1,4 +1,5 @@
-import { generateKeyPair, openStoredPgp, readAnyKey, readOpenedContent, readUnlockedPrivateKey } from '@sarvinbox/core/pgp';
+import { getLogLevel, setLogLevel, setLogSink } from '@sarvinbox/core';
+import { PGP_FAILURE_MESSAGE, generateKeyPair, openStoredPgp, readAnyKey, readOpenedContent, readUnlockedPrivateKey } from '@sarvinbox/core/pgp';
 import type * as openpgp from 'openpgp';
 import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -31,6 +32,7 @@ vi.mock('../../../../electron/services/account-target', () => ({ resolveAccountT
 vi.mock('../../../../electron/services/attachment-cache', () => ({ seedAttachmentCache: vi.fn() }));
 vi.mock('../../../../electron/services/pgp-service', () => ({ getPgpKeyring: () => h.keyring }));
 
+import { captureLogs } from '../../../../../../packages/core/src/test-support/log-capture';
 // eslint-disable-next-line import/order -- see local-mirror-content-hash.test.ts
 import { newMigratedDb } from '../../../../../../packages/storage-node/src/test-support/test-db';
 
@@ -102,10 +104,11 @@ describe('encryptDraftMime', () => {
     expect((await decrypt(encrypted)).body).toContain(SECRET);
   });
 
+  // Changed deliberately (CASA 4.1.4): the refusal used to say "No OpenPGP key for <address> …".
   // Breaks: an account with no key gets its "encrypted" draft saved as plaintext.
   it('refuses when the address has no key of its own', async () => {
-    await expect(encryptDraftMime(Buffer.from('x'), 'other@x.com', h.keyring as any)).rejects.toThrow('No OpenPGP key for other@x.com');
-    await expect(encryptDraftMime(Buffer.from('x'), '', h.keyring as any)).rejects.toThrow('this account');
+    await expect(encryptDraftMime(Buffer.from('x'), 'other@x.com', h.keyring as any)).rejects.toMatchObject({ code: 'not-found', message: PGP_FAILURE_MESSAGE });
+    await expect(encryptDraftMime(Buffer.from('x'), '', h.keyring as any)).rejects.toMatchObject({ code: 'not-found', message: PGP_FAILURE_MESSAGE });
   });
 });
 
@@ -165,14 +168,35 @@ describe('saveDraftToIMAP, encrypted', () => {
     const append = target(db);
     const before = (db.prepare('SELECT COUNT(*) AS n FROM emails').get() as { n: number }).n;
 
+    // Changed deliberately (CASA 4.1.4): the answer used to be "The draft could not be encrypted, so it
+    // was not saved: <the thrown text>"; it is now the one OpenPGP sentence, whatever failed.
     h.keyring = { ownPublicKeyFor: vi.fn(async () => null) };
-    expect(await saveDraftToIMAP(encryptedDraft)).toMatchObject({ success: false, error: expect.stringContaining('was not saved') });
+    expect(await saveDraftToIMAP(encryptedDraft)).toEqual({ success: false, error: PGP_FAILURE_MESSAGE });
 
     h.keyring = { ownPublicKeyFor: vi.fn(async () => { throw new Error('keyring unreadable'); }) };
-    expect(await saveDraftToIMAP(encryptedDraft)).toMatchObject({ success: false, error: expect.stringContaining('keyring unreadable') });
+    expect(await saveDraftToIMAP(encryptedDraft)).toEqual({ success: false, error: PGP_FAILURE_MESSAGE });
 
     expect(append).not.toHaveBeenCalled();
     expect((db.prepare('SELECT COUNT(*) AS n FROM emails').get() as { n: number }).n).toBe(before);
+  });
+
+  // Breaks (CASA 4.1.4): why a draft could not be encrypted — a library
+  // message, the keyring's text, the account's address — reaches app.log.
+  it('logs a draft it could not encrypt by class and code only', async () => {
+    const SENTINEL = 'sentinel-draft@example.org';
+    target(draftsDb());
+    const logs = captureLogs({ setLogSink, setLogLevel, getLogLevel });
+    try {
+      h.keyring = { ownPublicKeyFor: vi.fn(async () => { throw Object.assign(new Error(`no key packet for ${SENTINEL}`), { code: 'ERR_CRAFTED' }); }) };
+      expect(await saveDraftToIMAP({ ...encryptedDraft, accountEmail: SENTINEL })).toEqual({ success: false, error: PGP_FAILURE_MESSAGE });
+      h.keyring = { ownPublicKeyFor: vi.fn(async () => null) };
+      expect(await saveDraftToIMAP({ ...encryptedDraft, accountEmail: SENTINEL })).toEqual({ success: false, error: PGP_FAILURE_MESSAGE });
+      expect(logs.containing(SENTINEL)).toEqual([]);
+      expect(logs.containing("Encrypted draft not saved { name: 'Error', code: 'ERR_CRAFTED' }")).toHaveLength(1);
+      expect(logs.containing("Encrypted draft not saved { name: 'PgpKeyringError', code: 'not-found' }")).toHaveLength(1);
+    } finally {
+      logs.stop();
+    }
   });
 
   // Breaks: every ordinary draft now needs a key, or is marked encrypted.

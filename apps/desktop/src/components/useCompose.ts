@@ -1,3 +1,4 @@
+import type { SendPgpRequest } from '@sarvinbox/core';
 import { useState, useRef, useCallback, type MouseEvent as ReactMouseEvent } from 'react';
 
 import { useClickAway } from '../hooks/useClickAway';
@@ -40,6 +41,9 @@ export interface ComposeDraft {
     /** The draft was saved encrypted, so it reopens with encryption on. */
     pgpEncrypted?: boolean;
     calendarAvailability?: LocalCalendarAvailability;
+    /** Reopened because main refused the send for a locked signing key: show
+     *  the unlock prompt, with encrypt/sign as that send asked. */
+    pgpUnlock?: SendPgpRequest;
 }
 
 export interface UseComposeProps {

@@ -1,4 +1,7 @@
-import { PGP_UNREADABLE_KEY_MESSAGE, PgpKeyError, readAllKeys } from '@sarvinbox/core/pgp';
+import { inspect } from 'node:util';
+
+import { getLogLevel, setLogLevel, setLogSink } from '@sarvinbox/core';
+import { PGP_FAILURE_MESSAGE, PgpKeyError, PgpOpenError, readAllKeys } from '@sarvinbox/core/pgp';
 import * as openpgp from 'openpgp';
 import { describe, expect, it, vi } from 'vitest';
 
@@ -26,11 +29,11 @@ const h = vi.hoisted(() => ({
   window: null as unknown,
 }));
 
+import { captureLogs } from '../../../../../../packages/core/src/test-support/log-capture';
 import {
   createPgpHandlers,
   getPgpReader,
   PGP_FILE_WRITE_FAILED_MESSAGE,
-  PGP_REQUEST_FAILED_MESSAGE,
   registerPgpHandlers,
   safeDefaultName,
   storedSourceFor,
@@ -39,15 +42,21 @@ import {
 import { AttachmentOperationProtection, setAttachmentOperationProtection } from '../../../../electron/services/attachment-download-protection';
 import { PgpKeyringError, type PgpKeyring } from '../../../../electron/services/pgp-keyring';
 import type { PgpReader } from '../../../../electron/services/pgp-reader';
-import { KEYCHAIN_REFUSED_MESSAGE, SealError } from '../../../../electron/services/pgp-secret-seal';
+import { SealError } from '../../../../electron/services/pgp-secret-seal';
 
 /**
  * OpenPGP IPC. What this protects: a private-key backup or a decrypted
  * attachment written somewhere the user did not choose; plaintext kept in
- * memory after the key that opened it is deleted; a keyring refusal ("locked",
- * "needs a passphrase") reaching the renderer as an opaque crash; and compose
- * offering to sign from an address with no key.
+ * memory after the key that opened it is deleted; a prompt ("locked", "needs a
+ * passphrase") reaching the renderer without its code; any OpenPGP failure
+ * reaching it in words that vary with the cause, or the library's text
+ * reaching the log (CASA 4.1.4); and compose offering to sign from an address
+ * with no key.
  */
+const FAILED = { success: false, error: PGP_FAILURE_MESSAGE } as const;
+/** Log lines as app.log prints them: objects through util.inspect. */
+const warnLines = (warn: { mock: { calls: unknown[][] } }) =>
+  warn.mock.calls.map((call) => call.map((arg) => (typeof arg === 'string' ? arg : inspect(arg))).join(' '));
 const keyringStub = (over: Partial<Record<keyof PgpKeyring, unknown>> = {}) =>
   ({
     keychainAvailable: vi.fn(() => true),
@@ -104,68 +113,108 @@ describe('key management', () => {
     const { handlers, keyring } = setup();
     await handlers['pgp:generateKey']({ name: ' Rita ', email: ' rita@example.com ', passphrase: '' });
     expect(keyring.generateOwnKey).toHaveBeenCalledWith({ name: 'Rita', email: 'rita@example.com', passphrase: undefined });
-    expect(await handlers['pgp:generateKey']({ email: '  ' })).toMatchObject({ success: false, error: 'An email address is required' });
-    expect(await handlers['pgp:generateKey'](undefined as never)).toMatchObject({ success: false });
+    // Changed deliberately (CASA 4.1.4): a missing argument used to answer "An email address is required".
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    expect(await handlers['pgp:generateKey']({ email: '  ' })).toEqual(FAILED);
+    expect(await handlers['pgp:generateKey'](undefined as never)).toEqual(FAILED);
+    vi.restoreAllMocks();
   });
 
-  // Breaks: a keyring refusal arrives without its code, so the UI cannot ask for the passphrase.
-  it('passes keyring and key errors through with their codes', async () => {
+  // Changed deliberately (CASA 4.1.4): keyring and key refusals used to arrive in their own words,
+  // with their codes ('bad-passphrase', 'bad-key', …) passed through.
+  // Breaks: a prompt ('passphrase-required', 'locked') arrives without its
+  // code, so the UI cannot ask for the passphrase or offer to unlock — or a
+  // failure that is not a prompt ("wrong passphrase") is told apart.
+  it('passes only the prompt codes through, every answer the one sentence', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     const keyring = keyringStub({
       importOwnKey: vi.fn(async () => {
-        throw new PgpKeyringError('This key needs its passphrase', 'passphrase-required');
+        throw new PgpKeyringError('passphrase-required');
+      }),
+      exportOwnKey: vi.fn(async () => {
+        throw new PgpKeyringError('locked');
       }),
       unlockOwnKey: vi.fn(async () => {
-        throw new PgpKeyError('Wrong passphrase', 'bad-passphrase');
+        throw new PgpKeyError('bad-passphrase');
       }),
       listOwnKeys: vi.fn(async () => {
         throw new Error('db closed');
       }),
     });
     const { handlers } = setup({ keyring });
-    expect(await handlers['pgp:importOwnKey']('ARMOR')).toEqual({
-      success: false,
-      error: 'This key needs its passphrase',
-      code: 'passphrase-required',
-    });
-    expect(await handlers['pgp:unlock']('FP', 'nope')).toMatchObject({ success: false, code: 'bad-passphrase' });
-    // Changed deliberately (CASA 4.1.4): an error that is not one of ours no longer reaches the renderer in its own words.
-    expect(await handlers['pgp:listOwnKeys']()).toEqual({ success: false, error: PGP_REQUEST_FAILED_MESSAGE });
-    expect(await handlers['pgp:unlock']('FP', '')).toMatchObject({ success: false, error: 'A passphrase is required' });
-    expect(await handlers['pgp:importOwnKey']('')).toMatchObject({ success: false, error: 'A key is required' });
+    expect(await handlers['pgp:importOwnKey']('ARMOR')).toEqual({ ...FAILED, code: 'passphrase-required' });
+    expect(await handlers['pgp:exportOwnKey']('F'.repeat(40), 'backup pass')).toEqual({ ...FAILED, code: 'locked' });
+    expect(await handlers['pgp:unlock']('FP', 'nope')).toEqual(FAILED);
+    expect(await handlers['pgp:listOwnKeys']()).toEqual(FAILED);
+    // Argument validation reads the same.
+    expect(await handlers['pgp:unlock']('FP', '')).toEqual(FAILED);
+    expect(await handlers['pgp:importOwnKey']('')).toEqual(FAILED);
+    vi.restoreAllMocks();
   });
 
-  // Breaks (CASA 4.1.4): importing a broken key file shows openpgp.js's own
-  // reason, which varies with how the file is broken — the dialog must show
-  // one sentence, and the reason must still reach the local log.
-  it('answers an unreadable key import in our words and logs the library reason', async () => {
+  // Breaks (CASA 4.1.4): a key operation's answer varies with the cause — the
+  // checklist the assessor named: an unreadable key, a wrong passphrase, a
+  // public key imported as private, a keychain that is missing or refuses, an
+  // unknown envelope, a missing key, a decryption failure, a missing argument,
+  // a non-Error throw. Every one must read the same, with no code.
+  it.each([
+    ['an unreadable key', () => new PgpKeyError('bad-key')],
+    ['a wrong passphrase', () => new PgpKeyError('bad-passphrase')],
+    ['a public key imported as private', () => new PgpKeyError('not-private')],
+    ['no keychain', () => new SealError('keychain-unavailable')],
+    ['an unknown envelope', () => new SealError('unknown-format')],
+    ['a key that is not there', () => new PgpKeyringError('not-found')],
+    ['a decryption failure', () => new PgpOpenError('bad-data')],
+    ['no matching key', () => new PgpOpenError('no-key')],
+    ['a plain Error', () => new Error('db closed')],
+    ['a non-Error throw', () => 'boom'],
+  ])('answers %s with the one sentence and no code', async (_name, failure) => {
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const f = setup({
+      keyring: keyringStub({
+        importOwnKey: vi.fn(async () => { throw failure(); }),
+        unlockOwnKey: vi.fn(async () => { throw failure(); }),
+        exportOwnKey: vi.fn(async () => { throw failure(); }),
+        generateOwnKey: vi.fn(async () => { throw failure(); }),
+        deleteOwnKey: vi.fn(() => { throw failure(); }),
+        importContactKeys: vi.fn(async () => { throw failure(); }),
+      }),
+    });
+    expect(await f.handlers['pgp:importOwnKey']('ARMOR', 'pw')).toEqual(FAILED);
+    expect(await f.handlers['pgp:unlock']('FP', 'pw')).toEqual(FAILED);
+    expect(await f.handlers['pgp:exportOwnKey']('F'.repeat(40), 'backup pass')).toEqual(FAILED);
+    expect(await f.handlers['pgp:generateKey']({ email: 'rita@example.com' })).toEqual(FAILED);
+    expect(await f.handlers['pgp:deleteOwnKey']('FP')).toEqual(FAILED);
+    expect(await f.handlers['pgp:importContactKeys']('ARMOR')).toEqual(FAILED);
+    expect(f.writeFile).not.toHaveBeenCalled();
+    vi.restoreAllMocks();
+  });
+
+  // Changed deliberately (CASA 4.1.4): an unreadable import used to answer its own sentence with code
+  // 'bad-key', and the log carried the library's reason.
+  // Breaks: importing a broken key file shows openpgp.js's own reason, which
+  // varies with how the file is broken, or writes it to app.log.
+  it('answers an unreadable key import with the one sentence and logs only class and code', async () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     try {
       const keyring = keyringStub({ importContactKeys: vi.fn((armored: string) => readAllKeys(armored)) });
       const { handlers } = setup({ keyring });
-      expect(await handlers['pgp:importContactKeys']('-----BEGIN PGP PUBLIC KEY BLOCK-----\njunk')).toEqual({
-        success: false,
-        error: PGP_UNREADABLE_KEY_MESSAGE,
-        code: 'bad-key',
-      });
-      expect(warn.mock.calls.map((call) => call.join(' '))).toEqual([expect.stringMatching(/OpenPGP request failed: .+/)]);
-      // A refusal of our own with no library reason writes nothing.
-      warn.mockClear();
-      const refusing = setup({ keyring: keyringStub({ unlockOwnKey: vi.fn(async () => { throw new PgpKeyError('Wrong passphrase', 'bad-passphrase'); }) }) });
-      await refusing.handlers['pgp:unlock']('FP', 'nope');
-      expect(warn).not.toHaveBeenCalled();
+      expect(await handlers['pgp:importContactKeys']('-----BEGIN PGP PUBLIC KEY BLOCK-----\njunk')).toEqual(FAILED);
+      expect(warnLines(warn)).toEqual([expect.stringMatching(/OpenPGP request failed \{ name: 'PgpKeyError', code: 'bad-key' \}$/)]);
     } finally {
       warn.mockRestore();
     }
   });
 
-  // Breaks (CASA 4.1.4): openpgp.js's own text — which differs with how a
-  // user-supplied key, a generation or a backup re-protection failed — reaches
-  // the settings dialog. The renderer reads one sentence; the log the reason.
+  // Changed deliberately (CASA 4.1.4): the log used to carry openpgp.js's text.
+  // Breaks: openpgp.js's own text — which differs with how a user-supplied
+  // key, a generation or a backup re-protection failed — reaches the settings
+  // dialog or app.log. The renderer reads one sentence; the log the class.
   it.each([
     ['pgp:importOwnKey', ['-----BEGIN PGP PRIVATE KEY BLOCK-----'], 'importOwnKey'],
     ['pgp:generateKey', [{ name: 'Rita', email: 'rita@example.com' }], 'generateOwnKey'],
     ['pgp:exportOwnKey', ['F'.repeat(40), 'backup pass'], 'exportOwnKey'],
-  ] as const)('%s answers a library failure with one sentence and logs the library reason', async (channel, args, method) => {
+  ] as const)('%s answers a library failure with one sentence and logs no library text', async (channel, args, method) => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     try {
       // A real openpgp.js error, as a broken key file produces it.
@@ -173,27 +222,46 @@ describe('key management', () => {
       expect(libraryError).toBeInstanceOf(Error);
       const f = setup({ keyring: keyringStub({ [method]: vi.fn(async () => { throw libraryError; }) }) });
 
-      expect(await (f.handlers[channel] as (...a: unknown[]) => Promise<unknown>)(...args)).toEqual({
-        success: false,
-        error: PGP_REQUEST_FAILED_MESSAGE,
-      });
+      expect(await (f.handlers[channel] as (...a: unknown[]) => Promise<unknown>)(...args)).toEqual(FAILED);
       expect(f.writeFile).not.toHaveBeenCalled();
-      expect(warn.mock.calls.map((call) => call.join(' '))).toEqual([
-        expect.stringContaining(`OpenPGP request failed: ${(libraryError as Error).message}`),
-      ]);
+      expect(warnLines(warn)).toEqual([expect.stringMatching(/OpenPGP request failed \{ name: 'Error' \}$/)]);
+      expect(warnLines(warn).join('\n')).not.toContain((libraryError as Error).message);
     } finally {
       warn.mockRestore();
     }
   });
 
-  // Breaks: "unlock the keychain" — the one failure the user can fix — is
-  // flattened into the vague OpenPGP sentence when a backup or an import
-  // reaches a key the OS keychain will not open.
-  it('keeps a keychain refusal in its own words', async () => {
-    const refusal = new SealError(KEYCHAIN_REFUSED_MESSAGE, 'keychain-unavailable');
-    const f = setup({ keyring: keyringStub({ exportOwnKey: vi.fn(async () => { throw refusal; }), unlockOwnKey: vi.fn(async () => { throw refusal; }) }) });
-    expect(await f.handlers['pgp:exportOwnKey']('F'.repeat(40), 'backup pass')).toEqual({ success: false, error: KEYCHAIN_REFUSED_MESSAGE });
-    expect(await f.handlers['pgp:unlock']('FP', 'pass')).toEqual({ success: false, error: KEYCHAIN_REFUSED_MESSAGE });
+  // Breaks (CASA 4.1.4): a failure's message reaches app.log — a crafted
+  // library message, an address in a keyring error (one used to say "The key
+  // for <address> is locked"), a path in a write error. The sentinel never may.
+  it('writes no failure message to the log', async () => {
+    const SENTINEL = 'sentinel-handlers@example.org';
+    const logs = captureLogs({ setLogSink, setLogLevel, getLogLevel });
+    try {
+      const crafted = Object.assign(new Error(`Error decrypting private key: ${SENTINEL}`), { code: 'ERR_CRAFTED' });
+      const withAddress = Object.assign(new PgpKeyringError('locked'), { message: `The key for ${SENTINEL} is locked` });
+      const f = setup({
+        attachment: { name: 'plan.pdf', content: Buffer.from('pdf') },
+        keyring: keyringStub({
+          importOwnKey: vi.fn(async () => { throw crafted; }),
+          exportOwnKey: vi.fn(async () => { throw withAddress; }),
+        }),
+      });
+      f.writeFile.mockRejectedValueOnce(Object.assign(new Error(`EACCES: permission denied, open '/Users/${SENTINEL}/plan.pdf'`), { code: 'EACCES' }));
+
+      expect(await f.handlers['pgp:importOwnKey']('ARMOR')).toEqual(FAILED);
+      expect(await f.handlers['pgp:exportOwnKey']('F'.repeat(40), 'backup pass')).toEqual({ ...FAILED, code: 'locked' });
+      expect(await f.handlers['pgp:saveAttachment']('e1', 'acct', 0)).toMatchObject({ success: false });
+
+      expect(logs.containing(SENTINEL)).toEqual([]);
+      expect(logs.lines).toEqual([
+        expect.stringContaining("OpenPGP request failed { name: 'Error', code: 'ERR_CRAFTED' }"),
+        expect.stringContaining("OpenPGP request failed { name: 'PgpKeyringError', code: 'locked' }"),
+        expect.stringContaining("OpenPGP attachment save failed { name: 'Error', code: 'EACCES' }"),
+      ]);
+    } finally {
+      logs.stop();
+    }
   });
 
   // Breaks: a backup to a folder the user cannot write to reads as an OpenPGP
@@ -274,6 +342,27 @@ describe('key management', () => {
 });
 
 describe('compose', () => {
+  // Breaks: the composer's unlock prompt closes because SOME key opened while
+  // the one its From address needs is still locked (the send is refused again,
+  // in a loop) — or stays up after that key was unlocked elsewhere. And (CASA
+  // 4.1.4) only `locked` is answered: every other cause reads as not locked.
+  it('says whether the key for the From address is still locked, and nothing else', async () => {
+    const signingKeyFor = vi.fn(async (_email: string): Promise<unknown> => ({}));
+    const { handlers } = setup({ keyring: keyringStub({ signingKeyFor }) });
+    expect(await handlers['pgp:signingKeyLocked']('Me <me@example.org>')).toEqual({ success: true, data: false });
+    expect(signingKeyFor).toHaveBeenLastCalledWith('me@example.org');
+    signingKeyFor.mockRejectedValueOnce(new PgpKeyringError('locked'));
+    expect(await handlers['pgp:signingKeyLocked']('me@example.org')).toEqual({ success: true, data: true });
+    for (const cause of [new PgpKeyringError('not-found'), new SealError('keychain-unavailable'), new PgpKeyError('bad-key'), new Error('db closed')]) {
+      signingKeyFor.mockRejectedValueOnce(cause);
+      expect(await handlers['pgp:signingKeyLocked']('me@example.org')).toEqual({ success: true, data: false });
+    }
+    // Nothing to ask about without an address.
+    signingKeyFor.mockClear();
+    expect(await handlers['pgp:signingKeyLocked'](undefined as never)).toEqual({ success: true, data: false });
+    expect(signingKeyFor).not.toHaveBeenCalled();
+  });
+
   // Breaks: compose looks up nothing, or chokes on a non-address from the renderer.
   it('resolves only string recipients, discovering as the settings allow', async () => {
     const { handlers, keyring } = setup();
@@ -305,7 +394,8 @@ describe('reading', () => {
     const { handlers, reader } = setup();
     expect(await handlers['pgp:open']('e1', 'acct')).toEqual({ ok: true });
     expect(reader.open).toHaveBeenCalledWith('e1', 'acct');
-    expect(await handlers['pgp:open']('')).toMatchObject({ ok: false, code: 'unavailable' });
+    // Changed deliberately (CASA 4.1.4): a missing id used to answer `unavailable` with "No message".
+    expect(await handlers['pgp:open']('')).toEqual({ ok: false, code: 'failed', error: PGP_FAILURE_MESSAGE });
   });
 
   // Breaks: an encrypted draft cannot be reopened into the composer, or is asked for with no id.
@@ -313,7 +403,7 @@ describe('reading', () => {
     const { handlers, reader } = setup();
     expect(await handlers['pgp:openDraft']('d1', 'acct')).toEqual({ ok: true, attachments: [] });
     expect(reader.openDraft).toHaveBeenCalledWith('d1', 'acct');
-    expect(await handlers['pgp:openDraft'](undefined as unknown as string)).toMatchObject({ ok: false, code: 'unavailable' });
+    expect(await handlers['pgp:openDraft'](undefined as unknown as string)).toEqual({ ok: false, code: 'failed', error: PGP_FAILURE_MESSAGE });
     expect(reader.openDraft).toHaveBeenCalledTimes(1);
   });
 
@@ -538,8 +628,9 @@ describe('registerPgpHandlers', () => {
     h.keyring = keyringStub({ ownPublicKeyFor: vi.fn(async () => null) });
     registerPgpHandlers();
     const invoke = (channel: string, ...args: unknown[]) => h.channels.get(channel)!(null, ...args);
-    expect([...h.channels.keys()]).toEqual(expect.arrayContaining(['pgp:open', 'pgp:openDraft', 'pgp:saveAttachment', 'pgp:exportOwnKey']));
-    expect(h.channels.size).toBe(17);
+    expect([...h.channels.keys()]).toEqual(expect.arrayContaining(['pgp:open', 'pgp:openDraft', 'pgp:saveAttachment', 'pgp:exportOwnKey', 'pgp:signingKeyLocked']));
+    // One more than before: pgp:signingKeyLocked, the composer's unlock re-check.
+    expect(h.channels.size).toBe(18);
 
     // No window: the dialog is shown unparented. Cancelling writes nothing.
     h.showSaveDialog.mockResolvedValueOnce({ canceled: true });

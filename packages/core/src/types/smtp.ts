@@ -128,8 +128,8 @@ export interface SendResult {
    * On failure: what KIND of failure, as one token a log line may carry — a
    * fixed kind (`invalid-recipient`, `not-connected`) or `failureCause` of the
    * thrown error (`EENVELOPE`, `OutgoingMimeError`). `error` is for the user and
-   * can quote recipients' addresses (a server's 5xx reply, "no encryption key
-   * for …"), so it is never logged; this is. Undefined on success.
+   * can quote recipients' addresses (a server's 5xx reply), so it is never
+   * logged; this is. Undefined on success.
    */
   failure?: string;
   /**

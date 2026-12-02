@@ -1,4 +1,5 @@
 import { OutgoingMimeError, getLogLevel, setLogLevel, setLogSink, type OutgoingMimeContext } from '@sarvinbox/core';
+import { PGP_FAILURE_MESSAGE } from '@sarvinbox/core/pgp';
 import { describe, expect, it, vi } from 'vitest';
 
 vi.mock('electron', () => ({ safeStorage: {} }));
@@ -62,12 +63,28 @@ describe('sendTransformFor', () => {
     expect(() => getPgpKeyring()).toThrow('core DB not open');
   });
 
+  // Changed deliberately (CASA 4.1.4): the refusal used to read "The OpenPGP keyring could not be opened, so the message was not sent".
   // Breaks: an encrypted send went out as plaintext because the keyring was not ready.
   it('refuses an encrypted or signed send when the keyring cannot open', async () => {
     const transform = sendTransformFor({ encrypt: true, sign: false }, { keyring: () => { throw new Error('no db'); } })!;
     const error = await transform(Buffer.from('x'), ctx).catch((e) => e);
     expect(error).toBeInstanceOf(OutgoingMimeError);
-    expect(error.transient).toBe(false);
+    expect(error).toMatchObject({ transient: false, message: PGP_FAILURE_MESSAGE });
+  });
+
+  // Breaks (CASA 4.1.4): the keyring's own error text (a path, a SQLite message) reaches app.log once per send.
+  it('logs a keyring that cannot open by class and code only', () => {
+    const SENTINEL = 'sentinel-keyring-path';
+    const logs = captureLogs({ setLogSink, setLogLevel, getLogLevel });
+    try {
+      sendTransformFor({ encrypt: true, sign: false }, {
+        keyring: () => { throw Object.assign(new Error(`unable to open /Users/${SENTINEL}/core.db`), { code: 'SQLITE_CANTOPEN' }); },
+      });
+      expect(logs.containing(SENTINEL)).toEqual([]);
+      expect(logs.containing("OpenPGP keyring unavailable for this send { name: 'Error', code: 'SQLITE_CANTOPEN' }")).toHaveLength(1);
+    } finally {
+      logs.stop();
+    }
   });
 
   // Breaks: unreadable settings made the transform throw instead of sending with no preference.

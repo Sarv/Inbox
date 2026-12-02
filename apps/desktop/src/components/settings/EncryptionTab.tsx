@@ -1,3 +1,4 @@
+import { PGP_FAILURE_MESSAGE, type PgpFlowCode } from '@sarvinbox/core/pgp-failure';
 import { KeyRound, Loader2 } from 'lucide-react';
 import { useCallback, useEffect, useState, type FormEvent, type ReactNode } from 'react';
 
@@ -8,6 +9,8 @@ import { credentialStoreProtection } from '../../utils/secure-storage-status';
 import { useConfirm } from '../ConfirmDialog';
 
 import {
+  IMPORT_PASSPHRASE_HINT,
+  UNLOCK_HINT,
   keyAddressChoices,
   keySourceLabel,
   keyWarnings,
@@ -48,6 +51,11 @@ export function EncryptionTab({ settings, updateSetting }: EncryptionTabProps) {
   const [notice, setNotice] = useState<Notice | null>(null);
   const [busy, setBusy] = useState(false);
   const [keyAction, setKeyAction] = useState<KeyAction>(null);
+  // Set when main answered `passphrase-required`: the create form then asks
+  // for one even if the keychain check said none was needed, and the import
+  // form says a passphrase is needed.
+  const [createNeedsPassphrase, setCreateNeedsPassphrase] = useState(false);
+  const [importNeedsPassphrase, setImportNeedsPassphrase] = useState(false);
 
   const reload = useCallback(async () => {
     try {
@@ -57,10 +65,11 @@ export function EncryptionTab({ settings, updateSetting }: EncryptionTabProps) {
       setContactKeys(contacts.success ? contacts.data : []);
       const failed = [own, contacts].find((result) => !result.success);
       if (failed && !failed.success) setNotice({ text: failed.error, tone: 'error' });
-    } catch (error) {
+    } catch {
+      // A rejected bridge: the one OpenPGP sentence, never the rejection's text.
       setOwnKeys([]);
       setContactKeys([]);
-      setNotice({ text: errorText(error), tone: 'error' });
+      setNotice({ text: PGP_FAILURE_MESSAGE, tone: 'error' });
     }
   }, [pgp]);
 
@@ -68,22 +77,32 @@ export function EncryptionTab({ settings, updateSetting }: EncryptionTabProps) {
     void reload();
   }, [reload]);
 
-  /** Run one bridge call: busy while it runs, its error or success on the notice line, then refresh. */
-  const run = async <T,>(task: () => Promise<BridgeResult<T>>, success: (data: T) => string | null): Promise<boolean> => {
+  /**
+   * Run one bridge call: busy while it runs, its error or success on the
+   * notice line, then refresh. A failure shows main's sentence as it came
+   * (PGP_FAILURE_MESSAGE for every OpenPGP cause), and a prompt code goes to
+   * `onPrompt` so the caller can open what it asks for.
+   */
+  const run = async <T,>(
+    task: () => Promise<BridgeResult<T>>,
+    success: (data: T) => string | null,
+    onPrompt?: (code: PgpFlowCode) => void,
+  ): Promise<boolean> => {
     setBusy(true);
     setNotice(null);
     try {
       const result = await task();
       if (!result.success) {
         setNotice({ text: result.error, tone: 'error' });
+        if (result.code) onPrompt?.(result.code);
         return false;
       }
       const text = success(result.data);
       if (text) setNotice({ text, tone: 'success' });
       await Promise.all([reload(), retryStorageStatus()]);
       return true;
-    } catch (error) {
-      setNotice({ text: errorText(error), tone: 'error' });
+    } catch {
+      setNotice({ text: PGP_FAILURE_MESSAGE, tone: 'error' });
       return false;
     } finally {
       setBusy(false);
@@ -108,10 +127,14 @@ export function EncryptionTab({ settings, updateSetting }: EncryptionTabProps) {
   };
 
   const submitKeyAction = async ({ fingerprint, kind }: NonNullable<KeyAction>, passphrase: string) => {
+    // A failed unlock keeps its form open for another try; a backup of a key
+    // that is locked this session swaps to the unlock form.
     const done =
       kind === 'unlock'
         ? await run(() => pgp.unlock(fingerprint, passphrase), () => 'Key unlocked until you quit')
-        : await run(() => pgp.exportOwnKey(fingerprint, passphrase), savedText('Backup'));
+        : await run(() => pgp.exportOwnKey(fingerprint, passphrase), savedText('Backup'), (code) => {
+            if (code === 'locked') setKeyAction({ fingerprint, kind: 'unlock' });
+          });
     if (done) setKeyAction(null);
   };
 
@@ -181,8 +204,10 @@ export function EncryptionTab({ settings, updateSetting }: EncryptionTabProps) {
                 </div>
                 {keyAction?.fingerprint === key.fingerprint && (
                   <PassphraseForm
+                    // A new form per kind: the backup passphrase typed so far must not become the unlock attempt.
+                    key={keyAction.kind}
                     label={keyAction.kind === 'unlock' ? 'Passphrase of this key' : 'Passphrase for the backup file'}
-                    hint={keyAction.kind === 'backup' ? 'The backup is protected by this passphrase. Keep it somewhere safe.' : undefined}
+                    hint={keyAction.kind === 'backup' ? 'The backup is protected by this passphrase. Keep it somewhere safe.' : UNLOCK_HINT}
                     submitLabel={keyAction.kind === 'unlock' ? 'Unlock' : 'Save backup'}
                     busy={busy}
                     onSubmit={(passphrase) => submitKeyAction(keyAction, passphrase)}
@@ -198,9 +223,17 @@ export function EncryptionTab({ settings, updateSetting }: EncryptionTabProps) {
       <Section title="Create a key">
         <CreateKeyForm
           addresses={keyAddressChoices(accounts)}
-          needsPassphrase={keychain === false}
+          needsPassphrase={keychain === false || createNeedsPassphrase}
           busy={busy}
-          onCreate={(input) => run(() => pgp.generateKey(input), (key) => `Created a key for ${key.email}`)}
+          onCreate={(input) =>
+            run(
+              () => pgp.generateKey(input),
+              (key) => `Created a key for ${key.email}`,
+              (code) => {
+                if (code === 'passphrase-required') setCreateNeedsPassphrase(true);
+              },
+            )
+          }
         />
       </Section>
 
@@ -208,9 +241,19 @@ export function EncryptionTab({ settings, updateSetting }: EncryptionTabProps) {
         <ArmoredImportForm
           what="your private key"
           withPassphrase
+          passphraseHint={importNeedsPassphrase ? IMPORT_PASSPHRASE_HINT : undefined}
           busy={busy}
           onImport={(armored, passphrase) =>
-            run(() => pgp.importOwnKey(armored, passphrase), (keys) => `Imported ${keys.length === 1 ? 'your key' : `${keys.length} keys`}`)
+            run(
+              () => pgp.importOwnKey(armored, passphrase),
+              (keys) => {
+                setImportNeedsPassphrase(false);
+                return `Imported ${keys.length === 1 ? 'your key' : `${keys.length} keys`}`;
+              },
+              (code) => {
+                if (code === 'passphrase-required') setImportNeedsPassphrase(true);
+              },
+            )
           }
         />
       </Section>
@@ -380,6 +423,8 @@ function CreateKeyForm(props: {
 function ArmoredImportForm(props: {
   what: string;
   withPassphrase?: boolean;
+  /** Fixed guidance under the passphrase field, shown once main asked for a passphrase. */
+  passphraseHint?: string;
   busy: boolean;
   onImport: (armored: string, passphrase?: string) => Promise<boolean>;
 }) {
@@ -419,6 +464,11 @@ function ArmoredImportForm(props: {
       {fileError && <p className="text-sm text-destructive">{fileError}</p>}
       {props.withPassphrase && (
         <input type="password" aria-label="Its passphrase, if it has one" placeholder="Its passphrase, if it has one" value={passphrase} onChange={(event) => setPassphrase(event.target.value)} className={INPUT} />
+      )}
+      {props.withPassphrase && props.passphraseHint && (
+        <p data-passphrase-hint className="text-xs text-amber-700 dark:text-amber-300">
+          {props.passphraseHint}
+        </p>
       )}
       <button type="submit" className={PRIMARY} disabled={props.busy || !armored.trim()}>
         Import

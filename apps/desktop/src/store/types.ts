@@ -1,4 +1,4 @@
-import type { AiAction, EmailRecord, FolderRecord, Label, SyncStatus, RealtimeEvent, SMTPConfig, SendEmailOptions, ViewFilter } from '@sarvinbox/core';
+import type { AiAction, EmailRecord, FolderRecord, Label, SyncStatus, RealtimeEvent, SMTPConfig, SendEmailOptions, SendPgpRequest, ViewFilter } from '@sarvinbox/core';
 import type { StateCreator } from 'zustand';
 
 import type { AccountRevocation } from '../../electron/services/account-revocation';
@@ -38,6 +38,8 @@ export interface ComposeState {
     /** Saved encrypted — reopens with encryption on. */
     pgpEncrypted?: boolean;
     calendarAvailability?: LocalCalendarAvailability;
+    /** A send refused for a locked signing key — see RestoreDraft.pgpUnlock. */
+    pgpUnlock?: SendPgpRequest;
   };
 }
 
@@ -563,6 +565,16 @@ export interface RestoreDraft {
    *  10s), so closing the reopened composer unedited must still save it. */
   unsaved?: boolean;
   calendarAvailability?: LocalCalendarAvailability;
+  /** The send-as alias the composer had chosen (undefined = the account's own
+   *  address). Reopened without it, the composer would send — sign, and encrypt
+   *  or not — as the primary address instead. */
+  from?: string;
+  /**
+   * Set when main refused the send because it asked to be signed with a key
+   * still locked this session (its `locked` code): the reopened composer shows
+   * the unlock prompt, with encrypt/sign as this send asked.
+   */
+  pgpUnlock?: SendPgpRequest;
 }
 
 export interface ComposeSlice {

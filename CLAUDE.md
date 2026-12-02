@@ -312,6 +312,29 @@ Established shared helpers (extend this list as you add more):
   throws, bounded wait, logs no file name. `writeProtectedAttachment` already
   calls it before its commit; call it for any other path that writes or hands
   an attachment to another app — never for the user's own files (key exports).
+- `PGP_FAILURE_MESSAGE` / `PgpFlowCode` — `packages/core/src/pgp/failure.ts`
+  (renderer: `@sarvinbox/core/pgp-failure`), with `logPgpFailure(log, context, error)` /
+  `pgpFlowCode(error)` in `apps/desktop/electron/services/pgp-failure.ts`. The ONE
+  sentence every OpenPGP failure shows the user, whatever the cause (CASA 4.1.4:
+  no decryption oracle); the log line for it (context, then the error's class and
+  code, never its message); and the only causes the renderer may act on
+  (`locked`, `passphrase-required`). Our OpenPGP error classes carry the
+  sentence as their message and the cause as `code`. Never show or log a caught
+  OpenPGP error's message, and never add a cause-specific sentence.
+- `PgpUnlockPrompt` / `PgpUnlockForm` / `PgpSendUnlockPrompt` —
+  `apps/desktop/src/components/PgpUnlockPrompt.tsx`, with
+  `lockedSigningKeyFor(request, fromHeader, keyring)` in
+  `apps/desktop/electron/services/pgp-failure.ts`. The one unlock prompt (fixed
+  guidance, passphrase form, PGP_FAILURE_MESSAGE on failure) the reader and every
+  composer show; its `recheck` asks whether the key THIS screen needs is open now
+  (never a count of keys unlocked). `lockedSigningKeyFor` is the pre-queue check
+  that refuses a send signed with a locked key with the `locked` code, so the
+  composer can be reopened with the prompt (`RestoreDraft.pgpUnlock`, with the
+  alias it sent as in `RestoreDraft.from`), and the prompt's re-check
+  (`pgp:signingKeyLocked`). A send already queued that meets a locked key fails
+  with `PGP_UNLOCK_THEN_RETRY_MESSAGE` (code `locked`) for the Outbox.
+  `PgpComposeState.downgrade`: encryption asked for but not deliverable — a
+  composer never sends then.
 - `errorClassName(error)` — `packages/core/src/utils/error-class-name.ts`. The
   class of a thrown value and nothing else, for a log line or error about a
   failure whose message may quote secret data (a decrypted payload, a

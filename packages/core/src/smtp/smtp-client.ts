@@ -305,8 +305,7 @@ export class SMTPClient {
       const failure = failureCause(error);
       // The kind of failure and the server's reply CODE, never the error: its
       // message (and nodemailer's `response`) quotes the server's reply, which
-      // names the rejected recipient, and our own PGP refusal lists the
-      // recipients that have no key.
+      // names the rejected recipient.
       const responseCode = (error as { responseCode?: unknown } | null)?.responseCode;
       const reply = typeof responseCode === 'number' && Number.isInteger(responseCode) ? responseCode : 'none';
       logger.error(`[SMTPClient] Failed to send email (${failure}, reply code ${reply}, transient=${transient})`);
