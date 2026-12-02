@@ -30,6 +30,7 @@ import { toForwardSource } from '../../../utils/forward-quote';
 import { paneAccountOf } from '../../../utils/pane-account';
 import { savedDraftContent } from '../../../utils/saved-draft-content';
 import { isDraftEmail } from '../../../utils/thread-utils';
+import { openTranslation } from '../../../utils/translate';
 import { composeAiTurns, firstEmailFacts } from '../ai-view-compose';
 import { polishEntriesOf, threadTurns } from '../chat-message-adapter';
 import { chatViewRulesFor } from '../chat-view-rules';
@@ -1568,13 +1569,9 @@ export function useEmailDetail(options: EmailReaderOptions = {}): EmailDetailCon
     alert(`Create filter for emails from: ${email.fromAddress}\n\nThis feature will be available in a future update.`);
   };
 
-  const handleTranslate = (email: any) => {
-    if (!email) return;
-    const text = email.cleanBody || email.rawBody || '';
-    const truncatedText = text.substring(0, 5000);
-    const url = `https://translate.google.com/?sl=auto&tl=en&text=${encodeURIComponent(truncatedText)}`;
-    window.open(url, '_blank');
-  };
+  // Main builds and opens the Translate address (no link warning: the user
+  // chose the app's own command); only the text and language cross over.
+  const handleTranslate = (email: any) => openTranslation(email);
 
   const handleDetectSignature = async (email: any) => {
     if (!email) return;

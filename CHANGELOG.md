@@ -33,6 +33,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   "Unlock your key in Settings → Encryption, then retry."; **Retry** sends it
   once the key is unlocked. Before, such a message failed with no way to tell
   what to do.
+- **A link asks before it opens a site the app does not know.** Clicking a
+  link in a message, a sender's unsubscribe page, a scanner provider's privacy
+  policy or an extension's homepage now shows a warning first. It names the
+  site on its own line (a look-alike name written in other alphabets shows in
+  its `xn--` form), shows the address, and says when the link is not secure
+  (`http`). Nothing opens unless you choose **Open link**; **Cancel** is the
+  default. Tick **Don't ask again** for a site you trust and its links open
+  without asking from then on; that site only, not other names under it.
+  Security → Trusted & blocked links shows how many sites you allowed, and
+  **Forget all** takes them back. Links that pass through a link-checking,
+  redirect or tracking service (Microsoft Safe Links, Google redirects and
+  Translate, t.co, lnkd.in, Proofpoint, Mailchimp, SendGrid, Mandrill) always
+  ask and cannot be set to **Don't ask again**, because one such site forwards
+  to any other; when the link says where it goes, the warning names that site
+  too. The pages the app itself links to (sarv.com, the privacy policy, the
+  account pages it points you to), the message menu's **Translate** command
+  and email addresses open as before; other pages on Sarv's sites ask like any
+  other link.
 
 ## [1.5.0] - 2026-11-25
 

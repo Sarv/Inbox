@@ -186,6 +186,9 @@ contextBridge.exposeInMainWorld('electronAPI', {
   app: {
     getVersion: () => ipcRenderer.invoke('app:version'),
     openExternal: (url: string) => ipcRenderer.invoke('app:openExternal', url),
+    // The Translate menu item: the text and target language only — main builds the address.
+    openTranslation: (text: string, targetLanguage: string) =>
+      ipcRenderer.invoke('app:openTranslation', text, targetLanguage),
   },
 
   // Appearance. The renderer owns the setting (it lives in localStorage, mirrored
@@ -504,6 +507,10 @@ contextBridge.exposeInMainWorld('electronAPI', {
     removeLinkRule: (id: number) => ipcRenderer.invoke('security:removeLinkRule', id),
     getHeaderBackfillState: () => ipcRenderer.invoke('security:getHeaderBackfillState'),
     kickHeaderBackfill: () => ipcRenderer.invoke('security:kickHeaderBackfill'),
+    // The sites the user chose "Don't ask again" for on the link warning: a
+    // count and "Forget all". The hosts never cross this bridge.
+    getRememberedLinkSites: () => ipcRenderer.invoke('security:getRememberedLinkSites'),
+    forgetRememberedLinkSites: () => ipcRenderer.invoke('security:forgetRememberedLinkSites'),
     onHeaderBackfillProgress: (cb: (state: HeaderBackfillState) => void) => {
       const listener = (_e: unknown, state: HeaderBackfillState) => cb(state);
       ipcRenderer.on('header-backfill:progress', listener);
@@ -1363,7 +1370,16 @@ export interface ElectronAPI {
   inboxAssistant: InboxAssistantAPI;
   app: {
     getVersion: () => Promise<{ success: boolean; data?: string; error?: string }>;
-    openExternal: (url: string) => Promise<{ success: boolean; error?: string }>;
+    /**
+     * Open a URL in the browser through main's external-link gate, which warns
+     * before an untrusted host. `cancelled`: the user chose Cancel.
+     */
+    openExternal: (url: string) => Promise<{ success: boolean; cancelled?: boolean; error?: string }>;
+    /**
+     * Translate a message's text in Google Translate. Main builds the address
+     * from the text (at most TRANSLATE_MAX_CHARS) and the target language.
+     */
+    openTranslation: (text: string, targetLanguage: string) => Promise<{ success: boolean; error?: string }>;
   };
   appearance: {
     setZoomFactor: (factor: number) => void;
@@ -1545,6 +1561,10 @@ export interface ElectronAPI {
     removeLinkRule: (id: number) => Promise<{ success: boolean; error?: string }>;
     getHeaderBackfillState: () => Promise<{ success: boolean; data?: HeaderBackfillState; error?: string }>;
     kickHeaderBackfill: () => Promise<{ success: boolean; data?: HeaderBackfillState; error?: string }>;
+    /** How many sites open from a link without the warning ("Don't ask again"). */
+    getRememberedLinkSites: () => Promise<{ success: boolean; data?: { count: number }; error?: string }>;
+    /** Forget them all; answers the count read back afterwards. */
+    forgetRememberedLinkSites: () => Promise<{ success: boolean; data?: { count: number }; error?: string }>;
     /** Subscribe to backfill progress. Returns an unsubscribe fn. */
     onHeaderBackfillProgress: (cb: (state: HeaderBackfillState) => void) => () => void;
   };
@@ -1683,7 +1703,7 @@ export interface ElectronAPI {
       emailId: string,
       route: 'one-click' | 'page' | 'mailto',
       accountId?: string,
-    ) => Promise<{ success: boolean; route?: 'one-click' | 'page' | 'mailto'; needsBrowser?: boolean; error?: string }>;
+    ) => Promise<{ success: boolean; route?: 'one-click' | 'page' | 'mailto'; needsBrowser?: boolean; cancelled?: boolean; error?: string }>;
   };
   pgp: {
     status: () => Promise<PgpIpcResult<{ keychainAvailable: boolean }>>;

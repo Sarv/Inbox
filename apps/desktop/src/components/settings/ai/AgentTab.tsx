@@ -1,3 +1,4 @@
+import { TAVILY_HOME_URL } from '@sarvinbox/core/app-links';
 import {
   Bot, Shield, Brain, AlertTriangle, Globe, Key, FileText, RotateCcw,
   Save, Check, Eye, Zap, PenLine, FlaskConical, LayoutDashboard,
@@ -347,7 +348,7 @@ export function AgentTab({ aiProviders }: AgentTabProps) {
                     <Key className="h-3 w-3" />
                     <span>
                       Enter your Tavily API key.{' '}
-                      <a href="https://tavily.com" target="_blank" rel="noreferrer" className="text-primary hover:underline">
+                      <a href={TAVILY_HOME_URL} target="_blank" rel="noreferrer" className="text-primary hover:underline">
                         Get a free key at tavily.com
                       </a>{' '}
                       (1,000 searches/month free).

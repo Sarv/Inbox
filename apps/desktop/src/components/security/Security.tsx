@@ -23,6 +23,7 @@ import { Tooltip } from '../Tooltip';
 
 import { BlocklistsTab } from './BlocklistsTab';
 import { CredentialStorageStatus } from './CredentialStorageStatus';
+import { RememberedLinkSites } from './RememberedLinkSites';
 import { TrustedSendersPanel } from './TrustedSendersPanel';
 
 type SecurityTab = 'overview' | 'links' | 'senders' | 'images' | 'identity' | 'blocklists' | 'spam';
@@ -103,7 +104,7 @@ export function Security({ initialTab }: { initialTab?: SecurityTab } = {}) {
 
 const PROTECTIONS: Array<{ title: string; detail: string }> = [
   { title: 'Isolated message rendering', detail: 'Every email body renders inside a sandboxed frame. Scripts, stylesheets, fonts and imports are stripped before it loads.' },
-  { title: 'Links open in your browser', detail: 'Clicking a link never navigates inside the app — it hands the address to your system browser with referrer and opener stripped.' },
+  { title: 'Links open in your browser', detail: 'Clicking a link never navigates inside the app — it hands the address to your system browser with referrer and opener stripped. Before a link opens a site the app did not put there, a warning names the site, unless you chose “Don’t ask again” for it (Trusted & blocked links).' },
   { title: 'Sender authentication', detail: 'SPF, DKIM and DMARC verdicts are read from the receiving server’s Authentication-Results header and shown on the shield beside each sender.' },
   { title: 'Impersonation checks', detail: 'A display name that names one domain while the message came from another, and links whose text says one domain while pointing to another, are flagged.' },
   { title: 'Brand verification (BIMI)', detail: 'A sender domain’s published logo is shown only on mail that passed DMARC, and the blue verified tick only when its Verified Mark Certificate chains to a pinned Mark Verifying Authority for that exact logo and domain. Details per domain under Sender identity.' },
@@ -313,6 +314,7 @@ function LinksTab() {
         onRevoke={revoke}
         revokeLabel="Unblock"
       />
+      <RememberedLinkSites />
     </div>
   );
 }

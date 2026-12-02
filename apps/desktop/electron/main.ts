@@ -24,7 +24,7 @@ import { pathToFileURL } from 'url';
 
 import { accountLogLabel, SyncEngine, ExtensionManager, createLogger, errorDiagnostic, getEventBus, getLogLevel, setLogLevel, isConnectionError, raiseAutoSelectFamilyAttemptTimeout } from '@sarvinbox/core';
 import { SQLiteStorage } from '@sarvinbox/storage-node';
-import { app, BrowserWindow, Menu, dialog, ipcMain, powerMonitor, protocol, session, shell } from 'electron';
+import { app, BrowserWindow, Menu, dialog, ipcMain, powerMonitor, protocol, session } from 'electron';
 
 import { registerAllHandlers } from './ipc';
 import { sendEmailFromMain, appendSentCopy } from './ipc/smtp-handlers';
@@ -88,6 +88,7 @@ import {
 import { createSandboxChannel, SANDBOX_SCHEME_PRIVILEGES } from './services/extension-runtime';
 import { createExtensionUIBackend, noteWindowGone } from './services/extension-ui-backend';
 import { startExtensionWorkflowRunner, stopExtensionWorkflowRunner } from './services/extension-workflow-runner';
+import { openExternalUrl } from './services/external-link-gate';
 import { getExternalOpenService } from './services/external-open-service';
 import { wireFolderCountBroadcast } from './services/folder-count-broadcast';
 import { startFollowUpChecker, stopFollowUpChecker } from './services/follow-up-checker';
@@ -165,7 +166,7 @@ import { installIpcSenderGuard } from './utils/ipc-sender-guard';
 import { loadDotEnv, defaultDotEnvPaths } from './utils/load-env';
 import { logPath } from './utils/log-path';
 import { mainWindowWebPreferences } from './utils/main-window-preferences';
-import { installNavigationGuards } from './utils/navigation-guards';
+import { installNavigationGuards, installWindowOpenGuard } from './utils/navigation-guards';
 import { installPermissionPolicy } from './utils/permission-policy';
 import { restoreAndFocusWindow } from './utils/window-focus';
 import { appJsFlags } from './v8-flags';
@@ -576,19 +577,18 @@ function createWindow(): void {
     mainWindow.loadFile(APP_ENTRY_FILE);
   }
 
-  // Open all external links in the default browser
-  mainWindow.webContents.setWindowOpenHandler(({ url }) => {
-    if (url.startsWith('http://') || url.startsWith('https://') || url.startsWith('mailto:')) {
-      shell.openExternal(url);
-    }
-    return { action: 'deny' };
-  });
+  // Every web address that leaves this window — a window-open request (an
+  // email's target="_blank" link) or a navigation the policy sends to the
+  // browser — goes through the external-link gate, which warns before an
+  // untrusted host (CASA 5.1.2). Never shell.openExternal directly.
+  const leaveWindow = {
+    openExternal: (url: string) => openExternalUrl(url, mainWindow),
+    warn: (message: string, ...args: unknown[]) => logger.warn(message, ...args),
+  };
+  installWindowOpenGuard(mainWindow.webContents, leaveWindow);
 
   // Both navigation guards share one decision (electron/utils/navigation-policy.ts).
-  installNavigationGuards(mainWindow.webContents, APP_URL, {
-    openExternal: (url) => shell.openExternal(url),
-    warn: (message, ...args) => logger.warn(message, ...args),
-  });
+  installNavigationGuards(mainWindow.webContents, APP_URL, leaveWindow);
 
   mainWindow.once('ready-to-show', () => {
     mainWindow.show();

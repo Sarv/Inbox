@@ -340,6 +340,29 @@ Established shared helpers (extend this list as you add more):
   failure whose message may quote secret data (a decrypted payload, a
   keychain's refusal). Use it instead of `error.message` there.
 
+- `openExternalUrl(url, parentWindow)` — `apps/desktop/electron/services/external-link-gate.ts`.
+  The ONE way main hands a URL to the OS: http/https/mailto only, then a warning
+  naming the host unless the link is one of the exact pages the app wrote
+  (`isAppLink` / `APP_LINK_PAGES` in `packages/core/src/utils/app-links.ts`,
+  renderer `@sarvinbox/core/app-links`) or a host the user chose "Don't ask again"
+  for. Use it for any path that opens a URL the app did not write (mail, a header,
+  an extension, a provider, configuration); never `shell.openExternal` directly —
+  `test/unit/electron/external-link-paths.test.ts` lists the only exceptions.
+  A new button to a fixed page imports its URL from app-links. An address main
+  builds ITSELF from fixed parts (the Translate menu item: `translationUrl` in
+  app-links, IPC `app:openTranslation`) opens through `openAppBuiltUrl(url)`
+  without the warning; the renderer sends only the values, never a URL, and the
+  paths test pins its one caller.
+- `isLinkWrapper(url)` / `unwrappedDestination(url)` / `LINK_WRAPPERS` —
+  `packages/core/src/utils/link-wrappers.ts`. The known forwarders (Safe Links,
+  google.com/url, Translate, shorteners, bulk-mail click trackers) whose first hop
+  must never be trusted, and the destination a wrapper carries in a parameter,
+  for DISPLAY only. The link gate offers no "Don't ask again" for them.
+  Keep the list short; extend it rather than matching hosts by hand.
+- `truncateMiddle(text, maxChars, marker?)` — `packages/core/src/utils/truncate-middle.ts`
+  (renderer: `@sarvinbox/core/truncate-middle`). A long text with its middle cut
+  out, head and tail kept.
+
 - `checkAIEndpoint(url)` — `packages/core/src/utils/ai-provider-auth.ts`. The one
   transport rule for an AI provider address: https to any host, plain http only to
   this computer, never credentials in the URL. Use it (or `aiEndpointOrigin`) for
