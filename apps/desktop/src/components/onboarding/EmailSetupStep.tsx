@@ -100,6 +100,8 @@ function savedForm(connection: ConnectedEmail): FormValues {
 }
 
 const EMAIL_CHOICES = ['sarv', 'gmail', 'outlook', 'yahoo', 'other'];
+/** A switch to the connected account that the app refused (main stayed on another mailbox). */
+const SWITCH_REFUSED = 'This mailbox could not be opened right now. Try again in a moment.';
 const inputClass = 'w-full rounded-lg border border-input bg-background px-3 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-ring disabled:opacity-60';
 const primaryClass = 'inline-flex items-center justify-center gap-2 rounded-lg bg-primary px-5 py-2.5 text-sm font-medium text-primary-foreground hover:bg-primary/90 disabled:cursor-not-allowed disabled:opacity-50';
 const textButtonClass = 'rounded-md px-2 py-2 text-sm text-muted-foreground hover:bg-accent hover:text-foreground disabled:opacity-50';
@@ -401,6 +403,7 @@ export function EmailSetupStep({ stage, active, onStageChange, onConnected, purp
     try {
       if (useEmailStore.getState().activeAccountId !== connected.result.accountId) {
         await useEmailStore.getState().selectAccount(connected.result.accountId);
+        if (useEmailStore.getState().activeAccountId !== connected.result.accountId) throw new Error(SWITCH_REFUSED);
       }
       if (isCurrent(id)) complete({ ...connected, smtp: { ...connected.smtp, password: '' } });
     } catch (failure) { if (isCurrent(id)) setError(errorMessage(failure)); }
@@ -414,7 +417,12 @@ export function EmailSetupStep({ stage, active, onStageChange, onConnected, purp
     try {
       const account = useEmailStore.getState().accounts.find((item) => item.id === connected.result.accountId);
       if (!account) throw new Error('This saved account is unavailable. Choose your provider and connect again.');
-      if (useEmailStore.getState().activeAccountId !== account.id) await useEmailStore.getState().selectAccount(account.id);
+      // A refused switch leaves another mailbox active: connecting now would
+      // run this account's sign-in on that mailbox's connection.
+      if (useEmailStore.getState().activeAccountId !== account.id) {
+        await useEmailStore.getState().selectAccount(account.id);
+        if (useEmailStore.getState().activeAccountId !== account.id) throw new Error(SWITCH_REFUSED);
+      }
       if (!isCurrent(id)) return;
       // Reconnect uses the saved native vault credentials and starts background
       // sync. It does not add, delete or replace the existing account.

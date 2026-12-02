@@ -23,7 +23,7 @@ import type {
   ExtensionUIBackend,
 } from '../../../src/extensions/extension-api';
 import { validateManifest } from '../../../src/extensions/extension-loader';
-import { panelRequestPermission } from '../../../src/extensions/panel-bridge';
+import { isPanelRequestMethod, PANEL_BRIDGE_CHANNEL, panelRequestPermission, parsePanelRequest } from '../../../src/extensions/panel-bridge';
 import type {
   ExtensionManifest,
   ExtensionPermission,
@@ -415,5 +415,27 @@ describe('panel mail methods', () => {
   // every future method public the day it is added.
   it('returns undefined for a method with no entry', () => {
     expect(panelRequestPermission('mail.expunge' as never)).toBeUndefined();
+  });
+
+  // Regression (CASA 3.1.3, F5): the table was searched with `in`, which walks
+  // the prototype, so a panel naming `constructor`, `toString` or `__proto__`
+  // passed as a KNOWN method and its "permission" was a function or an object.
+  // It was refused only because no grant set holds such a value — closed by
+  // accident. Only the table's own keys are methods.
+  it.each(['constructor', 'toString', '__proto__', 'hasOwnProperty', 'valueOf', 'isPrototypeOf', 'toLocaleString'])(
+    'treats the inherited key %s as unknown, everywhere a method is checked',
+    (method) => {
+      expect(isPanelRequestMethod(method)).toBe(false);
+      expect(panelRequestPermission(method as never)).toBeUndefined();
+      expect(parsePanelRequest({ channel: PANEL_BRIDGE_CHANNEL, requestId: 'r1', method })).toBeUndefined();
+    },
+  );
+
+  // The fix must not lose a real method: every listed one still parses.
+  it('still knows every real method', () => {
+    expect(isPanelRequestMethod('mail.get')).toBe(true);
+    expect(isPanelRequestMethod('panel.close')).toBe(true);
+    expect(parsePanelRequest({ channel: PANEL_BRIDGE_CHANNEL, requestId: 'r1', method: 'storage.get' })?.method).toBe('storage.get');
+    expect(isPanelRequestMethod(42)).toBe(false);
   });
 });

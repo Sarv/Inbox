@@ -57,12 +57,18 @@ vi.mock('../../../../electron/services/outbox-service', () => ({
   drainOutboxForAccount: vi.fn(async () => {}),
   notifyOutboxChanged: vi.fn(),
 }));
-vi.mock('../../../../electron/services/accounts-runtime', () => ({ ensureAccountRuntime: vi.fn(async () => {}) }));
+// Changed deliberately: smtp:connectFor now refuses when the account's runtime
+// cannot be opened (an account the registry does not list), so the stand-in
+// answers with an open runtime the way a configured account's would.
+vi.mock('../../../../electron/services/accounts-runtime', () => ({
+  ensureAccountRuntime: vi.fn(async () => ({ storage: {}, syncEngine: null, smtpClient: null })),
+}));
 vi.mock('../../../../electron/services/pgp-service', () => ({ sendTransformFor: vi.fn() }));
 vi.mock('../../../../electron/ipc/follow-up-handlers', () => ({ recordFollowUpForSend: vi.fn() }));
 
 import { registerSmtpHandlers } from '../../../../electron/ipc/smtp-handlers';
 import { resetFakeCoreDb, state as dbState } from '../../../../electron/services/__testing__/fake-core-db';
+import { ensureAccountRuntime } from '../../../../electron/services/accounts-runtime';
 import { getAccountSecrets, setAccountSecrets } from '../../../../electron/services/secure-credential-store';
 import { captureRegistryForLegacyBinding } from '../../../../electron/services/vault-credentials';
 
@@ -147,6 +153,18 @@ describe('smtp:connectFor (multi-account send-as)', () => {
   it('refuses another host and never dials', async () => {
     const res = await h.handlers.get('smtp:connectFor')!({}, 'acct-a', { ...SAVED, host: 'smtp.evil.example' });
     expect(res.success).toBe(false);
+    expect(h.connect).not.toHaveBeenCalled();
+  });
+
+  // Breaks (CASA 3.1.4): send-as for an account the registry does not list
+  // (a removed account the renderer still names) went ahead — the runtime
+  // slot was "ensured" without looking at the answer, the vault was read and
+  // the server dialled for an account that no longer exists here.
+  it('refuses an account whose runtime cannot be opened, before reading the vault or dialling', async () => {
+    vi.mocked(ensureAccountRuntime).mockResolvedValueOnce(null);
+    const res = await h.handlers.get('smtp:connectFor')!({}, 'acct-gone', SAVED);
+    expect(res).toEqual({ success: false, error: 'Account acct-gone is not available' });
+    expect(ensureAccountRuntime).toHaveBeenCalledWith('acct-gone');
     expect(h.connect).not.toHaveBeenCalled();
   });
 });

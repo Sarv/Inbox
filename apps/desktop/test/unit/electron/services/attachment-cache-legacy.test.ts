@@ -38,7 +38,7 @@ vi.mock('../../../../electron/services/db-key-store', () => ({
     return 'k'.repeat(64);
   },
 }));
-vi.mock('../../../../electron/services/account-target', () => ({ resolveAccountTarget: vi.fn() }));
+vi.mock('../../../../electron/services/account-target', () => ({ resolveNamedOrActiveAccountTarget: vi.fn() }));
 vi.mock('../../../../electron/services/accounts-registry', () => ({
   readRegistryAccounts: () => {
     if (h.registryThrows) throw new Error('addon failed to load');

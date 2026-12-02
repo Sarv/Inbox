@@ -184,8 +184,10 @@ export interface ConnectionSlice {
    *  outgoing mail queues in the Outbox until SMTP is set up again. */
   removeSmtp: () => Promise<void>;
   /** Switch the active account: point the main process at it, then reconnect +
-   *  reload that account's mailbox. No-op if it's already active. */
-  selectAccount: (accountId: string) => Promise<void>;
+   *  reload that account's mailbox. No-op if it's already active. Resolves
+   *  `true` when that account is the active one afterwards, `false` when it is
+   *  unknown or main refused the switch (the previous account stays active). */
+  selectAccount: (accountId: string) => Promise<boolean>;
   /** Connect a brand-new account (its own DB) and make it active. SMTP setup is
    *  then prompted by the usual overlay. */
   /** Verifies the credentials before persisting anything. Pass

@@ -9,7 +9,7 @@ import { isAIAssistEnabled } from '../../services/agent-settings';
 import { getDefaultProvider, removeOAuthProvidersForAccount, reportAIUnhealthy, syncAIProviderToMain } from '../../services/ai-service';
 import { isOnboardingPending } from '../../services/onboarding-progress';
 import { forgetImageTrustAccount, setImageTrustAccount } from '../../utils/remote-images';
-import { connectAccountId, loadSavedCredentials, loadSavedSmtpCredentials, saveCredentials, clearCredentials, saveSmtpCredentials, clearSmtpCredentials, deriveSmtpFromImap, forgetLegacySecretsFor, loadSmtpConfigured, saveSmtpConfigured, migrateAccounts, upsertAccount, removeAccount, saveAccounts, saveActiveAccountId, accountIdFor, normalizeAccount, vaultEntryFor, vaultHasPassword, effectiveSmtpConfig, loadQuotaCache, saveQuotaCache } from '../helpers';
+import { connectAccountId, loadSavedCredentials, loadSavedSmtpCredentials, saveCredentials, clearCredentials, saveSmtpCredentials, clearSmtpCredentials, deriveSmtpFromImap, forgetLegacySecretsFor, loadSmtpConfigured, saveSmtpConfigured, migrateAccounts, upsertAccount, removeAccount, saveAccounts, saveActiveAccountId, setAccountMirrored, accountIdFor, normalizeAccount, vaultEntryFor, vaultHasPassword, effectiveSmtpConfig, loadQuotaCache, saveQuotaCache } from '../helpers';
 import type { ConnectionSlice, EmailStore, SecurityRefusalCode, SliceCreator, StoredAccount } from '../types';
 
 // Concurrent connects to the SAME account join one run.
@@ -609,13 +609,24 @@ const connectionSlice = (
 
   selectAccount: async (accountId) => {
     const { accounts, activeAccountId } = get();
-    if (accountId === activeAccountId) return;
+    if (accountId === activeAccountId) return true;
     const acct = accounts.find((a) => a.id === accountId);
-    if (!acct) return;
+    if (!acct) return false;
 
     // Point the main process at this account (creates its runtime if needed).
+    // A REFUSAL (`success: false`) means main is exactly where it was —
+    // accounts:setActive is transactional: it does not list the account, could
+    // not read its registry, or could not open or switch to it and put the
+    // previous account back. So the switch stops here: going on would show, and
+    // act on, the current account's mailbox under the selected account's name.
+    // (A call that failed outright still repoints the renderer, as before: main
+    // may or may not have moved.)
     try {
-      await window.electronAPI.accounts.setActive(accountId);
+      const activation = await window.electronAPI.accounts.setActive(accountId);
+      if (activation?.success === false) {
+        connectionLogger.warn(`Account switch refused by main for ${accountLogLabel(accountId)} — staying on the current account`);
+        return false;
+      }
     } catch (e) {
       console.error('[Store] setActive failed:', e);
     }
@@ -685,7 +696,7 @@ const connectionSlice = (
         get().startIdle('INBOX').catch(() => {});
         // Light freshness pull — no teardown/reconnect.
         get().syncSingleFolder('INBOX').catch(() => {});
-        return;
+        return true;
       }
     } catch { /* fall through to a real connect */ }
 
@@ -693,6 +704,7 @@ const connectionSlice = (
     get().connect(acct.imapConfig).catch((e) => {
       console.error('[Store] selectAccount background connect failed:', e);
     });
+    return true;
   },
 
   addAccount: async (imapConfig, opts) => {
@@ -742,10 +754,20 @@ const connectionSlice = (
 
     // Ask main to spin up a fresh runtime (its own DB) and point to it BEFORE
     // connecting, so the new account's data lands in its own database.
+    // `adding`: this account is not in main's registry until the connect below
+    // succeeds, and main opens a database for an unlisted id only on this call.
+    // A REFUSAL means main is still on the previous account; connecting now
+    // would sync the new account's mail into THAT database. Nothing durable has
+    // changed yet, so stop here with nothing to roll back.
+    let activation: { success?: boolean; error?: string } | undefined;
     try {
-      await window.electronAPI.accounts.setActive(id);
+      activation = await window.electronAPI.accounts.setActive(id, { adding: true });
     } catch (e) {
       console.error('[Store] setActive (add) failed:', e);
+    }
+    if (activation?.success === false) {
+      connectionLogger.warn(`Adding ${accountLogLabel(id)} refused by main — nothing was changed`);
+      throw new Error(activation.error || 'Could not prepare the new account. Try again.');
     }
     saveActiveAccountId(id);
     saveCredentials(imapConfig);
@@ -772,9 +794,17 @@ const connectionSlice = (
       // Put the previous account back — both the durable pointers and the view
       // state — so a failed add leaves the app exactly as it found it.
       console.error('[Store] addAccount: connect failed after a passing probe — rolling back');
+      // Main must move back too, and say so. If it REFUSES (its registry cannot
+      // be read, or the previous account cannot be reopened), it is still on
+      // the half-added account — showing the previous account's name over it
+      // would send that account's actions into the wrong database. Then no
+      // account is shown as active: the previous one stays saved as the active
+      // account (the next launch, or a click in the switcher, reopens it).
+      let mainRestored = true;
       if (prev.activeAccountId) {
         try {
-          await window.electronAPI.accounts.setActive(prev.activeAccountId);
+          const restored = await window.electronAPI.accounts.setActive(prev.activeAccountId);
+          mainRestored = restored?.success !== false;
         } catch (e) {
           console.error('[Store] setActive (rollback) failed:', e);
         }
@@ -783,7 +813,12 @@ const connectionSlice = (
       if (prev.imapConfig) saveCredentials(prev.imapConfig);
       else clearCredentials();
       saveSmtpConfigured(prev.smtpConfigured);
-      set(prev);
+      if (mainRestored) {
+        set(prev);
+      } else {
+        connectionLogger.warn(`Rolling back the add: main refused to return to ${accountLogLabel(prev.activeAccountId)} — no account is active`);
+        set({ ...prev, activeAccountId: null, connected: false, connectionStatus: 'disconnected', folders: [], emails: [], selectedFolderId: null, selectedEmailId: null, sectionData: {} });
+      }
       throw error;
     }
 
@@ -932,6 +967,9 @@ const connectionSlice = (
       // Clear any stale failure from a previous attempt at this account.
       accountActionError: get().accountActionError?.id === accountId ? null : get().accountActionError,
     });
+    // Main drops its registry row before the removal returns; a snapshot
+    // mirrored meanwhile must not write it back (see setAccountMirrored).
+    setAccountMirrored(accountId, false);
 
     const removedAccount = accounts.find((a) => a.id === accountId);
     try {
@@ -1012,14 +1050,19 @@ const connectionSlice = (
       // Only now that the durable wipe succeeded do we drop the row and move the
       // active account away, never onto another account being removed.
       if (accountId === get().activeAccountId) {
-        const next = remaining.find((a) => !get().deletingAccountIds.includes(a.id));
         set({ accounts: remaining });
-        if (next) {
-          // Force a switch: activeAccountId still points at the removed one, so
-          // selectAccount won't early-return. (selectAccount restores the next
-          // account's own saved SMTP creds.)
-          await get().selectAccount(next.id);
-        } else {
+        // Force a switch: activeAccountId still points at the removed one, so
+        // selectAccount won't early-return. (selectAccount restores the next
+        // account's own saved SMTP creds.) A switch main REFUSES must not leave
+        // the deleted account active with its mail on screen: try the next one,
+        // and with none left that opens, show no account (main is already on
+        // its pre-account slot — the removal closed this account's runtime).
+        let switched = false;
+        for (const next of remaining) {
+          if (get().deletingAccountIds.includes(next.id)) continue;
+          if (await get().selectAccount(next.id)) { switched = true; break; }
+        }
+        if (!switched) {
           saveActiveAccountId(null);
           // The saved IMAP/SMTP creds went with forgetLegacySecretsFor above.
           saveSmtpConfigured(false);
@@ -1053,6 +1096,9 @@ const connectionSlice = (
       throw err;
     } finally {
       set({ deletingAccountIds: get().deletingAccountIds.filter((id) => id !== accountId) });
+      // Removed: it is in no list any more. Kept (a failed removal): its row
+      // must be mirrored again like any other account's.
+      setAccountMirrored(accountId, true);
     }
   },
 });

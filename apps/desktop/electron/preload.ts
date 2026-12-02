@@ -807,10 +807,10 @@ contextBridge.exposeInMainWorld('electronAPI', {
     upsertCategoryDefinition: (def: any) => ipcRenderer.invoke('ai:upsertCategoryDefinition', def),
     deleteCategoryDefinition: (slug: string) => ipcRenderer.invoke('ai:deleteCategoryDefinition', slug),
     toggleCategoryDefinition: (slug: string, enabled: boolean) => ipcRenderer.invoke('ai:toggleCategoryDefinition', slug, enabled),
-    getThreadSummary: (threadId: string) =>
-      ipcRenderer.invoke('ai:getThreadSummary', threadId),
-    saveThreadSummary: (summary: any) =>
-      ipcRenderer.invoke('ai:saveThreadSummary', summary),
+    getThreadSummary: (threadId: string, accountId?: string) =>
+      ipcRenderer.invoke('ai:getThreadSummary', threadId, accountId),
+    saveThreadSummary: (summary: any, accountId?: string) =>
+      ipcRenderer.invoke('ai:saveThreadSummary', summary, accountId),
     // First-email split cache — every call names its account (never the active one by default).
     getFirstSplit: (accountId: string, threadId: string, options?: { withSource?: boolean }) =>
       ipcRenderer.invoke('ai:firstSplit:get', accountId, threadId, options),
@@ -894,7 +894,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
 
   // Multi-account: flip the active account (main resolves storage/sync/SMTP to it)
   accounts: {
-    setActive: (accountId: string) => ipcRenderer.invoke('accounts:setActive', accountId),
+    setActive: (accountId: string, options?: { adding?: boolean }) => ipcRenderer.invoke('accounts:setActive', accountId, options),
     rekey: (oldId: string, newId: string) => ipcRenderer.invoke('accounts:rekey', oldId, newId),
     remove: (accountId: string) => ipcRenderer.invoke('accounts:remove', accountId),
     // Durable DB-backed registry (source of truth). list → hydrate on startup;
@@ -1818,9 +1818,16 @@ export interface ElectronAPI {
       Promise<{ success: boolean; data?: { deleted: boolean }; error?: string }>;
     toggleCategoryDefinition: (slug: string, enabled: boolean) =>
       Promise<{ success: boolean; error?: string }>;
-    getThreadSummary: (threadId: string) =>
+    /**
+     * The cached summary of a thread, in the account that owns it (the
+     * active one when `accountId` is omitted). Thread ids repeat across
+     * accounts, so a named account that cannot be resolved fails rather than
+     * answering from the active account's cache.
+     */
+    getThreadSummary: (threadId: string, accountId?: string) =>
       Promise<{ success: boolean; data?: ThreadSummaryRecord | null; error?: string }>;
-    saveThreadSummary: (summary: any) =>
+    /** Cache a summary in the account that owns the thread — strictly, as above. */
+    saveThreadSummary: (summary: any, accountId?: string) =>
       Promise<{ success: boolean; error?: string }>;
     /**
      * The first-email split cache row plus main's CURRENT key for the thread
@@ -1913,7 +1920,13 @@ export interface ElectronAPI {
     discardAll: () => Promise<{ success: boolean; data?: { removed: number }; error?: string }>;
   };
   accounts: {
-    setActive: (accountId: string) => Promise<{ success: boolean; error?: string }>;
+    /**
+     * Point main at a configured account. `adding: true` only from the add
+     * flow, whose new account is not in the registry until its first connect
+     * succeeds; any other id the registry does not list is refused
+     * (`success: false`) and main stays where it was.
+     */
+    setActive: (accountId: string, options?: { adding?: boolean }) => Promise<{ success: boolean; error?: string }>;
     rekey: (oldId: string, newId: string) => Promise<{ success: boolean; error?: string }>;
     /**
      * `revocation` (OAuth accounts only): what happened to the grant at the

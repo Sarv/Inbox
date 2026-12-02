@@ -40,11 +40,8 @@ import {
 } from './services/accounts-registry';
 import {
   PRIMARY_DB_FILE,
-  ensureAccountRuntime,
+  activatePersistedAccount,
   loadPrimaryAccountId,
-  savePrimaryAccountId,
-  legacyDbExists,
-  accountDbExists,
   cleanupOrphanedAccountDbs,
   cleanupStaleUserDataArtifacts,
 } from './services/accounts-runtime';
@@ -156,8 +153,6 @@ import {
   setSystemSuspended,
   getAccountIdForStorage,
   sendToWindow,
-  setCurrentAccount,
-  hasAccountRuntime,
 } from './shared';
 import { resolveAppIconPath } from './utils/app-icon';
 import { devServerUrlFor, isDevBuild, isReleaseBundle } from './utils/dev-mode';
@@ -752,22 +747,9 @@ async function initializeAccountRegistry(): Promise<void> {
     const activeId = getRegistryActiveAccountId();
     if (!activeId) return;
 
-    // Mirror accounts:setActive's legacy-adopt rule: the FIRST account to
-    // activate claims the existing sarvinbox.db (only when it already exists);
-    // fresh installs never create it and use per-id DBs.
-    if (!loadPrimaryAccountId() && legacyDbExists()) savePrimaryAccountId(activeId);
-
-    // Only activate when the account's DB can be resolved — the recorded primary
-    // (legacy sarvinbox.db) or an existing per-id DB. Never spin up a blank
-    // mailbox for an id whose data isn't on disk.
-    const isPrimary = loadPrimaryAccountId() === activeId && legacyDbExists();
-    if (!isPrimary && !accountDbExists(activeId)) {
-      logger.info('[Main] Persisted active account has no DB yet — deferring to renderer:', accountLogLabel(activeId));
-      return;
-    }
-
-    setCurrentAccount(activeId);
-    if (!hasAccountRuntime(activeId)) await ensureAccountRuntime(activeId);
+    // Registry-checked, and the pointer moves only once the runtime is open:
+    // see activatePersistedAccount.
+    if (!(await activatePersistedAccount(activeId))) return;
     rebindOutboxStorage();
     logger.info('[Main] Auto-activated persisted account:', accountLogLabel(activeId));
   } catch (e) {

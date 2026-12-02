@@ -11,7 +11,7 @@ vi.mock('electron', () => ({
   safeStorage: {},
 }));
 vi.mock('fs/promises', () => ({ writeFile: h.writeFile }));
-vi.mock('../../../../electron/services/account-target', () => ({ resolveAccountTarget: h.resolve, requireTargetAccountId: h.requireTarget }));
+vi.mock('../../../../electron/services/account-target', () => ({ resolveNamedOrActiveAccountTarget: h.resolve, requireTargetAccountId: h.requireTarget }));
 vi.mock('../../../../electron/services/pgp-service', () => ({
   getPgpKeyring: () => h.keyring,
   readPgpPrefsFromSettings: () => h.prefs(),

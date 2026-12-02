@@ -14,7 +14,7 @@ import MailComposer from 'nodemailer/lib/mail-composer';
 import pLimit from 'p-limit';
 
 import type { LocalCalendarAvailability } from '../../src/types/local-calendar';
-import { requireAccountStorage, requireTargetAccountId, resolveAccountTarget, resolveNamedOrActiveAccountTarget } from '../services/account-target';
+import { requireAccountStorage, requireTargetAccountId, resolveNamedOrActiveAccountTarget } from '../services/account-target';
 import { seedAttachmentCache } from '../services/attachment-cache';
 import { deleteDraftCalendarAvailability, readDraftCalendarAvailability, saveDraftCalendarAvailability, validateDraftCalendarAvailability } from '../services/draft-calendar-metadata';
 import { logPgpFailure } from '../services/pgp-failure';
@@ -270,13 +270,16 @@ export async function saveDraftToIMAP(draft: {
   /** Local-only scheduling evidence; never included in the IMAP MIME. */
   calendarAvailability?: LocalCalendarAvailability;
 }, options: { messageId?: string } = {}): Promise<{ success: boolean; folderPath?: string; messageId?: string; error?: string }> {
-  // Resolve the TARGET account's storage + sync engine (falls back to the active
-  // account when no accountId is given).
+  // Resolve the TARGET account's storage + sync engine: the active account when
+  // no accountId is given; a named one strictly. A draft is keyed by its
+  // thread id and In-Reply-To, which exist in every account's database, so an
+  // unavailable named account is an error — never a draft written into (or
+  // replacing a draft of) the active mailbox's copy of the same conversation.
   const proposal = draft.calendarAvailability === undefined ? undefined : validateDraftCalendarAvailability(draft.calendarAvailability);
   const strictOwner = proposal ? requireTargetAccountId(draft.accountId) : undefined;
   const { storage, syncEngine, accountId: owner } = strictOwner
     ? { ...await resolveNamedOrActiveAccountTarget(strictOwner), accountId: strictOwner }
-    : await resolveAccountTarget(draft.accountId);
+    : await resolveNamedOrActiveAccountTarget(draft.accountId);
   if (!syncEngine) {
     return { success: false, error: 'No sync engine for account' };
   }
@@ -667,13 +670,18 @@ export async function writeLocalDraftRow(storage: ReturnType<typeof requireStora
  * a reply to that thread is actually sent — whether the user edited the AI draft,
  * replied fresh, the agent auto-sent, or the outbox drained it. Mirrors the
  * thread branch of the `drafts:delete` IPC and reuses the same module helpers
- * (resolveAccountTarget / findDraftsFolderPath / serializeDraftImap / pooled
+ * (resolveNamedOrActiveAccountTarget / findDraftsFolderPath / serializeDraftImap / pooled
  * delete). Best-effort: the local delete always runs; the IMAP copy is removed
  * when connected so it can't re-sync back. Notifies the renderer to drop the row.
+ *
+ * The account is resolved STRICTLY: the same thread id exists in every
+ * account's database, so an account that cannot be resolved throws (the send
+ * path logs it) rather than deleting the ACTIVE account's drafts of that
+ * conversation.
  */
-export async function deleteDraftsForThread(accountId: string | undefined, threadId: string): Promise<void> {
+export async function deleteDraftsForThread(accountId: string | null | undefined, threadId: string): Promise<void> {
   if (!threadId) return;
-  const { storage, syncEngine, accountId: owner } = await resolveAccountTarget(accountId);
+  const { storage, syncEngine, accountId: owner } = await resolveNamedOrActiveAccountTarget(accountId);
   const db = (storage as any).db;
   if (!db?.prepare) return;
 
@@ -743,7 +751,8 @@ export function registerDraftHandlers(): void {
   // Get the drafts folder name
   ipcMain.handle('drafts:get-folder', async (_event, accountId?: string) => {
     try {
-      const { storage } = await resolveAccountTarget(accountId);
+      // Strict: another mailbox's Drafts path is not this account's answer.
+      const { storage } = await resolveNamedOrActiveAccountTarget(accountId);
       const folderPath = await findDraftsFolderPath(storage);
       return { success: true, data: folderPath };
     } catch (error: any) {
@@ -784,7 +793,9 @@ export function registerDraftHandlers(): void {
       if (!Array.isArray(messageIds) || messageIds.length === 0) {
         return { success: true, data: null };
       }
-      const { storage } = await resolveAccountTarget(accountId);
+      // Strict: Message-IDs exist in every account that got the thread, so a
+      // fallback would reopen ANOTHER mailbox's draft in this composer.
+      const { storage } = await resolveNamedOrActiveAccountTarget(accountId);
       const db = (storage as any).db;
       if (!db?.prepare) return { success: true, data: null };
       const placeholders = messageIds.map(() => '?').join(',');
@@ -837,11 +848,21 @@ export function registerDraftHandlers(): void {
       namedAccount: !!options.accountId,
       namedAccountIsActive: options.accountId ? options.accountId === getCurrentAccountId() : null,
     });
-    // Resolve the draft's OWNING account (falls back to active). Without this the
-    // delete ran against the active account's DB/engine — the wrong ones when the
-    // draft belongs to another account (e.g. opened from All Inboxes) — so it
-    // removed 0 rows and the draft was undeletable ("immortal draft").
-    const { storage, syncEngine, accountId: owner } = await resolveAccountTarget(options.accountId);
+    // Resolve the draft's OWNING account (the active one when none is named).
+    // Without this the delete ran against the active account's DB/engine — the
+    // wrong ones when the draft belongs to another account (e.g. opened from All
+    // Inboxes) — so it removed 0 rows and the draft was undeletable ("immortal
+    // draft"). STRICT: a discard is keyed by thread id or Message-ID, which
+    // exist in every account, so an unavailable named account is refused rather
+    // than deleting the active account's drafts of the same conversation.
+    let resolved: Awaited<ReturnType<typeof resolveNamedOrActiveAccountTarget>>;
+    try {
+      resolved = await resolveNamedOrActiveAccountTarget(options.accountId);
+    } catch (error) {
+      draftLog('delete:refused', { error: errorDiagnostic(error) });
+      return { success: false, error: (error as Error).message };
+    }
+    const { storage, syncEngine, accountId: owner } = resolved;
     draftLog('delete:resolved', {
       dbFile: dbFileOf(storage),
       hasSyncEngine: !!syncEngine,
@@ -1036,7 +1057,9 @@ export function registerDraftHandlers(): void {
     const targets = accountIds.length ? accountIds : [undefined as any];
     for (const accountId of targets) {
       try {
-        const { storage, syncEngine, accountId: owner } = await resolveAccountTarget(accountId);
+        // Strict: a named account that cannot be resolved is reported as that
+        // account's error below — never a sweep of the ACTIVE account's drafts.
+        const { storage, syncEngine, accountId: owner } = await resolveNamedOrActiveAccountTarget(accountId);
         const db = (storage as any).db;
         if (!db?.prepare) continue;
 

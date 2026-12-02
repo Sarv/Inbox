@@ -1,3 +1,4 @@
+import { accountIdFor } from '@sarvinbox/core';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 // What breaks if this file fails: an IMAP connect path mints the user's OAuth
@@ -92,6 +93,7 @@ vi.mock('../../../../electron/services/unified-pipeline-service', () => ({
 }));
 
 import { registerSyncHandlers } from '../../../../electron/ipc/sync-handlers';
+import { clearVerifiedAccounts, takeVerifiedAccount } from '../../../../electron/services/account-add-proof';
 
 const SAVED_APP_PW = { password: 'app-pw', host: 'mail.example.org', allowInsecureTLS: false, allowPlaintext: false };
 
@@ -112,6 +114,7 @@ beforeEach(() => {
   h.probeConnect.mockReset().mockResolvedValue(undefined);
   h.engine.isConnected.mockReset().mockReturnValue(false);
   h.engine.connect.mockReset().mockResolvedValue(undefined);
+  clearVerifiedAccounts();
   registerSyncHandlers();
 });
 
@@ -129,6 +132,25 @@ describe('imap:probeCredentials', () => {
     expect(h.getToken).toHaveBeenCalledWith('gmail', 'me@gmail.com', 'imap', 'imap.evil.example');
     expect(res.success).toBe(false);
     expect(h.probeConnect).not.toHaveBeenCalled();
+  });
+
+  // Breaks (item 4): adding an account. accounts:setActive opens a database for
+  // an account not yet in the registry ONLY on main's own proof that it signed
+  // in — the successful probe every add path makes first.
+  it('records a sign-in proof for exactly the probed address and host when the probe succeeds', async () => {
+    expect(await h.handlers.get('imap:probeCredentials')!({}, GMAIL)).toEqual({ success: true });
+    expect(takeVerifiedAccount(accountIdFor('me@gmail.com', 'imap.evil.example'))).toBe(false);
+    expect(takeVerifiedAccount(accountIdFor('me@gmail.com', 'imap.gmail.com'))).toBe(true);
+  });
+
+  // Breaks: a probe that FAILED (bad password, refused token destination)
+  // still let the window activate an unlisted account.
+  it('records no proof when the probe fails or is refused', async () => {
+    h.probeConnect.mockRejectedValueOnce(new Error('AUTHENTICATIONFAILED'));
+    expect((await h.handlers.get('imap:probeCredentials')!({}, GMAIL)).success).toBe(false);
+    expect((await h.handlers.get('imap:probeCredentials')!({}, EVIL)).success).toBe(false);
+    expect(takeVerifiedAccount(accountIdFor('me@gmail.com', 'imap.gmail.com'))).toBe(false);
+    expect(takeVerifiedAccount(accountIdFor('me@gmail.com', 'imap.evil.example'))).toBe(false);
   });
 });
 

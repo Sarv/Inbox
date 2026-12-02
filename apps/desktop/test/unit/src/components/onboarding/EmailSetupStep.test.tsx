@@ -511,6 +511,28 @@ describe('connected mailbox safety', () => {
     expect(state.accounts).toHaveLength(1);
   });
 
+  // Breaks: "Retry receiving" after a REFUSED switch connected the saved
+  // account's sign-in while another mailbox was active in main — its mail
+  // synced into that mailbox's database.
+  it('never connects a saved account whose switch was refused', async () => {
+    localStorage.setItem('sarvinbox-onboarding-pending', 'true');
+    state.accounts = [{ id: 'saved-mail', email: 'saved@example.com', imapConfig: {
+      host: 'imap.sarv.com', port: 993, secure: true, authMethod: 'oauth2', oauthProvider: 'sarv', password: '',
+    }, smtpConfig: null, smtpConfigured: true }];
+    state.activeAccountId = 'saved-mail'; state.connected = false;
+    saveOnboardingEmailProgress('saved-mail', true);
+    connect.mockRejectedValueOnce(new Error('Network offline'));
+    const view = render(<EmailSetupStep active stage="connection" onStageChange={onStageChange} onConnected={onConnected} />);
+    await settle();
+    fire(button(view, 'Retry receiving connection'), 'click'); await settle();
+    connect.mockClear();
+    state.activeAccountId = 'another-account';
+    selectAccount.mockImplementationOnce(async () => false); // refused: nothing switched
+    fire(button(view, 'Retry receiving connection'), 'click'); await settle();
+    expect(connect).not.toHaveBeenCalled();
+    expect(view.container.textContent).toContain('could not be opened right now');
+  });
+
   // Regression: derived OAuth SMTP configuration must not be treated as a
   // successful sending verification after an interrupted first-run check.
   it('resumes sending as pending when no successful sending progress was saved', async () => {
@@ -615,6 +637,19 @@ describe('connected mailbox safety', () => {
     fire(button(view, 'Continue'), 'click'); await settle();
     expect(onConnected.mock.lastCall?.[0].accountId).toBe('account-1');
     expect(addAccount).toHaveBeenCalledOnce();
+  });
+
+  // Breaks: main REFUSED the switch (selectAccount resolved without switching),
+  // and the wizard completed with another mailbox still active — its next
+  // steps then ran against that mailbox.
+  it('does not continue when the switch to the saved account was refused', async () => {
+    const view = render(<Wizard />); await choose(view, 'Yahoo'); enterManual(view); submit(view); await settle();
+    state.activeAccountId = 'another-account'; onConnected.mockClear();
+    selectAccount.mockImplementationOnce(async () => false); // refused: nothing switched
+    fire(button(view, 'Continue'), 'click'); await settle();
+    expect(view.container.textContent).toContain('could not be opened right now');
+    expect(onConnected).not.toHaveBeenCalled();
+    expect(state.activeAccountId).toBe('another-account');
   });
 
   // Regression: a new active account must not inherit a stale SMTP result from another account.

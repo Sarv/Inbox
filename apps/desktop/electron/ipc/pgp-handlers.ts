@@ -16,7 +16,7 @@ import { createLogger, errorDiagnostic, waitForAbortableOperation } from '@sarvi
 import { PGP_ENCRYPTED_PLACEHOLDER, PGP_FAILURE_MESSAGE, type PgpFlowCode } from '@sarvinbox/core/pgp';
 import { dialog, ipcMain } from 'electron';
 
-import { requireTargetAccountId, resolveAccountTarget } from '../services/account-target';
+import { requireTargetAccountId, resolveNamedOrActiveAccountTarget } from '../services/account-target';
 import { attachmentScanRequired, getAttachmentOperationProtection, writeProtectedAttachment, type ProtectedAttachmentOperation } from '../services/attachment-download-protection';
 import { markDownloadedFromInternet } from '../services/mark-downloaded';
 import { lockedSigningKeyFor, logPgpFailure, pgpFlowCode } from '../services/pgp-failure';
@@ -270,7 +270,7 @@ export function createPgpHandlers(deps: PgpHandlerDeps) {
 
 /** The stored message's raw source and sender, from the account that owns it. */
 export async function storedSourceFor(emailId: string, accountId?: string): Promise<StoredSource | null> {
-  const { storage, syncEngine } = await resolveAccountTarget(accountId);
+  const { storage, syncEngine } = await resolveNamedOrActiveAccountTarget(accountId);
   const email = await storage.getEmail(emailId);
   if (!email) return null;
   const fromAddress = email.fromAddress ?? null;

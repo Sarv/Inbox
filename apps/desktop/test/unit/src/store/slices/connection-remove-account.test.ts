@@ -27,7 +27,10 @@ const loadSlice = async (initial: Record<string, any>, electronAPI: any) => {
       if (providers) localStorage.setItem(AI_SETTINGS_KEY, JSON.stringify({ providers }));
     },
   });
-  state.selectAccount = vi.fn().mockResolvedValue(undefined);
+  // Changed deliberately: selectAccount now resolves whether the switch
+  // happened, and removal tries the next account when it did not — so the stub
+  // answers "switched", as the real one does when main accepts.
+  state.selectAccount = vi.fn().mockResolvedValue(true);
   return { state };
 };
 

@@ -28,7 +28,7 @@ vi.mock('../../../../electron/shared', () => ({
   sendToWindow: vi.fn(),
 }));
 vi.mock('../../../../electron/services/accounts-runtime', () => ({ ensureAccountRuntime: vi.fn() }));
-vi.mock('../../../../electron/services/account-target', () => ({ resolveAccountTarget: vi.fn() }));
+vi.mock('../../../../electron/services/account-target', () => ({ resolveNamedOrActiveAccountTarget: vi.fn() }));
 vi.mock('../../../../electron/services/attachment-cache', () => ({ seedAttachmentCache: vi.fn() }));
 vi.mock('../../../../electron/services/pgp-service', () => ({ getPgpKeyring: () => h.keyring }));
 
@@ -37,7 +37,7 @@ import { captureLogs } from '../../../../../../packages/core/src/test-support/lo
 import { newMigratedDb } from '../../../../../../packages/storage-node/src/test-support/test-db';
 
 import { registerDraftHandlers, saveDraftToIMAP, writeLocalDraftRow } from '../../../../electron/ipc/draft-handlers';
-import { resolveAccountTarget } from '../../../../electron/services/account-target';
+import { resolveNamedOrActiveAccountTarget } from '../../../../electron/services/account-target';
 import { seedAttachmentCache } from '../../../../electron/services/attachment-cache';
 import { encryptDraftMime } from '../../../../electron/services/pgp-outgoing';
 
@@ -67,7 +67,7 @@ const storageOver = (db: unknown) => ({
 });
 
 const target = (db: unknown, appendMessage = vi.fn(async () => 7), connected = true) => {
-  vi.mocked(resolveAccountTarget).mockResolvedValue({
+  vi.mocked(resolveNamedOrActiveAccountTarget).mockResolvedValue({
     storage: storageOver(db),
     syncEngine: { isConnected: () => connected, getClient: () => ({ appendMessage }) },
   } as any);
@@ -252,7 +252,7 @@ describe('drafts:find-for-thread', () => {
       bodyText: 'Encrypted message', bodyHtml: '', inReplyTo: '<parent@x.com>', fromAddress: ME,
       rawMessage: 'CIPHERTEXT', pgpStatus: 'encrypted',
     });
-    vi.mocked(resolveAccountTarget).mockResolvedValue({ storage: storageOver(db) } as any);
+    vi.mocked(resolveNamedOrActiveAccountTarget).mockResolvedValue({ storage: storageOver(db) } as any);
     registerDraftHandlers();
     const result = await h.handlers.get('drafts:find-for-thread')!(null, ['<parent@x.com>']);
     expect(result.data).toMatchObject({ messageId: '<d2@x.com>', pgpStatus: 'encrypted' });

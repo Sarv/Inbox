@@ -76,6 +76,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   them; you then see the certificate their server presents, once. Approve it and
   they carry on as before.
 
+### Fixed
+- **A change you make for one mailbox never lands in another.** With more than
+  one account, trusting a sender, removing a trusted sender, saving or
+  discarding a draft, reopening a reply draft, creating or applying a label,
+  and caching a conversation summary could, if that account was briefly
+  unavailable (for example while it was being compacted), be applied to the
+  mailbox you had open instead. A trusted sender's mail skips the spam filter,
+  so that one could let a sender's mail through in the wrong account. These now
+  stop with an error, and nothing changes in the other mailbox. Thread
+  summaries are also kept per account now, so a summary made in All Inboxes is
+  shown only on that account's copy of the conversation.
+- **A removed account no longer comes back.** A late request for an account
+  you had removed (a background check, a switch, a sending connection) could
+  recreate a blank database for it, and a change saved while the removal was
+  still finishing could put the account back in the list at the next start. The
+  app now opens a mailbox only for an account that is set up on this computer,
+  and a removed account stays removed until you add it again.
+- **Switching accounts that cannot be opened keeps you where you were.** If the
+  account you pick (or, after you remove the open account, the next one) cannot
+  be opened right now, the app stays on a working mailbox, or shows no account,
+  instead of showing one account's name over another account's mail.
+- **Compressing the database of the account you have open** no longer leaves
+  the app without a mailbox until you restart it.
+
 ## [1.5.0] - 2026-11-25
 
 ### Added

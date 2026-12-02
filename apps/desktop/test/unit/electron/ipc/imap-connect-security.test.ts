@@ -25,6 +25,10 @@ const h = vi.hoisted(() => {
     forgetImapAccountFor: vi.fn(async (_account: Record<string, unknown>) => true),
     /** The engine on screen, when it is not `engine`: makes `engine` a background account. */
     active: null as object | null,
+    /** No active runtime yet (the renderer booted without its pointer): drives self-activation. */
+    noActiveEngine: false,
+    /** Whether the named account's database file is on disk. */
+    dbExists: false,
     engine: {
       isConnected: vi.fn(() => false),
       connect: vi.fn(async (_cfg: Record<string, unknown>) => {}),
@@ -81,7 +85,7 @@ vi.mock('../../../../electron/shared', () => ({
   getStorage: () => null,
   requireStorage: () => ({}),
   getStorageFor: () => null,
-  getSyncEngine: () => h.active ?? h.engine,
+  getSyncEngine: () => (h.noActiveEngine ? null : h.active ?? h.engine),
   getSyncEngineFor: () => h.engine,
   requireSyncEngine: () => h.engine,
   getMainWindow: () => ({ isDestroyed: () => false, webContents: { send: (channel: string, payload?: unknown, code?: unknown) => h.sent.push(code === undefined ? [channel, payload] : [channel, payload, code]) } }),
@@ -94,7 +98,7 @@ vi.mock('../../../../electron/shared', () => ({
 vi.mock('../../../../electron/services/accounts-runtime', () => ({
   ensureAccountRuntime: vi.fn(async () => ({ storage: { getFolders: async () => [] }, syncEngine: h.engine })),
   accountInboxUnread: vi.fn(() => 0),
-  accountDbExists: () => false,
+  accountDbExists: () => h.dbExists,
 }));
 vi.mock('../../../../electron/services/oauth-service', () => ({ getValidAccessToken: vi.fn(), attachImapBearer: (c: unknown) => c }));
 vi.mock('../../../../electron/services/body-prefetch-scheduler', () => ({ kickBodyPrefetchScheduler: vi.fn() }));
@@ -114,7 +118,9 @@ vi.mock('../../../../electron/services/unified-pipeline-service', () => ({
 
 import { registerSyncHandlers } from '../../../../electron/ipc/sync-handlers';
 import { resetFakeCoreDb } from '../../../../electron/services/__testing__/fake-core-db';
+import { ensureAccountRuntime } from '../../../../electron/services/accounts-runtime';
 import { setAccountSecrets } from '../../../../electron/services/secure-credential-store';
+import { setCurrentAccount } from '../../../../electron/shared';
 
 const NONE_ACCOUNT = {
   host: 'mail.example.org', port: 143, secure: false, security: 'none', allowInsecureTLS: true,
@@ -131,6 +137,10 @@ beforeEach(() => {
   h.clearImapAccount.mockClear();
   h.forgetImapAccountFor.mockClear();
   h.active = null;
+  h.noActiveEngine = false;
+  h.dbExists = false;
+  vi.mocked(setCurrentAccount).mockClear();
+  vi.mocked(ensureAccountRuntime).mockClear();
   h.engine.connect.mockReset().mockResolvedValue(undefined);
   h.engine.forceReconnect.mockReset().mockResolvedValue(undefined);
   // Connected with a config = connect() or forceReconnect() dialled that very object.
@@ -255,5 +265,41 @@ describe('imap:connect — a rejected sign-in, with several accounts', () => {
     h.listeners.get('auth-error')!(new Error('invalid_grant'));
 
     expect(h.forgetImapAccountFor).toHaveBeenLastCalledWith(expect.objectContaining({ username: 'renamed@x.com' }));
+  });
+});
+
+// imap:connect adopts the named account's existing database when the renderer
+// booted without its active-account pointer (no active engine yet). What breaks
+// if this fails: an id the registry does not list (refused inside
+// ensureAccountRuntime) still moved main's active pointer — onto an empty slot,
+// so every following call failed "Storage not initialized" — or a configured
+// account was no longer adopted at all.
+describe('imap:connect — self-activation of an existing account database', () => {
+  // Breaks: a renderer that lost its pointer can no longer bring its own
+  // (configured) account up — the app stays "Storage not initialized".
+  it('adopts a configured account whose database is on disk, then points at it', async () => {
+    h.noActiveEngine = true;
+    h.dbExists = true;
+    await connect(NONE_ACCOUNT);
+    expect(ensureAccountRuntime).toHaveBeenCalledWith('acct-a');
+    expect(setCurrentAccount).toHaveBeenCalledExactlyOnceWith('acct-a');
+  });
+
+  // Breaks (CASA 3.1.3): the refusal was ignored and the pointer moved anyway.
+  it('leaves the active pointer alone when the account cannot be opened', async () => {
+    h.noActiveEngine = true;
+    h.dbExists = true;
+    vi.mocked(ensureAccountRuntime).mockResolvedValueOnce(null);
+    await connect(NONE_ACCOUNT);
+    expect(ensureAccountRuntime).toHaveBeenCalledWith('acct-a');
+    expect(setCurrentAccount).not.toHaveBeenCalled();
+  });
+
+  // Breaks: a blank mailbox is spun up for an id whose data is not on disk.
+  it('never opens anything when the database is not on disk', async () => {
+    h.noActiveEngine = true;
+    await connect(NONE_ACCOUNT);
+    expect(ensureAccountRuntime).not.toHaveBeenCalled();
+    expect(setCurrentAccount).not.toHaveBeenCalled();
   });
 });

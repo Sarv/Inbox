@@ -110,9 +110,17 @@ const PANEL_REQUEST_PERMISSIONS: Readonly<
   'panel.resize': null,
 };
 
-/** Whether `method` is one the bridge knows at all. */
+/**
+ * Whether `method` is one the bridge knows at all.
+ *
+ * An OWN key of the table, never `in`: `in` also walks the prototype, so
+ * `constructor`, `toString` or `__proto__` read as known methods, and the
+ * "permission" looked up for them was a function or an object. That was
+ * refused only because no grant set contains such a value — closed by
+ * accident. (`Object.hasOwn` is ES2022; the build targets ES2020.)
+ */
 export function isPanelRequestMethod(value: unknown): value is PanelRequestMethod {
-  return typeof value === 'string' && value in PANEL_REQUEST_PERMISSIONS;
+  return typeof value === 'string' && Object.prototype.hasOwnProperty.call(PANEL_REQUEST_PERMISSIONS, value);
 }
 
 /**

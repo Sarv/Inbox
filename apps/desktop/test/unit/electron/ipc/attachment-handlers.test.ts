@@ -90,9 +90,11 @@ vi.mock('../../../../electron/services/body-prefetch-scheduler', () => ({
   deferBodyPrefetch: vi.fn(),
 }));
 vi.mock('../../../../electron/services/accounts-runtime', () => ({ ensureAccountRuntime: vi.fn() }));
-vi.mock('../../../../electron/services/accounts-registry', () => ({
-  readRegistryAccounts: () => [{ id: 'acct-1' }, { id: 'acct-2' }],
-}));
+vi.mock('../../../../electron/services/accounts-registry', () => {
+  const readRegistryAccounts = () => [{ id: 'acct-1' }, { id: 'acct-2' }];
+  // The shared membership check, read through this mock's registry.
+  return { readRegistryAccounts, isRegisteredAccountId: (id: string) => readRegistryAccounts().some((a) => a.id === id) };
+});
 vi.mock('../../../../electron/services/antivirus-scan-service', () => ({
   getAntivirusScanService: () => ({
     getAttachmentSetupRequirement: async (extensionId: string, accountId: string) => {

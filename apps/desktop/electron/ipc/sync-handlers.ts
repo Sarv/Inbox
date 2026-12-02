@@ -9,6 +9,7 @@ import { failureCause, folderLogLabel, accountLogLabel, withTimeout, limitTransp
 import { ipcMain } from 'electron';
 
 import { identifyClient } from '../sentry';
+import { noteVerifiedAccount } from '../services/account-add-proof';
 import { ensureAccountRuntime, accountInboxUnread, accountDbExists } from '../services/accounts-runtime';
 // Static import (not require()): the bundled main.js has no on-disk services
 // file, so a runtime require() throws "Cannot find module".
@@ -422,9 +423,11 @@ export function registerSyncHandlers(): void {
       // never runs and EVERY IPC fails "Storage not initialized" — the app bricks
       // despite the account's DB being safe on disk. The renderer still hands us
       // the accountId here, so activate it ourselves. Guarded by accountDbExists
-      // so we only REUSE an existing DB, never create a blank one.
-      if (!getSyncEngine() && accountId && accountDbExists(accountId)) {
-        await ensureAccountRuntime(accountId);
+      // so we only REUSE an existing DB, never create a blank one, and by the
+      // registry (inside ensureAccountRuntime) so a configured account's DB is
+      // the only one adopted. The pointer moves only once the runtime opened:
+      // an id that was refused must not leave main on an empty slot.
+      if (!getSyncEngine() && accountId && accountDbExists(accountId) && await ensureAccountRuntime(accountId)) {
         setCurrentAccount(accountId);
         logger.info(`[Main] imap:connect self-activated account ${accountLogLabel(accountId)} (storage was uninitialized)`);
       }
@@ -854,7 +857,12 @@ export function registerSyncHandlers(): void {
       }
     }
     probeConfig = await applyCertificatePin(probeConfig, 'imap', vaultIdCandidates(accountId, config.username, config.host));
-    return probeImapCredentials(probeConfig);
+    const probe = await probeImapCredentials(probeConfig);
+    // Main's own proof that this address signed in: the one thing that lets
+    // accounts:setActive open a database for an account not yet in the
+    // registry (the add flow). See account-add-proof.
+    if (probe.success) noteVerifiedAccount(config.username, config.host);
+    return probe;
   }, () => imapCertificateRequest(event, config, accountId)));
 
   /**
@@ -1371,6 +1379,8 @@ export function registerSyncHandlers(): void {
         return { success: true, data: { unread: await totalUnread(getStorageFor(accountId) ?? getStorage()), skipped: true } };
       }
 
+      // Registry-checked inside: an account that is not configured (a removed
+      // one the renderer's timer still names) gets no runtime and no database.
       const rt = await ensureAccountRuntime(accountId);
       if (!rt?.storage || !rt.syncEngine) return { success: false, error: 'Runtime unavailable' };
       const engine = rt.syncEngine;

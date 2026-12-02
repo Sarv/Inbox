@@ -187,9 +187,12 @@ export function rekeyRuntime(oldId: string, newId: string): void {
  * Does NOT decide DB ownership — the caller (accounts handler) claims the
  * default sarvinbox.db slot only for the persisted PRIMARY account, so a
  * secondary account active on restart never grabs the primary's database.
+ *
+ * `null` points back at the pre-account default slot — what an activation that
+ * failed halfway restores when no account was active before it.
  */
-export function setCurrentAccount(accountId: string): AccountRuntime {
-  currentAccountId = accountId;
+export function setCurrentAccount(accountId: string | null): AccountRuntime {
+  currentAccountId = accountId ?? DEFAULT_SLOT;
   return currentRuntime();
 }
 

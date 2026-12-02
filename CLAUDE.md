@@ -287,6 +287,27 @@ Established shared helpers (extend this list as you add more):
   conversation-level star writes to: the LATEST message when starring, every
   row when unstarring (Outlook / Sarv Mail behaviour). Use it for any new
   thread-wide star control instead of passing the whole thread's ids.
+- `resolveNamedOrActiveAccountTarget(accountId?)` / `requireNamedOrActiveStorage(accountId?)` /
+  `requireAccountStorage(accountId)` — `apps/desktop/electron/services/account-target.ts`.
+  The ONLY way a handler resolves a renderer-named account: no id is the active
+  account; a named one is exactly that account's runtime (opened only if the
+  registry lists it) or a throw — never a fall back to the active mailbox
+  (thread ids, Message-IDs, addresses and label names exist in every account).
+  There is no lenient resolver; do not add one.
+- `isRegisteredAccountId(id)` — `apps/desktop/electron/services/accounts-registry.ts`.
+  Whether an id is a configured account, read through the THROWING
+  `readRegistryAccounts`. `ensureAccountRuntime` gates on it, so no path opens
+  (or creates) a mailbox DB for an unlisted id; only `accounts:setActive` passes
+  `registryChecked` — after its own registry read, or for an ADD backed by
+  main's sign-in proof (`noteVerifiedAccount` / `takeVerifiedAccount`,
+  `apps/desktop/electron/services/account-add-proof.ts`: recorded by a
+  successful `imap:probeCredentials`, one use, ten minutes). A removed id is
+  tombstoned (`markAccountRemoved`) so no snapshot or seed writes its row back;
+  only a verified re-add clears it.
+- `accounts:setActive` is TRANSACTIONAL: `success: false` means main did not
+  move (open first, point second; a failure after the pointer moved puts it,
+  the persisted pointer and the outbox back). Renderer code may rely on that —
+  `selectAccount` resolves `false` on a refusal and leaves the view alone.
 - `applyDbKey(db, key)` / `encryptPlaintextDb(db, key, schema?)` —
   `packages/storage-node/src/db-encryption.ts` (import
   `@sarvinbox/storage-node/db-encryption` from the desktop app; it has its own
