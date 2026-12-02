@@ -243,7 +243,34 @@ Established shared helpers (extend this list as you add more):
   (renderer: `@sarvinbox/core/connection-security`). The one rule for how an
   IMAP/SMTP connection is secured: 'ssl' | 'starttls' (upgrade REQUIRED) | 'none'
   (explicit opt-out); legacy configs resolve from `secure`, OAuth never to 'none'.
-  Use it in clients and account forms instead of reading `secure`.
+  Use it in clients and account forms instead of reading `secure`. Its
+  `TransportOptIns` is encryption only (`allowPlaintext`): the old
+  `allowInsecureTLS` ("allow self-signed") is retired and ignored everywhere.
+- `resolveTlsOptions(config)` — `packages/core/src/utils/tls.ts`. The ONLY place
+  a mail connection's TLS options are built: always `rejectUnauthorized: true`
+  with a TLS 1.2 floor; with a `certificatePin` (password accounts only) the
+  approved leaf is the sole trust anchor (`ca` + `allowPartialTrustChain`, which
+  Electron's BoringSSL needs) and `checkServerIdentity` accepts only that exact
+  SHA-256. Never set `rejectUnauthorized` anywhere else —
+  `test/unit/utils/tls-guard.test.ts` fails if you do; the one exception is
+  `inspectServerCertificate` (`certificate-inspection.ts`), which fetches a
+  certificate to SHOW and carries no credential. `isCertificateUntrustedError` /
+  `CERTIFICATE_UNTRUSTED` classify a refused handshake.
+- `applyCertificatePin(config, kind, ids)` / `withCertificateApproval(attempt, request, { sameTarget })` —
+  `apps/desktop/electron/services/certificate-trust.ts`. Every main connect path
+  puts the account's approved certificate (or none) on the config right before
+  dialling — replacing any pin the window sent. The trust question is NEVER
+  asked automatically: only a connect the user started from a form, which the
+  form arms first with `certificates:review` (`allowCertificateReview(id, kind)`
+  in the renderer; one account+kind, used by the next connect, 60 s, rate-
+  limited), may ask in main's own dialog and retry once — for the same
+  `sameTarget` (the account on screen) or not at all. Reconnect ladders,
+  background sync, the pool and the Inbox Agent get the refusal at once. Use
+  `applyCertificatePin` for any new IMAP/SMTP connect path, and the wrapper only
+  for a user-started one; OAuth never gets a pin. Pins live in the vault
+  (`AccountSecrets.certificates`), written only by `setAccountCertificatePin`
+  with the throwing `writeBlob`. The renderer's `connectAccountId(accounts,
+  email, host)` (store/helpers.ts) is the id a connect runs as — arm with it.
 - `createLogBudget()` / `writeExtensionLog(logger, budget, line)` /
   `extensionDebugEnabled()` — `packages/core/src/extensions/runtime/log-budget.ts`.
   How many lines a stranger's code may have the main process write, and the one
@@ -378,7 +405,9 @@ Established shared helpers (extend this list as you add more):
 - `readBlob(key)` — `apps/desktop/electron/services/core-db.ts`. A core-DB blob, or
   null when there is none; THROWS when the store cannot be read, where `getBlob`
   answers null. Use it for any store whose readers decide what is gone or what to
-  overwrite (the OAuth token store does).
+  overwrite (the OAuth token store and the credential vault do). Its twin
+  `writeBlob(key, data)` THROWS on a failed write, where `setBlob` only logs:
+  use it for any write the user is told succeeded (an approved certificate).
 - `trimChars` / `trimCharsStart` / `trimCharsEnd(value, set)` —
   `packages/core/src/utils/trim-chars.ts` (and `trimTrailingSlashes(value)` in
   `trailing-slash.ts`, built on it). Trim a set of characters (a string, or a

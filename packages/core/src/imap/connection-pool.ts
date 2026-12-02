@@ -5,7 +5,7 @@ import { errorDiagnostic } from '../utils/error-diagnostic';
 import { logger } from '../utils/logger';
 import { isTimeoutError, withTimeout } from '../utils/timeout';
 
-import { isConnectionError, isStartTlsUnavailableError } from './imap-errors';
+import { isConnectionError, isSecurityRefusalError, isStartTlsUnavailableError } from './imap-errors';
 import { ImapFlowClient } from './imapflow-client';
 
 // A pooled connection that has sat unused longer than this is REVALIDATED with a
@@ -310,7 +310,7 @@ export class IMAPConnectionPool {
           // info so it doesn't read as a connect-error storm during a long drain.
           if (error instanceof PoolConnectionParkedError) {
             logger.info(`Pool: not opening a new connection — ${Math.round(error.remainingMs / 1000)}s of server-connection-cap back-off left`);
-          } else if (isStartTlsUnavailableError(error)) {
+          } else if (isSecurityRefusalError(error)) {
             // Already said once, when the pool latched it (createConnection).
           } else if (isConnectionError(error)) {
             // A TRANSIENT connect failure under load (Gmail rate/cap: "connect
@@ -400,9 +400,11 @@ export class IMAPConnectionPool {
       // Let the owner park the account on a quota/timeout failure so the very
       // next pool acquire (and every other connect path) sees the gate closed.
       this.config.onConnectError?.(error);
-      if (isStartTlsUnavailableError(error) && !this.securityRefusal) {
+      if (isSecurityRefusalError(error) && !this.securityRefusal) {
         this.securityRefusal = error as Error;
-        logger.warn('Pool: the server did not encrypt a new connection (STARTTLS required) — no more pooled connections until the account reconnects');
+        logger.warn(isStartTlsUnavailableError(error)
+          ? 'Pool: the server did not encrypt a new connection (STARTTLS required) — no more pooled connections until the account reconnects'
+          : 'Pool: the server presented a certificate this account does not trust — no more pooled connections until the account reconnects');
         this.config.onSecurityError?.(error as Error);
       }
       throw error;

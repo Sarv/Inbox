@@ -9,6 +9,7 @@
 // must be backed off, not reconnected.
 
 import { isTerminalOAuthError, oauthTokenErrorOf } from '../oauth/oauth-errors';
+import { isCertificateUntrustedError } from '../utils/tls';
 
 type AnyErr = Error & {
   code?: string;
@@ -247,6 +248,19 @@ export function isStartTlsUnavailableError(error: unknown): boolean {
   if (e.code === STARTTLS_UNAVAILABLE) return true;
   // ImapFlow's own shape, should one escape untranslated.
   return e.tlsFailed === true && /does not support STARTTLS/i.test(error.message);
+}
+
+/**
+ * A connect the account's security settings refused before any credential was
+ * sent: a STARTTLS account whose server would not encrypt (CASA M-5), or a
+ * server whose certificate is not trusted (CASA 4.1.2 — no approved
+ * certificate, or not the approved one). Both are terminal until the user acts
+ * (changes the connection security, or approves a certificate in main), so the
+ * reconnect ladder and the pool latch them instead of dialling again; neither
+ * is an auth error (the password must not be forgotten).
+ */
+export function isSecurityRefusalError(error: unknown): boolean {
+  return isStartTlsUnavailableError(error) || isCertificateUntrustedError(error);
 }
 
 /**

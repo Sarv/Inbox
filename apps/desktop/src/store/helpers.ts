@@ -595,10 +595,10 @@ export const extractSecrets = (config: Record<string, any> | null | undefined): 
 /**
  * The vault entry for a config: its secret fields plus the host they're for
  * (main only ever sends a saved secret to that host) and the transport
- * relaxations chosen with them — "allow self-signed" and security 'none' (main
- * never sends a saved secret more loosely than that). Undefined when the
- * config carries no secret: neither a host nor a relaxation is ever written
- * without one.
+ * relaxation chosen with them — security 'none' (main never sends a saved
+ * secret more loosely than that). Undefined when the config carries no secret:
+ * neither a host nor a relaxation is ever written without one. No certificate
+ * setting is written: an approved certificate is stored by main's own dialog.
  */
 export const vaultEntryFor = (
   config: Record<string, any> | null | undefined,
@@ -1060,6 +1060,15 @@ export const findAccountByEmailHost = (
       (a.email || '').toLowerCase() === (email || '').toLowerCase() &&
       ((a.imapConfig?.host as string) || '').toLowerCase() === (host || '').toLowerCase(),
   );
+
+/**
+ * The account id a connect for these settings runs as: the existing account
+ * with this email + IMAP host, else the id it will be created under. The ONE
+ * rule — connect(), addAccount() and the forms that arm main's certificate
+ * question for that connect (certificates:review) must agree on it.
+ */
+export const connectAccountId = (accounts: StoredAccount[], email: string, host: string): string =>
+  findAccountByEmailHost(accounts, email, host)?.id ?? accountIdFor(email, host);
 
 /**
  * Return the accounts registry, migrating the legacy single account into it on

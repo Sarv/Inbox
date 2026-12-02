@@ -40,8 +40,9 @@ product, or removing the Sarv branding needs our written permission — see
 - **Smart categorization** — AI labels (Important, Needs Response, Meetings,
   Invoices, …) with a customizable, section-based inbox.
 - **Privacy-first** — mail is stored encrypted on your device, message text
-  reaches an AI provider only once you connect one, and TLS verification is on
-  by default.
+  reaches an AI provider only once you connect one, and mail servers'
+  certificates are always verified (a server with its own certificate is
+  trusted only for the exact certificate you approve).
 - **Cross-platform** — macOS, Windows and Linux (Electron).
 
 ## Getting started

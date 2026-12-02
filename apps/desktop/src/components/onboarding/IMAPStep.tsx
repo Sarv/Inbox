@@ -3,6 +3,8 @@ import { useEffect, useState } from 'react';
 
 import { EMAIL_PROVIDERS } from '../../config/email-providers';
 import { useEmailStore } from '../../store/email-store';
+import { connectAccountId } from '../../store/helpers';
+import { allowCertificateReview } from '../../utils/certificate-review';
 import { GmailPrivacyNotice } from '../GmailPrivacyNotice';
 import { Tooltip } from '../Tooltip';
 
@@ -20,7 +22,7 @@ type OAuthProviderId = 'gmail' | 'microsoft' | 'yahoo';
 const PROVIDER_HINTS = EMAIL_PROVIDERS.map((p) => ({ name: p.name, host: p.imapHost, port: String(p.imapPort) }));
 
 export function IMAPStep({ onNext, onBack, onSyncStarted }: IMAPStepProps) {
-  const { addAccount } = useEmailStore();
+  const { addAccount, accounts } = useEmailStore();
 
   const [host, setHost] = useState('imap.sarv.com');
   const [port, setPort] = useState('9993');
@@ -31,7 +33,6 @@ export function IMAPStep({ onNext, onBack, onSyncStarted }: IMAPStepProps) {
   const [error, setError] = useState('');
   const [showManual, setShowManual] = useState(false);
   const [security, setSecurity] = useState<'ssl' | 'starttls' | 'none'>('ssl');
-  const [allowInsecure, setAllowInsecure] = useState(false);
   const [oauthProviders, setOauthProviders] = useState<
     Array<{ id: OAuthProviderId; label: string; configured: boolean }>
   >([]);
@@ -99,6 +100,8 @@ export function IMAPStep({ onNext, onBack, onSyncStarted }: IMAPStepProps) {
 
     try {
       const cleanPassword = password.replace(/\s+/g, '');
+      // A certificate declined on an earlier try is offered again (main asks).
+      allowCertificateReview(connectAccountId(accounts ?? [], username, host), 'imap');
       await addAccount({
         host,
         port: parseInt(port),
@@ -108,7 +111,6 @@ export function IMAPStep({ onNext, onBack, onSyncStarted }: IMAPStepProps) {
         // were stored alike, and None was overruled by the required upgrade.
         security,
         secure: security === 'ssl',
-        allowInsecureTLS: allowInsecure || undefined,
       });
 
       onSyncStarted();
@@ -292,10 +294,9 @@ export function IMAPStep({ onNext, onBack, onSyncStarted }: IMAPStepProps) {
               </select>
             </div>
 
-            <label className="flex items-center gap-2 text-sm text-muted-foreground">
-              <input type="checkbox" checked={allowInsecure} onChange={(e) => setAllowInsecure(e.target.checked)} className="w-4 h-4 rounded" />
-              Allow self-signed / invalid certificates (only if you trust this server)
-            </label>
+            <p className="text-xs text-muted-foreground">
+              If this server uses its own (self-signed) certificate, Sarv Inbox shows it to you to approve when it connects.
+            </p>
 
             {error && (
               <div className="p-3 bg-destructive/10 border border-destructive/20 rounded-md text-sm text-destructive">

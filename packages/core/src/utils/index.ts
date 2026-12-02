@@ -44,6 +44,7 @@ export * from './log-paths';
 export * from './tags';
 export * from './ai-actions';
 export * from './tls';
+export * from './certificate-inspection';
 export * from './connection-security';
 export * from './filters';
 export * from './ai-error';

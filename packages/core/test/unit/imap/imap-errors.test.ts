@@ -10,9 +10,11 @@ import {
   isQuotaError,
   isRateLimited,
   isUpstreamError,
+  isSecurityRefusalError,
   isStartTlsUnavailableError,
   STARTTLS_UNAVAILABLE,
 } from '../../../src/imap/imap-errors';
+import { CERTIFICATE_UNTRUSTED } from '../../../src/utils/tls';
 
 // These classifiers decide whether a failure is RETRIED, RECONNECTED, BACKED OFF
 // or dead-lettered — every past misclassification here turned into either a
@@ -390,5 +392,23 @@ describe('isStartTlsUnavailableError (CASA M-5)', () => {
     expect(isAuthError(refusal)).toBe(false);
     expect(isConnectionError(refusal)).toBe(false);
     expect(isQuotaError(refusal)).toBe(false);
+  });
+});
+
+describe('isSecurityRefusalError (CASA M-5 + 4.1.2)', () => {
+  // Breaks: an untrusted certificate is re-dialled by the reconnect ladder and
+  // the pool (one refused handshake per queued item) instead of being latched
+  // until the user approves a certificate, exactly as a STARTTLS refusal is.
+  it('matches a STARTTLS refusal and an untrusted certificate, raw or re-worded', () => {
+    expect(isSecurityRefusalError(Object.assign(new Error('x'), { code: STARTTLS_UNAVAILABLE }))).toBe(true);
+    expect(isSecurityRefusalError(Object.assign(new Error('x'), { code: CERTIFICATE_UNTRUSTED }))).toBe(true);
+    expect(isSecurityRefusalError(Object.assign(new Error('self-signed certificate'), { code: 'DEPTH_ZERO_SELF_SIGNED_CERT' }))).toBe(true);
+  });
+
+  // Breaks: a network blip or a rejected password latches the account as refused.
+  it('does not match a blip, an auth failure or a non-error', () => {
+    expect(isSecurityRefusalError(Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET' }))).toBe(false);
+    expect(isSecurityRefusalError(new Error('Invalid credentials'))).toBe(false);
+    expect(isSecurityRefusalError(undefined)).toBe(false);
   });
 });

@@ -450,7 +450,7 @@ export class ConnectionManager extends EventEmitter {
         this._authFailed = true;
         this._authFailedAt = Date.now();
         this.emit('auth-error', error as Error);
-      } else if (this.isStartTlsUnavailableError(error)) {
+      } else if (this.isSecurityRefusalError(error)) {
         this.latchSecurityFailure(error as Error);
       }
       this.emit('error', error as Error);
@@ -778,8 +778,10 @@ export class ConnectionManager extends EventEmitter {
           // auth (the next attempt is refused identically), but nothing was
           // sent and the credentials are fine — a one-line warning, not an
           // error with a stack per attempt.
-          if (this.isStartTlsUnavailableError(error)) {
-            logger.warn('Reconnect stopped: STARTTLS is required for this account but the server did not encrypt the session');
+          if (this.isSecurityRefusalError(error)) {
+            logger.warn(this.isStartTlsUnavailableError(error)
+              ? 'Reconnect stopped: STARTTLS is required for this account but the server did not encrypt the session'
+              : 'Reconnect stopped: the server presented a certificate this account does not trust');
             this._reconnectAttempts = 0;
             this.transition('error');
             this.latchSecurityFailure(error as Error);
@@ -1029,6 +1031,11 @@ export class ConnectionManager extends EventEmitter {
    */
   isStartTlsUnavailableError(error: unknown): boolean {
     return ImapErrors.isStartTlsUnavailableError(error);
+  }
+
+  /** A STARTTLS refusal or an untrusted certificate: latched, never re-dialled (see isSecurityRefusalError). */
+  isSecurityRefusalError(error: unknown): boolean {
+    return ImapErrors.isSecurityRefusalError(error);
   }
 
   isAuthError(error: unknown): boolean {

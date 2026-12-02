@@ -9,8 +9,8 @@ import { isAIAssistEnabled } from '../../services/agent-settings';
 import { getDefaultProvider, removeOAuthProvidersForAccount, reportAIUnhealthy, syncAIProviderToMain } from '../../services/ai-service';
 import { isOnboardingPending } from '../../services/onboarding-progress';
 import { forgetImageTrustAccount, setImageTrustAccount } from '../../utils/remote-images';
-import { loadSavedCredentials, loadSavedSmtpCredentials, saveCredentials, clearCredentials, saveSmtpCredentials, clearSmtpCredentials, deriveSmtpFromImap, forgetLegacySecretsFor, loadSmtpConfigured, saveSmtpConfigured, migrateAccounts, upsertAccount, removeAccount, saveAccounts, saveActiveAccountId, accountIdFor, normalizeAccount, findAccountByEmailHost, vaultEntryFor, vaultHasPassword, effectiveSmtpConfig, loadQuotaCache, saveQuotaCache } from '../helpers';
-import type { ConnectionSlice, EmailStore, SliceCreator, StoredAccount } from '../types';
+import { connectAccountId, loadSavedCredentials, loadSavedSmtpCredentials, saveCredentials, clearCredentials, saveSmtpCredentials, clearSmtpCredentials, deriveSmtpFromImap, forgetLegacySecretsFor, loadSmtpConfigured, saveSmtpConfigured, migrateAccounts, upsertAccount, removeAccount, saveAccounts, saveActiveAccountId, accountIdFor, normalizeAccount, vaultEntryFor, vaultHasPassword, effectiveSmtpConfig, loadQuotaCache, saveQuotaCache } from '../helpers';
+import type { ConnectionSlice, EmailStore, SecurityRefusalCode, SliceCreator, StoredAccount } from '../types';
 
 // Concurrent connects to the SAME account join one run.
 //
@@ -29,6 +29,9 @@ import type { ConnectionSlice, EmailStore, SliceCreator, StoredAccount } from '.
 // save, a registry upsert and a background sync per duplicate call. Keyed by
 // ACCOUNT id, so switching accounts still connects both.
 const connectInFlight = createSingleFlight<void>();
+
+/** A refusal made before any credential was sent: shown in the security banner. */
+const isSecurityRefusal = (code: unknown): code is SecurityRefusalCode => code === 'STARTTLS_UNAVAILABLE' || code === 'CERTIFICATE_UNTRUSTED';
 const connectionLogger = createLogger('connection-store');
 
 const initialAccounts = migrateAccounts();
@@ -204,8 +207,10 @@ async function doConnect(
       // Only while the account it was for is still the active one: a late
       // refusal from an account the user already switched away from must not
       // mark the account now shown as disconnected.
-      if (result.code === 'STARTTLS_UNAVAILABLE' && get().activeAccountId === activeAtStart) {
-        set({ connectionSecurityIssue: result.error ?? null, connected: false, connectionStatus: 'disconnected' });
+      // An untrusted certificate (CASA 4.1.2) is shown the same way: main
+      // already asked about it, and the remedy is in the account settings.
+      if (isSecurityRefusal(result.code) && get().activeAccountId === activeAtStart) {
+        set({ connectionSecurityIssue: result.error ?? null, connectionSecurityCode: result.code, connected: false, connectionStatus: 'disconnected' });
       }
       throw Object.assign(new Error(result.error || 'Failed to connect'), { code: result.code });
     }
@@ -245,8 +250,8 @@ export function followActiveAccount(
     setImageTrustAccount(after);
     const written = partial && typeof partial === 'object' ? partial : {};
     const stale: Partial<EmailStore> = {};
-    if (!('connectionSecurityIssue' in written)) stale.connectionSecurityIssue = null;
-    if (!('smtpSecurityIssue' in written)) stale.smtpSecurityIssue = null;
+    if (!('connectionSecurityIssue' in written)) Object.assign(stale, { connectionSecurityIssue: null, connectionSecurityCode: null });
+    if (!('smtpSecurityIssue' in written)) Object.assign(stale, { smtpSecurityIssue: null, smtpSecurityCode: null });
     if (Object.keys(stale).length > 0) (set as (p: Partial<EmailStore>) => void)(stale);
   }) as Parameters<SliceCreator<ConnectionSlice>>[0];
 }
@@ -351,8 +356,7 @@ const connectionSlice = (
     // on a DIFFERENT provider becomes a separate account. Resolved BEFORE the
     // single-flight join because it is this connect's identity — what decides
     // whether another caller is asking for the same thing.
-    const acctId = findAccountByEmailHost(get().accounts, config.username, config.host)?.id
-      ?? accountIdFor(config.username, config.host);
+    const acctId = connectAccountId(get().accounts, config.username, config.host);
 
     const pending = connectInFlight.pending(acctId);
     if (pending) {
@@ -395,8 +399,7 @@ const connectionSlice = (
 
     try {
       // Main injects the vaulted password for this account (see doConnect).
-      const reconnectAcctId = findAccountByEmailHost(get().accounts, imapConfig.username, imapConfig.host)?.id
-        ?? accountIdFor(imapConfig.username, imapConfig.host);
+      const reconnectAcctId = connectAccountId(get().accounts, imapConfig.username, imapConfig.host);
       const result = await window.electronAPI.imap.connect(imapConfig, reconnectAcctId);
       if (result.success) {
         console.log('[Store] Reconnection successful');
@@ -425,7 +428,7 @@ const connectionSlice = (
         // Restart IDLE
         await get().startIdle('INBOX');
       } else {
-        if (result.code === 'STARTTLS_UNAVAILABLE') set({ connectionSecurityIssue: result.error ?? null, connected: false });
+        if (isSecurityRefusal(result.code)) set({ connectionSecurityIssue: result.error ?? null, connectionSecurityCode: result.code, connected: false });
         throw new Error(result.error || 'Reconnection failed');
       }
     } catch (error) {
@@ -545,7 +548,7 @@ const connectionSlice = (
         // The sending server would not encrypt (CASA M-5). Every caller but the
         // settings form swallows this error (startup, lazy send), so without
         // the flag mail just waits in the Outbox with no reason shown.
-        if (result.code === 'STARTTLS_UNAVAILABLE' && stillActive()) set({ smtpSecurityIssue: result.error ?? null });
+        if (isSecurityRefusal(result.code) && stillActive()) set({ smtpSecurityIssue: result.error ?? null, smtpSecurityCode: result.code });
         throw new Error(result.error || 'Failed to connect to SMTP server');
       }
     } catch (error) {
@@ -696,8 +699,7 @@ const connectionSlice = (
     // Reuse the existing account if this exact email + IMAP host is already
     // connected (avoids a duplicate); otherwise mint an id keyed by email + host
     // so the same address on a different provider gets its own account + DB.
-    const id = findAccountByEmailHost(get().accounts, imapConfig.username, imapConfig.host)?.id
-      ?? accountIdFor(imapConfig.username, imapConfig.host);
+    const id = connectAccountId(get().accounts, imapConfig.username, imapConfig.host);
 
     // VERIFY BEFORE PERSISTING. Everything below mutates durable state (active
     // account, localStorage credentials, the main-process runtime) and — when
@@ -708,7 +710,9 @@ const connectionSlice = (
     // sign-in permanently converted a live app-password account and every sync
     // after it died at AUTH.
     if (!opts?.alreadyVerified) {
-      const probe = await window.electronAPI.imap.probeCredentials(imapConfig as any);
+      // For the account id it will be saved under: the certificate approved
+      // for it (or approved during this probe) is the one the probe dials with.
+      const probe = await window.electronAPI.imap.probeCredentials(imapConfig as any, id);
       if (!probe.success) {
         throw new Error(probe.error || 'Could not sign in with those settings');
       }
@@ -727,6 +731,8 @@ const connectionSlice = (
       connectionStatus: get().connectionStatus,
       connectionSecurityIssue: get().connectionSecurityIssue,
       smtpSecurityIssue: get().smtpSecurityIssue,
+      connectionSecurityCode: get().connectionSecurityCode ?? null,
+      smtpSecurityCode: get().smtpSecurityCode ?? null,
       folders: get().folders,
       emails: get().emails,
       selectedFolderId: get().selectedFolderId,

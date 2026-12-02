@@ -53,6 +53,21 @@ interface SecureAccountSecrets {
   smtp?: { password?: string; accessToken?: string; refreshToken?: string; host?: string };
 }
 
+/** An approved mail-server certificate as the account settings show it (CASA 4.1.2). */
+interface ApprovedCertificate {
+  host: string;
+  port: number;
+  /** SHA-256 fingerprint, Node's colon-separated form. */
+  sha256: string;
+  approvedAt: number;
+  subject: string;
+  issuer: string;
+  validTo: string;
+}
+
+/** Why a connect was refused before any credential was sent. */
+type SecurityRefusalCode = 'STARTTLS_UNAVAILABLE' | 'CERTIFICATE_UNTRUSTED';
+
 interface AntivirusConfigureRequest {
   challenge: string;
   allowedAccountIds: string[];
@@ -263,7 +278,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   // IMAP operations
   imap: {
     connect: (config: IMAPConfig, accountId?: string) => ipcRenderer.invoke('imap:connect', config, accountId),
-    probeCredentials: (config: IMAPConfig) => ipcRenderer.invoke('imap:probeCredentials', config),
+    probeCredentials: (config: IMAPConfig, accountId?: string) => ipcRenderer.invoke('imap:probeCredentials', config, accountId),
     disconnect: () => ipcRenderer.invoke('imap:disconnect'),
     getSavedConfig: () => ipcRenderer.invoke('imap:getSavedConfig'),
     clearSavedConfig: () => ipcRenderer.invoke('imap:clearSavedConfig'),
@@ -330,9 +345,10 @@ contextBridge.exposeInMainWorld('electronAPI', {
     removeAuthErrorListener: () => {
       ipcRenderer.removeAllListeners('imap:auth-error');
     },
-    /** A STARTTLS account's server stopped encrypting mid-session (CASA M-5). */
-    onSecurityError: (callback: (message: string) => void) => {
-      ipcRenderer.on('imap:security-error', (_e, message: string) => callback(message));
+    /** Reconnects stopped before sending anything: a STARTTLS account's server
+     *  stopped encrypting (CASA M-5), or its certificate is not trusted (4.1.2). */
+    onSecurityError: (callback: (message: string, code: SecurityRefusalCode) => void) => {
+      ipcRenderer.on('imap:security-error', (_e, message: string, code?: SecurityRefusalCode) => callback(message, code ?? 'STARTTLS_UNAVAILABLE'));
     },
     removeSecurityErrorListener: () => {
       ipcRenderer.removeAllListeners('imap:security-error');
@@ -927,6 +943,15 @@ contextBridge.exposeInMainWorld('electronAPI', {
     requestAccess: () => ipcRenderer.invoke('secureCreds:requestAccess'),
   },
 
+  // Approved mail-server certificates (CASA 4.1.2). Read and remove only:
+  // approving one happens in main's own dialog, during a connect the user
+  // started from a form (which the form announces with `review`).
+  certificates: {
+    list: (accountId: string) => ipcRenderer.invoke('certificates:list', accountId),
+    remove: (accountId: string, kind: 'imap' | 'smtp') => ipcRenderer.invoke('certificates:remove', accountId, kind),
+    review: (accountId: string, kind: 'imap' | 'smtp') => ipcRenderer.invoke('certificates:review', accountId, kind),
+  },
+
   // New-mail OS notifications. The renderer pushes the live config (mode, sound,
   // per-account notify flags, current view); the main process owns the firing.
   // onOpenEmail wires a notification CLICK back to open that mail.
@@ -1419,11 +1444,15 @@ export interface ElectronAPI {
     /** `healedAuthMethod` is set when main repaired an account that was marked
      *  oauth2 but whose server rejected the token; persist it to make it stick. */
     /** `code` 'STARTTLS_UNAVAILABLE': a STARTTLS account's server would not
-     *  encrypt; `error` says what the user can change. */
-    connect: (config: IMAPConfig, accountId?: string) => Promise<{ success: boolean; error?: string; healedAuthMethod?: 'password'; code?: 'STARTTLS_UNAVAILABLE' }>;
+     *  encrypt; 'CERTIFICATE_UNTRUSTED': its certificate is not approved (main
+     *  asked only if the connect was armed with certificates.review). `error`
+     *  says what the user can do. */
+    connect: (config: IMAPConfig, accountId?: string) => Promise<{ success: boolean; error?: string; healedAuthMethod?: 'password'; code?: SecurityRefusalCode }>;
     /** Verify credentials against the server without touching the active
-     *  connection or any stored account. Used to gate account overwrites. */
-    probeCredentials: (config: IMAPConfig) => Promise<{ success: boolean; error?: string }>;
+     *  connection or any stored account. Used to gate account overwrites.
+     *  `accountId` is the account these settings are for (or will be), whose
+     *  approved certificate the probe uses. */
+    probeCredentials: (config: IMAPConfig, accountId?: string) => Promise<{ success: boolean; error?: string; code?: SecurityRefusalCode }>;
     disconnect: () => Promise<{ success: boolean; error?: string }>;
     getSavedConfig: () => Promise<{ success: boolean; data?: any; error?: string }>;
     clearSavedConfig: () => Promise<{ success: boolean; error?: string }>;
@@ -1456,7 +1485,7 @@ export interface ElectronAPI {
     removeReconnectingListener: () => void;
     onAuthError: (callback: () => void) => void;
     removeAuthErrorListener: () => void;
-    onSecurityError: (callback: (message: string) => void) => void;
+    onSecurityError: (callback: (message: string, code: SecurityRefusalCode) => void) => void;
     removeSecurityErrorListener: () => void;
   };
   folders: {
@@ -1685,9 +1714,10 @@ export interface ElectronAPI {
   };
   smtp: {
     /** `code` 'STARTTLS_UNAVAILABLE': the sending server would not encrypt a
-     *  STARTTLS account; `error` says what the user can change. */
-    connect: (config: SMTPConfig, accountId?: string) => Promise<{ success: boolean; error?: string; code?: 'STARTTLS_UNAVAILABLE' }>;
-    connectFor: (accountId: string, config: SMTPConfig) => Promise<{ success: boolean; error?: string }>;
+     *  STARTTLS account; 'CERTIFICATE_UNTRUSTED': its certificate is not
+     *  approved. `error` says what the user can do. */
+    connect: (config: SMTPConfig, accountId?: string) => Promise<{ success: boolean; error?: string; code?: SecurityRefusalCode }>;
+    connectFor: (accountId: string, config: SMTPConfig) => Promise<{ success: boolean; error?: string; code?: SecurityRefusalCode }>;
     disconnect: () => Promise<{ success: boolean; error?: string }>;
     isConnected: () => Promise<{ success: boolean; data?: boolean; error?: string }>;
     send: (options: SendEmailOptions) => Promise<{ success: boolean; queued?: boolean; messageId?: string; error?: string }>;
@@ -1917,6 +1947,14 @@ export interface ElectronAPI {
     available: () => Promise<{ success: boolean; data?: boolean; error?: string }>;
     status: () => Promise<{ success: boolean; data?: SecureStorageStatus; error?: string }>;
     requestAccess: () => Promise<{ success: boolean; data?: SecureStorageAccessResult; error?: string }>;
+  };
+  certificates: {
+    list: (accountId: string) => Promise<{ success: boolean; data?: { imap?: ApprovedCertificate; smtp?: ApprovedCertificate }; error?: string }>;
+    remove: (accountId: string, kind: 'imap' | 'smtp') => Promise<{ success: boolean; data?: { removed: boolean }; error?: string }>;
+    /** The user just started a connect for this account's `kind` server from a
+     *  form: that connect may ask (in main) about an untrusted certificate.
+     *  Rate-limited; `armed` false when asked again too soon. */
+    review: (accountId: string, kind: 'imap' | 'smtp') => Promise<{ success: boolean; data?: { armed: boolean }; error?: string }>;
   };
   notifications: {
     setConfig: (config: unknown) => Promise<{ success: boolean; error?: string }>;

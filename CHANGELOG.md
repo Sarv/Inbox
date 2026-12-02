@@ -51,6 +51,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   account pages it points you to), the message menu's **Translate** command
   and email addresses open as before; other pages on Sarv's sites ask like any
   other link.
+- **A mail server with its own certificate is trusted only for that exact
+  certificate.** The "Allow self-signed / invalid certificates" box is gone: it
+  made Sarv Inbox accept any certificate at all for that account. Now, when you
+  add a password account, test it, or reconnect it or verify sending in
+  Settings → Accounts, and its server presents a certificate your system does
+  not trust (a self-signed certificate, or one from your company's own
+  authority), Sarv Inbox shows it to you before sending anything: the server,
+  who issued it, its dates and its SHA-256 fingerprint. Choose **Trust this
+  certificate** only if it matches what your administrator gave you. From then
+  on that account accepts exactly that certificate from that server and port,
+  and refuses every other one, including a renewed certificate. An expired
+  certificate cannot be approved. The account's settings show the trusted
+  certificate's fingerprint and when you approved it, with **Remove**.
+- **Sarv Inbox never asks about a certificate on its own.** A reconnect after
+  waking, a change of network or background syncing that meets a certificate it
+  does not trust stops before sending your password and shows a banner instead;
+  you review the certificate by reconnecting the account in Settings →
+  Accounts. So someone on a public network cannot make a trust question pop up
+  for you to click. Accounts that signed in with Google, Microsoft or Sarv are
+  not affected: their certificates are always checked as before.
+- **Accounts set up with "allow self-signed" need one review.** After this
+  update they stop connecting until you open Settings → Accounts and reconnect
+  them; you then see the certificate their server presents, once. Approve it and
+  they carry on as before.
 
 ## [1.5.0] - 2026-11-25
 

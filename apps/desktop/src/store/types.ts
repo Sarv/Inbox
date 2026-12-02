@@ -8,6 +8,9 @@ import type { LocalCalendarAvailability } from '../types/local-calendar';
 import type { EmailThread } from '../utils/thread-utils';
 
 // Compose email types
+/** Why a connect was refused before any credential was sent. */
+export type SecurityRefusalCode = 'STARTTLS_UNAVAILABLE' | 'CERTIFICATE_UNTRUSTED';
+
 export type ComposeMode = 'new' | 'reply' | 'replyAll' | 'forward';
 
 export interface ComposeState {
@@ -161,6 +164,13 @@ export interface ConnectionSlice {
    * account switch.
    */
   smtpSecurityIssue: string | null;
+  /**
+   * What kind of refusal each issue above is, for the banner's headline:
+   * 'CERTIFICATE_UNTRUSTED' = the server's certificate is not approved (CASA
+   * 4.1.2), else a STARTTLS refusal. Set with the issue; read only while it is.
+   */
+  connectionSecurityCode?: SecurityRefusalCode | null;
+  smtpSecurityCode?: SecurityRefusalCode | null;
   handleDisconnection: () => void;
   handleReconnection: () => void;
   setConnectionStatus: (status: ConnectionStatus) => void;

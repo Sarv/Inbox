@@ -7,7 +7,8 @@ import { EMAIL_PROVIDERS, defaultPort, type ConnectionSecurity } from '../../con
 import { getOnboardingEmailProgress, isOnboardingPending } from '../../services/onboarding-progress';
 import { requestConfirm } from '../../store/confirm-service';
 import { useEmailStore } from '../../store/email-store';
-import { findAccountByEmailHost } from '../../store/helpers';
+import { connectAccountId, findAccountByEmailHost } from '../../store/helpers';
+import { allowCertificateReview } from '../../utils/certificate-review';
 import { GmailPrivacyNotice } from '../GmailPrivacyNotice';
 import { Tooltip } from '../Tooltip';
 
@@ -49,9 +50,12 @@ interface FormValues {
   smtpHost: string;
   smtpPort: string;
   smtpSecurity: ConnectionSecurity;
-  allowInsecure: boolean;
   skipSending: boolean;
 }
+/** The id these settings are (or will be) saved under — addAccount's own rule. */
+const accountIdOf = (config: { username: string; host: string }): string =>
+  connectAccountId(useEmailStore.getState().accounts, config.username, config.host);
+
 interface ConnectedEmail {
   result: EmailSetupResult;
   smtp: SMTPConfig;
@@ -92,7 +96,6 @@ function savedForm(connection: ConnectedEmail): FormValues {
     smtpHost: connection.smtp.host, smtpPort: String(connection.smtp.port),
     // The saved choice, None included (resolveConnectionSecurity).
     smtpSecurity: resolveConnectionSecurity(connection.smtp),
-    allowInsecure: Boolean(imap?.allowInsecureTLS),
   };
 }
 
@@ -108,7 +111,7 @@ function initialForm(providerId: string): FormValues {
     imapPort: String(preset?.imapPort ?? 993), imapSecurity: preset?.imapSecurity ?? 'ssl',
     smtpHost: preset?.smtpHost ?? '', smtpPort: String(preset?.smtpPort ?? 465),
     smtpSecurity: preset?.smtpSecurity ?? 'ssl',
-    allowInsecure: false, skipSending: false,
+    skipSending: false,
   };
 }
 
@@ -242,6 +245,9 @@ export function EmailSetupStep({ stage, active, onStageChange, onConnected, purp
     }
     setLoading('sending');
     try {
+      // Reached only from the user's Connect / Retry: the sending check may ask
+      // (in main) about an untrusted certificate. OAuth never asks.
+      if (connection.smtp.authMethod !== 'oauth2') allowCertificateReview(connection.result.accountId, 'smtp');
       await useEmailStore.getState().connectSmtp(connection.smtp);
       if (!isCurrent(id)) return;
       if (useEmailStore.getState().activeAccountId !== connection.result.accountId) throw new Error('The active email account changed. Retry the sending check.');
@@ -264,7 +270,9 @@ export function EmailSetupStep({ stage, active, onStageChange, onConnected, purp
     if (purpose === 'add-account') {
       // Probe in isolation before replacing a working account. OAuth identity
       // alone does not prove that the receiving server accepts its token.
-      const probe = await window.electronAPI.imap.probeCredentials(config as IMAPConfig);
+      // For the account these settings will be saved as: the certificate
+      // approved for it (main asks during the probe) is the one it dials with.
+      const probe = await window.electronAPI.imap.probeCredentials(config as IMAPConfig, accountIdOf(config));
       if (!isCurrent(id)) return;
       if (!probe.success) throw new Error(probe.error || 'Receiving authentication failed. Check your connection details and retry.');
       const existing = findAccountByEmailHost(useEmailStore.getState().accounts, config.username, config.host);
@@ -356,14 +364,18 @@ export function EmailSetupStep({ stage, active, onStageChange, onConnected, purp
         host: form.smtpHost.trim(), port: form.skipSending ? Number(form.smtpPort) || defaultPort('smtp', form.smtpSecurity) : validPort(form.smtpPort),
         security: form.smtpSecurity, secure: form.smtpSecurity === 'ssl', username: email, from: email,
         // Password whitespace can be meaningful. Never silently rewrite it.
-        password: form.password, authMethod: 'password', allowInsecureTLS: form.allowInsecure || undefined,
+        password: form.password, authMethod: 'password',
       };
       if (!form.skipSending && !smtp.host) throw new Error('Enter the sending server or choose to set up sending later.');
-      await connectMailbox({
+      const imap: MailConfig = {
         host: form.imapHost.trim(), port: validPort(form.imapPort), security: form.imapSecurity,
         secure: form.imapSecurity === 'ssl', username: form.username.trim() || email, password: form.password,
-        authMethod: 'password', allowInsecureTLS: form.allowInsecure || undefined,
-      }, smtp, id, form.skipSending);
+        authMethod: 'password',
+      };
+      // The user asked to connect: this test (only) may ask, in main's dialog,
+      // about an untrusted certificate; this form never approves one.
+      allowCertificateReview(accountIdOf(imap), 'imap');
+      await connectMailbox(imap, smtp, id, form.skipSending);
     } catch (failure) {
       if (isCurrent(id)) setError(errorMessage(failure));
     } finally {
@@ -463,7 +475,7 @@ export function EmailSetupStep({ stage, active, onStageChange, onConnected, purp
                 <div className="grid gap-3 sm:grid-cols-[1fr_90px_130px]"><label className="space-y-1 text-sm">IMAP server<input aria-label="IMAP server" value={form.imapHost} onChange={(event) => changeField('imapHost', event.target.value)} required disabled={busy !== null} className={inputClass} /></label><label className="space-y-1 text-sm">Port<input aria-label="IMAP port" type="number" min="1" max="65535" value={form.imapPort} onChange={(event) => changeField('imapPort', event.target.value)} required disabled={busy !== null} className={inputClass} /></label><label className="space-y-1 text-sm">Security<select aria-label="IMAP security" value={form.imapSecurity} disabled={busy !== null} onChange={(event) => { const value = event.target.value as ConnectionSecurity; setForm((old) => ({ ...old, imapSecurity: value, imapPort: String(defaultPort('imap', value)) })); }} className={inputClass}><option value="ssl">SSL / TLS</option><option value="starttls">STARTTLS</option><option value="none">None</option></select></label></div>
                 <div className="grid gap-3 sm:grid-cols-[1fr_90px_130px]"><label className="space-y-1 text-sm">SMTP server<input aria-label="SMTP server" value={form.smtpHost} onChange={(event) => changeField('smtpHost', event.target.value)} required={!form.skipSending} disabled={busy !== null || form.skipSending} className={inputClass} /></label><label className="space-y-1 text-sm">Port<input aria-label="SMTP port" type="number" min="1" max="65535" value={form.smtpPort} onChange={(event) => changeField('smtpPort', event.target.value)} required={!form.skipSending} disabled={busy !== null || form.skipSending} className={inputClass} /></label><label className="space-y-1 text-sm">Security<select aria-label="SMTP security" value={form.smtpSecurity} disabled={busy !== null || form.skipSending} onChange={(event) => { const value = event.target.value as ConnectionSecurity; setForm((old) => ({ ...old, smtpSecurity: value, smtpPort: String(defaultPort('smtp', value)) })); }} className={inputClass}><option value="ssl">SSL / TLS</option><option value="starttls">STARTTLS</option><option value="none">None</option></select></label></div>
                 <p className="text-xs text-muted-foreground">Sending uses the same email and password. Separate sending credentials can be added in Settings.</p>
-                <label className="flex gap-2 text-xs text-muted-foreground"><input type="checkbox" checked={form.allowInsecure} disabled={busy !== null} onChange={(event) => changeField('allowInsecure', event.target.checked)} />Allow self-signed or invalid certificates, only if you trust this server.</label>
+                <p className="text-xs text-muted-foreground">If a server uses its own (self-signed) certificate, Sarv Inbox shows it to you to approve when it connects.</p>
               </div></details>
               <label className="flex gap-2 text-sm"><input type="checkbox" aria-label="Set up sending later" checked={form.skipSending} disabled={busy !== null} onChange={(event) => changeField('skipSending', event.target.checked)} />Set up sending later. I only need to receive email for now.</label>
               <div className="flex items-center justify-between gap-3"><button type="button" onClick={back} disabled={busy !== null} className={textButtonClass}>Back</button><button type="submit" disabled={busy !== null || !form.email || !form.password} className={primaryClass}>{busy ? <><Loader2 className="h-4 w-4 animate-spin" /> {busy === 'sending' ? 'Checking sending…' : 'Checking receiving…'}</> : 'Test & connect email'}</button></div>

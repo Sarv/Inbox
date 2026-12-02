@@ -36,7 +36,7 @@ import { mapEnvelopeFields } from './envelope-mapper';
 import { isFolderSyncEnabled, folderHeadersOnly } from './folder-sync-policy';
 import { FolderSyncer, type FolderSyncResult } from './folder-syncer';
 import type { AutocryptSink } from './header-stage';
-import { getSuggestedBackoffMs, isStartTlsUnavailableError } from './imap-errors';
+import { getSuggestedBackoffMs, isSecurityRefusalError } from './imap-errors';
 import { fetchPaceFor, fetchSizeAfterFailure, nextFetchSize, type FetchPace } from './incremental-fetch';
 import { isSarvHost } from './label-strategy';
 import { MessageProcessor, isExpectedMessage, type IngestServerActions } from './message-processor';
@@ -2253,11 +2253,12 @@ export class SyncEngine {
               this.requeueBodyFetch(item);
               return 'connection_error';
             }
-            // The server would not encrypt a new connection (CASA M-5). Not this
-            // message's fault: no strike, keep it queued, and stop draining —
-            // the account is now refused (no reconnects) until it connects
-            // again, which resumes the queue like any reconnect.
-            if (isStartTlsUnavailableError(error)) {
+            // The server would not encrypt a new connection (CASA M-5), or its
+            // certificate is not trusted (CASA 4.1.2). Not this message's fault:
+            // no strike, keep it queued, and stop draining — the account is now
+            // refused (no reconnects) until it connects again, which resumes the
+            // queue like any reconnect.
+            if (isSecurityRefusalError(error)) {
               this.requeueBodyFetch(item);
               return 'security_error';
             }

@@ -13,6 +13,7 @@ import { registerAIHandlers } from './ai-handlers';
 import { registerAntivirusHandlers } from './antivirus-handlers';
 import { registerAppHandlers } from './app-handlers';
 import { registerCalendarHandlers } from './calendar-handlers';
+import { registerCertificateHandlers } from './certificate-handlers';
 import { registerContactEnrichmentHandlers } from './contact-enrichment-handlers';
 import { registerContactsHandlers } from './contacts-handlers';
 import { registerDefaultAppHandlers } from './default-app-handlers';
@@ -75,6 +76,7 @@ export function registerAllHandlers(): void {
   registerLabelHandlers();
   registerAccountsHandlers();
   registerSecureCredentialsHandlers();
+  registerCertificateHandlers();
   registerNotificationHandlers();
   registerStorageHandlers();
   registerIdentityHandlers();

@@ -45,7 +45,8 @@ vi.mock('nodemailer', () => ({
 
 // Imported AFTER the mock so the client picks up the stubbed transport.
 const { SMTPClient, smtpClient } = await import('../../../src/smtp/smtp-client');
-const { OutgoingMimeError } = await import('../../../src/smtp/smtp-errors');
+const { OutgoingMimeError, isStarttlsRefusedError } = await import('../../../src/smtp/smtp-errors');
+const { CERTIFICATE_UNTRUSTED, certificateUntrustedMessage } = await import('../../../src/utils/tls');
 
 const baseConfig = (over: Partial<SMTPConfig> = {}): SMTPConfig => ({
   host: 'smtp.sarv.com',
@@ -108,16 +109,24 @@ describe('SMTPClient.connect — transport + TLS policy', () => {
     expect(opts.tls.rejectUnauthorized).toBe(true);        // still verified
   });
 
-  // Verification may only be dropped by an EXPLICIT per-account opt-in — never
-  // as a side effect of anything else. Changed deliberately (CASA M-5): the
-  // opt-in used to turn the STARTTLS requirement off as well, so ticking "allow
-  // self-signed certificates" let anyone on the network strip STARTTLS and
-  // read the password. It relaxes certificate checks only now.
-  it('only disables certificate verification on the explicit allowInsecureTLS opt-in, and still requires STARTTLS', async () => {
+  // Changed deliberately (certificate pinning, CASA 4.1.2): this used to pin
+  // that the explicit `allowInsecureTLS` opt-in turned verification OFF (while
+  // still requiring STARTTLS, CASA M-5). The opt-in is retired: nothing turns
+  // verification off. Breaks: an old "allow self-signed" account keeps sending
+  // its password to whatever certificate answers.
+  it('ignores the retired allowInsecureTLS opt-in: still verifies, still requires STARTTLS', async () => {
     const client = new SMTPClient();
     await client.connect(baseConfig({ port: 587, secure: false, allowInsecureTLS: true }));
-    expect(lastTransportOptions().tls.rejectUnauthorized).toBe(false);
+    expect(lastTransportOptions().tls).toEqual({ rejectUnauthorized: true, minVersion: 'TLSv1.2' });
     expect(lastTransportOptions().requireTLS).toBe(true);
+  });
+
+  // Breaks: a pinned sending account's transport is built without its pin.
+  it('hands a pinned password account exactly its approved certificate', async () => {
+    const client = new SMTPClient();
+    await client.connect(baseConfig({ certificatePin: { sha256: 'AB', pem: 'PEM' } }));
+    expect(lastTransportOptions().tls).toMatchObject({ rejectUnauthorized: true, minVersion: 'TLSv1.2', ca: ['PEM'], allowPartialTrustChain: true });
+    expect(typeof lastTransportOptions().tls.checkServerIdentity).toBe('function');
   });
 
   // Changed deliberately (renderer-supplied TLS relaxation): the second half of
@@ -126,9 +135,11 @@ describe('SMTPClient.connect — transport + TLS policy', () => {
   // OAuth token is never sent over an unverified connection. Breaks: a config
   // carrying allowInsecureTLS (stale, or from a compromised window) hands the
   // token to a man-in-the-middle.
-  it('verifies the certificate for an OAuth account even when the config opts out', async () => {
+  it('verifies the certificate for an OAuth account even when the config opts out or carries a pin', async () => {
     const client = new SMTPClient();
     await client.connect(baseConfig({ allowInsecureTLS: true, authMethod: 'oauth2', accessToken: 't', oauthProvider: 'gmail' }));
+    expect(lastTransportOptions().tls).toEqual({ rejectUnauthorized: true, minVersion: 'TLSv1.2' });
+    await client.connect(baseConfig({ certificatePin: { sha256: 'AB', pem: 'PEM' }, authMethod: 'oauth2', accessToken: 't', oauthProvider: 'gmail' }));
     expect(lastTransportOptions().tls).toEqual({ rejectUnauthorized: true, minVersion: 'TLSv1.2' });
   });
 
@@ -515,6 +526,17 @@ describe('SMTPClient.connect — a required STARTTLS the server will not do (CAS
   it('leaves a TLS handshake failure (no server reply) as it was', async () => {
     h.state.verifyError = Object.assign(new Error('Error initiating TLS - self-signed certificate'), { code: 'ETLS', command: 'STARTTLS' });
     await expect(new SMTPClient().connect(baseConfig())).rejects.toThrow('Error initiating TLS - self-signed certificate');
+  });
+
+  // CASA 4.1.2. nodemailer re-codes a socket error as ESOCKET and keeps the TLS
+  // code in `originalCode`. Breaks: an untrusted certificate reaches the user as
+  // a raw OpenSSL string and main never offers to review the certificate.
+  it('turns an untrusted certificate into a CERTIFICATE_UNTRUSTED refusal that says what to do', async () => {
+    h.state.verifyError = Object.assign(new Error('self-signed certificate'), { code: 'ESOCKET', originalCode: 'DEPTH_ZERO_SELF_SIGNED_CERT', command: 'CONN' });
+    const error = await new SMTPClient().connect(baseConfig({ port: 587 })).catch((e) => e);
+    expect(error).toMatchObject({ code: CERTIFICATE_UNTRUSTED, certificateFailure: 'DEPTH_ZERO_SELF_SIGNED_CERT' });
+    expect(error.message).toBe(certificateUntrustedMessage('outgoing', 'smtp.sarv.com', 587));
+    expect(isStarttlsRefusedError(error)).toBe(false);
   });
 });
 

@@ -55,8 +55,16 @@ import {
   type VaultPasswordFound,
 } from '../../../../electron/services/vault-credentials';
 
-const STRICT = { allowInsecureTLS: false, allowPlaintext: false };
-const SELF_SIGNED = { allowInsecureTLS: true, allowPlaintext: false };
+// Changed deliberately (certificate pinning, CASA 4.1.2): the transport saved
+// with a password used to carry two relaxations, `allowInsecureTLS` ("allow
+// self-signed") and `allowPlaintext`. The first is retired — certificates are
+// approved per server in main and applied by certificate-trust.ts — so the
+// tests below that exercised the transport binding through "self-signed" now
+// exercise it through the remaining relaxation, security 'none' (UNENCRYPTED),
+// with the same intent. Registry configs that said `allowInsecureTLS: true`
+// say `security: 'none'`.
+const STRICT = { allowPlaintext: false };
+const UNENCRYPTED = { allowPlaintext: true };
 // Changed deliberately (transport binding): a found password now comes with the
 // relaxations saved alongside it and the id it was found under; the 'found'
 // expectations below that use this used to be { status, password } only.
@@ -273,13 +281,13 @@ describe('resolveVaultPassword — legacy (unbound) entries', () => {
     it('reads the transport from the account the host rule found', async () => {
       const id = accountIdFor('a@x.com');
       legacyVault({ [id]: { imap: { password: 'pw' } } });
-      atStartup([{ id: accountIdFor('a@x.com', 'imap.x.com'), email: 'a@x.com', imapConfig: { host: 'imap.x.com', allowInsecureTLS: true }, smtpConfig: null }]);
+      atStartup([{ id: accountIdFor('a@x.com', 'imap.x.com'), email: 'a@x.com', imapConfig: { host: 'imap.x.com', security: 'none' }, smtpConfig: null }]);
 
       const result = await resolveVaultPassword([id], 'imap', 'imap.x.com');
 
-      expect(result).toEqual(found('pw', id, SELF_SIGNED));
-      expect(withSavedPassword({ host: 'imap.x.com', allowInsecureTLS: true }, 'imap', result as VaultPasswordFound)).toHaveProperty('config');
-      expect((await getAccountSecrets(id))?.imap).toEqual({ password: 'pw', host: 'imap.x.com', ...SELF_SIGNED });
+      expect(result).toEqual(found('pw', id, UNENCRYPTED));
+      expect(withSavedPassword({ host: 'imap.x.com', security: 'none' }, 'imap', result as VaultPasswordFound)).toHaveProperty('config');
+      expect((await getAccountSecrets(id))?.imap).toEqual({ password: 'pw', host: 'imap.x.com', ...UNENCRYPTED });
     });
 
     // The same when the host was bound by an earlier version and only the transport
@@ -287,21 +295,21 @@ describe('resolveVaultPassword — legacy (unbound) entries', () => {
     it('reads it through the account for an entry already bound to its host', async () => {
       const id = accountIdFor('a@x.com');
       legacyVault({ [id]: { imap: { password: 'pw', host: 'imap.x.com' } } });
-      atStartup([{ id: accountIdFor('a@x.com', 'imap.x.com'), email: 'a@x.com', imapConfig: { host: 'imap.x.com', allowInsecureTLS: true }, smtpConfig: null }]);
-      await expect(resolveVaultPassword([id], 'imap', 'imap.x.com')).resolves.toEqual(found('pw', id, SELF_SIGNED));
+      atStartup([{ id: accountIdFor('a@x.com', 'imap.x.com'), email: 'a@x.com', imapConfig: { host: 'imap.x.com', security: 'none' }, smtpConfig: null }]);
+      await expect(resolveVaultPassword([id], 'imap', 'imap.x.com')).resolves.toEqual(found('pw', id, UNENCRYPTED));
     });
 
     // Multi-account: the relaxations of one server must not travel to the other, and
     // which is which depends on the server asked for, not on registry order.
     it.each([
       ['imap.strict.com', STRICT],
-      ['imap.selfsigned.com', SELF_SIGNED],
+      ['imap.unencrypted.com', UNENCRYPTED],
     ])('takes the transport from the owner whose server is %s', async (host, transport) => {
       const id = accountIdFor('a@x.com');
       legacyVault({ [id]: { imap: { password: 'pw' } } });
       atStartup([
         { id: accountIdFor('a@x.com', 'imap.strict.com'), email: 'a@x.com', imapConfig: { host: 'imap.strict.com' }, smtpConfig: null },
-        { id: accountIdFor('a@x.com', 'imap.selfsigned.com'), email: 'a@x.com', imapConfig: { host: 'imap.selfsigned.com', allowInsecureTLS: true }, smtpConfig: null },
+        { id: accountIdFor('a@x.com', 'imap.unencrypted.com'), email: 'a@x.com', imapConfig: { host: 'imap.unencrypted.com', security: 'none' }, smtpConfig: null },
       ]);
       await expect(resolveVaultPassword([id], 'imap', host)).resolves.toEqual(found('pw', id, transport));
     });
@@ -310,7 +318,7 @@ describe('resolveVaultPassword — legacy (unbound) entries', () => {
     // by the same-site rule has no record of its own, so it stays strict.
     it('stays strict for a server the same account does not record', async () => {
       legacyVault({ 'acct-a': { smtp: { password: 's' } } });
-      atStartup([{ id: 'acct-a', email: 'a@x.com', imapConfig: { host: 'imap.x.com', allowInsecureTLS: true }, smtpConfig: null }]);
+      atStartup([{ id: 'acct-a', email: 'a@x.com', imapConfig: { host: 'imap.x.com', security: 'none' }, smtpConfig: null }]);
       await expect(resolveVaultPassword(['acct-a'], 'smtp', 'smtp.x.com')).resolves.toEqual(found('s', 'acct-a'));
     });
   });
@@ -440,16 +448,25 @@ describe('resolveVaultPassword — legacy (unbound) entries', () => {
 });
 
 describe('resolveVaultPassword — how the password may be sent', () => {
-  // Breaks: a self-signed account's saved password stops connecting, or the
-  // relaxation chosen for IMAP leaks onto SMTP.
-  it('returns the relaxations saved with the password, per kind', async () => {
+  // Breaks: an unencrypted account's saved password stops connecting, or the
+  // relaxation chosen for SMTP leaks onto IMAP.
+  it('returns the relaxation saved with the password, per kind', async () => {
     await setAccountSecrets('acct-a', {
-      imap: { password: 'i', host: 'imap.x.com', allowInsecureTLS: true },
+      imap: { password: 'i', host: 'imap.x.com' },
       smtp: { password: 's', host: 'smtp.x.com', allowPlaintext: true },
     });
-    await expect(resolveVaultPassword(['acct-a'], 'imap', 'imap.x.com')).resolves.toEqual(found('i', 'acct-a', SELF_SIGNED));
-    await expect(resolveVaultPassword(['acct-a'], 'smtp', 'smtp.x.com'))
-      .resolves.toEqual(found('s', 'acct-a', { allowInsecureTLS: false, allowPlaintext: true }));
+    await expect(resolveVaultPassword(['acct-a'], 'imap', 'imap.x.com')).resolves.toEqual(found('i', 'acct-a'));
+    await expect(resolveVaultPassword(['acct-a'], 'smtp', 'smtp.x.com')).resolves.toEqual(found('s', 'acct-a', UNENCRYPTED));
+  });
+
+  // CASA 4.1.2 migration. Breaks: an account saved with the retired "allow
+  // self-signed" switch is either refused outright (asked to re-type its
+  // password) or — worse — still relaxed. It is found strict, flagged only so
+  // the approval dialog can say why it asks once.
+  it('finds a password saved with the retired switch as strict, flagged for the approval dialog', async () => {
+    legacyVault({ 'acct-a': { imap: { password: 'pw', host: 'imap.x.com', allowInsecureTLS: true, allowPlaintext: false } } });
+    await expect(resolveVaultPassword(['acct-a'], 'imap', 'imap.x.com'))
+      .resolves.toEqual({ ...found('pw', 'acct-a'), legacyInsecureTLS: true });
   });
 
 });
@@ -464,23 +481,24 @@ describe('resolveVaultPassword — legacy entries without a recorded transport',
       imapConfig: { host: 'imap.x.com', allowInsecureTLS: true, security: 'none' },
       smtpConfig: { host: 'smtp.x.com', security: 'ssl' },
     }]);
+    // The registry's retired allowInsecureTLS binds nothing (CASA 4.1.2).
     await expect(resolveVaultPassword(['acct-a'], 'imap', 'imap.x.com'))
-      .resolves.toEqual(found('pw', 'acct-a', { allowInsecureTLS: true, allowPlaintext: true }));
+      .resolves.toEqual(found('pw', 'acct-a', UNENCRYPTED));
     await expect(resolveVaultPassword(['acct-a'], 'smtp', 'smtp.x.com')).resolves.toEqual(found('s', 'acct-a'));
     expect(await getAccountSecrets('acct-a')).toEqual({
-      imap: { password: 'pw', host: 'imap.x.com', allowInsecureTLS: true, allowPlaintext: true },
+      imap: { password: 'pw', host: 'imap.x.com', ...UNENCRYPTED },
       smtp: { password: 's', host: 'smtp.x.com', ...STRICT },
     });
     // Bound: the next startup's registry does not move it.
     atStartup([]);
     await expect(resolveVaultPassword(['acct-a'], 'imap', 'imap.x.com'))
-      .resolves.toEqual(found('pw', 'acct-a', { allowInsecureTLS: true, allowPlaintext: true }));
+      .resolves.toEqual(found('pw', 'acct-a', UNENCRYPTED));
   });
 
   // THE bypass the review found. Breaks: before the app happens to use a
   // legacy password (another account's sending password, an account without
-  // background sync), a compromised window writes "None" / "allow self-signed"
-  // into the registry and the password is bound — and sent — that way.
+  // background sync), a compromised window writes "None" into the registry and
+  // the password is bound — and sent — that way.
   it('ignores registry writes made after startup', async () => {
     legacyVault({ 'acct-b': { smtp: { password: 's', host: 'smtp.b.com' } } });
     atStartup([{ id: 'acct-b', email: 'b@b.com', imapConfig: { host: 'imap.b.com' }, smtpConfig: { host: 'smtp.b.com', security: 'ssl' } }]);
@@ -488,7 +506,7 @@ describe('resolveVaultPassword — legacy entries without a recorded transport',
     await expect(resolveVaultPassword(['acct-b'], 'smtp', 'smtp.b.com')).resolves.toEqual(found('s', 'acct-b'));
   });
 
-  // An OAuth registry config never grants either relaxation to the password.
+  // An OAuth registry config never grants a relaxation to the password.
   it('reads an OAuth registry config as strict', async () => {
     legacyVault({ 'acct-a': { imap: { password: 'pw', host: 'imap.x.com' } } });
     atStartup([{ id: 'acct-a', email: 'a@x.com', imapConfig: { host: 'imap.x.com', authMethod: 'oauth2', allowInsecureTLS: true, security: 'none' } }]);
@@ -508,18 +526,18 @@ describe('resolveVaultPassword — legacy entries without a recorded transport',
 
   // Fills only what is missing. Breaks: a partly-recorded entry is re-decided.
   it('keeps a relaxation the entry already records', async () => {
-    legacyVault({ 'acct-a': { imap: { password: 'pw', host: 'imap.x.com', allowInsecureTLS: true } } });
+    legacyVault({ 'acct-a': { imap: { password: 'pw', host: 'imap.x.com', allowPlaintext: true } } });
     atStartup([]);
-    await expect(resolveVaultPassword(['acct-a'], 'imap', 'imap.x.com')).resolves.toEqual(found('pw', 'acct-a', SELF_SIGNED));
+    await expect(resolveVaultPassword(['acct-a'], 'imap', 'imap.x.com')).resolves.toEqual(found('pw', 'acct-a', UNENCRYPTED));
   });
 
   // The registry only matters for entries that record nothing. Breaks: every
   // saved password stops connecting whenever the registry can't be read.
   it('uses an entry that records its transport even with no startup snapshot', async () => {
-    await setAccountSecrets('acct-a', { imap: { password: 'pw', host: 'imap.x.com', allowInsecureTLS: true } });
+    await setAccountSecrets('acct-a', { imap: { password: 'pw', host: 'imap.x.com', allowPlaintext: true } });
     h.registryThrows = true;
     captureRegistryForLegacyBinding();
-    await expect(resolveVaultPassword(['acct-a'], 'imap', 'imap.x.com')).resolves.toEqual(found('pw', 'acct-a', SELF_SIGNED));
+    await expect(resolveVaultPassword(['acct-a'], 'imap', 'imap.x.com')).resolves.toEqual(found('pw', 'acct-a', UNENCRYPTED));
   });
 
   // No snapshot is not "no record". Breaks: a registry that could not be read
@@ -538,56 +556,61 @@ describe('withSavedPassword', () => {
   const saved = (transport = STRICT): VaultPasswordFound => ({ status: 'found', password: 'pw', transport, id: 'acct-a' });
   const config = { host: 'imap.x.com', port: 993, username: 'a@x.com', authMethod: 'password' as const, security: 'ssl' as const };
 
+  // Changed deliberately (certificate pinning): the first case used to keep a
+  // granted `allowInsecureTLS`; the retired switch is now dropped from the
+  // config rather than passed through.
   it('injects the password for a connect asking for no more than was saved', () => {
-    expect(withSavedPassword(config, 'imap', saved())).toEqual({ config: { ...config, password: 'pw', allowInsecureTLS: false } });
-    expect(withSavedPassword({ ...config, allowInsecureTLS: true }, 'imap', saved(SELF_SIGNED)))
-      .toEqual({ config: { ...config, password: 'pw', allowInsecureTLS: true } });
+    expect(withSavedPassword(config, 'imap', saved())).toEqual({ config: { ...config, password: 'pw' } });
+    expect(withSavedPassword({ ...config, security: 'none' as const }, 'imap', saved(UNENCRYPTED)))
+      .toEqual({ config: { ...config, security: 'none', password: 'pw' } });
   });
 
-  // THE finding. Breaks: a compromised window adds "allow self-signed" (or
-  // 'none') to a saved account's connect, and main hands the real password to
-  // a man-in-the-middle.
+  // THE finding. Breaks: a compromised window adds 'none' to a saved account's
+  // connect, and main hands the real password over in cleartext. Changed
+  // deliberately (certificate pinning): the "allow self-signed" refusal is gone
+  // with the switch — a config carrying it is not relaxed, so it is not refused.
   it('refuses a connect asking for a relaxation the password was not saved with', () => {
-    expect(withSavedPassword({ ...config, allowInsecureTLS: true }, 'imap', saved())).toEqual({
-      refusal: "Your saved mailbox password was saved for a connection that checks imap.x.com's certificate. Re-enter your password to connect without checking it.",
-    });
-    expect(withSavedPassword({ ...config, security: 'none' as const }, 'imap', saved(SELF_SIGNED))).toEqual({
+    expect(withSavedPassword({ ...config, security: 'none' as const }, 'imap', saved())).toEqual({
       refusal: 'Your saved mailbox password was saved for an encrypted connection to imap.x.com. Re-enter your password to connect without encryption.',
     });
   });
 
-  // Tightening is the user's call. Breaks: unticking "allow self-signed" is ignored.
+  // CASA 4.1.2. Breaks: an old config's "allow self-signed" survives into the
+  // connect with the saved password, or a pin the window put on the config is
+  // dialled with the saved password (only main's store may supply one).
+  it('drops the retired switch and any pin from the window', () => {
+    const fromWindow = { ...config, allowInsecureTLS: true, certificatePin: { sha256: 'AB', pem: 'ATTACKER' } };
+    expect(withSavedPassword(fromWindow, 'imap', saved())).toEqual({ config: { ...config, password: 'pw' } });
+  });
+
+  // Tightening is the user's call. Breaks: choosing encryption again is ignored.
   it('lets a connect be stricter than the password was saved for', () => {
-    const both = { allowInsecureTLS: true, allowPlaintext: true };
-    expect(withSavedPassword(config, 'imap', saved(both))).toEqual({ config: { ...config, password: 'pw', allowInsecureTLS: false } });
+    expect(withSavedPassword(config, 'imap', saved(UNENCRYPTED))).toEqual({ config: { ...config, password: 'pw' } });
   });
 });
 
 describe('narrowSavedTransport', () => {
-  const both = { allowInsecureTLS: true, allowPlaintext: true };
-  const savedBoth = async (): Promise<VaultPasswordFound> => {
-    await setAccountSecrets('acct-a', { imap: { password: 'pw', host: 'imap.x.com', ...both } });
-    return { status: 'found', password: 'pw', transport: both, id: 'acct-a' };
+  const savedUnencrypted = async (): Promise<VaultPasswordFound> => {
+    await setAccountSecrets('acct-a', { imap: { password: 'pw', host: 'imap.x.com', ...UNENCRYPTED } });
+    return { status: 'found', password: 'pw', transport: UNENCRYPTED, id: 'acct-a' };
   };
 
-  // A verified, encrypted connection to that server just worked. Breaks: the
-  // user's switch back to "verify" never sticks, so a later config can switch
-  // the saved password back to an unverified connection.
-  it('switches off the relaxations a working connection did without', async () => {
-    await narrowSavedTransport('imap', await savedBoth(), { security: 'starttls' });
+  // An encrypted connection to that server just worked. Breaks: the user's
+  // switch back to encryption never sticks, so a later config can switch the
+  // saved password back to an unencrypted connection.
+  it('switches off the relaxation a working connection did without', async () => {
+    await narrowSavedTransport('imap', await savedUnencrypted(), { security: 'starttls' });
     expect((await getAccountSecrets('acct-a'))?.imap).toEqual({ password: 'pw', host: 'imap.x.com', ...STRICT });
   });
 
-  it('keeps the relaxations the connection used', async () => {
-    await narrowSavedTransport('imap', await savedBoth(), { allowInsecureTLS: true, security: 'none' });
-    expect((await getAccountSecrets('acct-a'))?.imap).toEqual({ password: 'pw', host: 'imap.x.com', ...both });
-    await narrowSavedTransport('imap', await savedBoth(), { allowInsecureTLS: true, security: 'ssl' });
-    expect((await getAccountSecrets('acct-a'))?.imap).toEqual({ password: 'pw', host: 'imap.x.com', allowInsecureTLS: true, allowPlaintext: false });
+  it('keeps the relaxation the connection used', async () => {
+    await narrowSavedTransport('imap', await savedUnencrypted(), { security: 'none' });
+    expect((await getAccountSecrets('acct-a'))?.imap).toEqual({ password: 'pw', host: 'imap.x.com', ...UNENCRYPTED });
   });
 
   // Best-effort: a vault that can't be written must not fail a working connect.
   it('swallows a write failure', async () => {
-    const saved = await savedBoth();
+    const saved = await savedUnencrypted();
     dbState.blobs.set('secure-credentials', Buffer.from('garbage'));
     await expect(narrowSavedTransport('imap', saved, {})).resolves.toBeUndefined();
   });
@@ -596,7 +619,7 @@ describe('narrowSavedTransport', () => {
 describe('transportMismatchMessage', () => {
   // Breaks: the user sees a vague error and can't tell what to do.
   it('says what the saved password allows and to re-enter it', () => {
-    expect(transportMismatchMessage('smtp', 'smtp.x.com', 'insecure-tls')).toContain('Your saved sending password');
+    expect(transportMismatchMessage('smtp', 'smtp.x.com', 'plaintext')).toContain('Your saved sending password');
     expect(transportMismatchMessage('smtp', 'smtp.x.com', 'plaintext')).toContain('Re-enter your password to connect without encryption.');
   });
 });
