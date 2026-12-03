@@ -83,6 +83,7 @@ export {
   isQuotaError,
   isRateLimited,
   isStartTlsUnavailableError,
+  isSecurityRefusalError,
   STARTTLS_UNAVAILABLE,
   getSuggestedBackoffMs,
   describeNetworkError,

@@ -28,6 +28,7 @@ import { Worker } from 'node:worker_threads';
 
 import {
   accountLogLabel,
+  errorDiagnostic,
   compactionEstimate,
   formatBytes,
   hasCompactionHeadroom,
@@ -38,7 +39,7 @@ import {
 } from '@sarvinbox/core';
 import { app } from 'electron';
 
-import { getAccountRuntime } from '../shared';
+import { getAccountRuntime, getCurrentAccountId, setCurrentAccount } from '../shared';
 import type { CompactWorkerResult } from '../workers/db-compact.worker';
 
 import {
@@ -50,6 +51,7 @@ import {
   releaseAccountMaintenance,
 } from './accounts-runtime';
 import { getDbEncryptionKey } from './db-key-store';
+import { rebindOutboxStorage } from './outbox-service';
 
 
 
@@ -209,6 +211,9 @@ export async function compactAccountDatabase(accountId: string): Promise<Compact
   }
 
   inFlightAccountId = accountId;
+  // Read BEFORE the quiesce: closing the active account drops main back to the
+  // pre-account slot, and the reopen must know to point it here again.
+  const wasActive = getCurrentAccountId() === accountId;
   const startedAt = Date.now();
   const dbPath = accountDbPath(accountId);
   logger.info(
@@ -280,10 +285,53 @@ export async function compactAccountDatabase(accountId: string): Promise<Compact
     // account, so leaving it set would turn our own reopen into a no-op and
     // strand the user with a mailbox that stays closed until restart.
     releaseAccountMaintenance(accountId);
+    await reopenAfterCompaction(accountId, wasActive);
+  }
+}
+
+/** Waits between reopen attempts after a compaction (ms); one fewer than the attempts. */
+const REOPEN_RETRY_DELAYS_MS = [50, 250];
+
+/**
+ * Bring a compacted account back, and — when it was the ACTIVE account — point
+ * main at it again.
+ *
+ * The reopen reads the account registry (ensureAccountRuntime opens only a
+ * configured account). The account was configured when the compaction began, so
+ * a read that THROWS right after a minutes-long VACUUM is a transient failure,
+ * not an answer: it is retried, or the mailbox would stay closed until restart.
+ * A `null` IS an answer (removed meanwhile, or held again) and is not retried.
+ *
+ * The quiesce unregistered the runtime, which drops an active account's pointer
+ * to the pre-account slot. Nothing else ever pointed it back: every following
+ * call failed "Storage not initialized", and a legacy primary (sarvinbox.db)
+ * never recovered at all — imap:connect's self-activation only adopts a per-id
+ * database. Restored here unless the user switched to another account meanwhile.
+ */
+async function reopenAfterCompaction(accountId: string, wasActive: boolean): Promise<void> {
+  let reopened = false;
+  for (let attempt = 0; ; attempt++) {
     try {
-      await ensureAccountRuntime(accountId);
+      reopened = !!(await ensureAccountRuntime(accountId));
+      break;
     } catch (error) {
-      logger.error(`[Compact] FAILED to reopen ${accountLogLabel(accountId)} after compaction`, error);
+      const delay = REOPEN_RETRY_DELAYS_MS[attempt];
+      logger.error(
+        `[Compact] FAILED to reopen ${accountLogLabel(accountId)} after compaction ` +
+          `(attempt ${attempt + 1} of ${REOPEN_RETRY_DELAYS_MS.length + 1})`,
+        errorDiagnostic(error),
+      );
+      if (delay === undefined) return;
+      await new Promise((resolve) => setTimeout(resolve, delay));
     }
+  }
+  if (reopened && wasActive && getCurrentAccountId() === null) {
+    setCurrentAccount(accountId);
+    try {
+      rebindOutboxStorage();
+    } catch (error) {
+      logger.warn(`[Compact] rebinding the outbox of ${accountLogLabel(accountId)} failed`, errorDiagnostic(error));
+    }
+    logger.info(`[Compact] ${accountLogLabel(accountId)} is active again`);
   }
 }

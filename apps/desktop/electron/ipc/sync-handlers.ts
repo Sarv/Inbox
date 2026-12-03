@@ -5,15 +5,17 @@
  */
 
 import type { IMAPConfig, SyncEngineOptions } from '@sarvinbox/core';
-import { failureCause, folderLogLabel, accountLogLabel, withTimeout, transportOptInsOf, limitTransport, ImapFlowClient, isAuthError, isQuotaError, isStartTlsUnavailableError, isTerminalOAuthError, createLogger, LogAggregator, planFolderDrift, applyFolderDrift, STARTTLS_UNAVAILABLE } from '@sarvinbox/core';
+import { failureCause, folderLogLabel, accountLogLabel, withTimeout, limitTransport, ImapFlowClient, isAuthError, isQuotaError, isStartTlsUnavailableError, isCertificateUntrustedError, isTerminalOAuthError, createLogger, LogAggregator, planFolderDrift, applyFolderDrift, resolveConnectionSecurity, STARTTLS_UNAVAILABLE, CERTIFICATE_UNTRUSTED } from '@sarvinbox/core';
 import { ipcMain } from 'electron';
 
 import { identifyClient } from '../sentry';
+import { noteVerifiedAccount } from '../services/account-add-proof';
 import { ensureAccountRuntime, accountInboxUnread, accountDbExists } from '../services/accounts-runtime';
 // Static import (not require()): the bundled main.js has no on-disk services
 // file, so a runtime require() throws "Cannot find module".
 import { kickBackfillScheduler } from '../services/backfill-scheduler';
 import { kickBodyPrefetchScheduler } from '../services/body-prefetch-scheduler';
+import { applyCertificatePin, requestingWindow, withCertificateApproval, type CertificateTrustRequest } from '../services/certificate-trust';
 import { markConnectionUnstable } from '../services/connection-health';
 import { saveImapAccount, loadImapAccount, clearImapAccount, forgetImapAccountFor } from '../services/imap-account-store';
 import { getAccessTokenForMailHost, attachImapBearer } from '../services/oauth-service';
@@ -79,6 +81,25 @@ function resolveVaultImapPassword(
 }
 
 /**
+ * Whom to ask when an ARMED IMAP connect was refused over its certificate (CASA
+ * 4.1.2), or null for OAuth, which never uses pins. The server and port are the
+ * ones the connect dialled, and a pin approved is bound to exactly them; what
+ * the dialog says about the account comes from main's own records, never from
+ * this config.
+ */
+function imapCertificateRequest(event: unknown, config: IMAPConfig, accountId: string | undefined): CertificateTrustRequest | null {
+  if (!config || config.authMethod === 'oauth2' || !config.host) return null;
+  return {
+    kind: 'imap',
+    ids: vaultIdCandidates(accountId, config.username, config.host),
+    host: config.host,
+    port: config.port,
+    security: resolveConnectionSecurity(config),
+    window: requestingWindow(event),
+  };
+}
+
+/**
  * Resolve the vault password as a PROMISE that settles the instant the data is
  * available, then the caller proceeds — no fixed delay. At app launch the connect
  * can fire before the OS keychain / vault is readable, so the first read may miss
@@ -123,7 +144,7 @@ function resolveVaultImapPasswordWaiting(
  * Shared by the `imap:probeCredentials` IPC (gating account overwrites) and the
  * oauth2→password self-heal in `imap:connect`.
  */
-async function probeImapCredentials(config: IMAPConfig): Promise<{ success: boolean; error?: string }> {
+async function probeImapCredentials(config: IMAPConfig): Promise<{ success: boolean; error?: string; code?: string }> {
   const client = new ImapFlowClient();
   // A probe reports its outcome purely through connect()'s resolve/reject, so
   // silence the client's own error channel BEFORE connecting. This is not
@@ -144,7 +165,8 @@ async function probeImapCredentials(config: IMAPConfig): Promise<{ success: bool
   } catch (error) {
     // Expected outcome for bad credentials — log at info, not error.
     logger.info('[Main] probeCredentials rejected:', (error as Error).message);
-    return { success: false, error: (error as Error).message };
+    // An untrusted certificate is tagged, so the caller can offer it for review.
+    return { success: false, error: (error as Error).message, ...(isCertificateUntrustedError(error) ? { code: CERTIFICATE_UNTRUSTED } : {}) };
   } finally {
     // Never leave the probe socket open, even when connect() threw midway.
     try { await client.disconnect(); } catch { /* nothing to tear down */ }
@@ -372,7 +394,18 @@ export function registerSyncHandlers(): void {
   /**
    * Connect to IMAP server
    */
-  ipcMain.handle('imap:connect', async (_event, config: IMAPConfig, accountId?: string) => {
+  // A connect refused over the server's certificate (CASA 4.1.2): when the
+  // user started it from a form (armed via certificates:review), main asks in
+  // its own dialog and, on approval, connects once more with the new pin — for
+  // the account still on screen, or not at all. Focus/online reconnects are not
+  // armed: they get the refusal at once, and the window points to the settings.
+  ipcMain.handle('imap:connect', (event, config: IMAPConfig, accountId?: string) => withCertificateApproval(
+    () => connectImap(config, accountId),
+    () => imapCertificateRequest(event, config, accountId),
+    { sameTarget: () => getCurrentAccountId() },
+  ));
+
+  async function connectImap(config: IMAPConfig, accountId?: string) {
     // App is shutting down — refuse to (re)establish connections. The renderer's
     // periodic timers keep firing during teardown; without this they resurrect
     // the IMAP connection AFTER we disconnected it, so the process can't settle.
@@ -390,9 +423,11 @@ export function registerSyncHandlers(): void {
       // never runs and EVERY IPC fails "Storage not initialized" — the app bricks
       // despite the account's DB being safe on disk. The renderer still hands us
       // the accountId here, so activate it ourselves. Guarded by accountDbExists
-      // so we only REUSE an existing DB, never create a blank one.
-      if (!getSyncEngine() && accountId && accountDbExists(accountId)) {
-        await ensureAccountRuntime(accountId);
+      // so we only REUSE an existing DB, never create a blank one, and by the
+      // registry (inside ensureAccountRuntime) so a configured account's DB is
+      // the only one adopted. The pointer moves only once the runtime opened:
+      // an id that was refused must not leave main on an empty slot.
+      if (!getSyncEngine() && accountId && accountDbExists(accountId) && await ensureAccountRuntime(accountId)) {
         setCurrentAccount(accountId);
         logger.info(`[Main] imap:connect self-activated account ${accountLogLabel(accountId)} (storage was uninitialized)`);
       }
@@ -508,6 +543,11 @@ export function registerSyncHandlers(): void {
         }
       }
 
+      // The certificate this account approved for this server, or none (normal
+      // verification) — never one the config arrived with. Applied to the ONE
+      // config that the primary, the pool and every reconnect dial with.
+      config = await applyCertificatePin(config, 'imap', vaultIdCandidates(accountId, config.username, config.host));
+
       // Never connect a password-auth account with no password. It fails with
       // "No password configured" AND connection-manager latches the config, so
       // every subsequent auto-reconnect re-hammers the same password-less config
@@ -518,9 +558,9 @@ export function registerSyncHandlers(): void {
         return { success: false, error: 'Credentials not ready — will retry', retryable: true };
       }
 
-      // Certificate checks are decided in core (resolveTlsOptions): on unless a
-      // password account opted out, and a saved password's opt-out is the one
-      // saved with it (above). attachImapBearer wires a fresh-token resolver for
+      // Certificate checks are decided in core (resolveTlsOptions): always on,
+      // and a pinned password account accepts exactly its approved certificate
+      // (above). attachImapBearer wires a fresh-token resolver for
       // OAuth so the pool + reconnects never authenticate with a token that
       // expired after pool init (no-op for password auth). This single config
       // flows into both connect() and initializePool(), and is what
@@ -670,13 +710,14 @@ export function registerSyncHandlers(): void {
           }
         });
         // The server stopped encrypting a STARTTLS account mid-session (CASA
-        // M-5): reconnects have stopped. Tell the renderer what to change. The
+        // M-5), or now presents a certificate the account does not trust (CASA
+        // 4.1.2): reconnects have stopped. Tell the renderer what to change. The
         // saved config is KEPT — the credentials were never rejected.
         syncEngine.onSecurityError((error) => {
           if (!isActiveEngine()) return;
           const win = getMainWindow();
           if (win && !win.isDestroyed()) {
-            win.webContents.send('imap:security-error', error.message);
+            win.webContents.send('imap:security-error', error.message, isCertificateUntrustedError(error) ? CERTIFICATE_UNTRUSTED : STARTTLS_UNAVAILABLE);
           }
         });
       }
@@ -717,12 +758,12 @@ export function registerSyncHandlers(): void {
           password: (config as any).password ?? '',
           authMethod: config.authMethod,
           oauthProvider: config.oauthProvider,
-          // Connection security and the self-signed opt-in are part of the
-          // account: dropping them here made a recovered 'none' account dial
-          // as STARTTLS-required, and a self-signed one fail verification.
-          // What was actually used, not what the request asked for.
+          // Connection security is part of the account: dropping it here made
+          // a recovered 'none' account dial as STARTTLS-required. What was
+          // actually used, not what the request asked for. An approved
+          // certificate is not kept here: it lives with the saved credentials
+          // and is applied by main on every connect.
           security: config.security,
-          allowInsecureTLS: transportOptInsOf(config).allowInsecureTLS,
         }).catch((e) => logger.error('[Main] saveImapAccount failed:', e));
       }
 
@@ -748,6 +789,13 @@ export function registerSyncHandlers(): void {
         logger.warn(`[Main] connect refused — STARTTLS is required for ${config.host} but the server did not encrypt the session`);
         return { success: false, error: (error as Error).message, retryable: false, code: STARTTLS_UNAVAILABLE };
       }
+      // The server's certificate is not trusted (CASA 4.1.2): settled until the
+      // user approves one, never parked as a blip; the password was never sent.
+      // The wrapper around this handler offers the certificate for review.
+      if (isCertificateUntrustedError(error)) {
+        logger.warn(`[Main] connect refused — the incoming server's certificate is not trusted for ${accountLogLabel(accountId ?? getCurrentAccountId() ?? undefined)}`);
+        return { success: false, error: (error as Error).message, retryable: false, code: CERTIFICATE_UNTRUSTED };
+      }
       logger.error('IMAP connect error:', error);
       const quotaKey = accountId ?? getCurrentAccountId();
       // Quota ("too many simultaneous connections"): tear our engine down so a
@@ -772,7 +820,7 @@ export function registerSyncHandlers(): void {
         retryable: parked.reason !== null,
       };
     }
-  });
+  }
 
   /**
    * Prove a candidate set of credentials can actually authenticate, WITHOUT
@@ -788,7 +836,12 @@ export function registerSyncHandlers(): void {
    * "can THESE credentials connect?". OAuth is the one exception: the renderer
    * never holds tokens, so we resolve it from the main-process store here.
    */
-  ipcMain.handle('imap:probeCredentials', async (_event, config: IMAPConfig) => {
+  //
+  // A password probe dials with the certificate approved for the account it is
+  // about to become (`accountId`, from the add-account flow), and an untrusted
+  // certificate is offered for review here — the probe is a new account's first
+  // connect, so this is where a self-signed server is first approved.
+  ipcMain.handle('imap:probeCredentials', (event, config: IMAPConfig, accountId?: string) => withCertificateApproval(async () => {
     let probeConfig = config;
     if (config.authMethod === 'oauth2') {
       if (!config.oauthProvider) {
@@ -803,8 +856,14 @@ export function registerSyncHandlers(): void {
         return { success: false, error: (error as Error).message };
       }
     }
-    return probeImapCredentials(probeConfig);
-  });
+    probeConfig = await applyCertificatePin(probeConfig, 'imap', vaultIdCandidates(accountId, config.username, config.host));
+    const probe = await probeImapCredentials(probeConfig);
+    // Main's own proof that this address signed in: the one thing that lets
+    // accounts:setActive open a database for an account not yet in the
+    // registry (the add flow). See account-add-proof.
+    if (probe.success) noteVerifiedAccount(config.username, config.host);
+    return probe;
+  }, () => imapCertificateRequest(event, config, accountId)));
 
   /**
    * Disconnect from IMAP server
@@ -1283,7 +1342,12 @@ export function registerSyncHandlers(): void {
   // The active account is untouched (it has its own IDLE). New-email events from
   // this sync flow through the shared emitter but are filtered out by the active
   // idle-bridge's belongsToActive guard, so they never disturb the active view.
-  ipcMain.handle('accounts:backgroundSync', async (_event, opts: { accountId: string; config: IMAPConfig }) => {
+  // Background sync never asks about a certificate (CASA 4.1.2): a refusal
+  // comes back at once, tagged, and is reviewed from Settings → Accounts. An
+  // unanswered dialog can never hold a background cycle either.
+  ipcMain.handle('accounts:backgroundSync', (_event, opts: { accountId: string; config: IMAPConfig }) => backgroundSync(opts));
+
+  async function backgroundSync(opts: { accountId: string; config: IMAPConfig }) {
     if (getIsQuitting()) return { success: true, data: { skipped: true } };
     const { accountId, config } = opts ?? ({} as { accountId: string; config: IMAPConfig });
     // Unread for the "All Inboxes" badge / account switcher — INBOX distinct-thread
@@ -1315,6 +1379,8 @@ export function registerSyncHandlers(): void {
         return { success: true, data: { unread: await totalUnread(getStorageFor(accountId) ?? getStorage()), skipped: true } };
       }
 
+      // Registry-checked inside: an account that is not configured (a removed
+      // one the renderer's timer still names) gets no runtime and no database.
       const rt = await ensureAccountRuntime(accountId);
       if (!rt?.storage || !rt.syncEngine) return { success: false, error: 'Runtime unavailable' };
       const engine = rt.syncEngine;
@@ -1377,6 +1443,8 @@ export function registerSyncHandlers(): void {
             bgSaved = vaulted;
           }
         }
+        // The account's approved certificate for this server, or none.
+        cfg = await applyCertificatePin(cfg, 'imap', vaultIdCandidates(accountId, cfg.username, cfg.host));
         // Don't connect password-less (fails "No password configured" and latches
         // that config for auto-reconnect to hammer). Skip this cycle; the next
         // background tick retries once the vault is readable.
@@ -1448,6 +1516,12 @@ export function registerSyncHandlers(): void {
       // aborts/closes it so it releases back to the server instead of leaking.
       try { await getSyncEngineFor(accountId)?.disconnect?.(); } catch { /* best effort */ }
 
+      // An untrusted certificate (CASA 4.1.2): settled, never parked as a blip.
+      if (isCertificateUntrustedError(error)) {
+        logger.warn(`[Accounts] backgroundSync: the incoming server's certificate is not trusted for ${accountLogLabel(accountId)}`);
+        return { success: false, error: (error as Error).message, retryable: false, code: CERTIFICATE_UNTRUSTED };
+      }
+
       // "Too many simultaneous connections" (or a connect timeout, usually the
       // same saturated condition) — park this account via the shared back-off so
       // the next cycles (and the active-account path) don't keep hammering the
@@ -1464,5 +1538,5 @@ export function registerSyncHandlers(): void {
       logger.warn('[Accounts] backgroundSync failed for', accountLogLabel(accountId), (error as Error).message);
       return { success: false, error: (error as Error).message };
     }
-  });
+  }
 }

@@ -41,6 +41,14 @@ export interface PgpComposeState {
   resolving: boolean;
   /** What the send carries; undefined when OpenPGP is not in play. */
   request: SendPgpRequest | undefined;
+  /**
+   * Encryption was asked for — the user's toggle, or the request a send
+   * refused for a locked key restored — but nothing can carry it now: the From
+   * address has no key (an alias swapped for the primary), or its defaults
+   * have not loaded. The composer must not send: the request would be
+   * undefined, and the mail would go out in plaintext.
+   */
+  downgrade: boolean;
 }
 
 export function pgpComposeState(input: PgpComposeInput): PgpComposeState {
@@ -58,6 +66,7 @@ export function pgpComposeState(input: PgpComposeInput): PgpComposeState {
     missing,
     resolving: available && input.keys === null,
     request: available ? { encrypt, sign } : undefined,
+    downgrade: !available && input.encryptOverride === true,
   };
 }
 

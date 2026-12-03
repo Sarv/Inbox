@@ -47,10 +47,15 @@ vi.mock('../../../../electron/services/accounts-runtime', () => ({
     return { storage, syncEngine: null };
   }),
 }));
-vi.mock('../../../../electron/services/accounts-registry', () => ({
-  resolveAccountIdentity: () => ({ email: 'me@me.test', name: 'Me', aliases: ['me@me.test'] }),
-  readRegistryAccounts: () => [{ id: 'acct-a' }, { id: 'acct-b' }],
-}));
+vi.mock('../../../../electron/services/accounts-registry', () => {
+  const readRegistryAccounts = () => [{ id: 'acct-a' }, { id: 'acct-b' }];
+  return {
+    resolveAccountIdentity: () => ({ email: 'me@me.test', name: 'Me', aliases: ['me@me.test'] }),
+    readRegistryAccounts,
+    // The shared membership check, read through this mock's registry.
+    isRegisteredAccountId: (id: string) => readRegistryAccounts().some((a) => a.id === id),
+  };
+});
 vi.mock('../../../../electron/services/agent-config-store', () => ({ saveAgentConfig: vi.fn(), loadAgentConfig: vi.fn() }));
 vi.mock('../../../../electron/services/unified-pipeline-service', () => ({
   getIntelligence: vi.fn(() => null),

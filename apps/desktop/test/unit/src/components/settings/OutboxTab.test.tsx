@@ -1,4 +1,5 @@
 // @vitest-environment happy-dom
+import { PGP_UNLOCK_THEN_RETRY_MESSAGE } from '@sarvinbox/core/pgp-failure';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { OutboxTab } from '../../../../../src/components/settings/OutboxTab';
@@ -236,6 +237,21 @@ describe('OutboxTab delivered rows', () => {
   it('badges a dead-lettered send as failed', async () => {
     const view = await show([row({ status: 'failed', retryCount: 5, lastError: 'mailbox unavailable' })]);
     expect(view.container.textContent).toContain('Failed');
+    view.unmount();
+  });
+
+  // Breaks: a queued send that met an OpenPGP key locked this session (a
+  // scheduled send after a restart) dead-ends with nothing saying the fix —
+  // main stores the fixed "unlock, then retry" text as the row's error, and
+  // Retry must send it once the key is unlocked.
+  it('shows a send refused for a locked key with what to do, and retries it', async () => {
+    api.outbox.retry.mockResolvedValueOnce({ success: true, data: { outcome: 'sent', connected: true, lastError: null } } as never);
+    const view = await show([row({ status: 'failed', lastError: PGP_UNLOCK_THEN_RETRY_MESSAGE })]);
+    expect(view.container.textContent).toContain('Unlock your key in Settings → Encryption, then retry.');
+    fire(view.byLabel('Retry send'), 'click');
+    await settle();
+    expect(api.outbox.retry).toHaveBeenCalledWith(21);
+    expect(view.container.textContent).toContain('Message sent.');
     view.unmount();
   });
 });

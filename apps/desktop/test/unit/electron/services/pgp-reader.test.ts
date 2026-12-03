@@ -1,7 +1,9 @@
+import { getLogLevel, setLogLevel, setLogSink } from '@sarvinbox/core';
 import {
   encryptOutgoingMime,
   generateKeyPair,
-  PGP_DECRYPT_FAILED_MESSAGE,
+  PGP_FAILURE_MESSAGE,
+  PgpKeyError,
   readAnyKey,
   readUnlockedPrivateKey,
   signOutgoingMime,
@@ -10,15 +12,19 @@ import {
 import * as openpgp from 'openpgp';
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 
-import { OPENED_CACHE_SIZE, PGP_OPEN_FAILED_MESSAGE, PgpReader, type StoredSource } from '../../../../electron/services/pgp-reader';
+import { captureLogs } from '../../../../../../packages/core/src/test-support/log-capture';
+import { PgpKeyringError } from '../../../../electron/services/pgp-keyring';
+import { OPENED_CACHE_SIZE, PgpReader, type StoredSource } from '../../../../electron/services/pgp-reader';
 import { SealError } from '../../../../electron/services/pgp-secret-seal';
 
 /**
  * Decrypt-on-view. What this protects: an encrypted message that will not
- * open in the reader; a "locked" or "no key" state shown as a crash; a green
- * signature badge on mail whose key speaks for someone other than From; and
- * plaintext attachments lingering in memory after the user deleted their key.
+ * open in the reader; a locked key shown as a crash instead of a prompt; a
+ * failure whose answer differs with its cause (CASA 4.1.4); a green signature
+ * badge on mail whose key speaks for someone other than From; and plaintext
+ * attachments lingering in memory after the user deleted their key.
  */
+const FAILED = { ok: false, code: 'failed', error: PGP_FAILURE_MESSAGE } as const;
 const inner = Buffer.from(
   [
     'MIME-Version: 1.0',
@@ -105,52 +111,64 @@ describe('PgpReader.open', () => {
     expect(await noFrom.open('e1')).toMatchObject({ signature: { fromMatches: false } });
   });
 
-  // Breaks: a message nobody's key opens shows as a crash instead of "no key".
-  it('returns the PgpOpenError code when no key opens it', async () => {
+  // Changed deliberately (CASA 4.1.4): this used to answer `no-key` with its own sentence.
+  // Breaks: a message nobody's key opens shows as a crash, or reads
+  // differently from a damaged one ("none of your keys" tells a sender which
+  // key IDs the user holds).
+  it('answers a message no key opens like any other failure', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     const { reader } = readerWith({ raw: encryptedRaw, fromAddress: 'gee@example.org' }, () => ({
       decryptionKeys: [],
       verificationKeys: [],
     }));
-    expect(await reader.open('e1')).toMatchObject({ ok: false, code: 'no-key' });
+    expect(await reader.open('e1')).toEqual(FAILED);
     expect(reader.attachment('e1', undefined, 0)).toBeNull();
   });
 
+  // Breaks: a key that is only locked reads as a failure, so the reader offers no passphrase prompt.
+  it('answers a locked key with the locked prompt and the same sentence', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const { reader } = readerWith({ raw: encryptedRaw, fromAddress: 'gee@example.org' }, () => ({
+      decryptionKeys: [],
+      lockedKeys: [rita],
+      verificationKeys: [],
+    }));
+    expect(await reader.open('e1')).toEqual({ ok: false, code: 'locked', error: PGP_FAILURE_MESSAGE });
+  });
+
+  // Changed deliberately (CASA 4.1.4): a source failure used to answer `unavailable` and quote the fetch error.
   // Breaks: a message whose source is gone (deleted on the server, offline)
-  // hangs the reader or throws into the renderer.
-  it('reports an unavailable source, thrown or missing', async () => {
-    expect(await readerWith(null).reader.open('e1')).toMatchObject({ ok: false, code: 'unavailable' });
+  // hangs the reader or throws into the renderer — or the fetch's own text
+  // (which can quote a server's reply) reaches the renderer.
+  it('answers a source that is missing or fails to load with the one sentence', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    expect(await readerWith(null).reader.open('e1')).toEqual(FAILED);
     const thrown = readerWith(async () => {
       throw new Error('connection reset');
     });
-    expect(await thrown.reader.open('e1')).toMatchObject({ ok: false, code: 'unavailable', error: expect.stringContaining('connection reset') });
+    expect(await thrown.reader.open('e1')).toEqual(FAILED);
   });
 
-  // Breaks: an unexpected failure (keyring unreadable) escapes as a rejected IPC call —
-  // or (CASA 4.1.4) shows the library's / platform's own text instead of ours.
-  it('maps an unexpected failure to unavailable, with its reason in the log only', async () => {
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+  // Changed deliberately (CASA 4.1.4): an unexpected failure used to answer `unavailable`, and our own
+  // keychain refusal its own sentence.
+  // Breaks: an unexpected failure (keyring unreadable, a keychain that will
+  // not open, an envelope we do not know) escapes as a rejected IPC call, or
+  // reads differently from a decryption failure.
+  it.each([
+    ['a keyring that cannot be read', () => new Error('keyring unreadable')],
+    ['no keychain', () => new SealError('keychain-unavailable')],
+    ['an unknown key envelope', () => new SealError('unknown-format')],
+    ['an unreadable own key', () => new PgpKeyError('bad-key')],
+    ['a missing own key', () => new PgpKeyringError('not-found')],
+    ['a non-Error throw', () => 'boom'],
+  ])('answers %s with the one sentence', async (_name, failure) => {
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     const { reader } = readerWith({ raw: encryptedRaw, fromAddress: 'gee@example.org' }, () => {
-      throw new Error('keyring unreadable');
+      throw failure();
     });
-    expect(await reader.open('e1')).toEqual({ ok: false, code: 'unavailable', error: PGP_OPEN_FAILED_MESSAGE });
-    expect(warnLines(warn)).toEqual([expect.stringContaining('keyring unreadable')]);
-  });
-
-  // Breaks: "the keychain is not available" — decided before any decryption,
-  // and the one thing the user can act on — is flattened into the vague message.
-  it('keeps our own keychain refusal in its own words', async () => {
-    const { reader } = readerWith({ raw: encryptedRaw, fromAddress: 'gee@example.org' }, () => {
-      throw new SealError('This key is sealed by the OS keychain, which is not available', 'keychain-unavailable');
-    });
-    expect(await reader.open('e1')).toEqual({
-      ok: false,
-      code: 'unavailable',
-      error: 'This key is sealed by the OS keychain, which is not available',
-    });
+    expect(await reader.open('e1')).toEqual(FAILED);
   });
 });
-
-const warnLines = (warn: { mock: { calls: unknown[][] } }): string[] => warn.mock.calls.map((call) => call.map(String).join(' '));
 
 describe('PgpReader decryption failures (CASA 4.1.4)', () => {
   /** The encrypted fixture with one bit of its binary ciphertext flipped at `offset` (negative: from the end). */
@@ -162,41 +180,89 @@ describe('PgpReader decryption failures (CASA 4.1.4)', () => {
     return encryptedRaw.replace(armor, rearmored);
   };
 
+  /** What openpgp.js itself says about a ciphertext for rita — text that must reach neither the renderer nor the log. */
+  const libraryReason = async (raw: string): Promise<string> => {
+    const armored = raw.match(/-----BEGIN PGP MESSAGE-----[\s\S]*-----END PGP MESSAGE-----/)![0];
+    try {
+      await openpgp.decrypt({ message: await openpgp.readMessage({ armoredMessage: armored }), decryptionKeys: rita });
+      return 'opened';
+    } catch (error) {
+      return (error as Error).message;
+    }
+  };
+
+  // Changed deliberately (CASA 4.1.4): the log used to carry the library's reason.
   // Breaks: the reader shows "Key Data Integrity failed" for one tampered
   // message and "Modification detected" for another — a decryption oracle for
-  // whoever sent them. The renderer must get one sentence; the log the reason.
-  it('shows the same text for a bad session key and a failed integrity check, and logs each reason', async () => {
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
-    const views = [];
-    for (const raw of [await tampered(40), await tampered(-5)]) {
-      views.push(await readerWith({ raw, fromAddress: 'gee@example.org' }).reader.open('e1'));
+  // whoever sent them — or writes those reasons to app.log, which users attach
+  // to bug reports. The renderer gets one sentence; the log the class and code.
+  it('answers a bad session key, a failed integrity check and garbage alike, and logs only class and code', async () => {
+    const logs = captureLogs({ setLogSink, setLogLevel, getLogLevel });
+    try {
+      const raws = [await tampered(40), await tampered(-5), encryptedRaw.replace(/-----BEGIN PGP MESSAGE-----[\s\S]*-----END PGP MESSAGE-----/, '-----BEGIN PGP MESSAGE-----\r\n\r\nnonsense\r\n-----END PGP MESSAGE-----')];
+      const reasons = await Promise.all(raws.map(libraryReason));
+      // Proof these are three different failures inside the library.
+      expect(new Set(reasons).size).toBe(3);
+      for (const raw of raws) expect(await readerWith({ raw, fromAddress: 'gee@example.org' }).reader.open('e1')).toEqual(FAILED);
+      expect(logs.containing('Could not open OpenPGP message e1')).toEqual([
+        expect.stringContaining("{ name: 'PgpOpenError', code: 'bad-data' }"),
+        expect.stringContaining("{ name: 'PgpOpenError', code: 'bad-data' }"),
+        expect.stringContaining("{ name: 'PgpOpenError', code: 'bad-data' }"),
+      ]);
+      for (const reason of reasons) expect(logs.containing(reason)).toEqual([]);
+      // The log line names the message, never its content.
+      expect(logs.containing('the secret plan')).toEqual([]);
+    } finally {
+      logs.stop();
     }
-    views.forEach((view) => expect(view).toEqual({ ok: false, code: 'bad-data', error: PGP_DECRYPT_FAILED_MESSAGE }));
-    const lines = warnLines(warn);
-    expect(lines).toEqual([
-      expect.stringContaining('Key Data Integrity failed'),
-      expect.stringContaining('Modification detected'),
-    ]);
-    // The log line names the message, never its content.
-    lines.forEach((line) => expect(line).not.toContain('the secret plan'));
   });
 
-  // Breaks: a refusal decided before decrypting ("no key") starts writing log noise for every message the user cannot open.
-  it('logs nothing for a refusal that carries no library reason', async () => {
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
-    const { reader } = readerWith({ raw: encryptedRaw, fromAddress: 'gee@example.org' }, () => ({ decryptionKeys: [], verificationKeys: [] }));
-    expect(await reader.open('e1')).toMatchObject({ ok: false, code: 'no-key' });
-    expect(warn).not.toHaveBeenCalled();
+  // Breaks (CASA 4.1.4): a failure's own text — a fetch error quoting a
+  // server, a keychain's refusal, a crafted library message, an address —
+  // reaches app.log. The sentinel never may; the class and code always do.
+  it('never writes a failure\'s message to the log', async () => {
+    const SENTINEL = 'sentinel-pgp-reason@example.org';
+    const logs = captureLogs({ setLogSink, setLogLevel, getLogLevel });
+    try {
+      const crafted = Object.assign(new Error(`Session key decryption failed for ${SENTINEL}`), { code: 'ERR_CRAFTED' });
+      await readerWith({ raw: encryptedRaw, fromAddress: 'gee@example.org' }, () => { throw crafted; }).reader.open('e1');
+      await readerWith(async () => { throw new TypeError(`fetch of ${SENTINEL} failed`); }).reader.open('e2');
+      expect(logs.containing(SENTINEL)).toEqual([]);
+      expect(logs.containing("Could not open OpenPGP message e1 { name: 'Error', code: 'ERR_CRAFTED' }")).toHaveLength(1);
+      expect(logs.containing("Could not load the source of OpenPGP message e2 { name: 'TypeError' }")).toHaveLength(1);
+    } finally {
+      logs.stop();
+    }
   });
 
-  // Breaks: why a signature failed ("Signed digest did not match") reaches the renderer, or is lost from the log.
-  it('logs why a signature did not verify and sends the renderer only the verdict', async () => {
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
-    const forged = signedRaw.replace('the secret plan', 'the forged plan');
-    const view = await readerWith({ raw: forged, fromAddress: 'gee@example.org' }).reader.open('e1');
-    expect(view).toMatchObject({ ok: true, signature: { status: 'invalid' } });
-    expect(JSON.stringify(view)).not.toMatch(/digest|could not be verified/i);
-    expect(warnLines(warn)).toEqual([expect.stringMatching(/signature on e1 did not verify: .+/)]);
+  // Changed deliberately: a refusal decided before decrypting ("no key") used
+  // to log nothing. Now that the user reads one sentence for every cause, the
+  // log's class and code is the only record of which it was.
+  // Breaks: a failure that leaves no trace, so a bug report cannot tell "no key" from "damaged".
+  it('logs a refusal decided before decrypting, by its code', async () => {
+    const logs = captureLogs({ setLogSink, setLogLevel, getLogLevel });
+    try {
+      const { reader } = readerWith({ raw: encryptedRaw, fromAddress: 'gee@example.org' }, () => ({ decryptionKeys: [], verificationKeys: [] }));
+      expect(await reader.open('e1')).toEqual(FAILED);
+      expect(logs.containing("{ name: 'PgpOpenError', code: 'no-key' }")).toHaveLength(1);
+    } finally {
+      logs.stop();
+    }
+  });
+
+  // Changed deliberately (CASA 4.1.4): this line used to quote the library's reason.
+  // Breaks: why a signature failed ("Signed digest did not match") reaches the renderer or the log.
+  it('logs that a signature did not verify, and sends the renderer only the verdict', async () => {
+    const logs = captureLogs({ setLogSink, setLogLevel, getLogLevel });
+    try {
+      const forged = signedRaw.replace('the secret plan', 'the forged plan');
+      const view = await readerWith({ raw: forged, fromAddress: 'gee@example.org' }).reader.open('e1');
+      expect(view).toMatchObject({ ok: true, signature: { status: 'invalid' } });
+      expect(JSON.stringify(view)).not.toMatch(/digest|could not be verified/i);
+      expect(logs.lines).toEqual([expect.stringMatching(/OpenPGP signature on e1 did not verify$/)]);
+    } finally {
+      logs.stop();
+    }
   });
 });
 
@@ -256,12 +322,13 @@ describe('PgpReader.openDraft', () => {
 
   // Breaks: a draft that cannot be decrypted opens as its placeholder, and the next autosave overwrites the real one.
   it('passes a refusal through instead of an empty draft', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     const { reader } = readerWith({ raw: encryptedRaw, fromAddress: 'rita@example.com' }, () => ({
       decryptionKeys: [],
       verificationKeys: [],
     }));
-    expect(await reader.openDraft('d1')).toMatchObject({ ok: false, code: 'no-key' });
+    expect(await reader.openDraft('d1')).toEqual(FAILED);
     const { reader: unavailable } = readerWith(null);
-    expect(await unavailable.openDraft('d1')).toMatchObject({ ok: false, code: 'unavailable' });
+    expect(await unavailable.openDraft('d1')).toEqual(FAILED);
   });
 });

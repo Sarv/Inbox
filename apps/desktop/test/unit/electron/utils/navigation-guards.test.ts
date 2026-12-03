@@ -1,7 +1,7 @@
 import { ATTACHMENT_SCHEME, panelAssetUrl } from '@sarvinbox/core';
 import { describe, expect, it, vi } from 'vitest';
 
-import { installNavigationGuards, type GuardedNavigation } from '../../../../electron/utils/navigation-guards';
+import { installNavigationGuards, installWindowOpenGuard, type GuardedNavigation } from '../../../../electron/utils/navigation-guards';
 
 // The wiring of the window's two navigation guards (main.ts cannot be imported
 // by a test). What breaks if this file fails: a navigation the policy refuses
@@ -149,12 +149,56 @@ describe('installNavigationGuards', () => {
     expect(fire('will-frame-navigate', undefined, false).preventDefault).toHaveBeenCalledOnce();
   });
 
+  // Changed deliberately: the line used to carry the Error itself, whose
+  // message can quote the address (the mail's). It carries the failure's kind.
   it('logs a failed hand-off to the browser instead of rejecting unhandled', async () => {
     const { fire, deps } = harness();
-    deps.openExternal.mockRejectedValueOnce(new Error('no handler'));
+    deps.openExternal.mockRejectedValueOnce(new Error('no handler for mailto:SENTINEL@b.com'));
     fire('will-navigate', 'mailto:a@b.com');
     await Promise.resolve();
     await Promise.resolve();
-    expect(deps.warn).toHaveBeenCalledWith('[Main] openExternal failed:', expect.any(Error));
+    expect(deps.warn).toHaveBeenCalledWith('[Main] openExternal failed:', { name: 'Error' });
+  });
+});
+
+describe('installWindowOpenGuard', () => {
+  function windowOpenHarness() {
+    let handler!: (details: { url: string }) => { action: 'deny' };
+    const contents = { setWindowOpenHandler: vi.fn((fn: typeof handler) => { handler = fn; }) };
+    const deps = { openExternal: vi.fn(async (_url: string): Promise<unknown> => 'opened'), warn: vi.fn() };
+    installWindowOpenGuard(contents, deps);
+    return { request: (url: unknown) => handler({ url } as { url: string }), deps, contents };
+  }
+
+  // Breaks (CASA 5.1.2): an email's target="_blank" link — the path a click
+  // takes before the frame's click listener attaches — reaches the OS without
+  // the external-link gate, so it opens with no warning; or an Electron window
+  // opens inside the app.
+  it('denies every new window and hands the address to the gate', () => {
+    const { request, deps, contents } = windowOpenHarness();
+    expect(contents.setWindowOpenHandler).toHaveBeenCalledOnce();
+    expect(request('https://evil.example/login')).toEqual({ action: 'deny' });
+    expect(deps.openExternal).toHaveBeenCalledWith('https://evil.example/login');
+  });
+
+  // Breaks: the guard pre-filters with its own scheme rule again (the copy
+  // that drifted), instead of leaving every decision — and its log line — to
+  // the gate; or a missing URL from a changed Electron event opens something.
+  it('leaves the scheme decision to the gate, and still denies the window', () => {
+    const { request, deps } = windowOpenHarness();
+    expect(request('file:///Users/me/invoice.html')).toEqual({ action: 'deny' });
+    expect(request(undefined)).toEqual({ action: 'deny' });
+    expect(deps.openExternal.mock.calls).toEqual([['file:///Users/me/invoice.html'], [undefined]]);
+  });
+
+  // Breaks: a rejected hand-off is an unhandled rejection in main, or its
+  // message (which can quote the address) reaches the log.
+  it('logs a failed hand-off by its kind', async () => {
+    const { request, deps } = windowOpenHarness();
+    deps.openExternal.mockRejectedValueOnce(new TypeError('cannot open https://SENTINEL.example'));
+    request('https://SENTINEL.example');
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(deps.warn).toHaveBeenCalledWith('[Main] openExternal failed:', { name: 'TypeError' });
   });
 });

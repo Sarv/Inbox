@@ -51,7 +51,7 @@ vi.mock('../../../../electron/services/db-key-store', () => ({
 }));
 // resolveAttachmentFile is not under test here; keep the account runtime (and
 // with it storage-node) out of this suite.
-vi.mock('../../../../electron/services/account-target', () => ({ resolveAccountTarget: vi.fn() }));
+vi.mock('../../../../electron/services/account-target', () => ({ resolveNamedOrActiveAccountTarget: vi.fn() }));
 vi.mock('@sarvinbox/core', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@sarvinbox/core')>()),
   createLogger: () => ({ info: () => {}, warn: () => {}, error: () => {}, debug: () => {} }),

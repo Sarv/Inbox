@@ -9,6 +9,8 @@
  * `accounts:unifiedInbox` / `accounts:unreadSummary` fan a READ across accounts
  * for the unified "All Inboxes" view + per-account badges. They read each
  * account's own SQLite DB (no IMAP connection needed) and never mutate anything.
+ * Each id goes through `ensureAccountRuntime`, which opens only accounts the
+ * registry lists: a stale id reads as an empty account, never a new blank DB.
  *
  * DB ownership is deterministic (see ensureAccountRuntime): the persisted PRIMARY
  * account owns the legacy `sarvinbox.db`; every other account gets its own
@@ -19,9 +21,13 @@ import type { EmailRecord, SearchQuery, ViewFilter } from '@sarvinbox/core';
 import { accountLogLabel, createLogger, errorDiagnostic, redactAccountIds } from '@sarvinbox/core';
 import { ipcMain } from 'electron';
 
+import { takeVerifiedAccount } from '../services/account-add-proof';
 import { settleRevocation, type AccountRevocation } from '../services/account-revocation';
 import {
+  clearAccountRemoved,
+  isRegisteredAccountId,
   listRegistryAccounts,
+  markAccountRemoved,
   oauthIdentityOf,
   readRegistryAccounts,
   upsertRegistryAccounts,
@@ -33,7 +39,7 @@ import {
   deleteAppSetting,
   type RegistryAccount,
 } from '../services/accounts-registry';
-import { ensureAccountRuntime, loadPrimaryAccountId, savePrimaryAccountId, accountInboxUnread, rekeyAccount, deleteAccountData, legacyDbExists, cleanupOrphanedAccountDbs } from '../services/accounts-runtime';
+import { ensureAccountRuntime, loadPrimaryAccountId, savePrimaryAccountId, clearPrimaryAccountId, accountInboxUnread, rekeyAccount, deleteAccountData, legacyDbExists, cleanupOrphanedAccountDbs, quiesceAccountRuntime } from '../services/accounts-runtime';
 import { peekAntivirusScanService } from '../services/antivirus-scan-service';
 import { cleanupOrphanedAttachmentStores, removeAllCachedAttachments } from '../services/attachment-cache';
 import { clearUnscannedWarningPreference } from '../services/attachment-warning-preferences';
@@ -51,6 +57,78 @@ const logger = createLogger('accounts-handlers');
 async function findInbox(storage: { getFolders: () => Promise<any[]> }): Promise<any | null> {
   const folders = await storage.getFolders();
   return folders.find((f) => f.path === 'INBOX' || f.name?.toLowerCase() === 'inbox') ?? null;
+}
+
+/**
+ * The account a verified ADD activated before its registry row existed — kept
+ * so the runtime that activation opened is closed if the add is abandoned
+ * (rolled back, or replaced by another add) instead of lingering as an open,
+ * unlisted database with a sync engine nobody closes.
+ */
+let addingAccountId: string | null = null;
+
+/** Close the runtime an abandoned add left open. Best-effort; never throws. */
+async function closeAbandonedAdd(nowActive: string): Promise<void> {
+  const pending = addingAccountId;
+  if (!pending || pending === nowActive) return;
+  try {
+    // Completed: its registry row landed (the add's connect succeeded).
+    if (isRegisteredAccountId(pending)) {
+      addingAccountId = null;
+      return;
+    }
+  } catch {
+    return; // could not find out — never close an account on a guess
+  }
+  addingAccountId = null;
+  try {
+    await quiesceAccountRuntime(pending, 'abandoned add');
+    logger.info('[Accounts] closed the runtime of an abandoned add', accountLogLabel(pending));
+  } catch (error) {
+    logger.warn('[Accounts] closing an abandoned add failed:', errorDiagnostic(error));
+  }
+}
+
+/**
+ * Put main back where a failed `accounts:setActive` found it: the active
+ * pointer, the persisted pointer, the outbox, a legacy adopt that opened
+ * nothing, and the runtime a failed ADD opened. Each step is best-effort and
+ * logged; none throws.
+ */
+async function undoActivation(step: {
+  accountId: string;
+  previousId: string | null;
+  previousPersisted: string | null;
+  adding: boolean;
+  adopted: boolean;
+  opened: boolean;
+  pointed: boolean;
+  persisted: boolean;
+}): Promise<void> {
+  if (step.pointed) {
+    setCurrentAccount(step.previousId);
+    try { rebindOutboxStorage(); } catch (error) {
+      logger.warn('[Accounts] restoring the outbox after a failed switch failed:', errorDiagnostic(error));
+    }
+  }
+  if (step.persisted) {
+    try { setRegistryActiveAccountId(step.previousPersisted); } catch (error) {
+      logger.warn('[Accounts] restoring the persisted active account failed:', errorDiagnostic(error));
+    }
+  }
+  // An adopt whose runtime never opened: nothing claimed sarvinbox.db for this
+  // account, so the decision is undone. (One that did open keeps it — the file
+  // is now this account's open database.)
+  if (step.adopted && !step.opened) {
+    try { clearPrimaryAccountId(); } catch (error) {
+      logger.warn('[Accounts] undoing the legacy adopt failed:', errorDiagnostic(error));
+    }
+  }
+  if (step.adding && step.opened) {
+    try { await quiesceAccountRuntime(step.accountId, 'failed add'); } catch (error) {
+      logger.warn('[Accounts] closing a failed add failed:', errorDiagnostic(error));
+    }
+  }
 }
 
 export function registerAccountsHandlers(): void {
@@ -178,7 +256,10 @@ export function registerAccountsHandlers(): void {
       try { wasRegistered = readRegistryAccounts().some((a) => a.id === accountId); } catch { /* stays false */ }
       await deleteAccountData(accountId);
       // Drop it from the durable registry too, so it doesn't reappear on the
-      // next hydrate/seed.
+      // next hydrate/seed. Tombstoned FIRST: the window keeps the account in its
+      // list until this handler returns (the revocation wait below), and a
+      // snapshot it mirrors meanwhile must not write the row straight back.
+      markAccountRemoved(accountId);
       removeRegistryAccount(accountId);
 
       // Now the registry is authoritative (we just dropped this account from it),
@@ -275,12 +356,49 @@ export function registerAccountsHandlers(): void {
     }
   });
 
-  ipcMain.handle('accounts:setActive', async (_event, accountId: string) => {
+  // `options.adding`: the renderer is ADDING this account (addAccount). Only then
+  // may the id be one the registry does not list yet — the add flow points main
+  // at the new account before its first connect, and the registry row is written
+  // once that connect succeeds — and only when main itself saw that account sign
+  // in (a successful imap:probeCredentials, account-add-proof): one activation
+  // per proof, within its window. Every other activation (a switch, startup, an
+  // add's rollback) must name a configured account: otherwise a stale id (a
+  // removed account the renderer still remembers) re-created a blank mailbox and
+  // made it the active one.
+  //
+  // TRANSACTIONAL: `success: false` means main is exactly where it was. The
+  // runtime is opened BEFORE the pointer moves (a runtime that cannot be opened
+  // is a failure, never an empty active slot), and anything that fails after the
+  // pointer moved puts back the previous pointer, persisted pointer and outbox.
+  // The renderer relies on that: it keeps showing the previous account.
+  ipcMain.handle('accounts:setActive', async (_event, accountId: string, options?: { adding?: boolean }) => {
+    if (!accountId || typeof accountId !== 'string') return { success: false, error: 'No accountId provided' };
+    if (getCurrentAccountId() === accountId && hasAccountRuntime(accountId)) {
+      return { success: true };
+    }
+
+    const previousId = getCurrentAccountId();
+    let previousPersisted: string | null = null;
+    let adding = false;
+    let adopted = false;
+    let opened = false;
+    let pointed = false;
+    let persisted = false;
     try {
-      if (!accountId) return { success: false, error: 'No accountId provided' };
-      if (getCurrentAccountId() === accountId && hasAccountRuntime(accountId)) {
-        return { success: true };
+      // One registry read decides; an unreadable registry throws: refused.
+      const registered = isRegisteredAccountId(accountId);
+      if (!registered) {
+        if (options?.adding !== true) {
+          logger.warn('[Accounts] setActive refused: not a configured account', accountLogLabel(accountId));
+          return { success: false, error: 'That account is not configured.' };
+        }
+        if (!takeVerifiedAccount(accountId)) {
+          logger.warn('[Accounts] setActive refused: an add with no sign-in proof', accountLogLabel(accountId));
+          return { success: false, error: 'This account has not signed in yet. Check its details and add it again.' };
+        }
+        adding = true;
       }
+      previousPersisted = getRegistryActiveAccountId();
 
       // NOTE: we deliberately do NOT disconnect the previous account's engine on
       // switch. Tearing it down made switching BACK slow (full reconnect →
@@ -291,26 +409,48 @@ export function registerAccountsHandlers(): void {
       // LEGACY ONLY: adopt the existing sarvinbox.db for the first account that
       // activates AND only when that file already exists. A fresh install has no
       // sarvinbox.db, so no primary is set and every account uses its per-id DB.
-      if (!loadPrimaryAccountId() && legacyDbExists()) savePrimaryAccountId(accountId);
-
-      // Flip the pointer, then ensure this account's runtime exists (claims the
-      // startup sarvinbox.db for the primary; opens sarvinbox-<id>.db otherwise).
-      setCurrentAccount(accountId);
-      if (!hasAccountRuntime(accountId)) {
-        await ensureAccountRuntime(accountId);
+      // Never for an account being ADDED: a new account must not take over an
+      // existing install's mailbox. (With no primary recorded and the legacy file
+      // present, ensureAccountRuntime then refuses to guess, and the add fails.)
+      if (registered && !loadPrimaryAccountId() && legacyDbExists()) {
+        savePrimaryAccountId(accountId);
+        adopted = true;
       }
+
+      // Open first (claims the startup sarvinbox.db for the primary; opens
+      // sarvinbox-<id>.db otherwise), point second. The membership was decided
+      // above, so the registry is not read again.
+      if (!hasAccountRuntime(accountId)) {
+        if (!(await ensureAccountRuntime(accountId, { registryChecked: true }))) {
+          throw new Error('That account could not be opened right now. Try again in a moment.');
+        }
+        opened = true;
+      }
+      setCurrentAccount(accountId);
+      pointed = true;
 
       // Persist the active pointer durably so main can auto-activate this
       // account on the next launch without waiting on the renderer.
+      persisted = true;
       setRegistryActiveAccountId(accountId);
 
       // Drain/send from the now-active account's outbox.
       rebindOutboxStorage();
-      return { success: true };
+
+      // Being added again after a removal: its registry row may be written now.
+      if (adding) clearAccountRemoved(accountId);
     } catch (error) {
-      logger.error('[Accounts] setActive failed:', error);
+      logger.error('[Accounts] setActive failed — the previous account stays active:', errorDiagnostic(error));
+      await undoActivation({ accountId, previousId, previousPersisted, adding, adopted, opened, pointed, persisted });
       return { success: false, error: (error as Error).message };
     }
+
+    // An add that was abandoned (rolled back, or replaced by another add) leaves
+    // a runtime open for an account nobody listed: close it. After the switch,
+    // so it can never be the account now active.
+    await closeAbandonedAdd(accountId);
+    if (adding) addingAccountId = accountId;
+    return { success: true };
   });
 
   // Merged INBOX across the given accounts, tagged with accountId and sorted

@@ -121,6 +121,20 @@ export function readRegistryAccounts(): RegistryAccount[] {
   return rows.map(rowToAccount);
 }
 
+/**
+ * Is `accountId` one of the configured accounts? Read with the THROWING
+ * {@link readRegistryAccounts}: "I could not read the registry" surfaces as an
+ * error, never as "not configured" (nor as "configured").
+ *
+ * The one membership check for anything that opens a mailbox database or
+ * resolves a named account, so every such path refuses the same ids: a removed
+ * account's id arriving late, a mistyped one, or one never added.
+ */
+export function isRegisteredAccountId(accountId: string): boolean {
+  if (typeof accountId !== 'string' || accountId === '') return false;
+  return readRegistryAccounts().some((account) => account.id === accountId);
+}
+
 /** All accounts in the registry (secrets already excluded). `[]` if the read
  *  fails — only safe for callers that merely DISPLAY or hydrate. */
 export function listRegistryAccounts(): RegistryAccount[] {
@@ -132,9 +146,70 @@ export function listRegistryAccounts(): RegistryAccount[] {
   }
 }
 
-/** Insert or update ONE account (by id). Secrets are stripped before writing. */
+// ===== Removed accounts (tombstones) ==========================================
+//
+// `accounts:remove` drops the registry row early, but the window keeps the
+// account in its own list until the removal returns — which waits for the
+// provider to confirm the OAuth sign-out. Any snapshot the window mirrors in that
+// time (`accounts:save` after a reconnect or a sending-setup change) used to
+// upsert the row straight back, and on the next launch the removed account was
+// "configured" again: in the switcher, in every all-accounts loop, its database
+// recreated on first touch. A token still on disk did the same through seeding.
+//
+// So a removed id is remembered, durably, and every upsert drops it. Only adding
+// that account again through the add flow (accounts:setActive with a verified
+// `adding`) clears it.
+const REMOVED_META_KEY = 'removed_account_ids';
+/** Tombstones kept; the oldest goes first. A re-add clears its own anyway. */
+const MAX_REMOVED_IDS = 200;
+
+function readRemovedAccountIds(): string[] {
+  const raw = getMeta(REMOVED_META_KEY);
+  if (!raw) return [];
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.filter((id): id is string => typeof id === 'string' && id !== '') : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeRemovedAccountIds(ids: string[]): void {
+  setMeta(REMOVED_META_KEY, ids.length ? JSON.stringify(ids.slice(-MAX_REMOVED_IDS)) : null);
+}
+
+/** Remember that `id` was removed, so no snapshot or seed can re-add it. */
+export function markAccountRemoved(id: string): void {
+  if (!id) return;
+  writeRemovedAccountIds([...readRemovedAccountIds().filter((removed) => removed !== id), id]);
+}
+
+/** Forget `id`'s removal: the user is adding that account again. */
+export function clearAccountRemoved(id: string): void {
+  if (!id) return;
+  const ids = readRemovedAccountIds();
+  if (ids.includes(id)) writeRemovedAccountIds(ids.filter((removed) => removed !== id));
+}
+
+/** Whether `id` was removed and not added again since. */
+export function isAccountRemoved(id: string): boolean {
+  return !!id && readRemovedAccountIds().includes(id);
+}
+
+/**
+ * Insert or update ONE account (by id). Secrets are stripped before writing.
+ * A removed account (see the tombstones above) is not written.
+ */
 export function upsertRegistryAccount(a: RegistryAccount): void {
   if (!a?.id || !a.email) return;
+  if (isAccountRemoved(a.id)) {
+    logger.info('[Registry] not re-adding a removed account', accountLogLabel(a.id));
+    return;
+  }
+  writeRegistryRow(a);
+}
+
+function writeRegistryRow(a: RegistryAccount): void {
   const imap = stripSecrets(a.imapConfig);
   const smtp = stripSecrets(a.smtpConfig);
   const now = Date.now();
@@ -177,10 +252,17 @@ export function upsertRegistryAccount(a: RegistryAccount): void {
  */
 export function upsertRegistryAccounts(accounts: RegistryAccount[]): void {
   if (!Array.isArray(accounts) || accounts.length === 0) return;
+  // Removed accounts are dropped from the snapshot (read once, not per row).
+  const removed = new Set(readRemovedAccountIds());
+  const kept = accounts.filter((a) => !a?.id || !removed.has(a.id));
+  if (kept.length < accounts.length) {
+    logger.info(`[Registry] snapshot mirror skipped ${accounts.length - kept.length} removed account(s)`);
+  }
+  if (kept.length === 0) return;
   const tx = getCoreDb().transaction((list: RegistryAccount[]) => {
-    for (const a of list) upsertRegistryAccount(a);
+    for (const a of list) if (a?.id && a.email) writeRegistryRow(a);
   });
-  try { tx(accounts); } catch (e) { logger.error('[Registry] bulk upsert failed:', e); }
+  try { tx(kept); } catch (e) { logger.error('[Registry] bulk upsert failed:', e); }
 }
 
 /** Permanently remove one account row (on account deletion). Idempotent. */

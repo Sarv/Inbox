@@ -31,8 +31,11 @@ export function opensExternally(url: string): boolean {
 
 /**
  * Open a web link from a message outside the app: the system browser in
- * Electron (the main process re-checks the scheme against its allow-list), a
- * new tab anywhere else. A link `opensExternally` refuses opens nothing.
+ * Electron, a new tab anywhere else. A link `opensExternally` refuses opens
+ * nothing. In Electron the main process's external-link gate decides, not this
+ * function: it re-checks the scheme and, unless the link is one the app wrote
+ * or a site the user chose "Don't ask again" for, shows a warning naming the
+ * host first.
  *
  * A module-level function, so its identity never changes — the chat library
  * re-attaches its frame listeners only when a frame loads, and a link handler

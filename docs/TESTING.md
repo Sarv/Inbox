@@ -103,6 +103,17 @@ to test while the dev app holds the Electron ABI, from the package directory:
 The message used to tell everyone to run `pnpm test:node-abi`: the manual flip
 this section warns against, and backwards for a run inside Electron.
 
+TLS behaviour is the other reason to run inside Electron. The shipped app's
+Node is built on BoringSSL, CI's on OpenSSL, and they disagree about what
+verifies (BoringSSL will not accept a self-signed `CA:FALSE` certificate as its
+own trust anchor without `allowPartialTrustChain`). The certificate-pinning
+suite runs real handshakes with throwaway certificates
+(`packages/core/src/test-support/tls-test-servers.ts`); after touching
+`resolveTlsOptions` or the inspection, run it both ways from `packages/core`:
+`npx vitest run test/integration/utils/certificate-pin.integration.test.ts`, and
+the same file with the Electron command above. It opens no database, so it does
+not care which ABI the addon is on.
+
 Two rebuilds must never run in the same directory at once: `node-gyp rebuild`
 starts by deleting `build/`, so a second run removes what the first is compiling
 into and both die on an ENOENT for a path that should exist

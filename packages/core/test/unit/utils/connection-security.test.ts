@@ -80,32 +80,33 @@ describe('starttlsUnavailableMessage', () => {
 // A saved password only goes out over the transport the user saved it with
 // (vault-credentials.ts); these decide what a config asks for and what it may
 // have. Breaks: a config from the window loosens the transport main dials a
-// saved password over — a self-signed opt-in or 'none' it was never saved with.
+// saved password over — a 'none' it was never saved with.
+//
+// Changed deliberately (certificate pinning, CASA 4.1.2): these used to cover
+// a second relaxation, `allowInsecureTLS` ("allow self-signed", granted as
+// 'insecure-tls'). It is retired — nothing turns certificate checks off, a
+// server's own certificate is trusted only by a pin main stores — so the
+// transport opt-ins are encryption only, and a config's allowInsecureTLS is
+// dropped rather than granted or refused.
 describe('transportOptInsOf', () => {
-  it('reads both relaxations off a password config', () => {
-    expect(transportOptInsOf({ allowInsecureTLS: true, security: 'none' })).toEqual({ allowInsecureTLS: true, allowPlaintext: true });
+  it('reads the plaintext relaxation off a password config, and nothing for the retired opt-in', () => {
+    expect(transportOptInsOf({ allowInsecureTLS: true, security: 'none' } as never)).toEqual({ allowPlaintext: true });
+    expect(transportOptInsOf({ allowInsecureTLS: true, security: 'ssl' } as never)).toEqual(STRICT_TRANSPORT);
     expect(transportOptInsOf({ security: 'starttls' })).toEqual(STRICT_TRANSPORT);
     // A legacy secure:false account is a REQUIRED STARTTLS, not plaintext.
     expect(transportOptInsOf({ secure: false }).allowPlaintext).toBe(false);
   });
 
-  // Only a real boolean opts out; settings round-trip through JSON and IPC.
-  it('does not read a truthy non-boolean as the opt-in', () => {
-    for (const value of ['true', 1, {}]) expect(transportOptInsOf({ allowInsecureTLS: value }).allowInsecureTLS).toBe(false);
-  });
-
-  // An OAuth sign-in never asks for either, whatever its config carries.
+  // An OAuth sign-in never asks to go unencrypted, whatever its config carries.
   it('asks for nothing for OAuth', () => {
-    expect(transportOptInsOf({ authMethod: 'oauth2', allowInsecureTLS: true, security: 'none' })).toEqual(STRICT_TRANSPORT);
+    expect(transportOptInsOf({ authMethod: 'oauth2', security: 'none' })).toEqual(STRICT_TRANSPORT);
   });
 });
 
 describe('transportOptInBeyond', () => {
-  const all = { allowInsecureTLS: true, allowPlaintext: true };
+  const all = { allowPlaintext: true };
   it('names the relaxation asked for but not granted', () => {
-    expect(transportOptInBeyond({ allowInsecureTLS: true, allowPlaintext: false }, STRICT_TRANSPORT)).toBe('insecure-tls');
-    expect(transportOptInBeyond({ allowInsecureTLS: false, allowPlaintext: true }, STRICT_TRANSPORT)).toBe('plaintext');
-    expect(transportOptInBeyond({ allowInsecureTLS: false, allowPlaintext: true }, { allowInsecureTLS: true, allowPlaintext: false })).toBe('plaintext');
+    expect(transportOptInBeyond({ allowPlaintext: true }, STRICT_TRANSPORT)).toBe('plaintext');
   });
 
   // Tightening is always allowed: a stricter request is never refused.
@@ -117,20 +118,26 @@ describe('transportOptInBeyond', () => {
 });
 
 describe('limitTransport', () => {
-  const asksAll = { host: 'h', allowInsecureTLS: true, security: 'none' as const };
+  const asksNone = { host: 'h', security: 'none' as const };
 
   it('keeps what is both asked for and granted', () => {
-    expect(limitTransport(asksAll, { allowInsecureTLS: true, allowPlaintext: true })).toEqual(asksAll);
+    expect(limitTransport(asksNone, { allowPlaintext: true })).toEqual(asksNone);
   });
 
   // Breaks: a relaxation nobody granted reaches the client.
   it('drops what is asked for but not granted, turning None into a required STARTTLS', () => {
-    expect(limitTransport(asksAll, STRICT_TRANSPORT)).toEqual({ host: 'h', allowInsecureTLS: false, security: 'starttls' });
+    expect(limitTransport(asksNone, STRICT_TRANSPORT)).toEqual({ host: 'h', security: 'starttls' });
   });
 
   // A request can tighten: granted-but-not-asked never switches a relaxation on.
   it('never adds a relaxation the config did not ask for', () => {
     const strict = { host: 'h', security: 'ssl' as const };
-    expect(limitTransport(strict, { allowInsecureTLS: true, allowPlaintext: true })).toEqual({ ...strict, allowInsecureTLS: false });
+    expect(limitTransport(strict, { allowPlaintext: true })).toEqual(strict);
+  });
+
+  // Breaks: the retired opt-in survives into the config main dials with, where
+  // anything still reading it would relax the connection again.
+  it('drops a legacy allowInsecureTLS from the config', () => {
+    expect(limitTransport({ host: 'h', security: 'ssl' as const, allowInsecureTLS: true } as never, { allowPlaintext: true })).toEqual({ host: 'h', security: 'ssl' });
   });
 });

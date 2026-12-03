@@ -47,6 +47,8 @@ vi.mock('../../../../electron/services/accounts-registry', () => ({
     h.calls.push(`registry-remove:${id}`);
     h.registry = h.registry.filter((a) => a.id !== id);
   },
+  // The removal's tombstone (tested in accounts-remove-signout): not this suite's subject.
+  markAccountRemoved: () => {},
   upsertRegistryAccounts: () => {},
   getRegistryActiveAccountId: () => null,
   setRegistryActiveAccountId: () => {},

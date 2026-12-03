@@ -56,35 +56,43 @@ export function pgpBadge(wasEncrypted: boolean, signature: PgpSignatureView): Pg
 
 export type PgpOpenFailureCode = Extract<PgpViewResult, { ok: false }>['code'];
 
+/**
+ * The unlock prompt's fixed words — the reader's (a message encrypted to a
+ * locked key) and the composer's (a send that must be signed with one). They
+ * never vary with why an unlock failed: that is always PGP_FAILURE_MESSAGE.
+ */
+export const PGP_LOCKED_TITLE = 'Your key is locked';
+export const PGP_UNLOCK_TO_READ = 'Enter the passphrase of your OpenPGP key to read this message. It stays unlocked until you quit.';
+export const PGP_UNLOCK_TO_SIGN = 'Enter the passphrase of your OpenPGP key to sign this message, then send it again. It stays unlocked until you quit.';
+
+/**
+ * The one line of guidance under EVERY failure to open, whatever the cause —
+ * so the user is still pointed at the fix for a key they have not added,
+ * without the screen telling that cause apart from the others.
+ */
+export const PGP_FAILURE_HINT = "If it was encrypted to a key you haven't added, import that key in Settings → Encryption.";
+
 export interface PgpFailureView {
   title: string;
   detail: string;
+  /** Fixed guidance under the sentence, the same for every failure. */
+  hint?: string;
   /** Unlock with a passphrase. */
   canUnlock: boolean;
   canRetry: boolean;
 }
 
+/**
+ * What the reader shows for a message that did not open. A locked key is a
+ * prompt, with fixed guidance; every other failure looks exactly the same —
+ * the same title, main's one sentence (PGP_FAILURE_MESSAGE), the same line of
+ * guidance and a retry — whether the key was missing, the ciphertext damaged
+ * or tampered with, or the source unreachable (CASA 4.1.4: what the user sees
+ * must not tell causes apart).
+ */
 export function pgpFailureView(code: PgpOpenFailureCode, error: string): PgpFailureView {
-  switch (code) {
-    case 'locked':
-      return {
-        title: 'Your key is locked',
-        detail: 'Enter the passphrase of your OpenPGP key to read this message. It stays unlocked until you quit.',
-        canUnlock: true,
-        canRetry: false,
-      };
-    case 'no-key':
-      return {
-        title: 'None of your keys can open this message',
-        detail: 'It was encrypted to a key you do not have here. Import that key in Settings → Encryption.',
-        canUnlock: false,
-        canRetry: false,
-      };
-    case 'bad-data':
-      return { title: 'This encrypted message is damaged', detail: error, canUnlock: false, canRetry: false };
-    case 'unavailable':
-      return { title: 'The encrypted message could not be loaded', detail: error, canUnlock: false, canRetry: true };
-  }
+  if (code === 'locked') return { title: PGP_LOCKED_TITLE, detail: PGP_UNLOCK_TO_READ, canUnlock: true, canRetry: false };
+  return { title: 'Encrypted message', detail: error, hint: PGP_FAILURE_HINT, canUnlock: false, canRetry: true };
 }
 
 /** The two bridge calls unlocking needs — injected so the loop is tested without Electron. */
@@ -97,11 +105,15 @@ export interface PgpUnlockApi {
  * Try the passphrase on every locked own key. The reader does not know which
  * key a message was encrypted to until one opens it, and asking the user to
  * pick a fingerprint is asking them a question they cannot answer.
- * Resolves to how many keys it unlocked.
+ *
+ * Says nothing about success: whether the key a message or a send NEEDS is
+ * open now is for the caller to check afterwards. Counting keys got both
+ * wrong — a key unlocked elsewhere left nothing locked (read as failure: a
+ * dead end), and the passphrase of some other key read as success (the
+ * prompt closed, and the send was refused again).
  */
-export async function unlockLockedKeys(api: PgpUnlockApi, passphrase: string): Promise<number> {
+export async function unlockLockedKeys(api: PgpUnlockApi, passphrase: string): Promise<void> {
   const listed = await api.listOwnKeys();
   const locked = (listed.data ?? []).filter((key) => !key.unlocked);
-  const results = await Promise.all(locked.map((key) => api.unlock(key.fingerprint, passphrase)));
-  return results.filter((result) => result.success).length;
+  await Promise.allSettled(locked.map((key) => api.unlock(key.fingerprint, passphrase)));
 }

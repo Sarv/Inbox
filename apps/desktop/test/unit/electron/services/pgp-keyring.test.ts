@@ -1,8 +1,12 @@
-import { OutgoingMimeError } from '@sarvinbox/core';
+import { inspect } from 'node:util';
+
+import { OutgoingMimeError, getLogLevel, setLogLevel, setLogSink } from '@sarvinbox/core';
 import {
   buildAutocryptHeader,
   encryptOutgoingMime,
   generateKeyPair,
+  PGP_FAILURE_MESSAGE,
+  PGP_UNLOCK_THEN_RETRY_MESSAGE,
   inspectKey,
   protectPrivateKey,
   readAnyKey,
@@ -19,6 +23,7 @@ vi.mock('../../../../electron/services/core-db', () => ({
   },
 }));
 
+import { captureLogs } from '../../../../../../packages/core/src/test-support/log-capture';
 import type { KeyLookupResult } from '../../../../electron/services/pgp-key-lookup';
 import { PgpKeyStore } from '../../../../electron/services/pgp-key-store';
 import {
@@ -29,7 +34,7 @@ import {
 } from '../../../../electron/services/pgp-keyring';
 import { pgpOutgoingTransform } from '../../../../electron/services/pgp-outgoing';
 import { PgpReader } from '../../../../electron/services/pgp-reader';
-import { KEYCHAIN_REFUSED_MESSAGE, type Keychain } from '../../../../electron/services/pgp-secret-seal';
+import type { Keychain } from '../../../../electron/services/pgp-secret-seal';
 
 /**
  * The keyring's decisions. What this protects: a private key stored in the
@@ -382,11 +387,15 @@ describe('a keychain that is there but refuses to decrypt', () => {
     // A fresh keyring: the first one still holds the key it just generated, opened.
     return { keyring: new PgpKeyring({ ...first.deps, keychain }), own: (await first.keyring.ownPublicKeyFor('me@example.org'))! };
   };
-  const warnLines = (warn: { mock: { calls: unknown[][] } }) => warn.mock.calls.map((call) => call.map(String).join(' '));
+  // As app.log prints them: objects through util.inspect.
+  const warnLines = (warn: { mock: { calls: unknown[][] } }) =>
+    warn.mock.calls.map((call) => call.map((arg) => (typeof arg === 'string' ? arg : inspect(arg))).join(' '));
 
-  // Breaks: an encrypted message reads "The message could not be opened. Try
-  // again." — retrying never helps; unlocking or allowing the keychain does.
-  it('the reader shows the keychain message, and the log names only the error class', async () => {
+  // Changed deliberately (CASA 4.1.4): the reader used to show a keychain
+  // sentence of its own here.
+  // Breaks: a keychain refusal reads differently from any other OpenPGP
+  // failure, or safeStorage's text reaches the log.
+  it('the reader shows the one sentence, and the log names only class and code', async () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     const { keyring, own } = await refusingKeyring();
     const raw = Buffer.concat([
@@ -395,15 +404,18 @@ describe('a keychain that is there but refuses to decrypt', () => {
     ]).toString('latin1');
     const reader = new PgpReader({ keyring: () => keyring, source: async () => ({ raw, fromAddress: 'bob@example.org' }) });
 
-    expect(await reader.open('e1')).toEqual({ ok: false, code: 'unavailable', error: KEYCHAIN_REFUSED_MESSAGE });
-    expect(warnLines(warn)).toEqual([expect.stringContaining('(Error)')]);
+    expect(await reader.open('e1')).toEqual({ ok: false, code: 'failed', error: PGP_FAILURE_MESSAGE });
+    expect(warnLines(warn)).toEqual([
+      expect.stringContaining('(Error)'),
+      expect.stringMatching(/Could not open OpenPGP message e1 .*SealError.*keychain-unavailable/),
+    ]);
     expect(warnLines(warn).join('\n')).not.toContain('safeStorage');
   });
 
-  // Breaks: a signed send fails with "Could not sign the message: the OpenPGP
-  // operation failed", hiding the keychain as the cause — or, worse, is retried
-  // as transient and goes out unsigned.
-  it('a signed send fails permanently with the keychain message', async () => {
+  // Changed deliberately (CASA 4.1.4): the send used to fail with "Could not sign the message: <keychain sentence>".
+  // Breaks: a signed send hides nothing less than any other failure — or, worse,
+  // is retried as transient and goes out unsigned.
+  it('a signed send fails permanently with the one sentence', async () => {
     vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     const { keyring } = await refusingKeyring();
     const transform = pgpOutgoingTransform(keyring, { request: { encrypt: false, sign: true }, preferEncrypt: false });
@@ -414,6 +426,62 @@ describe('a keychain that is there but refuses to decrypt', () => {
     }).catch((e) => e);
 
     expect(error).toBeInstanceOf(OutgoingMimeError);
-    expect(error).toMatchObject({ transient: false, message: `Could not sign the message: ${KEYCHAIN_REFUSED_MESSAGE}` });
+    expect(error).toMatchObject({ transient: false, message: PGP_FAILURE_MESSAGE });
+  });
+});
+
+// Every refusal of the real keyring, through the real errors it throws.
+describe('keyring refusals (CASA 4.1.4)', () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  // Breaks: a refusal reads differently from another (a sentence naming the
+  // cause), or names a key or an address — the locked-key refusal used to say
+  // "The key for <address> is locked".
+  it('every refusal carries the one sentence and its code, and no address', async () => {
+    const withKeychain = setup();
+    const noKeychain = setup({ keychain: false });
+    const locked = await protectPrivateKey(bob.armoredPrivateKey, 'secret');
+    const generated = await noKeychain.keyring.generateOwnKey({ name: 'Me', email: 'me@example.org', passphrase: 'pw' });
+    const nextSession = new PgpKeyring(noKeychain.deps);
+    const refusals: Array<[() => Promise<unknown>, string]> = [
+      [() => noKeychain.keyring.generateOwnKey({ name: 'Me', email: 'me@example.org' }), 'passphrase-required'],
+      [() => withKeychain.keyring.importOwnKey(locked), 'passphrase-required'],
+      [() => noKeychain.keyring.importOwnKey(carol.armoredPrivateKey), 'passphrase-required'],
+      [() => withKeychain.keyring.exportOwnKey(generated.fingerprint, ''), 'passphrase-required'],
+      [() => withKeychain.keyring.unlockOwnKey('NOPE', 'x'), 'not-found'],
+      [() => nextSession.exportOwnKey(generated.fingerprint, 'backup'), 'locked'],
+      [() => nextSession.signingKeyFor('me@example.org'), 'locked'],
+      [() => nextSession.unlockOwnKey(generated.fingerprint, 'wrong'), 'bad-passphrase'],
+      [() => withKeychain.keyring.importOwnKey(locked, 'wrong'), 'bad-passphrase'],
+      [() => withKeychain.keyring.importOwnKey(bob.armoredPublicKey), 'not-private'],
+      [() => withKeychain.keyring.importOwnKey('-----BEGIN PGP PRIVATE KEY BLOCK-----\njunk'), 'bad-key'],
+      [() => withKeychain.keyring.importContactKeys('-----BEGIN PGP PUBLIC KEY BLOCK-----\njunk'), 'bad-key'],
+    ];
+    for (const [refusal, code] of refusals) {
+      const error = (await refusal().catch((e) => e)) as Error & { code: string };
+      expect(error).toBeInstanceOf(Error);
+      expect({ code: error.code, message: error.message }).toEqual({ code, message: PGP_FAILURE_MESSAGE });
+      expect(String(error.stack)).not.toMatch(/@example\.org/);
+    }
+  });
+
+  // Breaks: the address of a locked key (or a library message) reaches app.log through a send that needed it.
+  it('a send that needs a locked key logs neither the address nor any sentence', async () => {
+    const { deps, keyring } = setup({ keychain: false });
+    await keyring.generateOwnKey({ name: 'Me', email: 'sentinel-locked@example.org', passphrase: 'pw' });
+    const transform = pgpOutgoingTransform(new PgpKeyring(deps), { request: { encrypt: false, sign: true }, preferEncrypt: false });
+    const logs = captureLogs({ setLogSink, setLogLevel, getLogLevel });
+    try {
+      const error = await transform(Buffer.from('From: sentinel-locked@example.org\r\nSubject: hi\r\n\r\nhello\r\n'), {
+        fromHeader: 'Me <sentinel-locked@example.org>',
+        recipients: ['bob@example.org'],
+      }).catch((e) => e);
+      // The fixed "unlock, then retry" text and the `locked` code; still no address.
+      expect(error).toMatchObject({ transient: false, message: PGP_UNLOCK_THEN_RETRY_MESSAGE, code: 'locked' });
+      expect(logs.containing('sentinel-locked')).toEqual([]);
+      expect(logs.containing("Could not sign an outgoing message { name: 'PgpKeyringError', code: 'locked' }")).toHaveLength(1);
+    } finally {
+      logs.stop();
+    }
   });
 });

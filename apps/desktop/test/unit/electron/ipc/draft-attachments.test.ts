@@ -28,7 +28,7 @@ vi.mock('../../../../electron/shared', () => ({
   sendToWindow: vi.fn(),
 }));
 vi.mock('../../../../electron/services/accounts-runtime', () => ({ ensureAccountRuntime: vi.fn() }));
-vi.mock('../../../../electron/services/account-target', () => ({ resolveAccountTarget: vi.fn() }));
+vi.mock('../../../../electron/services/account-target', () => ({ resolveNamedOrActiveAccountTarget: vi.fn() }));
 // The attachment cache seals with a key derived from the DB key (CASA M-7);
 // the real store would reach for the OS keychain.
 vi.mock('../../../../electron/services/db-key-store', () => ({ getDbEncryptionKey: vi.fn(() => 'k'.repeat(64)) }));
@@ -41,7 +41,7 @@ import {
   draftMimeAttachments,
 } from '../../../../electron/ipc/draft-attachments';
 import { registerDraftHandlers, saveDraftToIMAP, writeLocalDraftRow } from '../../../../electron/ipc/draft-handlers';
-import { resolveAccountTarget } from '../../../../electron/services/account-target';
+import { resolveNamedOrActiveAccountTarget } from '../../../../electron/services/account-target';
 import {
   accountAttachmentDir,
   getOrCacheAttachment,
@@ -150,7 +150,7 @@ describe('saveDraftToIMAP with attachments', () => {
   // device, and gone here once the sync replaces the local row.
   it('puts the files in the appended MIME message', async () => {
     const appendMessage = vi.fn(async () => 11);
-    vi.mocked(resolveAccountTarget).mockResolvedValue({
+    vi.mocked(resolveNamedOrActiveAccountTarget).mockResolvedValue({
       storage: storageOver(draftsDb()),
       syncEngine: { isConnected: () => true, getClient: () => ({ appendMessage }) },
     } as any);
@@ -166,7 +166,7 @@ describe('saveDraftToIMAP with attachments', () => {
   // names to load — the draft reopens without its files.
   it('records the files on the local draft row', async () => {
     const db = draftsDb();
-    vi.mocked(resolveAccountTarget).mockResolvedValue({
+    vi.mocked(resolveNamedOrActiveAccountTarget).mockResolvedValue({
       storage: storageOver(db), syncEngine: { isConnected: () => false },
     } as any);
 
@@ -184,7 +184,7 @@ describe('saveDraftToIMAP with attachments', () => {
   // instead of as a plaintext file under the row id; and it must be sealed at rest.
   it('seeds the files into the cache under the local row id', async () => {
     const db = draftsDb();
-    vi.mocked(resolveAccountTarget).mockResolvedValue({
+    vi.mocked(resolveNamedOrActiveAccountTarget).mockResolvedValue({
       storage: storageOver(db), syncEngine: { isConnected: () => false }, accountId: 'acct-1',
     } as any);
 
@@ -203,7 +203,7 @@ describe('saveDraftToIMAP with attachments', () => {
   // account leaves them behind.
   it("seeds a non-active account's draft into that account's store only", async () => {
     const db = draftsDb();
-    vi.mocked(resolveAccountTarget).mockResolvedValue({
+    vi.mocked(resolveNamedOrActiveAccountTarget).mockResolvedValue({
       storage: storageOver(db), syncEngine: { isConnected: () => false }, accountId: 'acct-2',
     } as any);
 
@@ -211,7 +211,7 @@ describe('saveDraftToIMAP with attachments', () => {
       accountId: 'acct-2', to: 'a@x.com', htmlBody: '<p>x</p>', accountEmail: 'me2@x.com', attachments: [invoice],
     });
 
-    expect(resolveAccountTarget).toHaveBeenCalledWith('acct-2');
+    expect(resolveNamedOrActiveAccountTarget).toHaveBeenCalledWith('acct-2');
     const { id } = attachmentColumnsOf(db, res.messageId!);
     expect((await reopenedFile('acct-2', id, 'invoice.pdf')).content.equals(PDF)).toBe(true);
     await expect(reopenedFile('acct-1', id, 'invoice.pdf')).rejects.toMatchObject({ status: 404 });
@@ -222,7 +222,7 @@ describe('saveDraftToIMAP with attachments', () => {
   // save, losing the draft text along with the files it could not cache.
   it('still saves the draft when its files cannot be cached', async () => {
     const db = draftsDb();
-    vi.mocked(resolveAccountTarget).mockResolvedValue({
+    vi.mocked(resolveNamedOrActiveAccountTarget).mockResolvedValue({
       storage: storageOver(db), syncEngine: { isConnected: () => false }, accountId: 'acct-1',
     } as any);
     vi.mocked(getDbEncryptionKey).mockImplementationOnce(() => {
@@ -243,7 +243,7 @@ describe('saveDraftToIMAP with attachments', () => {
   // now, so "no folder" is checked at the owning account's folder.
   it('writes nothing to the cache for a draft without files', async () => {
     const db = draftsDb();
-    vi.mocked(resolveAccountTarget).mockResolvedValue({
+    vi.mocked(resolveNamedOrActiveAccountTarget).mockResolvedValue({
       storage: storageOver(db), syncEngine: { isConnected: () => false }, accountId: 'acct-1',
     } as any);
 
@@ -279,7 +279,7 @@ describe('drafts:find-for-thread', () => {
   // reopens without the attachments it was saved with.
   it('returns the draft\'s attachment names and sizes', async () => {
     const db = draftsDb();
-    vi.mocked(resolveAccountTarget).mockResolvedValue({ storage: storageOver(db), syncEngine: null } as any);
+    vi.mocked(resolveNamedOrActiveAccountTarget).mockResolvedValue({ storage: storageOver(db), syncEngine: null } as any);
     await writeLocalDraftRow(storageOver(db) as any, {
       messageId: '<r1@x>', folderPath: DRAFTS, to: 'a@x.com', cc: '', bcc: '', subject: 'Re: s',
       bodyText: 'x', bodyHtml: '<p>x</p>', inReplyTo: '<parent@x>', fromAddress: 'me@x.com', rawMessage: '',

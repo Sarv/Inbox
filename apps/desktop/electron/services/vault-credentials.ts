@@ -9,16 +9,22 @@
  * the user's real password. Each vault entry therefore carries the host it was
  * saved for, and a password is only ever injected for that exact host.
  *
- * The same goes for HOW it is sent. A self-signed server needs certificate
- * checks off ("allow self-signed"), and a server without encryption needs
- * connection security 'none'. Either one hands the password to anyone on the
- * network path, and both used to come in with the config. So each entry also
- * records the relaxations the user chose when typing that password, and main
- * sends it over a connection at least that strict: a config may tighten them,
- * never loosen them (a looser one is refused with "re-enter your password").
- * When a stricter connection works, the relaxations it did without are
- * switched off for good. OAuth needs none of this: core always verifies an
- * OAuth connection and never sends a token unencrypted.
+ * The same goes for HOW it is sent. A server without encryption needs
+ * connection security 'none', which hands the password to anyone on the
+ * network path, and that used to come in with the config. So each entry also
+ * records the relaxation the user chose when typing that password, and main
+ * sends it over a connection at least that strict: a config may tighten it,
+ * never loosen it (a looser one is refused with "re-enter your password").
+ * When a stricter connection works, the relaxation it did without is switched
+ * off for good. OAuth needs none of this: core always verifies an OAuth
+ * connection and never sends a token unencrypted.
+ *
+ * Certificates are not a relaxation any more (CASA 4.1.2): every connection
+ * verifies, and a server with its own certificate is trusted only for the
+ * certificate the user approved in main, stored with these credentials and
+ * applied by certificate-trust.ts. `withSavedPassword` drops any certificate a
+ * config arrives with, so a saved password never goes out under a pin the
+ * window chose.
  *
  * Entries saved before either binding existed lack those fields. They are bound
  * on first use, from what main's account registry recorded for that account
@@ -60,10 +66,16 @@ export type VaultCredentialKind = 'imap' | 'smtp';
 export interface VaultPasswordFound {
   status: 'found';
   password: string;
-  /** The relaxations saved with it — the most a connection using it may have. */
+  /** The relaxation saved with it — the most a connection using it may have. */
   transport: TransportOptIns;
   /** The vault id it was found under. */
   id: string;
+  /**
+   * The entry still carries the retired "accept any certificate" switch: the
+   * account was set up for a self-signed server before pinning. Only words the
+   * approval dialog ("asked once"); it relaxes nothing.
+   */
+  legacyInsecureTLS?: boolean;
 }
 
 export type VaultPasswordResult =
@@ -79,7 +91,7 @@ export type VaultPasswordResult =
   | { status: 'none' };
 
 /** Lower-cased, trimmed, one trailing root dot removed. */
-function normalizeHost(host: string | undefined | null): string {
+export function normalizeHost(host: string | undefined | null): string {
   const h = (host ?? '').trim().toLowerCase();
   return h.endsWith('.') ? h.slice(0, -1) : h;
 }
@@ -228,7 +240,7 @@ function legacyHostDecision(id: string, kind: VaultCredentialKind, wanted: strin
   return sameSite ? { outcome: 'bind', because: `same site as ${sameSite} in the account registry` } : { outcome: 'unknown-server' };
 }
 
-const TRANSPORT_FIELDS: readonly VaultTransportField[] = ['allowInsecureTLS', 'allowPlaintext'];
+const TRANSPORT_FIELDS: readonly VaultTransportField[] = ['allowPlaintext'];
 
 /**
  * The relaxations an entry saved before transport binding should be bound to: what
@@ -250,16 +262,15 @@ function legacyTransportFor(id: string, kind: VaultCredentialKind, host: string)
 /** The relaxations saved with `entry`, binding a legacy entry on first use. */
 async function savedTransport(id: string, kind: VaultCredentialKind, entry: VaultCredential, host: string): Promise<TransportOptIns | undefined> {
   if (TRANSPORT_FIELDS.every((k) => typeof entry[k] === 'boolean')) {
-    return { allowInsecureTLS: entry.allowInsecureTLS === true, allowPlaintext: entry.allowPlaintext === true };
+    return { allowPlaintext: entry.allowPlaintext === true };
   }
   const legacy = legacyTransportFor(id, kind, host);
   if (!legacy) return undefined;
   const bound: TransportOptIns = {
-    allowInsecureTLS: typeof entry.allowInsecureTLS === 'boolean' ? entry.allowInsecureTLS : legacy.allowInsecureTLS,
     allowPlaintext: typeof entry.allowPlaintext === 'boolean' ? entry.allowPlaintext : legacy.allowPlaintext,
   };
   await bindAccountSecretTransport(id, kind, bound);
-  logger.info(`[Vault] bound how the saved ${kind} password for ${accountLogLabel(id)} is sent: self-signed ${bound.allowInsecureTLS ? 'allowed' : 'refused'}, unencrypted ${bound.allowPlaintext ? 'allowed' : 'refused'}`);
+  logger.info(`[Vault] bound how the saved ${kind} password for ${accountLogLabel(id)} is sent: unencrypted ${bound.allowPlaintext ? 'allowed' : 'refused'}`);
   return bound;
 }
 
@@ -307,7 +318,7 @@ export async function resolveVaultPassword(
     }
     const transport = await savedTransport(id, kind, entry, wanted);
     if (!transport) continue;
-    return { status: 'found', password: entry.password, transport, id };
+    return { status: 'found', password: entry.password, transport, id, ...(entry.allowInsecureTLS === true ? { legacyInsecureTLS: true } : {}) };
   }
   if (mismatch) {
     logger.warn(`[Vault] refused the saved ${kind} password for host "${wanted}" — it was saved for "${mismatch}"`);
@@ -336,27 +347,28 @@ export function vaultRefusalMessage(kind: VaultCredentialKind, host: string, res
 }
 
 /** User-facing reason a connect could not use the saved password the way it asked to. */
-export function transportMismatchMessage(kind: VaultCredentialKind, host: string, beyond: 'insecure-tls' | 'plaintext'): string {
+export function transportMismatchMessage(kind: VaultCredentialKind, host: string, _beyond: 'plaintext'): string {
   const what = kind === 'imap' ? 'mailbox' : 'sending';
-  return beyond === 'insecure-tls'
-    ? `Your saved ${what} password was saved for a connection that checks ${host}'s certificate. Re-enter your password to connect without checking it.`
-    : `Your saved ${what} password was saved for an encrypted connection to ${host}. Re-enter your password to connect without encryption.`;
+  return `Your saved ${what} password was saved for an encrypted connection to ${host}. Re-enter your password to connect without encryption.`;
 }
 
 /**
  * `config` with the saved password in it, sent no more loosely than it was
  * saved for — or, when the config asks for a relaxation the password was not
  * saved with, the message telling the user to re-enter it. Never dial on a
- * refusal: retrying can't change it.
+ * refusal: retrying can't change it. Any certificate pin the config carries is
+ * dropped: only main's own store supplies one (applyCertificatePin), so a
+ * caller that forgets to apply it gets normal verification, never the window's.
  */
-export function withSavedPassword<C extends TransportResolvable & { host: string; password?: string }>(
+export function withSavedPassword<C extends TransportResolvable & { host: string; password?: string; certificatePin?: unknown }>(
   config: C,
   kind: VaultCredentialKind,
   saved: VaultPasswordFound,
 ): { config: C } | { refusal: string } {
   const beyond = transportOptInBeyond(transportOptInsOf(config), saved.transport);
   if (beyond) return { refusal: transportMismatchMessage(kind, config.host, beyond) };
-  return { config: limitTransport({ ...config, password: saved.password }, saved.transport) };
+  const { certificatePin: _fromTheWindow, ...rest } = config;
+  return { config: limitTransport({ ...rest, password: saved.password } as C, saved.transport) };
 }
 
 /**

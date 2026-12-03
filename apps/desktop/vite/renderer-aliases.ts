@@ -30,8 +30,15 @@ function coreSubpathAliases(desktopDir: string): Record<string, string> {
     // rule the SMTP prefill and core's provider detection match hosts by,
     // instead of a substring test that lets imap.acme.com pass for me.com.
     '@sarvinbox/core/host-match': resolve(desktopDir, '../../packages/core/src/utils/host-match.ts'),
+    // Pure (zero imports) — the pages the app's own buttons link to, and the one
+    // rule main's external-link gate opens without a warning (CASA 5.1.2), so a
+    // button's URL and the allowlist cannot drift apart.
+    '@sarvinbox/core/app-links': resolve(desktopDir, '../../packages/core/src/utils/app-links.ts'),
     // Pure (trim-chars only) — a URL without its trailing slashes, in linear time.
     '@sarvinbox/core/trailing-slash': resolve(desktopDir, '../../packages/core/src/utils/trailing-slash.ts'),
+    // Pure (zero imports) — a long text with its middle cut out, shared with
+    // main's external-link warning, which shortens a long address the same way.
+    '@sarvinbox/core/truncate-middle': resolve(desktopDir, '../../packages/core/src/utils/truncate-middle.ts'),
     // Pure (zero imports) — the `<…>` of "Name <addr>" and address tokens, in linear time.
     '@sarvinbox/core/address-tokens': resolve(desktopDir, '../../packages/core/src/utils/address-tokens.ts'),
     // Pure (libphonenumber-js only) — shared with core so the one implementation
@@ -194,6 +201,9 @@ function coreSubpathAliases(desktopDir: string): Record<string, string> {
     // Pure (zero imports) — the OpenPGP lookup / auto-encrypt preferences, read
     // by the Encryption tab with the same function main decides lookups with.
     '@sarvinbox/core/pgp-prefs': resolve(desktopDir, '../../packages/core/src/pgp/prefs.ts'),
+    // Pure (zero imports) — the one sentence every OpenPGP failure shows, so the
+    // reader and the Encryption tab say exactly what main answers (CASA 4.1.4).
+    '@sarvinbox/core/pgp-failure': resolve(desktopDir, '../../packages/core/src/pgp/failure.ts'),
     // Pure (error-class-name only) — what a failure WAS ({ name, code, status })
     // and nothing it was working on, so a renderer catch can log a provider or
     // parse failure without the mail text its message quotes.

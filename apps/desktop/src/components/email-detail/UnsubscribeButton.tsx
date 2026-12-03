@@ -90,6 +90,9 @@ export function UnsubscribeButton({ emailId, accountId, listUnsubscribe, listUns
     setError(null);
     try {
       const result = await window.electronAPI.unsubscribe.run(emailId, route, accountId);
+      // The reader chose Cancel on the link warning that names the sender's
+      // page: nothing opened and nothing failed, so the button simply stays.
+      if (result?.cancelled) return;
       if (!result?.success) {
         setError(result?.error || 'The unsubscribe request failed');
         return;

@@ -5,6 +5,7 @@ import MailComposer from 'nodemailer/lib/mail-composer';
 import * as openpgp from 'openpgp';
 import { beforeAll, describe, expect, it } from 'vitest';
 
+import { PGP_FAILURE_MESSAGE } from '../../../src/pgp/failure';
 import { generateKeyPair, readAnyKey, readUnlockedPrivateKey } from '../../../src/pgp/keys';
 import { detectPgpMime, parseMimeEntity, splitHeaderBody } from '../../../src/pgp/mime-structure';
 import {
@@ -16,7 +17,7 @@ import {
   withHeader,
 } from '../../../src/pgp/pgp-mime';
 import type { PgpOpenKeys } from '../../../src/pgp/pgp-mime';
-import { PGP_DECRYPT_FAILED_MESSAGE, PGP_SIGNATURE_FAILED_MESSAGE, PgpOpenError } from '../../../src/pgp/types';
+import { PgpOpenError } from '../../../src/pgp/types';
 
 const fixture = (name: string) => readFileSync(join(__dirname, 'fixtures', name));
 
@@ -173,10 +174,31 @@ describe('decryption failures (CASA 4.1.4)', () => {
     return { binary, flipped, into };
   };
 
-  // Breaks: the reader's text tells whoever crafted a ciphertext which check
-  // failed — the wrapped session key, the integrity check, or the packet
-  // parser — a decryption oracle. Every one must read as the same sentence,
-  // with the library's reason kept as `detail` for the local log.
+  /** What openpgp.js itself says about a message for bob: the reason we must never pass on. */
+  const libraryReason = async (message: Buffer): Promise<string> => {
+    const armored = message.toString('latin1').match(/-----BEGIN PGP MESSAGE-----[\s\S]*-----END PGP MESSAGE-----/)![0];
+    try {
+      await openpgp.decrypt({ message: await openpgp.readMessage({ armoredMessage: armored }), decryptionKeys: bob.priv });
+    } catch (error) {
+      return (error as Error).message;
+    }
+    throw new Error('the library opened it');
+  };
+  /** Our error carries the one sentence, its code and its class, and nothing else of the failure. */
+  const expectUniform = (failure: unknown, code: string, forbidden: string[] = []) => {
+    expect(failure).toBeInstanceOf(PgpOpenError);
+    expect(failure).toMatchObject({ name: 'PgpOpenError', code, message: PGP_FAILURE_MESSAGE });
+    expect(Object.keys(failure as object).sort()).toEqual(['code', 'name']);
+    expect((failure as Error).cause).toBeUndefined();
+    forbidden.forEach((text) => expect(String((failure as Error).stack)).not.toContain(text));
+  };
+
+  // Changed deliberately (CASA 4.1.4): these failures used to keep the
+  // library's reason as `detail`, and the pre-cipher refusals ("no key",
+  // "locked") had sentences of their own.
+  // Breaks: the text tells whoever crafted a ciphertext which check failed —
+  // the wrapped session key, the integrity check, the packet parser — a
+  // decryption oracle; or the library's reason rides along on the error.
   it('gives one message for a bad session key, a failed integrity check and unparseable ciphertext', async () => {
     const { binary, flipped, into } = await tamperable();
     const messages = {
@@ -186,25 +208,34 @@ describe('decryption failures (CASA 4.1.4)', () => {
       integrity: into(flipped(binary.length - 5)),
       unparseable: into('-----BEGIN PGP MESSAGE-----\r\n\r\nnonsense\r\n-----END PGP MESSAGE-----'),
     };
-    const failures: PgpOpenError[] = await Promise.all(
-      Object.values(messages).map((message) => openPgpMime(message, keysFor(bob)).catch((error) => error)),
+    // Proof these are three different failures: the library words each one differently.
+    const reasons = await Promise.all(Object.values(messages).map(libraryReason));
+    expect(new Set(reasons).size).toBe(3);
+    const failures = await Promise.all(Object.values(messages).map((message) => openPgpMime(message, keysFor(bob)).catch((error) => error)));
+    failures.forEach((failure) => expectUniform(failure, 'bad-data', reasons));
+  });
+
+  // Breaks: a refusal decided before the cipher (no key, a locked key), or a
+  // structural fault, reads differently from a cipher failure.
+  it('gives a missing key, a locked key and a broken structure the same message', async () => {
+    const carol = await party('carol@z.com');
+    const encrypted = await encryptOutgoingMime(raw, { encryptionKeys: [bob.pub] });
+    expectUniform(await openPgpMime(encrypted, keysFor(carol)).catch((error) => error), 'no-key');
+    expectUniform(
+      await openPgpMime(encrypted, { decryptionKeys: [], lockedKeys: [bob.priv], verificationKeys: [] }).catch((error) => error),
+      'locked',
     );
-    failures.forEach((failure) => {
-      expect(failure).toBeInstanceOf(PgpOpenError);
-      expect(failure).toMatchObject({ code: 'bad-data', message: PGP_DECRYPT_FAILED_MESSAGE });
-    });
-    const details = failures.map((failure) => failure.detail);
-    // Three different library reasons — proof these are three different failures, each kept for the log.
-    expect(new Set(details).size).toBe(3);
-    details.forEach((detail) => expect(detail).not.toBe(PGP_DECRYPT_FAILED_MESSAGE));
+    const noDataPart = Buffer.from(encrypted.toString().replace(/----_NmP[^\r\n]*Part_1\r\nContent-Type: application\/octet-stream[\s\S]*$/, ''));
+    expectUniform(await openPgpMime(noDataPart, keysFor(bob)).catch((error) => error), 'bad-data');
+    expectUniform(await openPgpMime(raw, keysFor(bob)).catch((error) => error), 'bad-data');
   });
 
   // Breaks: inline ("traditional") PGP, which has its own call path, still shows the library's reason.
   it('gives inline-encrypted text the same message', async () => {
-    const { binary, flipped } = await tamperable();
-    const failure: PgpOpenError = await openInlinePgp(`Hello\n${flipped(binary.length - 5)}`, keysFor(bob)).catch((error) => error);
-    expect(failure).toMatchObject({ code: 'bad-data', message: PGP_DECRYPT_FAILED_MESSAGE });
-    expect(failure.detail).toEqual(expect.any(String));
+    const { binary, flipped, into } = await tamperable();
+    const reason = await libraryReason(into(flipped(binary.length - 5)));
+    expectUniform(await openInlinePgp(`Hello\n${flipped(binary.length - 5)}`, keysFor(bob)).catch((error) => error), 'bad-data', [reason]);
+    expectUniform(await openInlinePgp('plain', keysFor(bob)).catch((error) => error), 'bad-data');
   });
 });
 
@@ -227,15 +258,19 @@ describe('signOutgoingMime', () => {
     expect((await openPgpMime(tampered, keysFor(bob, ann))).signature.status).toBe('invalid');
   });
 
+  // Changed deliberately (CASA 4.1.4): the verdict used to carry our sentence
+  // as `error` and the library's reason as `detail`.
   // Breaks: the library's reason for a bad signature ("Signed digest did not
-  // match", a parse error) rides in the result where a renderer could show it.
-  it('reports a bad or unreadable signature in our words, the library reason only as detail', async () => {
+  // match", a parse error) rides in the result where a renderer or a log line
+  // could pick it up, or a forged and a garbled signature read differently.
+  it('reports a bad or unreadable signature as the bare verdict, nothing of the reason', async () => {
     const signed = await signOutgoingMime(raw, [ann.priv]);
     const tampered = Buffer.from(signed.toString('latin1').replace('second line', 'SECOND LINE'), 'latin1');
     const garbled = Buffer.from(signed.toString().replace(/-----BEGIN PGP SIGNATURE-----[\s\S]*-----END PGP SIGNATURE-----/, '-----BEGIN PGP SIGNATURE-----\r\nzz\r\n-----END PGP SIGNATURE-----'));
-    const verdicts = await Promise.all([tampered, garbled].map(async (message) => (await openPgpMime(message, keysFor(bob, ann))).signature));
-    verdicts.forEach((verdict) => expect(verdict).toMatchObject({ status: 'invalid', error: PGP_SIGNATURE_FAILED_MESSAGE }));
-    expect(new Set(verdicts.map((verdict) => verdict.detail)).size).toBe(2);
+    const [forged, unreadable] = await Promise.all([tampered, garbled].map(async (message) => (await openPgpMime(message, keysFor(bob, ann))).signature));
+    // A forged signature still names the key it claims; a garbled one has none to name.
+    expect(forged).toEqual({ status: 'invalid', signerKeyId: expect.any(String), signerFingerprint: expect.any(String), signerEmails: ['ann@x.com'] });
+    expect(unreadable).toEqual({ status: 'invalid' });
   });
 
   // Breaks: a server that rewrites CRLF to LF (some do) would make every good signature read as forged.
@@ -346,12 +381,13 @@ describe('openInlinePgp failure paths', () => {
     ).rejects.toMatchObject({ code: 'bad-data' });
   });
 
-  // Breaks: a clearsigned block that will not parse shows the library's reason to the user.
-  it('reports unreadable signed text in our words, the library reason only as detail', async () => {
+  // Changed deliberately (CASA 4.1.4): this failure had its own sentence and kept the library's reason as `detail`.
+  // Breaks: a clearsigned block that will not parse reads differently from any other OpenPGP failure, or carries the library's reason.
+  it('reports unreadable signed text with the one message and nothing of the reason', async () => {
     const failure: PgpOpenError = await openInlinePgp('-----BEGIN PGP SIGNED MESSAGE-----\nzz\n-----END PGP SIGNATURE-----', keysFor(bob))
       .catch((error) => error);
-    expect(failure).toMatchObject({ code: 'bad-data', message: PGP_SIGNATURE_FAILED_MESSAGE });
-    expect(failure.detail).toEqual(expect.any(String));
+    expect(failure).toMatchObject({ code: 'bad-data', message: PGP_FAILURE_MESSAGE });
+    expect(Object.keys(failure).sort()).toEqual(['code', 'name']);
   });
 });
 

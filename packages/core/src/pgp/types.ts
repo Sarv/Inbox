@@ -1,6 +1,7 @@
 // Shared OpenPGP shapes. Plain data only — safe to send over IPC and to import
 // from the renderer, which never loads openpgp.js itself.
 
+import { PGP_FAILURE_MESSAGE } from './failure';
 import type { PgpKind } from './mime-structure';
 
 export type { PgpKind };
@@ -56,30 +57,7 @@ export interface PgpSignatureResult {
   signerEmails?: string[];
   /** UTC ISO-8601. */
   signedAt?: string;
-  /** Set on `invalid`: always {@link PGP_SIGNATURE_FAILED_MESSAGE}, whatever the library said. */
-  error?: string;
-  /** The library's own reason for an `invalid` verdict — for the local log, never for the user. */
-  detail?: string;
 }
-
-/**
- * What the user is told when decrypting a message fails — whatever the reason:
- * a session key that will not open, an integrity check that does not pass,
- * ciphertext that will not parse. One sentence for all of them (CASA 4.1.4):
- * a reply that differs by failure type tells whoever crafted the ciphertext
- * how far decryption got. The library's reason travels as `detail`, for the
- * local log only.
- *
- * Checks made BEFORE the cipher runs keep their own wording ("no-key",
- * "locked"): they are decided from key IDs alone and reveal nothing about it.
- */
-export const PGP_DECRYPT_FAILED_MESSAGE = 'This message could not be decrypted. It may have been damaged or changed in transit.';
-
-/** The same rule for a signature that does not verify or a signed block that will not parse. */
-export const PGP_SIGNATURE_FAILED_MESSAGE = 'The signature could not be verified.';
-
-/** An error's own text — the library's reason, for a log line or a `detail`, never for the user. */
-export const pgpFailureDetail = (error: unknown): string => (error instanceof Error ? error.message : String(error));
 
 /** What opening a PGP message yields: MIME to parse, or bare text (inline PGP). */
 export type PgpOpenedContent = { type: 'mime'; bytes: Buffer } | { type: 'text'; text: string };
@@ -91,23 +69,24 @@ export interface PgpOpenResult {
   signature: PgpSignatureResult;
 }
 
+/** Why a message did not open — for the caller's branch and the local log, never for the user's eyes. */
 export type PgpOpenErrorCode =
   /** None of our private keys can decrypt it. */
   | 'no-key'
   /** The matching key is passphrase-protected and not unlocked this session. */
   | 'locked'
-  /** Structurally broken, not PGP at all, or the cipher failed (see PGP_DECRYPT_FAILED_MESSAGE). */
+  /** Structurally broken, not PGP at all, or the cipher or its integrity check failed. */
   | 'bad-data';
 
+/**
+ * Opening a message failed. Its message is always {@link PGP_FAILURE_MESSAGE},
+ * whatever the cause (CASA 4.1.4); the cause is the code. Nothing of the
+ * library's own error is kept — not its text, not as a `cause` — so no path
+ * that shows or logs this error can carry it.
+ */
 export class PgpOpenError extends Error {
-  constructor(
-    /** Safe to show: our own wording, never the library's. */
-    message: string,
-    readonly code: PgpOpenErrorCode,
-    /** The library's reason, when it had one — for the local log only. */
-    readonly detail?: string,
-  ) {
-    super(message);
+  constructor(readonly code: PgpOpenErrorCode) {
+    super(PGP_FAILURE_MESSAGE);
     this.name = 'PgpOpenError';
   }
 }

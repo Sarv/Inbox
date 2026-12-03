@@ -74,7 +74,7 @@ vi.mock('../../../../electron/services/db-key-store', () => ({
   getDbEncryptionKey: () => 'k'.repeat(64),
 }));
 vi.mock('../../../../electron/services/account-target', () => ({
-  resolveAccountTarget: () => {
+  resolveNamedOrActiveAccountTarget: () => {
     throw new Error('the protocol suite resolves through h.resolve only');
   },
 }));

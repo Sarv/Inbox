@@ -1,4 +1,5 @@
 import type { SendFollowUpRequest } from '@sarvinbox/core';
+import { PGP_FAILURE_MESSAGE } from '@sarvinbox/core/pgp-failure';
 import {
   Reply,
   ReplyAll,
@@ -31,6 +32,7 @@ import { CalendarDraftBanner } from './assistant/CalendarDraftBanner';
 import { ComposeToolbar } from './ComposeToolbar';
 import { EmailInput } from './EmailInput';
 import { FromAccountBar } from './FromAccountBar';
+import { PgpSendUnlockPrompt } from './PgpUnlockPrompt';
 import { PolishModal } from './PolishModal';
 import { RichTextEditor } from './RichTextEditor';
 import { SandboxedEmailBody } from './SandboxedEmailBody';
@@ -123,7 +125,10 @@ export function InlineReply({ replyToEmail, mode, onClose, onModeChange, embedde
     sendingEmail,
     [...mergeRecipientEmails(to, pendingTo), ...mergeRecipientEmails(cc, pendingCc)],
     replyToEmail.pgpStatus === 'encrypted' || draft?.pgpEncrypted === true,
+    draft?.pgpUnlock,
   );
+  // Reopened after main refused the send for a locked signing key: ask for the passphrase.
+  const [unlockPrompt, setUnlockPrompt] = useState(() => !!draft?.pgpUnlock);
 
   // Auto-save draft to IMAP
   const { markDiscarded, closeAction } = useDraftAutosave({
@@ -228,6 +233,12 @@ export function InlineReply({ replyToEmail, mode, onClose, onModeChange, embedde
 
   // Override handleSend for inline specifically
   const handleSend = async () => {
+    // Encryption was asked for but nothing can carry it now (an address with
+    // no key, defaults not loaded): never let it go out in the clear.
+    if (pgp.state.downgrade) {
+      reportSendFailure(new Error(PGP_FAILURE_MESSAGE));
+      return;
+    }
     const finalTo = mergeRecipientEmails(to, pendingTo);
     const finalCc = mergeRecipientEmails(cc, pendingCc);
 
@@ -537,6 +548,7 @@ export function InlineReply({ replyToEmail, mode, onClose, onModeChange, embedde
 
       {/* Sending not set up — message will queue in the Outbox */}
       <SmtpNotConfiguredBanner />
+      {unlockPrompt && <PgpSendUnlockPrompt fromEmail={sendingEmail} onUnlocked={() => setUnlockPrompt(false)} />}
 
       {/* AI Drafted notice */}
       {draft?.isAIDraft && (

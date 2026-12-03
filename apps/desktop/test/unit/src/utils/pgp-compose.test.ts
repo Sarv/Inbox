@@ -33,6 +33,21 @@ describe('pgpComposeState', () => {
     }
   });
 
+  // Breaks: a message the user (or a send refused for a locked key) asked to
+  // encrypt goes out in plaintext because the From changed to an address with
+  // no key, or Send was pressed before the defaults loaded — the request is
+  // undefined then, which main reads as "no OpenPGP at all".
+  it('flags a downgrade when encryption was asked for but nothing can carry it', () => {
+    const noKey = { hasOwnKey: false, signByDefault: false, autoEncrypt: true };
+    expect(pgpComposeState(input({ defaults: noKey, encryptOverride: true })).downgrade).toBe(true);
+    expect(pgpComposeState(input({ defaults: null, encryptOverride: true })).downgrade).toBe(true);
+    // Not asked for, explicitly turned off, or deliverable: no downgrade.
+    expect(pgpComposeState(input({ defaults: noKey })).downgrade).toBe(false);
+    expect(pgpComposeState(input({ defaults: noKey, encryptOverride: false })).downgrade).toBe(false);
+    expect(pgpComposeState(input({ defaults: noKey, replyToEncrypted: true })).downgrade).toBe(false);
+    expect(pgpComposeState(input({ encryptOverride: true })).downgrade).toBe(false);
+  });
+
   // Breaks: auto-encrypt — the feature's whole promise of encryption without thinking about it.
   it('encrypts by itself when every recipient has a key and auto-encrypt is on', () => {
     expect(pgpComposeState(input()).request).toEqual({ encrypt: true, sign: false });

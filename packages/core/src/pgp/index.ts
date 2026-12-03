@@ -1,3 +1,4 @@
+export * from './failure';
 export * from './types';
 export * from './mime-structure';
 export * from './keys';

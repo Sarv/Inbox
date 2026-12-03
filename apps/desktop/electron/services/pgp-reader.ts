@@ -13,16 +13,15 @@
  */
 import { createLogger } from '@sarvinbox/core';
 import {
-  PgpOpenError,
+  PGP_FAILURE_MESSAGE,
   openStoredPgp,
   readOpenedContent,
   type OpenedAttachment,
   type OpenedMessage,
-  type PgpOpenErrorCode,
   type PgpSignatureStatus,
 } from '@sarvinbox/core/pgp';
 
-import { pgpUserMessage } from './pgp-failure';
+import { logPgpFailure, pgpFlowCode } from './pgp-failure';
 import { normalizeEmail } from './pgp-key-store';
 import type { PgpKeyring } from './pgp-keyring';
 
@@ -30,13 +29,6 @@ const logger = createLogger('pgp-reader');
 
 /** How many opened messages stay in memory. Small: plaintext is kept only for the one being read. */
 export const OPENED_CACHE_SIZE = 8;
-
-/**
- * What the reader says when opening fails for a reason that is not one of our
- * own (the keychain's or the library's error). The reason is logged; the user
- * reads this, whatever it was (CASA 4.1.4).
- */
-export const PGP_OPEN_FAILED_MESSAGE = 'The message could not be opened. Try again.';
 
 export interface PgpSignatureView {
   status: PgpSignatureStatus;
@@ -58,6 +50,27 @@ export interface PgpViewAttachment {
   size: number;
 }
 
+/**
+ * Why a message did not open, as the renderer may know it: `locked` asks for
+ * the key's passphrase; every other cause — no key, a damaged or tampered
+ * ciphertext, a keychain that will not open, a source that cannot be fetched —
+ * is `failed`, and they cannot be told apart (CASA 4.1.4).
+ */
+export type PgpOpenFailureCode = 'locked' | 'failed';
+
+/** A message that did not open. `error` is always PGP_FAILURE_MESSAGE. */
+export interface PgpOpenFailure {
+  ok: false;
+  code: PgpOpenFailureCode;
+  error: typeof PGP_FAILURE_MESSAGE;
+}
+
+export const pgpOpenFailure = (code: PgpOpenFailureCode = 'failed'): PgpOpenFailure => ({
+  ok: false,
+  code,
+  error: PGP_FAILURE_MESSAGE,
+});
+
 export type PgpViewResult =
   | {
       ok: true;
@@ -67,7 +80,7 @@ export type PgpViewResult =
       body: string;
       attachments: PgpViewAttachment[];
     }
-  | { ok: false; code: PgpOpenErrorCode | 'unavailable'; error: string };
+  | PgpOpenFailure;
 
 /**
  * An encrypted draft, opened back into the composer. Unlike a view, its
@@ -85,7 +98,7 @@ export interface PgpDraftAttachment {
 
 export type PgpDraftResult =
   | { ok: true; contentType: 'html' | 'text'; body: string; attachments: PgpDraftAttachment[] }
-  | Extract<PgpViewResult, { ok: false }>;
+  | PgpOpenFailure;
 
 /** The stored message a view is opened from. */
 export interface StoredSource {
@@ -111,14 +124,19 @@ export class PgpReader {
     try {
       source = await this.deps.source(emailId, accountId);
     } catch (error) {
-      return { ok: false, code: 'unavailable', error: `Could not load the message: ${(error as Error).message}` };
+      // The fetch's own text can quote a server's reply; the user reads the one sentence.
+      logPgpFailure(logger, `Could not load the source of OpenPGP message ${emailId}`, error);
+      return pgpOpenFailure();
     }
-    if (!source) return { ok: false, code: 'unavailable', error: 'The message source is not available' };
+    if (!source) {
+      logger.warn(`OpenPGP message ${emailId} has no source to open`);
+      return pgpOpenFailure();
+    }
     try {
       const keys = await this.deps.keyring().openingKeys(source.fromAddress);
       const result = await openStoredPgp(Buffer.from(source.raw, 'latin1'), keys);
-      // The verdict is all the renderer gets; why it failed stays in the local log.
-      if (result.signature.detail) logger.warn(`OpenPGP signature on ${emailId} did not verify: ${result.signature.detail}`);
+      // The verdict is all the renderer gets, and all the log gets: the library's reason is not kept.
+      if (result.signature.status === 'invalid') logger.warn(`OpenPGP signature on ${emailId} did not verify`);
       const content = await readOpenedContent(result.content);
       this.remember(cacheKey(emailId, accountId), content);
       const from = source.fromAddress ? normalizeEmail(source.fromAddress) : null;
@@ -137,8 +155,9 @@ export class PgpReader {
         attachments: content.attachments.map(({ name, contentType, size }, index) => ({ index, name, contentType, size })),
       };
     } catch (error) {
-      const message = pgpUserMessage(error, PGP_OPEN_FAILED_MESSAGE, logger, `Could not open OpenPGP message ${emailId}`);
-      return { ok: false, code: error instanceof PgpOpenError ? error.code : 'unavailable', error: message };
+      // One answer for every cause; which one it was is the logged class and code.
+      logPgpFailure(logger, `Could not open OpenPGP message ${emailId}`, error);
+      return pgpOpenFailure(pgpFlowCode(error) === 'locked' ? 'locked' : 'failed');
     }
   }
 

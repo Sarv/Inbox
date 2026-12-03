@@ -43,12 +43,12 @@ vi.mock('../../../../electron/services/outbox-service', () => ({
   notifyOutboxChanged: vi.fn(),
 }));
 vi.mock('../../../../electron/services/accounts-runtime', () => ({ ensureAccountRuntime: vi.fn() }));
-vi.mock('../../../../electron/services/account-target', () => ({ resolveAccountTarget: vi.fn() }));
+vi.mock('../../../../electron/services/account-target', () => ({ resolveNamedOrActiveAccountTarget: vi.fn() }));
 
 // eslint-disable-next-line import/order -- see local-mirror-content-hash.test.ts
 import { newMigratedDb } from '../../../../../../packages/storage-node/src/test-support/test-db';
 import { registerDraftHandlers, saveDraftToIMAP } from '../../../../electron/ipc/draft-handlers';
-import { resolveAccountTarget } from '../../../../electron/services/account-target';
+import { resolveNamedOrActiveAccountTarget } from '../../../../electron/services/account-target';
 import { sendToWindow } from '../../../../electron/shared';
 
 const DRAFTS = 'Drafts';
@@ -77,7 +77,7 @@ describe('saveDraftToIMAP — drafts:saved', () => {
   // Breaks: THE regression — the list only learned of a new draft on the next sync.
   it('announces the draft as soon as the local row is written', async () => {
     const db = draftsDb();
-    vi.mocked(resolveAccountTarget).mockResolvedValue({
+    vi.mocked(resolveNamedOrActiveAccountTarget).mockResolvedValue({
       storage: storageOver(db),
       syncEngine: { isConnected: () => false },
     } as any);
@@ -91,7 +91,7 @@ describe('saveDraftToIMAP — drafts:saved', () => {
   // Breaks: an event for a row that was never written makes the list reload
   // into a state that still lacks the draft — or, worse, signals success.
   it('does not announce when the local write fails', async () => {
-    vi.mocked(resolveAccountTarget).mockResolvedValue({
+    vi.mocked(resolveNamedOrActiveAccountTarget).mockResolvedValue({
       storage: storageOver({ prepare: () => { throw new Error('disk I/O error'); } }),
       syncEngine: { isConnected: () => false },
     } as any);
@@ -123,7 +123,7 @@ describe('drafts:delete — drafts:removed', () => {
   // Breaks: the autosave's replace-in-place deletes the superseded draft by
   // message-id; without this event it stays on screen as a duplicate.
   it('tells the renderer which draft rows it removed', async () => {
-    vi.mocked(resolveAccountTarget).mockResolvedValue({
+    vi.mocked(resolveNamedOrActiveAccountTarget).mockResolvedValue({
       storage,
       syncEngine: { isConnected: () => false, deleteEmail: vi.fn(async () => ({ success: true })) },
     } as any);
@@ -136,7 +136,7 @@ describe('drafts:delete — drafts:removed', () => {
   // Breaks: a delete that matched nothing still fires, making every open view
   // reload for no change.
   it('stays quiet when nothing matched', async () => {
-    vi.mocked(resolveAccountTarget).mockResolvedValue({
+    vi.mocked(resolveNamedOrActiveAccountTarget).mockResolvedValue({
       storage: { ...storage, db: { prepare: () => ({ all: () => [], get: () => undefined, run: () => ({ changes: 0 }) }) } },
       syncEngine: { isConnected: () => false },
     } as any);

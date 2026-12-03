@@ -178,6 +178,7 @@ export function EmailDetail(options: EmailReaderOptions = {}) {
                 <ThreadSummary
                   threadId={displayEmail.threadId}
                   emails={threadEmails}
+                  accountId={displayEmail.accountId ?? viewAccountId}
                 />
               )}
             </div>

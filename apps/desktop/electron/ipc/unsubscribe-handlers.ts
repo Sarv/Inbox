@@ -12,13 +12,15 @@
  *   * `one-click` — RFC 8058. A POST from here, no browser, nothing shown to
  *     the sender beyond the request itself.
  *   * `page`      — the sender's own form, opened in the default browser
- *     through the app's existing scheme allow-list.
+ *     through the external-link gate, which names the sender's host in a
+ *     warning before anything opens (the address is the sender's choice).
  *   * `mailto`    — an ordinary message through the outbox, so it is durable,
  *     retried and visible in Sent exactly like any other mail.
  */
 import { createLogger, resolveUnsubscribeAction, type UnsubscribeRoute } from '@sarvinbox/core';
-import { ipcMain, shell } from 'electron';
+import { ipcMain } from 'electron';
 
+import { openExternalUrl, windowOfSender } from '../services/external-link-gate';
 import { getOutboxQueue, getOutboxQueueForAccount, notifyOutboxChanged } from '../services/outbox-service';
 import { postOneClick } from '../services/unsubscribe-service';
 import { getCurrentAccountId, getStorageFor, requireStorage } from '../shared';
@@ -31,6 +33,8 @@ export interface UnsubscribeRunResult {
   route?: UnsubscribeRoute;
   /** True when the reader still has something to do (a browser form is open). */
   needsBrowser?: boolean;
+  /** The reader chose Cancel on the link warning: nothing opened, nothing failed. */
+  cancelled?: boolean;
   error?: string;
 }
 
@@ -39,7 +43,7 @@ const ROUTES: ReadonlySet<string> = new Set<UnsubscribeRoute>(['one-click', 'pag
 export function registerUnsubscribeHandlers(): void {
   ipcMain.handle(
     'unsubscribe:run',
-    async (_event, emailId: string, route: UnsubscribeRoute, accountId?: string): Promise<UnsubscribeRunResult> => {
+    async (event, emailId: string, route: UnsubscribeRoute, accountId?: string): Promise<UnsubscribeRunResult> => {
       if (typeof emailId !== 'string' || !emailId || !ROUTES.has(route)) {
         return { success: false, error: 'Unsupported unsubscribe request' };
       }
@@ -68,7 +72,9 @@ export function registerUnsubscribeHandlers(): void {
         }
 
         if (action.kind === 'page') {
-          await shell.openExternal(action.url);
+          const outcome = await openExternalUrl(action.url, windowOfSender(event));
+          if (outcome === 'cancelled') return { success: false, cancelled: true };
+          if (outcome !== 'opened') return { success: false, error: "The sender's unsubscribe page could not be opened" };
           logger.info(`[Unsubscribe] opened the sender's page for ${emailId}`);
           return { success: true, route, needsBrowser: true };
         }

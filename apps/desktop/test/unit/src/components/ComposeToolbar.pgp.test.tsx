@@ -30,7 +30,7 @@ const props = {
 };
 
 const controls = (over: Partial<PgpComposeControls['state']> = {}): PgpComposeControls => ({
-  state: { available: true, encrypt: false, sign: false, missing: [], resolving: false, request: { encrypt: false, sign: false }, ...over },
+  state: { available: true, encrypt: false, sign: false, missing: [], resolving: false, request: { encrypt: false, sign: false }, downgrade: false, ...over },
   toggleEncrypt: vi.fn(),
   toggleSign: vi.fn(),
 });

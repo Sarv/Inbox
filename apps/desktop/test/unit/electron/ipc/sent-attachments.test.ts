@@ -20,7 +20,7 @@ vi.mock('../../../../electron/shared', () => ({
   getAccountIdForStorage: vi.fn((storage: object | null) => storage ? h.storageAccounts.get(storage) ?? null : null),
 }));
 vi.mock('../../../../electron/services/accounts-runtime', () => ({ ensureAccountRuntime: vi.fn() }));
-vi.mock('../../../../electron/services/account-target', () => ({ resolveAccountTarget: vi.fn() }));
+vi.mock('../../../../electron/services/account-target', () => ({ resolveNamedOrActiveAccountTarget: vi.fn() }));
 // The real encrypted attachment store derives its own keys from the database
 // key; these tests use a deterministic fixture instead of the OS keychain.
 vi.mock('../../../../electron/services/db-key-store', () => ({ getDbEncryptionKey: vi.fn(() => 'k'.repeat(64)) }));

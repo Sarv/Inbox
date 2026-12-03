@@ -46,12 +46,12 @@ vi.mock('../../../../electron/services/outbox-service', () => ({
   notifyOutboxChanged: vi.fn(),
 }));
 vi.mock('../../../../electron/services/accounts-runtime', () => ({ ensureAccountRuntime: vi.fn() }));
-vi.mock('../../../../electron/services/account-target', () => ({ resolveAccountTarget: vi.fn() }));
+vi.mock('../../../../electron/services/account-target', () => ({ resolveNamedOrActiveAccountTarget: vi.fn() }));
 
 // eslint-disable-next-line import/order -- see local-mirror-content-hash.test.ts
 import { newMigratedDb } from '../../../../../../packages/storage-node/src/test-support/test-db';
 import { deleteDraftsForThread, registerDraftHandlers } from '../../../../electron/ipc/draft-handlers';
-import { resolveAccountTarget } from '../../../../electron/services/account-target';
+import { resolveNamedOrActiveAccountTarget } from '../../../../electron/services/account-target';
 import { sendToWindow } from '../../../../electron/shared';
 
 // A provider whose Drafts folder is NOT one of the standard names, so only the
@@ -122,7 +122,7 @@ describe('draft deletes keep the reader\'s Sent copies', () => {
   it('drafts:delete by thread removes only drafts, locally and on the server', async () => {
     const db = threadWithSentCopies();
     const deleteEmail = vi.fn(async () => ({ success: true }));
-    vi.mocked(resolveAccountTarget).mockResolvedValue({
+    vi.mocked(resolveNamedOrActiveAccountTarget).mockResolvedValue({
       storage: storageOver(db), syncEngine: { isConnected: () => false, deleteEmail },
     } as any);
 
@@ -138,7 +138,7 @@ describe('draft deletes keep the reader\'s Sent copies', () => {
   // markers, deleting the very Sent copy the send had just stored.
   it('the post-send cleanup removes only drafts', async () => {
     const db = threadWithSentCopies();
-    vi.mocked(resolveAccountTarget).mockResolvedValue({
+    vi.mocked(resolveNamedOrActiveAccountTarget).mockResolvedValue({
       storage: storageOver(db), syncEngine: { isConnected: () => false },
     } as any);
 
@@ -154,7 +154,7 @@ describe('draft deletes keep the reader\'s Sent copies', () => {
     const db = mailbox();
     addRow(db, { id: 'draft', tags: '|draft|', uid: 0 });
     addRow(db, { id: 'sent', tags: `|${SENT}|draft|`, uid: 900 });
-    vi.mocked(resolveAccountTarget).mockResolvedValue({
+    vi.mocked(resolveNamedOrActiveAccountTarget).mockResolvedValue({
       storage: storageOver(db), syncEngine: { isConnected: () => false },
     } as any);
 
@@ -166,7 +166,7 @@ describe('draft deletes keep the reader\'s Sent copies', () => {
   // Breaks: the junk-draft sweep took stale-tagged Sent copies in its window.
   it('drafts:cleanup sweeps only drafts', async () => {
     const db = threadWithSentCopies();
-    vi.mocked(resolveAccountTarget).mockResolvedValue({
+    vi.mocked(resolveNamedOrActiveAccountTarget).mockResolvedValue({
       storage: storageOver(db), syncEngine: { isConnected: () => false },
     } as any);
 
@@ -183,7 +183,7 @@ describe('draft deletes keep the reader\'s Sent copies', () => {
     addRow(db, { id: 'draft', tags: '|draft|', uid: 0 });
     addRow(db, { id: 'sent', tags: `|${SENT}|draft|`, uid: 900 });
     db.prepare('UPDATE emails SET date = date + 60 WHERE id = ?').run('sent');
-    vi.mocked(resolveAccountTarget).mockResolvedValue({ storage: storageOver(db), syncEngine: {} } as any);
+    vi.mocked(resolveNamedOrActiveAccountTarget).mockResolvedValue({ storage: storageOver(db), syncEngine: {} } as any);
 
     const res = await call('drafts:find-for-thread', ['<orig@y>'], 'acct-1');
 
@@ -202,7 +202,7 @@ describe('draft deletes keep the reader\'s Sent copies', () => {
       },
     };
     const deleteEmail = vi.fn(async () => ({ success: true }));
-    vi.mocked(resolveAccountTarget).mockResolvedValue({
+    vi.mocked(resolveNamedOrActiveAccountTarget).mockResolvedValue({
       storage: storageOver(db), syncEngine: { isConnected: () => false, deleteEmail },
     } as any);
 

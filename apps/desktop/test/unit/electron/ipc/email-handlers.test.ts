@@ -67,7 +67,10 @@ vi.mock('../../../../electron/shared', () => ({
 vi.mock('../../../../electron/services/body-prefetch-scheduler', () => ({ deferBodyPrefetch: vi.fn() }));
 vi.mock('../../../../electron/services/accounts-runtime', () => ({ ensureAccountRuntime: vi.fn() }));
 vi.mock('../../../../electron/ipc/agent-handlers', () => ({ logUserAction: h.logUserAction }));
-vi.mock('../../../../electron/services/accounts-registry', () => ({ readRegistryAccounts: () => [{ id: 'active-account' }, { id: 'other-account' }] }));
+vi.mock('../../../../electron/services/accounts-registry', () => {
+  const readRegistryAccounts = () => [{ id: 'active-account' }, { id: 'other-account' }];
+  return { readRegistryAccounts, isRegisteredAccountId: (id: string) => readRegistryAccounts().some((a) => a.id === id) };
+});
 
 import { captureLogs } from '../../../../../../packages/core/src/test-support/log-capture';
 import {
@@ -76,6 +79,7 @@ import {
   registerEmailHandlers,
   restoreEmailsFromTrash,
 } from '../../../../electron/ipc/email-handlers';
+import { ensureAccountRuntime } from '../../../../electron/services/accounts-runtime';
 import { isRetryableBodyFetchError, looksGoneFromServer } from '../../../../src/store/body-fetch-failures';
 
 const fetchBodiesBatch = () => h.handlers.get('emails:fetchBodiesBatch')!;
@@ -1163,5 +1167,64 @@ describe('emails:search — what reaches the log', () => {
     } finally {
       logs.stop();
     }
+  });
+});
+
+// These handlers used the LENIENT resolver: a named account that could not be
+// resolved (removed, or held for a compaction) silently became the ACTIVE
+// account. For an email id that only turned into "Email not found", but
+// account:getQuota showed the active mailbox's usage under the other
+// account's name, and emails:searchServer ran the user's search on the active
+// account's server and filed the results in its database. What breaks if
+// this fails: one of them falls back to the active account again.
+describe('row actions on a named account that cannot be resolved — an error, never the active account', () => {
+  beforeEach(() => {
+    registerEmailHandlers();
+    h.namedStorage = null; // no open runtime for the named account
+    vi.mocked(ensureAccountRuntime).mockReset().mockResolvedValue(null); // and it cannot be opened (held)
+  });
+
+  // Breaks: the storage bar shows the active account's quota for another account.
+  it("account:getQuota does not answer with the active account's quota", async () => {
+    const getQuota = vi.fn(async () => ({ used: 1, limit: 2 }));
+    (h.syncEngine as unknown as { getQuota: typeof getQuota }).getQuota = getQuota;
+    const res = await h.handlers.get('account:getQuota')!({}, 'other-account');
+    expect(res).toEqual({ success: false, error: 'Account other-account is not available' });
+    expect(getQuota).not.toHaveBeenCalled();
+    // The single-account path still works.
+    expect(await h.handlers.get('account:getQuota')!({}, undefined)).toEqual({ success: true, data: { used: 1, limit: 2 } });
+  });
+
+  // Breaks: a server search meant for account B runs on the active account's
+  // server and lands in its database.
+  it("emails:searchServer does not run on the active account's engine", async () => {
+    const serverSearch = vi.fn(async () => []);
+    (h.syncEngine as unknown as { serverSearch: typeof serverSearch }).serverSearch = serverSearch;
+    const res = await h.handlers.get('emails:searchServer')!({}, { query: { text: 'x' }, accountId: 'other-account' });
+    expect(res).toMatchObject({ success: false, error: 'Account other-account is not available' });
+    expect(serverSearch).not.toHaveBeenCalled();
+  });
+
+  // Breaks: a mark-read for another account's row reads the active database.
+  it.each([
+    ['emails:markRead', ['e1', true]],
+    ['emails:markStarred', ['e1', true]],
+    ['emails:moveToTrash', ['e1']],
+    ['emails:archive', ['e1']],
+    ['emails:delete', ['e1']],
+    ['emails:setCalendarAdded', ['e1', true]],
+  ])('%s refuses instead of looking in the active account', async (channel, args) => {
+    const res = await h.handlers.get(channel)!({}, ...args, 'other-account');
+    expect(res).toMatchObject({ success: false, error: 'Account other-account is not available' });
+    expect(h.storage.getEmail).not.toHaveBeenCalled();
+    expect(h.storage.updateEmail).not.toHaveBeenCalled();
+  });
+
+  // Breaks: an account that is not configured at all gets a runtime opened
+  // (production would create a blank database for it).
+  it('never tries to open an account the registry does not list', async () => {
+    const res = await h.handlers.get('emails:markRead')!({}, 'e1', true, 'gone-account');
+    expect(res).toMatchObject({ success: false, error: 'Account gone-account is not available' });
+    expect(ensureAccountRuntime).not.toHaveBeenCalled();
   });
 });
