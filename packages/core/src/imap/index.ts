@@ -102,6 +102,9 @@ export {
 // Mailbox-scoped critical section (select-then-work on a shared connection)
 export { withFolderSelected } from './with-folder';
 
+// A bounded attachment download that stopped at its byte limit (not a failed download).
+export { AttachmentSizeLimitError, isAttachmentSizeLimitError } from './attachment-size-limit';
+
 // The header stage — the one derivation of `auth_status`, the spam score and
 // the origin IP from a fetched message. Shared by ingest (`convertMessage`)
 // and the header backfill, so mail scored at either moment gets one answer.

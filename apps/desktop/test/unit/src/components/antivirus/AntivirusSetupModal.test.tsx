@@ -109,6 +109,33 @@ describe('trusted antivirus setup', () => {
     expect(api.connectSarvOAuth).not.toHaveBeenCalled(); expect(api.disable).not.toHaveBeenCalled();
   });
 
+  // Breaks: once the scanner refuses the saved Sarv sign-in (an expired token), the dialog offers only
+  // "Verify scanner", which re-sends the refused credential, and the user has no way to sign in again.
+  it('offers a Sarv sign-in again, still behind one mailbox and consent, when the scanner refused the saved one', async () => {
+    const refused = { ...recovered, configured: true, enabled: true, allowedAccountIds: ['work', 'personal'], credentialStorage: 'os-keychain' as const, signInRejected: true };
+    api.getSetup.mockResolvedValueOnce({ success: true, data: refused });
+    await open();
+    expect(mounted.byLabel('Saved scanner sign-in')?.textContent).toContain('no longer accepts the saved sign-in');
+    expect(mounted.container.ownerDocument.body.textContent).toContain('The new sign-in replaces the one the scanner refused.');
+    expect(button('Sign in with Sarv for this session')).toBeUndefined();
+    expect(button('Sign in with Sarv again').disabled).toBe(true);
+    toggle(checkbox('Personal'));
+    fire(button('Sign in with Sarv again'), 'click'); await settle();
+    expect(api.connectSarvOAuth).toHaveBeenCalledExactlyOnceWith('work');
+    expect(api.completeSarvOAuth).not.toHaveBeenCalled(); expect(api.disable).not.toHaveBeenCalled();
+    toggle(checkbox('I agree to send selected attachments'));
+    fire(button('Enable scanning'), 'click'); await settle();
+    expect(api.completeSarvOAuth).toHaveBeenCalledExactlyOnceWith({ challenge: 'oauth-challenge', accountId: 'work', attachmentConsent: true });
+  });
+
+  // Breaks: a refused custom scanner's credential is "recovered" by signing in to Sarv instead.
+  it('keeps a refused custom scanner out of the Sarv sign-in', async () => {
+    api.getSetup.mockResolvedValueOnce({ success: true, data: { ...verified, configured: true, enabled: true, allowedAccountIds: ['work'], signInRejected: true } });
+    await open();
+    expect(mounted.byLabel('Saved scanner sign-in')?.textContent).toContain('no longer accepts the saved sign-in');
+    expect(button('Sign in with Sarv again')).toBeUndefined();
+  });
+
   // Regression: changing a recovery mailbox must clear its OAuth challenge and privacy consent before another account can sign in.
   it('invalidates recovery before changing mailbox and binds the next sign-in to the new selection', async () => {
     api.getSetup.mockResolvedValueOnce({ success: true, data: locked });

@@ -17,6 +17,8 @@ export function AntivirusSetupDialog({ extensionId, onClose }: { extensionId: st
   const [challenge, setChallenge] = useState<string | null>(null);
   const [oauthAccountId, setOAuthAccountId] = useState<string | null>(null);
   const [savedCredentialsLocked, setSavedCredentialsLocked] = useState(false);
+  // The scanner refused the saved credential this session (main's answer, not a guess).
+  const [savedSignInRejected, setSavedSignInRejected] = useState(false);
   const [selectedAccounts, setSelectedAccounts] = useState<string[]>([]);
   const [allowBody, setAllowBody] = useState(false);
   const [attachmentConsent, setAttachmentConsent] = useState(false);
@@ -32,7 +34,8 @@ export function AntivirusSetupDialog({ extensionId, onClose }: { extensionId: st
   const oauthGeneration = useRef(0);
   const api = window.electronAPI?.antivirus;
   const sessionOnly = setup?.credentialStorage === 'session';
-  const canRecoverWithSarv = savedCredentialsLocked && extensionId === 'clamav-scan' && (!endpoint.trim() || endpoint.trim() === 'https://av.sarv.com');
+  const canRecoverWithSarv = (savedCredentialsLocked || savedSignInRejected) && extensionId === 'clamav-scan' &&
+    (!endpoint.trim() || endpoint.trim() === 'https://av.sarv.com');
 
   useEffect(() => {
     activeRef.current = true;
@@ -60,6 +63,7 @@ export function AntivirusSetupDialog({ extensionId, onClose }: { extensionId: st
         if (!response.success || !response.data) throw new Error(response.error || 'Could not load scanner setup');
         setSetup(response.data);
         setSavedCredentialsLocked(Boolean(response.data.savedCredentialsLocked));
+        setSavedSignInRejected(Boolean(response.data.signInRejected));
         setEndpoint(response.data.endpoint || (response.data.savedCredentialsLocked && extensionId === 'clamav-scan' ? 'https://av.sarv.com' : ''));
         setSelectedAccounts(response.data.allowedAccountIds);
         setAllowBody(response.data.allowBody);
@@ -223,6 +227,7 @@ export function AntivirusSetupDialog({ extensionId, onClose }: { extensionId: st
         </header>
         <div className="space-y-4 overflow-y-auto p-4 text-sm">
           {savedCredentialsLocked && <p role="status" aria-label="Saved scanner sign-in" className="rounded-lg border border-amber-500/40 bg-amber-500/10 p-4 leading-relaxed text-amber-900 dark:text-amber-100">Saved scanner sign-in is locked. Sign in again for this session, or unlock the system keychain. Your saved scanner settings will be kept.</p>}
+          {!savedCredentialsLocked && savedSignInRejected && <p role="status" aria-label="Saved scanner sign-in" className="rounded-lg border border-amber-500/40 bg-amber-500/10 p-4 leading-relaxed text-amber-900 dark:text-amber-100">The scanner no longer accepts the saved sign-in, so attachments cannot be scanned. Sign in again, or enter a new credential and verify the scanner.</p>}
           {sessionOnly && <section role="status" aria-label="Scanner credential storage" className="space-y-2 rounded-lg border border-amber-500/40 bg-amber-500/10 p-4 text-amber-900 dark:text-amber-100">
             <h3 className="font-semibold">Scanner sign-in lasts for this session</h3>
             <p className="leading-relaxed">Without system-keychain storage, your scanner credential stays only in app memory and is never saved to disk. Sign in again after quitting Inbox.</p>
@@ -255,8 +260,10 @@ export function AntivirusSetupDialog({ extensionId, onClose }: { extensionId: st
           </label>
           <button type="button" disabled={Boolean(busy) || !endpoint.trim()} onClick={() => { void probe(); }} className="rounded border border-border px-3 py-2 hover:bg-muted disabled:opacity-50">{busy === 'probing' ? 'Verifying…' : 'Verify scanner'}</button>
           {canRecoverWithSarv && <section aria-label="Recover scanner sign-in" className="space-y-2 rounded border border-border p-3">
-            <p className="text-muted-foreground">Choose exactly one mailbox below, then sign in again and review scanner sharing. Your locked saved sign-in will be kept.</p>
-            <button type="button" disabled={Boolean(busy) || Boolean(oauthAccountId) || selectedAccounts.length !== 1 || !api?.connectSarvOAuth} onClick={() => { void recoverWithSarv(); }} className="rounded border border-border px-3 py-2 hover:bg-muted disabled:opacity-50">{busy === 'connecting' ? 'Waiting for browser sign-in…' : 'Sign in with Sarv for this session'}</button>
+            <p className="text-muted-foreground">{savedCredentialsLocked
+              ? 'Choose exactly one mailbox below, then sign in again and review scanner sharing. Your locked saved sign-in will be kept.'
+              : 'Choose exactly one mailbox below, then sign in again and review scanner sharing. The new sign-in replaces the one the scanner refused.'}</p>
+            <button type="button" disabled={Boolean(busy) || Boolean(oauthAccountId) || selectedAccounts.length !== 1 || !api?.connectSarvOAuth} onClick={() => { void recoverWithSarv(); }} className="rounded border border-border px-3 py-2 hover:bg-muted disabled:opacity-50">{busy === 'connecting' ? 'Waiting for browser sign-in…' : savedCredentialsLocked ? 'Sign in with Sarv for this session' : 'Sign in with Sarv again'}</button>
             {busy === 'connecting' && <button type="button" onClick={() => { invalidate(); setBusy(null); }} className="ml-2 text-primary underline underline-offset-2">Cancel sign-in</button>}
             {oauthAccountId && <><p className="text-muted-foreground">This sign-in is limited to {setup?.accounts?.find(account => account.id === oauthAccountId)?.email || 'the selected mailbox'}. Email body scanning stays off.</p><button type="button" disabled={Boolean(busy)} onClick={() => { invalidate(); }} className="text-primary underline underline-offset-2">Change mailbox</button></>}
           </section>}

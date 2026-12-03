@@ -5,6 +5,7 @@ import { useCallback, useEffect, useId, useMemo, useState } from 'react';
 
 import { useEmailStore } from '../../store/email-store';
 import { accountDisplayLabel } from '../../store/helpers';
+import type { AttachmentScannerSummary } from '../../utils/attachment-scan-failures';
 import { LEVEL_COPY, type SecurityLevel } from '../../utils/email-security';
 import {
   forgetImagesAllowed,
@@ -21,12 +22,13 @@ import { useConfirm } from '../ConfirmDialog';
 import { BlockedSendersPanel } from '../settings/BlockedSendersPanel';
 import { Tooltip } from '../Tooltip';
 
+import { AttachmentScanningTab } from './AttachmentScanningTab';
 import { BlocklistsTab } from './BlocklistsTab';
 import { CredentialStorageStatus } from './CredentialStorageStatus';
 import { RememberedLinkSites } from './RememberedLinkSites';
 import { TrustedSendersPanel } from './TrustedSendersPanel';
 
-type SecurityTab = 'overview' | 'links' | 'senders' | 'images' | 'identity' | 'blocklists' | 'spam';
+type SecurityTab = 'overview' | 'links' | 'senders' | 'images' | 'identity' | 'blocklists' | 'spam' | 'scanning';
 
 const tabs: { id: SecurityTab; label: string }[] = [
   { id: 'overview', label: 'Overview' },
@@ -36,7 +38,27 @@ const tabs: { id: SecurityTab; label: string }[] = [
   { id: 'identity', label: 'Sender identity' },
   { id: 'blocklists', label: 'Blocklists' },
   { id: 'spam', label: 'Spam' },
+  // Listed only while a scanner extension is turned on.
+  { id: 'scanning', label: 'Attachment scanning' },
 ];
+
+/**
+ * The scanner extensions that are turned on, as main reports them. `null`
+ * until the first answer, so a tab asked for by name is not dropped before
+ * main has said whether it exists.
+ */
+function useEnabledScanners(): { scanners: AttachmentScannerSummary[] | null; reload: () => void } {
+  const [scanners, setScanners] = useState<AttachmentScannerSummary[] | null>(null);
+  const reload = useCallback(() => {
+    const api = window.electronAPI?.antivirus;
+    if (!api?.listScanners) { setScanners([]); return; }
+    api.listScanners()
+      .then((r) => setScanners(r?.success && Array.isArray(r.data) ? r.data : []))
+      .catch(() => setScanners([]));
+  }, []);
+  useEffect(() => { reload(); }, [reload]);
+  return { scanners, reload };
+}
 
 const LEVEL_ICON: Record<SecurityLevel, typeof Shield> = {
   verified: ShieldCheck, authenticated: Shield, unverified: ShieldQuestion, caution: ShieldAlert, danger: ShieldX,
@@ -57,6 +79,13 @@ const LEVEL_ORDER: SecurityLevel[] = ['verified', 'authenticated', 'unverified',
  */
 export function Security({ initialTab }: { initialTab?: SecurityTab } = {}) {
   const [activeTab, setActiveTab] = useState<SecurityTab>(initialTab ?? 'overview');
+  const { scanners, reload: reloadScanners } = useEnabledScanners();
+  const hasScanner = (scanners?.length ?? 0) > 0;
+  const visibleTabs = hasScanner ? tabs : tabs.filter((tab) => tab.id !== 'scanning');
+  // A scanner turned off elsewhere takes its tab with it.
+  useEffect(() => {
+    if (scanners !== null && !hasScanner && activeTab === 'scanning') setActiveTab('overview');
+  }, [scanners, hasScanner, activeTab]);
 
   return (
     <div className="flex flex-col min-w-0 w-full h-full bg-background">
@@ -69,7 +98,7 @@ export function Security({ initialTab }: { initialTab?: SecurityTab } = {}) {
 
       <div className="px-6 border-b border-border">
         <nav className="flex gap-1 -mb-px overflow-x-auto" aria-label="Security sections">
-          {tabs.map((tab) => (
+          {visibleTabs.map((tab) => (
             <button
               key={tab.id}
               onClick={() => setActiveTab(tab.id)}
@@ -95,6 +124,7 @@ export function Security({ initialTab }: { initialTab?: SecurityTab } = {}) {
         {activeTab === 'identity' && <IdentityTab />}
         {activeTab === 'blocklists' && <BlocklistsTab />}
         {activeTab === 'spam' && <SpamTab />}
+        {activeTab === 'scanning' && hasScanner && <AttachmentScanningTab scanners={scanners ?? []} onChanged={reloadScanners} />}
       </div>
     </div>
   );

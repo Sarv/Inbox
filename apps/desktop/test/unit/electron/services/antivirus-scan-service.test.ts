@@ -1,9 +1,13 @@
 import { createHash } from 'node:crypto';
 
+import { AttachmentSizeLimitError, errorDiagnostic, getLogLevel, setLogLevel, setLogSink } from '@sarvinbox/core';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { AntivirusScanService, type AntivirusDependencies, type ScannerConfiguration, type ScanSource } from '../../../../electron/services/antivirus-scan-service';
+import { captureLogs } from '../../../../../../packages/core/src/test-support/log-capture';
+import { AntivirusScanService, AttachmentScanBlockedError, type AntivirusDependencies, type ScannerConfiguration, type ScanSource } from '../../../../electron/services/antivirus-scan-service';
 import { consentFingerprint, type ScannerCapabilities } from '../../../../electron/services/antivirus-transport';
+import { AttachmentOperationProtection, type AttachmentOperationDependencies } from '../../../../electron/services/attachment-download-protection';
+import { isTransientScanFailure, SCAN_FAILURE_DOWNLOAD_MESSAGES } from '../../../../src/utils/attachment-scan-failures';
 
 const services: AntivirusScanService[] = [];
 afterEach(async () => { for (const service of services.splice(0)) await service.dispose(); });
@@ -103,7 +107,8 @@ describe('antivirus host consent and mailbox boundaries', () => {
     f.writeConfiguration.mockImplementation(async (id, config) => { await write(id, config); locked = false; });
     expect(await f.service.getTrustedSetup('clamav-scan')).toMatchObject({ configured: true, enabled: false,
       credentialStorage: 'session', savedCredentialsLocked: true, error: expect.stringContaining('locked') });
-    await expect(f.service.getAttachmentSetupRequirement('clamav-scan', 'account-b')).rejects.toThrow('keychain is locked');
+    // The guard says the saved sign-in could not be opened (it passed the raw keychain error, which the viewer never showed).
+    await expect(f.service.getAttachmentSetupRequirement('clamav-scan', 'account-b')).rejects.toThrow(SCAN_FAILURE_DOWNLOAD_MESSAGES['setup-unreadable']);
     await expect(f.service.probe('clamav-scan', 'https://scanner.test')).rejects.toThrow('keychain is locked');
     expect(f.request).not.toHaveBeenCalled();
     const probe = await f.service.probe('clamav-scan', 'https://scanner.test', 'synthetic-fresh-credential');
@@ -218,8 +223,9 @@ describe('trusted missing attachment setup snapshots', () => {
     const f = fixture({ configured: false });
     const proof = await f.service.getAttachmentSetupRequirement('clamav-scan', 'account-b');
     f.deps.readConfiguration = vi.fn().mockRejectedValue(new Error('Secure storage is unavailable'));
-    await expect(f.service.getAttachmentSetupRequirement('clamav-scan', 'account-b')).rejects.toThrow('Secure storage is unavailable');
-    await expect(proof!.assertCurrent()).rejects.toThrow('Secure storage is unavailable');
+    // Still a refusal, now worded for the user as setup-unreadable (it passed the raw store error through).
+    await expect(f.service.getAttachmentSetupRequirement('clamav-scan', 'account-b')).rejects.toThrow(SCAN_FAILURE_DOWNLOAD_MESSAGES['setup-unreadable']);
+    await expect(proof!.assertCurrent()).rejects.toThrow(SCAN_FAILURE_DOWNLOAD_MESSAGES['setup-unreadable']);
   });
 
   it.each(['credential', 'endpoint', 'allowedAccountIds', 'allowBody', 'fingerprint', 'capabilities'] as const)(
@@ -230,7 +236,8 @@ describe('trusted missing attachment setup snapshots', () => {
       else if (field === 'allowBody') config.allowBody = true;
       else if (field === 'capabilities') config.capabilities.operator.privacyTermsVersion = 'changed';
       else config[field] += '-changed';
-      await expect(proof!.assertCurrent()).rejects.toThrow(/Antivirus setup changed|configuration cannot be securely read/);
+      // A damaged saved setup (fingerprint or capabilities no longer agree) is now worded as setup-unreadable.
+      await expect(proof!.assertCurrent()).rejects.toThrow(/Antivirus setup changed|saved scanner sign-in could not be opened/);
       expect(f.sourceRead).not.toHaveBeenCalled(); expect(f.request).not.toHaveBeenCalled();
     });
 
@@ -297,8 +304,9 @@ describe('trusted missing attachment setup snapshots', () => {
     const changed = malformed();
     f.deps.readConfiguration = async () => (changed !== null && typeof changed === 'object' && !Array.isArray(changed)
       ? { ...f.config(), ...changed } : changed) as ScannerConfiguration;
-    await expect(f.service.getAttachmentSetupRequirement('clamav-scan', 'account-a')).rejects.toThrow('configuration cannot be securely read');
-    await expect(proof!.assertCurrent()).rejects.toThrow('configuration cannot be securely read');
+    // Worded for the user as setup-unreadable (it was the internal "cannot be securely read", which the viewer never showed).
+    await expect(f.service.getAttachmentSetupRequirement('clamav-scan', 'account-a')).rejects.toThrow(SCAN_FAILURE_DOWNLOAD_MESSAGES['setup-unreadable']);
+    await expect(proof!.assertCurrent()).rejects.toThrow(SCAN_FAILURE_DOWNLOAD_MESSAGES['setup-unreadable']);
     expect(f.request).not.toHaveBeenCalled(); expect(f.read).not.toHaveBeenCalled(); expect(f.deps.openSetup).not.toHaveBeenCalled();
   });
 
@@ -467,9 +475,11 @@ describe('trusted scan before attachment download', () => {
   it.each([
     ['virus', (ticket: any) => { const r = ticket.items[0].result; r.verdict = 'threat_detected'; r.reason.code = 'signature_match'; r.signatures = ['Eicar-Test']; }, /detected a threat/],
     ['encrypted archive', (ticket: any) => { const r = ticket.items[0].result; r.verdict = 'incomplete'; r.fullCoverage = false; r.reason.code = 'encrypted_archive'; r.limitations = ['encrypted_archive']; }, /fully scanned/],
-    ['scan error', (ticket: any) => { const r = ticket.items[0].result; r.verdict = 'error'; r.fullCoverage = false; r.reason.code = 'scan_failed'; }, /fully scanned/],
-    ['wrong digest', (ticket: any) => { ticket.items[0].result.sha256 = '0'.repeat(64); }, /scanning failed/],
-    ['false coverage', (ticket: any) => { ticket.items[0].result.fullCoverage = false; }, /scanning failed/],
+    // The scanner's own "scan_failed" now says it could not finish the file (it was "could not be fully scanned").
+    ['scan error', (ticket: any) => { const r = ticket.items[0].result; r.verdict = 'error'; r.fullCoverage = false; r.reason.code = 'scan_failed'; }, /scanner could not finish this file/],
+    // An unusable verdict is the scanner's failure, said as such (it was a generic "scanning failed").
+    ['wrong digest', (ticket: any) => { ticket.items[0].result.sha256 = '0'.repeat(64); }, /scanner could not finish this file/],
+    ['false coverage', (ticket: any) => { ticket.items[0].result.fullCoverage = false; }, /scanner could not finish this file/],
   ])('blocks saving after %s', async (_reason, changeTicket, error) => {
     const f = fixture({ changeTicket });
     await expect(f.service.scanAttachmentForDownload('clamav-scan', 'message-b', 'account-b', 'sample.txt')).rejects.toThrow(error);
@@ -507,7 +517,8 @@ describe('trusted scan before attachment download', () => {
     await expect(f.service.scanAttachmentForDownload('clamav-scan', 'message-b', 'account-b', 'sample.txt', { signal: abort.signal })).rejects.toThrow(/cancelled/);
     expect(f.sourceRead).not.toHaveBeenCalled();
     f.cap.engine.scanPolicyVersion = 'new-policy';
-    await expect(f.service.scanAttachmentForDownload('clamav-scan', 'message-b', 'account-b', 'sample.txt')).rejects.toThrow(/scanning failed/);
+    // Names the policy change and where to review it (it was a generic "scanning failed").
+    await expect(f.service.scanAttachmentForDownload('clamav-scan', 'message-b', 'account-b', 'sample.txt')).rejects.toThrow(/changed its privacy terms or scan policy/);
     expect(f.read).not.toHaveBeenCalled(); expect(f.uploaded.size).toBe(0);
   });
 
@@ -551,7 +562,8 @@ describe('trusted scan before attachment download', () => {
     const first = await f.service.submit('clamav-scan', [target!.targetId]);
     const second = await f.service.submit('clamav-scan', [target!.targetId]);
     await vi.waitFor(() => expect(f.read).toHaveBeenCalledTimes(2));
-    await expect(f.service.scanAttachmentForDownload('clamav-scan', 'message-b', 'account-b', 'sample.txt')).rejects.toThrow(/scanning failed/);
+    // Says the scanner is busy (it was a generic "scanning failed").
+    await expect(f.service.scanAttachmentForDownload('clamav-scan', 'message-b', 'account-b', 'sample.txt')).rejects.toThrow(/busy with other files/);
     expect(f.read).toHaveBeenCalledTimes(2);
     await f.service.cancel('clamav-scan', first.id);
     await f.service.cancel('clamav-scan', second.id);
@@ -593,5 +605,452 @@ describe('trusted scan before attachment download', () => {
     const receipt = await f.service.scanAttachmentForDownload('clamav-scan', 'message-b', 'account-b', 'actual.txt');
     expect(receipt.content.toString()).toBe('synthetic scan fixture'); receipt.dispose();
     await expect(f.service.scanAttachmentForDownload('clamav-scan', 'message-b', 'account-b', 'Friendly display name')).rejects.toThrow(/unavailable/);
+  });
+});
+
+/** Answer one scanner request (matched by path and method) with `answer` instead of the faithful peer. */
+function failRequest(f: ReturnType<typeof fixture>, matches: (path: string, method: string) => boolean, answer: () => Response | Promise<Response>) {
+  const original = f.request.getMockImplementation()!;
+  f.request.mockImplementation(async (url, init) => {
+    const path = new URL(String(url)).pathname;
+    return matches(path, init?.method ?? 'GET') ? answer() : original(url, init);
+  });
+}
+const capabilitiesCall = (path: string) => path === '/v1/scanner-capabilities';
+/** A reader that, like the IMAP download, stops at its limit with the typed size error instead of returning more. */
+const limitedRead = (size: number, limit: number): Buffer<ArrayBuffer> => {
+  if (size > limit) throw new AttachmentSizeLimitError('Attachment exceeds the scan byte limit');
+  return Buffer.alloc(size, 1);
+};
+const networkError = () => { throw Object.assign(new TypeError('fetch failed'), { cause: Object.assign(new Error('connect ECONNREFUSED'), { code: 'ECONNREFUSED' }) }); };
+const status = (code: number) => () => new Response('private scanner body', { status: code });
+const download = (f: ReturnType<typeof fixture>, accountId = 'account-b', filename = 'sample.txt') =>
+  f.service.scanAttachmentForDownload('clamav-scan', 'message-b', accountId, filename);
+
+// Breaks: every scan failure reads "scanning failed. Try again when the scanner is available" again, so a
+// refused sign-in, a dead connection and an unreadable mailbox all look alike and nobody can act on it.
+describe('why a scan before viewing failed', () => {
+  it.each([
+    ['the scanner refuses the credential (401)', 'sign-in-rejected', false, /scanner sign-in is no longer valid\. Sign in again in Security → Attachment scanning/,
+      (f: ReturnType<typeof fixture>) => failRequest(f, capabilitiesCall, status(401))],
+    ['the scanner refuses the request under its policy (403)', 'forbidden-by-policy', false, /operator’s policy refused this request/,
+      (f: ReturnType<typeof fixture>) => failRequest(f, capabilitiesCall, status(403))],
+    ['the scanner certificate fails verification', 'untrusted-connection', false, /certificate or redirect could not be trusted/,
+      (f: ReturnType<typeof fixture>) => failRequest(f, capabilitiesCall, () => {
+        throw Object.assign(new TypeError('fetch failed'), { cause: Object.assign(new Error('self-signed certificate'), { code: 'DEPTH_ZERO_SELF_SIGNED_CERT' }) });
+      })],
+    ['the scanner answers with a redirect', 'untrusted-connection', false, /certificate or redirect could not be trusted/,
+      (f: ReturnType<typeof fixture>) => failRequest(f, capabilitiesCall, () => new Response(null, { status: 302, headers: { Location: 'https://elsewhere.test/' } }))],
+    ['the connection fails', 'unreachable', true, /could not be reached\. Check your connection/,
+      (f: ReturnType<typeof fixture>) => failRequest(f, capabilitiesCall, networkError)],
+    ['the request times out', 'unreachable', true, /could not be reached/,
+      (f: ReturnType<typeof fixture>) => failRequest(f, capabilitiesCall, () => { throw new DOMException('The operation timed out.', 'TimeoutError'); })],
+    ['the scanner is over its quota (429)', 'scanner-unavailable', true, /not accepting files right now/,
+      (f: ReturnType<typeof fixture>) => failRequest(f, capabilitiesCall, status(429))],
+    ['the scanner is down (503)', 'scanner-unavailable', true, /not accepting files right now/,
+      (f: ReturnType<typeof fixture>) => failRequest(f, capabilitiesCall, status(503))],
+    ['the scanner returns an invalid ticket', 'scanner-error', true, /could not finish this file\. Try again/,
+      (f: ReturnType<typeof fixture>) => failRequest(f, (path, method) => path === '/v1/scan-tickets' && method === 'POST',
+        () => new Response(JSON.stringify({ ticketId: 'short', status: 'awaiting_upload' }), { status: 201 }))],
+    ['the scan ticket expired on the scanner (410)', 'scanner-error', true, /could not finish this file/,
+      (f: ReturnType<typeof fixture>) => failRequest(f, (path) => path.endsWith('/submit'), status(410))],
+    ['the scanner reports a failed ticket', 'scanner-error', true, /could not finish this file/,
+      (f: ReturnType<typeof fixture>) => {
+        const original = f.request.getMockImplementation()!;
+        f.request.mockImplementation(async (url, init) => {
+          const answer = await original(url, init);
+          const path = new URL(String(url)).pathname;
+          if ((init?.method ?? 'GET') !== 'GET' || !path.startsWith('/v1/scan-tickets/')) return answer;
+          const ticket = await answer.json();
+          ticket.status = 'failed'; ticket.items[0].status = 'failed'; ticket.items[0].result = null;
+          return new Response(JSON.stringify(ticket));
+        });
+      }],
+    ['the attachment cannot be read from the mail server', 'read-failed', true, /could not be fetched from the mail server for scanning/,
+      (f: ReturnType<typeof fixture>) => { f.read.mockRejectedValue(new Error('IMAP connection lost')); }],
+    ['the scanner policy changed', 'policy-changed', false, /changed its privacy terms or scan policy\. Review scanner setup/,
+      (f: ReturnType<typeof fixture>) => { f.cap.operator.privacyTermsVersion = 'privacy-2'; }],
+    ['the scanner definitions are stale', 'outdated-definitions', true, /virus definitions are out of date/,
+      (f: ReturnType<typeof fixture>) => { f.cap.engine.signaturesUpdatedAt = new Date(Date.now() - 49 * 3600_000).toISOString(); }],
+    // The reader honours its limit the way the IMAP download does: it stops and says so, it never returns more.
+    ['the attachment is over the scanner limit', 'too-large', false, /too large to scan/,
+      (f: ReturnType<typeof fixture>) => { f.read.mockImplementation(async (_source, limit) => limitedRead(129, limit)); }],
+    ['the scanner refuses the upload size (413)', 'too-large', false, /too large to scan/,
+      (f: ReturnType<typeof fixture>) => failRequest(f, (_path, method) => method === 'PUT', status(413))],
+    ['the saved setup becomes unreadable mid-scan', 'setup-unreadable', false, /saved scanner sign-in could not be opened/,
+      (f: ReturnType<typeof fixture>) => {
+        f.read.mockImplementation(async () => {
+          f.deps.readConfiguration = async () => { throw new Error('Saved scanner keychain is locked'); };
+          return Buffer.from('synthetic');
+        });
+      }],
+    ['setup changes while the file is being read', 'setup-changed', false, /scanner settings changed\. Review scanner setup/,
+      (f: ReturnType<typeof fixture>) => {
+        f.read.mockImplementation(async () => {
+          const replaced = { ...f.config()!, credential: 'synthetic-replaced-key' };
+          f.deps.readConfiguration = async () => replaced;
+          return Buffer.from('synthetic');
+        });
+      }],
+  ] as const)('%s: says so, as %s', async (_cause, reason, transient, message, arrange) => {
+    const f = fixture(); arrange(f);
+    const error = await download(f).catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(AttachmentScanBlockedError);
+    expect((error as Error).message).toMatch(message);
+    expect((error as Error).message).toBe(SCAN_FAILURE_DOWNLOAD_MESSAGES[reason]);
+    // The IPC handler's errorDiagnostic line names the reason too.
+    expect(errorDiagnostic(error)).toEqual({ name: 'AttachmentScanBlockedError', code: reason });
+    expect(f.service.lastScanFailure('clamav-scan')).toEqual({ reason, transient, at: expect.any(Number) });
+    expect(isTransientScanFailure(reason)).toBe(transient);
+    expect(f.uploaded.size === 0 || reason === 'scanner-error' || reason === 'setup-changed').toBe(true);
+  });
+
+  // Breaks: the scanner's own failure is shown as a transient blip to retry forever, or a blip as needing setup.
+  it('tells transient failures from ones that need the user', () => {
+    expect(['busy', 'unreachable', 'scanner-unavailable', 'scanner-error', 'read-failed', 'outdated-definitions'].every(r => isTransientScanFailure(r as never))).toBe(true);
+    expect(['sign-in-rejected', 'policy-changed', 'too-large', 'setup-changed', 'not-set-up', 'setup-unreadable'].some(r => isTransientScanFailure(r as never))).toBe(false);
+  });
+
+  // Breaks: the concurrency cap reads as a broken scanner, or is not kept as the last failure.
+  it('records the app’s own concurrency cap as busy, without reading the attachment', async () => {
+    const f = fixture();
+    f.read.mockImplementation((_source, _limit, signal?: AbortSignal) => new Promise((_resolve, reject) => {
+      signal?.addEventListener('abort', () => reject(new Error('Download cancelled.')), { once: true });
+    }));
+    const [target] = await f.service.getTargets('clamav-scan');
+    const first = await f.service.submit('clamav-scan', [target!.targetId]);
+    const second = await f.service.submit('clamav-scan', [target!.targetId]);
+    await vi.waitFor(() => expect(f.read).toHaveBeenCalledTimes(2));
+    await expect(download(f)).rejects.toThrow(SCAN_FAILURE_DOWNLOAD_MESSAGES.busy);
+    expect(f.read).toHaveBeenCalledTimes(2);
+    expect(f.service.lastScanFailure('clamav-scan')).toMatchObject({ reason: 'busy', transient: true });
+    await f.service.cancel('clamav-scan', first.id); await f.service.cancel('clamav-scan', second.id);
+  });
+
+  // Breaks: a locked keychain at download time is shown as a generic failure the user cannot act on.
+  it('says the saved sign-in cannot be opened when the setup store is unreadable', async () => {
+    const f = fixture();
+    f.deps.readConfiguration = async () => { throw new Error('Scanner configuration cannot be securely read.'); };
+    await expect(download(f)).rejects.toThrow(SCAN_FAILURE_DOWNLOAD_MESSAGES['setup-unreadable']);
+    expect(f.service.lastScanFailure('clamav-scan')).toMatchObject({ reason: 'setup-unreadable', transient: false });
+    expect(f.sourceRead).not.toHaveBeenCalled(); expect(f.request).not.toHaveBeenCalled(); expect(f.deps.openSetup).not.toHaveBeenCalled();
+  });
+
+  // Breaks: a cancelled or interrupted scan is reported (and logged) as a scanner failure.
+  it('does not record or log a cancelled scan as a failure', async () => {
+    const logs = captureLogs({ setLogSink, setLogLevel, getLogLevel });
+    try {
+      const f = fixture(); const abort = new AbortController();
+      let release!: (content: Buffer<ArrayBuffer>) => void;
+      f.read.mockImplementation(() => new Promise(resolve => { release = resolve; }));
+      const pending = f.service.scanAttachmentForDownload('clamav-scan', 'message-b', 'account-b', 'sample.txt', { signal: abort.signal });
+      const rejected = expect(pending).rejects.toThrow(/cancelled/);
+      await vi.waitFor(() => expect(f.read).toHaveBeenCalled());
+      abort.abort(); release(Buffer.from('late')); await rejected;
+      expect(f.service.lastScanFailure('clamav-scan')).toBeNull();
+      expect(logs.containing('Attachment scan failed')).toEqual([]);
+    } finally { logs.stop(); }
+  });
+
+  // Breaks: one failed scan writes two log lines (run and download both report it), a retry that
+  // succeeds hides the last failure, or a sign-in the scanner accepts again still reads as refused.
+  it('logs one line per failed scan and keeps the last failure across a successful retry', async () => {
+    const logs = captureLogs({ setLogSink, setLogLevel, getLogLevel });
+    try {
+      const f = fixture(); const faithful = f.request.getMockImplementation()!;
+      failRequest(f, capabilitiesCall, status(401));
+      await expect(download(f)).rejects.toThrow(/no longer valid/);
+      await expect(download(f)).rejects.toThrow(/no longer valid/);
+      expect(logs.containing('Attachment scan failed')).toHaveLength(2);
+      expect((await f.service.getTrustedSetup('clamav-scan')).signInRejected).toBe(true);
+      f.request.mockImplementation(faithful);
+      const receipt = await download(f); receipt.dispose();
+      expect(logs.containing('Attachment scan failed')).toHaveLength(2);
+      expect(f.service.lastScanFailure('clamav-scan')).toMatchObject({ reason: 'sign-in-rejected' });
+      expect((await f.service.getTrustedSetup('clamav-scan')).signInRejected).toBeUndefined();
+    } finally { logs.stop(); }
+  });
+
+  // Breaks: a panel scan's failure (the extension's own Scan button) is neither kept nor said.
+  it('records a failed manual scan from the extension panel too', async () => {
+    const f = fixture(); failRequest(f, capabilitiesCall, networkError);
+    const [target] = await f.service.getTargets('clamav-scan');
+    const job = await f.service.submit('clamav-scan', [target!.targetId]);
+    expect((await completed(f.service, job.id)).state).toBe('error');
+    expect(f.service.lastScanFailure('clamav-scan')).toMatchObject({ reason: 'unreachable', transient: true });
+  });
+
+  // Breaks: the reason of the last failure outlives the setup it was about.
+  it('forgets the last failure and a refused sign-in when setup is replaced or turned off', async () => {
+    const f = fixture(); const faithful = f.request.getMockImplementation()!;
+    failRequest(f, capabilitiesCall, status(401));
+    await expect(download(f)).rejects.toThrow(/no longer valid/);
+    f.request.mockImplementation(faithful);
+    const probe = await f.service.probe('clamav-scan', 'https://scanner.test', 'synthetic-new-key');
+    await f.service.configure('clamav-scan', { challenge: probe.challenge, allowedAccountIds: ['account-b'], allowBody: false, attachmentConsent: true, bodyConsent: false });
+    expect(f.service.lastScanFailure('clamav-scan')).toBeNull();
+    expect((await f.service.getTrustedSetup('clamav-scan')).signInRejected).toBeUndefined();
+    failRequest(f, capabilitiesCall, status(503));
+    await expect(download(f)).rejects.toThrow(/not accepting files/);
+    await f.service.onExtensionDisabled('clamav-scan');
+    expect(f.service.lastScanFailure('clamav-scan')).toBeNull();
+  });
+});
+
+// Breaks: the failure log line carries the attachment's name, the message id, the scanner credential,
+// a ticket path or a server's own words — app.log is attached to bug reports.
+describe('scan failure log privacy', () => {
+  it.each([
+    ['refused sign-in', (f: ReturnType<typeof fixture>) => failRequest(f, (path) => path.endsWith('/submit'), status(401)), 'status 401'],
+    ['connection failure', (f: ReturnType<typeof fixture>) => failRequest(f, capabilitiesCall, networkError), 'ECONNREFUSED'],
+    ['mail server read failure', (f: ReturnType<typeof fixture>) => {
+      f.read.mockRejectedValue(Object.assign(new Error('SENTINEL-imap-text quoting SENTINEL-file.pdf'), { cause: Object.assign(new Error('SENTINEL-socket'), { code: 'ETIMEDOUT' }) }));
+    }, 'ETIMEDOUT'],
+    ['thrown non-error value', (f: ReturnType<typeof fixture>) => { f.read.mockRejectedValue('SENTINEL-thrown-text'); }, 'cause: \'string\''],
+  ] as const)('writes one line of codes only for a %s', async (_name, arrange, cause) => {
+    const logs = captureLogs({ setLogSink, setLogLevel, getLogLevel });
+    try {
+      const f = fixture();
+      const config = f.config()!; config.credential = 'SENTINEL-credential';
+      f.sources([{ accountId: 'account-b', messageId: 'SENTINEL-message-id', kind: 'attachment', displayName: 'SENTINEL-file.pdf',
+        partFilename: 'SENTINEL-file.pdf', byteLength: null, partId: '2', uid: 42, folderPath: 'SENTINEL-folder' }]);
+      arrange(f);
+      await expect(f.service.scanAttachmentForDownload('clamav-scan', 'SENTINEL-message-id', 'account-b', 'SENTINEL-file.pdf')).rejects.toThrow(/Download blocked/);
+      const lines = logs.containing('Attachment scan failed');
+      expect(lines).toHaveLength(1);
+      expect(lines[0]).toContain(cause);
+      expect(logs.containing('SENTINEL')).toEqual([]);
+      expect(logs.containing(f.ticketId)).toEqual([]);
+      expect(logs.containing('/v1/')).toEqual([]);
+      expect(logs.containing('private scanner body')).toEqual([]);
+    } finally { logs.stop(); }
+  });
+});
+
+describe('read-only scanner connection test', () => {
+  // Breaks: Test connection rewrites or replaces the saved setup, starts a consent, opens the setup
+  // dialog, reads mail, or hands the saved credential back to the renderer.
+  it('checks the saved scanner with the saved credential and changes nothing', async () => {
+    const f = fixture();
+    const before = structuredClone(f.config());
+    const result = await f.service.testConnection('clamav-scan');
+    expect(result).toEqual({ ok: true, checkedAt: expect.any(Number),
+      engine: { name: 'ClamAV', version: '1.5.4', signatureVersion: '123', signaturesUpdatedAt: f.cap.engine.signaturesUpdatedAt } });
+    expect(JSON.stringify(result)).not.toContain('synthetic-test-key');
+    expect(f.request).toHaveBeenCalledTimes(1);
+    const [url, init] = f.request.mock.calls[0]!;
+    expect(String(url)).toBe('https://scanner.test/v1/scanner-capabilities');
+    expect(init).toMatchObject({ method: 'GET', redirect: 'manual', headers: { Authorization: 'Bearer synthetic-test-key' } });
+    expect(f.writeConfiguration).not.toHaveBeenCalled(); expect(f.config()).toEqual(before);
+    expect(f.deps.openSetup).not.toHaveBeenCalled(); expect(f.sourceRead).not.toHaveBeenCalled(); expect(f.read).not.toHaveBeenCalled();
+    // No consent was opened: there is no challenge a configure could use.
+    await expect(f.service.configure('clamav-scan', { challenge: 'any', allowedAccountIds: ['account-b'], allowBody: false, attachmentConsent: true, bodyConsent: false })).rejects.toThrow(/Check the scanner again/);
+  });
+
+  it.each([
+    ['the scanner refuses the credential', (f: ReturnType<typeof fixture>) => failRequest(f, capabilitiesCall, status(401)), 'sign-in-rejected', false],
+    ['the connection fails', (f: ReturnType<typeof fixture>) => failRequest(f, capabilitiesCall, networkError), 'unreachable', true],
+    ['the scanner is down', (f: ReturnType<typeof fixture>) => failRequest(f, capabilitiesCall, status(503)), 'scanner-unavailable', true],
+    ['the scanner refuses under its policy', (f: ReturnType<typeof fixture>) => failRequest(f, capabilitiesCall, status(403)), 'forbidden-by-policy', false],
+    ['the policy changed', (f: ReturnType<typeof fixture>) => { f.cap.operator.privacyTermsVersion = 'privacy-2'; }, 'policy-changed', false],
+    ['definitions are stale', (f: ReturnType<typeof fixture>) => { f.cap.engine.signaturesUpdatedAt = new Date(Date.now() - 49 * 3600_000).toISOString(); }, 'outdated-definitions', true],
+    ['the answer is not a scanner', (f: ReturnType<typeof fixture>) => failRequest(f, capabilitiesCall, () => new Response('{"protocolVersion":2}')), 'scanner-error', true],
+  ] as const)('answers why when %s, without writing or keeping a scan failure', async (_name, arrange, reason, transient) => {
+    const f = fixture(); arrange(f);
+    expect(await f.service.testConnection('clamav-scan')).toEqual({ ok: false, checkedAt: expect.any(Number), reason, transient });
+    expect(f.writeConfiguration).not.toHaveBeenCalled(); expect(f.deps.openSetup).not.toHaveBeenCalled();
+    expect(f.service.lastScanFailure('clamav-scan')).toBeNull();
+  });
+
+  // Breaks: a missing or locked setup is "tested" by sending something somewhere.
+  it('sends nothing when no setup is saved or it cannot be opened', async () => {
+    const missing = fixture({ configured: false });
+    expect(await missing.service.testConnection('clamav-scan')).toMatchObject({ ok: false, reason: 'not-set-up', transient: false });
+    const locked = fixture();
+    locked.deps.readConfiguration = async () => { throw new Error('Saved scanner keychain is locked'); };
+    expect(await locked.service.testConnection('clamav-scan')).toMatchObject({ ok: false, reason: 'setup-unreadable', transient: false });
+    expect(missing.request).not.toHaveBeenCalled(); expect(locked.request).not.toHaveBeenCalled();
+  });
+
+  // Breaks: a saved endpoint that is not a bare origin (a path, credentials in the URL) receives the credential.
+  it.each(['https://scanner.test/collect', 'https://user:pass@scanner.test', 'http://scanner.test'])('refuses to send the credential to a saved address that is not a scanner origin: %s', async endpoint => {
+    const f = fixture(); f.config()!.endpoint = endpoint;
+    expect(await f.service.testConnection('clamav-scan')).toMatchObject({ ok: false, reason: 'setup-unreadable' });
+    expect(f.request).not.toHaveBeenCalled();
+  });
+
+  // Breaks: the setup dialog never offers to sign in again after a refusal, or keeps offering it after
+  // the same credential is accepted again.
+  it('marks the saved sign-in refused until the scanner accepts it again', async () => {
+    const f = fixture(); const faithful = f.request.getMockImplementation()!;
+    failRequest(f, capabilitiesCall, status(401));
+    await f.service.testConnection('clamav-scan');
+    expect((await f.service.getTrustedSetup('clamav-scan')).signInRejected).toBe(true);
+    expect((await f.service.getSetup('clamav-scan')).signInRejected).toBe(true);
+    f.request.mockImplementation(faithful);
+    expect(await f.service.testConnection('clamav-scan')).toMatchObject({ ok: true });
+    expect((await f.service.getTrustedSetup('clamav-scan')).signInRejected).toBeUndefined();
+  });
+
+  // Breaks: the refusal of one credential is pinned on another one saved later.
+  it('does not carry a refusal over to a different saved credential', async () => {
+    const f = fixture();
+    failRequest(f, capabilitiesCall, status(401));
+    await f.service.testConnection('clamav-scan');
+    f.config()!.credential = 'synthetic-other-key';
+    expect((await f.service.getTrustedSetup('clamav-scan')).signInRejected).toBeUndefined();
+  });
+});
+
+// Breaks: with two scanners (or one scanner serving several accounts), a failure or a test is put
+// on the wrong scanner, or uses another scanner's address and credential.
+describe('scanner records per extension and account', () => {
+  it('keeps each scanner’s last failure and tests each with its own saved setup', async () => {
+    const f = fixture(); const faithful = f.request.getMockImplementation()!;
+    const clam = f.config()!; clam.allowedAccountIds = ['account-a', 'account-b'];
+    const other: ScannerConfiguration = { ...structuredClone(clam), endpoint: 'https://other-scanner.test', credential: 'synthetic-other-key' };
+    f.deps.readConfiguration = async id => (id === 'clamav-scan' ? clam : id === 'other-scan' ? other : undefined);
+    f.request.mockImplementation(async (url, init) => new URL(String(url)).host === 'other-scanner.test'
+      ? new Response('refused', { status: 401 }) : faithful(url, init));
+    expect(await f.service.testConnection('other-scan')).toMatchObject({ ok: false, reason: 'sign-in-rejected' });
+    expect(String(f.request.mock.calls.at(-1)![0])).toBe('https://other-scanner.test/v1/scanner-capabilities');
+    expect(f.request.mock.calls.at(-1)![1]).toMatchObject({ headers: { Authorization: 'Bearer synthetic-other-key' } });
+    expect(await f.service.testConnection('clamav-scan')).toMatchObject({ ok: true });
+    expect(String(f.request.mock.calls.at(-1)![0])).toBe('https://scanner.test/v1/scanner-capabilities');
+    expect((await f.service.getTrustedSetup('other-scan')).signInRejected).toBe(true);
+    expect((await f.service.getTrustedSetup('clamav-scan')).signInRejected).toBeUndefined();
+
+    // A scan for the second approved account fails on the first scanner only, and the record names no account.
+    f.sources([{ accountId: 'account-a', messageId: 'message-b', kind: 'attachment', displayName: 'sample.txt', partFilename: 'sample.txt', byteLength: null, partId: '2', uid: 7, folderPath: 'INBOX' }]);
+    f.read.mockRejectedValue(new Error('IMAP connection lost'));
+    await expect(download(f, 'account-a')).rejects.toThrow(/mail server/);
+    expect(f.service.lastScanFailure('clamav-scan')).toEqual({ reason: 'read-failed', transient: true, at: expect.any(Number) });
+    expect(f.service.lastScanFailure('other-scan')).toBeNull();
+  });
+});
+
+// Breaks: a file over the scanner's limit (a 30 MB PDF against 25 MB) tells the user to check their
+// connection, and they retry forever; message text known to be too large is fetched anyway.
+describe('a file too large to scan', () => {
+  it('stops before reading content whose known size is over the limit', async () => {
+    const f = fixture({ allowBody: true });
+    f.sources([{ accountId: 'account-b', messageId: 'message-b', kind: 'email-body', displayName: 'Message text', byteLength: 129 }]);
+    const [body] = await f.service.getTargets('clamav-scan');
+    const job = await f.service.submit('clamav-scan', [body!.targetId], { includeBodyConsent: true });
+    expect((await completed(f.service, job.id)).state).toBe('error');
+    expect(f.read).not.toHaveBeenCalled(); expect(f.uploaded.size).toBe(0);
+    expect(f.service.lastScanFailure('clamav-scan')).toMatchObject({ reason: 'too-large', transient: false });
+  });
+
+  it('says too large, not unreachable, when the reader stops at the limit, and still says read-failed otherwise', async () => {
+    const f = fixture();
+    f.read.mockImplementation(async (_source, limit) => limitedRead(10 * 1024 * 1024, limit));
+    await expect(download(f)).rejects.toThrow(SCAN_FAILURE_DOWNLOAD_MESSAGES['too-large']);
+    expect(f.read).toHaveBeenCalledWith(expect.anything(), 128, expect.any(AbortSignal), expect.any(Function));
+    expect(f.service.lastScanFailure('clamav-scan')).toMatchObject({ reason: 'too-large', transient: false });
+    f.read.mockImplementation(async (_source, limit) => limitedRead(22, limit));
+    const receipt = await download(f); receipt.dispose();
+    f.read.mockRejectedValue(new Error('IMAP connection lost'));
+    await expect(download(f)).rejects.toThrow(SCAN_FAILURE_DOWNLOAD_MESSAGES['read-failed']);
+  });
+});
+
+// Breaks: an unreadable saved setup (a locked keychain) stops a view, open or save with an error the
+// viewer cannot show, so the user sees "could not be opened", and nothing is kept or logged.
+describe('an unreadable saved setup through the attachment gate', () => {
+  const gate = (f: ReturnType<typeof fixture>, overrides: Partial<AttachmentOperationDependencies> = {}) => new AttachmentOperationProtection({
+    scanners: () => [{ id: 'clamav-scan', enabled: true, active: true, scanner: true, granted: true }],
+    checkSetup: (id, account) => f.service.getAttachmentSetupRequirement(id, account),
+    confirmUnscanned: vi.fn(async () => 'continue' as const),
+    scan: (id, message, account, filename, options) => f.service.scanAttachmentForDownload(id, message, account, filename, options),
+    openSetup: vi.fn(), progress: vi.fn(), ...overrides,
+  });
+
+  it('says the saved sign-in could not be opened, keeps it as the last failure and logs it once', async () => {
+    const logs = captureLogs({ setLogSink, setLogLevel, getLogLevel });
+    try {
+      const f = fixture(); const protection = gate(f); const consume = vi.fn();
+      f.deps.readConfiguration = async () => { throw new Error('Saved scanner keychain is locked'); };
+      await expect(protection.run('message-b', 'account-b', 'sample.txt', consume)).rejects.toThrow(SCAN_FAILURE_DOWNLOAD_MESSAGES['setup-unreadable']);
+      expect(consume).not.toHaveBeenCalled(); expect(f.sourceRead).not.toHaveBeenCalled(); expect(f.request).not.toHaveBeenCalled();
+      expect(f.service.lastScanFailure('clamav-scan')).toMatchObject({ reason: 'setup-unreadable', transient: false });
+      expect(logs.containing('Attachment scan failed')).toHaveLength(1);
+      expect(logs.containing('keychain is locked')).toEqual([]);
+    } finally { logs.stop(); }
+  });
+
+  // Breaks: the app's own 5-minute deadline is invisible, or the user's own cancel is reported as a failure.
+  it('keeps the host deadline as a timed-out scan, and a user cancel as nothing', async () => {
+    const f = fixture();
+    f.read.mockImplementation((_source, _limit, signal?: AbortSignal) => new Promise((_resolve, reject) => {
+      signal?.addEventListener('abort', () => reject(new Error('Attachment scan cancelled.')), { once: true });
+    }));
+    await expect(gate(f, { timeoutMs: 20 }).run('message-b', 'account-b', 'sample.txt', vi.fn())).rejects.toThrow('Attachment download timed out.');
+    expect(f.service.lastScanFailure('clamav-scan')).toMatchObject({ reason: 'timed-out', transient: true });
+
+    const g = fixture(); g.read.mockImplementation(f.read.getMockImplementation()!);
+    const protection = gate(g);
+    const pending = protection.run('message-b', 'account-b', 'sample.txt', vi.fn(), 'user-request');
+    const rejected = expect(pending).rejects.toThrow('Download cancelled.');
+    await vi.waitFor(() => expect(g.read).toHaveBeenCalled());
+    protection.cancel('user-request'); await rejected;
+    expect(g.service.lastScanFailure('clamav-scan')).toBeNull();
+  });
+});
+
+// Breaks: a 403 (an accepted credential that operator policy refuses) is reported as an expired
+// sign-in, so the app offers to replace a credential that works.
+describe('a request the scanner refuses under its policy', () => {
+  it('records forbidden-by-policy and never marks the saved sign-in refused', async () => {
+    const f = fixture();
+    failRequest(f, (path, method) => path === '/v1/scan-tickets' && method === 'POST', status(403));
+    await expect(download(f)).rejects.toThrow(SCAN_FAILURE_DOWNLOAD_MESSAGES['forbidden-by-policy']);
+    expect(f.service.lastScanFailure('clamav-scan')).toMatchObject({ reason: 'forbidden-by-policy', transient: false });
+    expect((await f.service.getTrustedSetup('clamav-scan')).signInRejected).toBeUndefined();
+    failRequest(f, capabilitiesCall, status(403));
+    expect(await f.service.testConnection('clamav-scan')).toMatchObject({ ok: false, reason: 'forbidden-by-policy' });
+    expect((await f.service.getTrustedSetup('clamav-scan')).signInRejected).toBeUndefined();
+  });
+});
+
+// Breaks: an engine that was down, stale definitions or an encrypted archive leave no trace of why
+// the file was blocked; a ticket the scanner cancelled reads as "Download cancelled." by the user.
+describe('verdicts and tickets that end without a clean result', () => {
+  type TicketWithResult = { items: Array<{ result: { verdict: string; fullCoverage: boolean; reason: { code: string } } }> };
+  const verdict = (value: 'error' | 'incomplete', code: string) => (ticket: TicketWithResult) => {
+    const r = ticket.items[0].result; r.verdict = value; r.fullCoverage = false; r.reason.code = code;
+  };
+  it.each([
+    ['engine unavailable', verdict('error', 'engine_unavailable'), 'scanner-unavailable', true],
+    ['stale definitions', verdict('incomplete', 'stale_definitions'), 'outdated-definitions', true],
+    ['scanner timeout', verdict('error', 'scan_timeout'), 'scanner-error', true],
+    ['encrypted archive', verdict('incomplete', 'encrypted_archive'), 'incomplete-scan', false],
+    ['unknown incomplete code', verdict('incomplete', 'brand_new_code'), 'incomplete-scan', false],
+    ['unknown error code', verdict('error', 'brand_new_code'), 'scanner-error', true],
+  ] as const)('records %s with the scanner’s reason', async (_name, changeTicket, reason, transient) => {
+    const logs = captureLogs({ setLogSink, setLogLevel, getLogLevel });
+    try {
+      const f = fixture({ changeTicket });
+      await expect(download(f)).rejects.toThrow(SCAN_FAILURE_DOWNLOAD_MESSAGES[reason]);
+      expect(f.service.lastScanFailure('clamav-scan')).toMatchObject({ reason, transient });
+      expect(logs.containing('Attachment scan failed')).toHaveLength(1);
+    } finally { logs.stop(); }
+  });
+
+  it('records nothing for a clean scan or a detected threat', async () => {
+    const clean = fixture(); (await download(clean)).dispose();
+    const threat = fixture({ changeTicket: ticket => { const r = ticket.items[0].result; r.verdict = 'threat_detected'; r.reason.code = 'signature_match'; r.signatures = ['Eicar-Test']; } });
+    await expect(download(threat)).rejects.toThrow(/detected a threat/);
+    expect(clean.service.lastScanFailure('clamav-scan')).toBeNull(); expect(threat.service.lastScanFailure('clamav-scan')).toBeNull();
+  });
+
+  it('treats a ticket the scanner cancelled as its failure, not the user’s cancel', async () => {
+    const f = fixture({ changeTicket: ticket => { ticket.status = 'cancelled'; ticket.items[0].status = 'cancelled'; ticket.items[0].result = null; } });
+    await expect(download(f)).rejects.toThrow(SCAN_FAILURE_DOWNLOAD_MESSAGES['scanner-error']);
+    expect(f.service.lastScanFailure('clamav-scan')).toMatchObject({ reason: 'scanner-error' });
+    const panel = fixture({ changeTicket: ticket => { ticket.status = 'cancelled'; ticket.items[0].status = 'cancelled'; ticket.items[0].result = null; } });
+    const [target] = await panel.service.getTargets('clamav-scan');
+    const job = await panel.service.submit('clamav-scan', [target!.targetId]);
+    expect(await completed(panel.service, job.id)).toMatchObject({ state: 'error', error: 'The scanner cancelled this scan.' });
   });
 });

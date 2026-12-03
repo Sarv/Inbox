@@ -15,6 +15,7 @@ import type { InboxAgentChangeSetRequest } from '../src/types/inbox-assistant-ch
 import type { LocalCalendarAPI, LocalCalendarAvailability, LocalCalendarOpenEvent } from '../src/types/local-calendar';
 import type { LocalDataAPI } from '../src/types/local-data';
 import type { SecureStorageAccessResult, SecureStorageStatus } from '../src/types/secure-storage';
+import type { AttachmentScannerSummary, ScannerConnectionTest } from '../src/utils/attachment-scan-failures';
 
 
 import type { PgpComposeDefaults, PgpIpcResult } from './ipc/pgp-handlers';
@@ -547,6 +548,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
     configure: (extensionId: string, config: AntivirusConfigureRequest) =>
       ipcRenderer.invoke('antivirus:configure', extensionId, config),
     disable: (extensionId: string) => ipcRenderer.invoke('antivirus:disable', extensionId),
+    listScanners: () => ipcRenderer.invoke('antivirus:listScanners'),
+    testConnection: (extensionId: string) => ipcRenderer.invoke('antivirus:testConnection', extensionId),
     getPendingUnscannedWarning: () => ipcRenderer.invoke('antivirus:getPendingUnscannedWarning'),
     respondUnscannedWarning: (response: UnscannedWarningResponse) => ipcRenderer.invoke('antivirus:respondUnscannedWarning', response),
     getUnscannedWarningPreferences: () => ipcRenderer.invoke('antivirus:getUnscannedWarningPreferences'),
@@ -1612,6 +1615,10 @@ export interface ElectronAPI {
     probe: (extensionId: string, endpoint: string, credential?: string) => Promise<{ success: boolean; data?: AntivirusProbeResult; error?: string }>;
     configure: (extensionId: string, config: AntivirusConfigureRequest) => Promise<{ success: boolean; data?: AntivirusSetupStatus; error?: string }>;
     disable: (extensionId: string) => Promise<{ success: boolean; data?: AntivirusSetupStatus; error?: string }>;
+    /** Scanner extensions that are turned on, each with its last failed scan this session. */
+    listScanners: () => Promise<{ success: boolean; data?: AttachmentScannerSummary[]; error?: string }>;
+    /** Read-only check of the saved scanner setup; never returns the credential. */
+    testConnection: (extensionId: string) => Promise<{ success: boolean; data?: ScannerConnectionTest; error?: string }>;
     getPendingUnscannedWarning: () => Promise<{ success: boolean; data?: UnscannedWarningRequest | null; error?: string }>;
     respondUnscannedWarning: (response: UnscannedWarningResponse) => Promise<{ success: boolean; error?: string }>;
     getUnscannedWarningPreferences: () => Promise<{ success: boolean; data?: { suppressedAccountIds: string[] }; error?: string }>;

@@ -23,6 +23,7 @@ import { detectProvider, type EmailProvider } from '../utils/provider';
 import { withStallTimeout, isTimeoutError } from '../utils/timeout';
 
 import { attachmentScanNodes } from './attachment-scan-metadata';
+import { AttachmentSizeLimitError } from './attachment-size-limit';
 import {
   base64DecodeShort,
   countNonBase64Bytes,
@@ -2534,7 +2535,8 @@ export class SyncEngine {
       if (!node || name !== expectedName || !client.downloadPart) throw new Error('The selected MIME attachment changed or is unavailable');
       const content = await client.downloadPart(uid, partId, { maxBytes, signal, timeoutMs: 90_000, ...(onProgress ? { onProgress } : {}) });
       if (signal?.aborted) { content?.fill(0); throw new Error('Attachment scan cancelled'); }
-      if (!content?.length || content.length > maxBytes) throw new Error('Attachment is empty or exceeds the scan limit');
+      if (!content?.length) throw new Error('Attachment is empty');
+      if (content.length > maxBytes) { content.fill(0); throw new AttachmentSizeLimitError('Attachment exceeds the scan limit'); }
       // A short decode may be text mislabelled base64, which the open path then
       // serves RAW — bytes this scan never saw. It cannot read the raw part to
       // tell (that would be a second, unbounded fetch), so it refuses the same

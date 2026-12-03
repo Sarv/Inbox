@@ -107,6 +107,16 @@ interface Pending {
   setup: AntivirusSetupStatus;
 }
 
+/**
+ * Whether a Sarv sign-in may take the scanner's place: none is set up, the
+ * saved one cannot be opened (a locked keychain), or the Sarv scanner itself
+ * refused its saved credential this session (401). A working setup, and any
+ * other scanner's setup, refused or not, is never replaced from here.
+ */
+const replaceable = (setup: AntivirusSetupStatus): boolean =>
+  !setup.configured || Boolean(setup.savedCredentialsLocked) ||
+  (Boolean(setup.signInRejected) && setup.endpoint === SARV_SCANNER_ORIGIN);
+
 const disclosure = (setup: AntivirusSetupStatus): string => JSON.stringify([
   setup.endpoint, setup.operator, setup.region, setup.privacyPolicyUrl, setup.privacyTermsVersion,
   setup.scanPolicyVersion, setup.metadataRetentionSeconds, setup.contentLifetimeSeconds, setup.resultLifetimeSeconds,
@@ -180,7 +190,7 @@ export class AntivirusOAuthService {
       await this.dependencies.prepareExtension();
       this.assertLive(controller, accountId);
       const previous = await this.dependencies.scanService().getTrustedSetup(SARV_SCANNER_EXTENSION_ID);
-      if (previous.configured && !previous.savedCredentialsLocked) throw new Error('A scanner is already configured. Keep its connection, or update its approved accounts in Extensions settings.');
+      if (!replaceable(previous)) throw new Error('A scanner is already configured. Keep its connection, or update its approved accounts in Extensions settings.');
       const config = await this.request('/ui/config', {}, undefined, controller.signal);
       if (config.authProvider !== 'sarv' || config.serviceMode !== 'scanner' || config.issuerUrl !== ISSUER ||
         config.clientId !== CLIENT_ID || config.tokenAudience !== AUDIENCE || config.discoveryUrl !== '/ui/oauth/discovery' ||
@@ -238,7 +248,7 @@ export class AntivirusOAuthService {
     let issuedId: string | undefined;
     try {
       const existing = await this.dependencies.scanService().getTrustedSetup(SARV_SCANNER_EXTENSION_ID);
-      if (existing.configured && !existing.savedCredentialsLocked) {
+      if (!replaceable(existing)) {
         throw new Error('Scanner setup changed. Keep the existing connection or review it in Extensions settings.');
       }
       const issued = await this.request('/api/v1/tokens', { method: 'POST', body: JSON.stringify({ name: 'Sarv Inbox attachment scanning', expiresInDays: 90 }) }, pending.accessToken);
@@ -251,7 +261,7 @@ export class AntivirusOAuthService {
       if (disclosure(fresh.setup) !== disclosure(pending.setup)) throw new Error('The scanner privacy, credential storage or scan policy changed. Sign in and review its terms again.');
       this.dependencies.assertAuthorized(input.accountId);
       const beforeSave = await this.dependencies.scanService().getTrustedSetup(SARV_SCANNER_EXTENSION_ID);
-      if (beforeSave.configured && !beforeSave.savedCredentialsLocked) {
+      if (!replaceable(beforeSave)) {
         throw new Error('Scanner setup changed. Keep the existing connection or review it in Extensions settings.');
       }
       const setup = await this.dependencies.scanService().configure(SARV_SCANNER_EXTENSION_ID, { challenge: fresh.challenge,

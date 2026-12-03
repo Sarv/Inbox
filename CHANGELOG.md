@@ -22,6 +22,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   now offers **Create new label**, which opens the New label window and picks
   the label you make, so you no longer have to go to Settings → Labels and come
   back.
+- **Security → Attachment scanning.** While an antivirus scanner extension is
+  turned on, the Security page has a tab for it. It shows whether scanning is
+  set up, the scanner's address, which accounts it may scan, and whether its
+  sign-in is kept in the system keychain or only until you quit (and when the
+  saved one is locked). **Test connection** asks the scanner, with your saved
+  setup, whether it still answers and accepts your sign-in, and says which
+  ClamAV version it runs and how old its virus definitions are, or why not; it
+  changes nothing. **Set up scanning** (or **Sign in again or change setup**)
+  opens the scanner setup from there, and the tab shows when the last scan
+  failed since Inbox started, and why. When the scanner no longer accepts your
+  saved Sarv sign-in (for example once it has expired), setup now offers
+  **Sign in with Sarv again**.
 
 ### Security
 - **OpenPGP failures no longer say what went wrong inside.** When an
@@ -148,6 +160,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   instead of showing one account's name over another account's mail.
 - **Compressing the database of the account you have open** no longer leaves
   the app without a mailbox until you restart it.
+- **A blocked attachment says why the scan failed.** Viewing, opening or saving
+  an attachment that could not be scanned used to say only "scanning failed.
+  Try again when the scanner is available.", whatever went wrong. It now says
+  which: the scanner is busy with other files, its sign-in is no longer valid
+  (sign in again under Security → Attachment scanning), its operator's policy
+  refused the request, it could not be reached, its certificate or a redirect
+  could not be trusted, it is not accepting files right now, it could not
+  finish the file, the attachment could not be fetched from your mail server,
+  the scanner changed its privacy terms or scan policy, its virus definitions
+  are out of date, or the attachment is too large to scan. An attachment over
+  the scanner's size limit no longer tells you to check your connection, and a
+  saved scanner sign-in that cannot be opened (a locked keychain) now says so
+  instead of a general error. A scan the scanner itself cancelled is no longer
+  shown as cancelled by you. The app's log records the kind of failure, never
+  the file or the message.
 
 ## [1.5.0] - 2026-11-25
 

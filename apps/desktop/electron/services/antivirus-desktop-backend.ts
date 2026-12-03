@@ -1,4 +1,4 @@
-import type { ExtensionSecurityBackend } from '@sarvinbox/core';
+import { AttachmentSizeLimitError, isAttachmentSizeLimitError, type ExtensionSecurityBackend } from '@sarvinbox/core';
 import { safeStorage } from 'electron';
 
 import { getMainWindow, getSyncEngineFor } from '../shared';
@@ -128,7 +128,9 @@ async function read(source: ScanSource, maxBytes: number, signal?: AbortSignal, 
   const email = await storage.getEmail(source.messageId);
   if (!email || email.pgpStatus === 'encrypted') throw new Error('Message is unavailable or encrypted.');
   if (source.kind === 'email-body') {
-    if (!email.rawBody || Buffer.byteLength(email.rawBody, 'utf8') > maxBytes) throw new Error('Message text is unavailable or exceeds the scan limit.');
+    if (!email.rawBody) throw new Error('Message text is unavailable.');
+    // Over the scanner's limit is its own failure (too large to scan), never "unavailable".
+    if (Buffer.byteLength(email.rawBody, 'utf8') > maxBytes) throw new AttachmentSizeLimitError('Message text exceeds the scan limit.');
     return Buffer.from(email.rawBody, 'utf8');
   }
   const folder = await storage.getFolder(email.folderId);
@@ -139,7 +141,13 @@ async function read(source: ScanSource, maxBytes: number, signal?: AbortSignal, 
   const content = onProgress
     ? sync.fetchAttachmentScanPart(folder.path, email.uid, source.partId, source.partFilename ?? source.displayName, maxBytes, signal, onProgress)
     : sync.fetchAttachmentScanPart(folder.path, email.uid, source.partId, source.partFilename ?? source.displayName, maxBytes, signal);
-  return content.catch(() => { throw new Error('The exact attachment could not be downloaded within the scan limit.'); });
+  // A part over the scan limit keeps its typed error (too large to scan, not a
+  // failed download). Any other IMAP error stays attached only as the cause, for
+  // the scan log's one-word diagnosis; its message can quote the mail.
+  return content.catch((error: unknown) => {
+    if (isAttachmentSizeLimitError(error)) throw error;
+    throw Object.assign(new Error('The exact attachment could not be downloaded for scanning.'), { cause: error });
+  });
 }
 
 export function createAntivirusDesktopBackend(): ExtensionSecurityBackend {

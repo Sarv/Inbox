@@ -3,7 +3,8 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 const h = vi.hoisted(() => ({
   handlers: new Map<string, (...args: any[]) => Promise<any>>(),
   frame: {}, sender: {} as { mainFrame?: unknown }, permissions: ['security:scan-attachments'] as string[], active: true,
-  service: { getTrustedSetup: vi.fn(), probe: vi.fn(), configure: vi.fn(), onExtensionDisabled: vi.fn() },
+  service: { getTrustedSetup: vi.fn(), probe: vi.fn(), configure: vi.fn(), onExtensionDisabled: vi.fn(), testConnection: vi.fn(), lastScanFailure: vi.fn() },
+  serviceReady: true,
   warning: { snapshot: vi.fn(), respond: vi.fn(), read: vi.fn(), reset: vi.fn() },
   registeredAccounts: [{ id: 'account-a' }, { id: 'account-b' }],
   requireAccount: vi.fn(),
@@ -13,9 +14,16 @@ const h = vi.hoisted(() => ({
 vi.mock('electron', () => ({ ipcMain: { handle: (channel: string, handler: (...args: any[]) => Promise<any>) => h.handlers.set(channel, handler) } }));
 vi.mock('../../../../electron/shared', () => ({
   getMainWindow: () => ({ webContents: h.sender }),
-  getExtensionManager: () => ({ getRegistry: () => ({ get: (id: string) => id === 'clamav-scan' ? { grantedPermissions: h.permissions, enabled: h.active } : undefined, getLoaded: () => ({ manifest: {} }) }) }),
+  getExtensionManager: () => ({ getRegistry: () => ({
+    get: (id: string) => id === 'clamav-scan' ? { grantedPermissions: h.permissions, enabled: h.active } : undefined,
+    getLoaded: () => ({ manifest: { name: 'ClamAV Scan', permissions: [] } }),
+    getAll: () => [{ id: 'clamav-scan', grantedPermissions: h.permissions, enabled: h.active }],
+  }) }),
 }));
-vi.mock('../../../../electron/services/antivirus-scan-service', () => ({ getAntivirusScanService: () => h.service }));
+vi.mock('../../../../electron/services/antivirus-scan-service', () => ({
+  getAntivirusScanService: () => h.service,
+  peekAntivirusScanService: () => (h.serviceReady ? h.service : undefined),
+}));
 vi.mock('../../../../electron/services/attachment-unscanned-warning', () => ({ getPendingUnscannedAttachmentWarning: h.warning.snapshot, respondUnscannedAttachmentWarning: h.warning.respond }));
 vi.mock('../../../../electron/services/attachment-warning-preferences', () => ({ unscannedWarningPreferences: { read: h.warning.read, reset: h.warning.reset } }));
 vi.mock('../../../../electron/services/accounts-registry', () => ({ readRegistryAccounts: () => h.registeredAccounts }));
@@ -32,7 +40,8 @@ const call = (channel: string, event: unknown, ...args: unknown[]) => h.handlers
 const callWarning = (channel: string, event: unknown, ...args: unknown[]) => h.handlers.get(channel)!(event, ...args);
 
 beforeEach(() => {
-  vi.resetAllMocks(); h.handlers.clear(); h.sender = { mainFrame: h.frame }; h.permissions = ['security:scan-attachments']; h.active = true;
+  vi.resetAllMocks(); h.handlers.clear(); h.sender = { mainFrame: h.frame }; h.permissions = ['security:scan-attachments']; h.active = true; h.serviceReady = true;
+  h.service.lastScanFailure.mockReturnValue(null);
   h.service.getTrustedSetup.mockResolvedValue({ configured: false, accounts: [] });
   h.service.probe.mockResolvedValue({ challenge: 'synthetic-challenge', setup: {} });
   h.warning.snapshot.mockReturnValue(null); h.warning.respond.mockResolvedValue(undefined); h.warning.read.mockReturnValue(false);
@@ -156,5 +165,41 @@ describe('trusted antivirus setup IPC', () => {
   it('revokes saved consent through the host when disabled from setup', async () => {
     expect(await call('antivirus:disable', trusted())).toMatchObject({ success: true });
     expect(h.service.onExtensionDisabled).toHaveBeenCalledWith('clamav-scan');
+  });
+});
+
+// Breaks: Security → Attachment scanning shows for a turned-off scanner, is reachable from an
+// extension frame, or a connection test runs for a scanner that is off or lacks its permission.
+describe('Security page scanner IPC', () => {
+  it('lists enabled scanners with their last failure only to the main app frame', async () => {
+    const failure = { reason: 'sign-in-rejected', transient: false, at: 1 };
+    h.service.lastScanFailure.mockReturnValue(failure);
+    expect(await callWarning('antivirus:listScanners', trusted())).toEqual({ success: true,
+      data: [{ extensionId: 'clamav-scan', name: 'ClamAV Scan', available: true, granted: true, lastFailure: failure }] });
+    expect(h.service.lastScanFailure).toHaveBeenCalledWith('clamav-scan');
+    for (const event of [{ sender: h.sender, senderFrame: {} }, { sender: { mainFrame: h.frame }, senderFrame: h.frame }]) {
+      expect(await callWarning('antivirus:listScanners', event)).toMatchObject({ success: false, error: expect.stringContaining('Sarv Inbox') });
+    }
+  });
+
+  it('lists nothing while the scanner is off, and a permission problem without hiding the scanner', async () => {
+    h.active = false;
+    expect(await callWarning('antivirus:listScanners', trusted())).toEqual({ success: true, data: [] });
+    h.active = true; h.permissions = []; h.serviceReady = false;
+    expect(await callWarning('antivirus:listScanners', trusted())).toMatchObject({ success: true,
+      data: [{ extensionId: 'clamav-scan', granted: false, lastFailure: null }] });
+  });
+
+  it('runs a connection test only for an enabled, permitted scanner from the main frame', async () => {
+    h.service.testConnection.mockResolvedValue({ ok: true, checkedAt: 1, engine: { name: 'ClamAV', version: '1', signatureVersion: '2', signaturesUpdatedAt: 'x' } });
+    expect(await call('antivirus:testConnection', trusted())).toMatchObject({ success: true, data: { ok: true } });
+    expect(h.service.testConnection).toHaveBeenCalledExactlyOnceWith('clamav-scan');
+    h.service.testConnection.mockClear();
+    expect(await call('antivirus:testConnection', { sender: h.sender, senderFrame: {} })).toMatchObject({ success: false });
+    h.active = false;
+    expect(await call('antivirus:testConnection', trusted())).toMatchObject({ success: false, error: expect.stringMatching(/turned off or lacks/) });
+    h.active = true; h.permissions = [];
+    expect(await call('antivirus:testConnection', trusted())).toMatchObject({ success: false });
+    expect(h.service.testConnection).not.toHaveBeenCalled();
   });
 });

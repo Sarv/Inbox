@@ -2,6 +2,7 @@ import { Readable } from 'node:stream';
 
 import { describe, expect, it, vi } from 'vitest';
 
+import { AttachmentSizeLimitError, isAttachmentSizeLimitError } from '../../../src/imap/attachment-size-limit';
 import { ImapFlowClient } from '../../../src/imap/imapflow-client';
 
 function connected(content: Readable) {
@@ -106,6 +107,19 @@ describe('bounded antivirus MIME download', () => {
     fetchOne.mockResolvedValue({ uid: 42, size: 2 * 1024 * 1024 });
     await expect(client.downloadPart(42, '3', { maxBytes: 128 })).rejects.toThrow(/download byte limit/);
     expect(download).not.toHaveBeenCalled();
+  });
+
+  // Breaks: the antivirus scan cannot tell "over the limit" from a dropped connection, and tells the
+  // user to check their connection for a file that will never fit.
+  it('throws its own size-limit error for an oversized part or enclosing message', async () => {
+    const stream = Readable.from([Buffer.alloc(8, 65), Buffer.alloc(8, 66)]); const { client } = connected(stream);
+    const decoded = await client.downloadPart(42, '3', { maxBytes: 9 }).catch((error: unknown) => error);
+    expect(decoded).toBeInstanceOf(AttachmentSizeLimitError);
+    const enclosing = connected(Readable.from([]));
+    enclosing.fetchOne.mockResolvedValue({ uid: 42, size: 2 * 1024 * 1024 });
+    expect(isAttachmentSizeLimitError(await enclosing.client.downloadPart(42, '3', { maxBytes: 128 }).catch((error: unknown) => error))).toBe(true);
+    expect(isAttachmentSizeLimitError(new Error('Attachment exceeds the scan byte limit'))).toBe(false);
+    expect(isAttachmentSizeLimitError({ code: 'ATTACHMENT_SIZE_LIMIT' })).toBe(true);
   });
 
   it('caps unconfigured attachment downloads before allocating a message-sized window', async () => {
