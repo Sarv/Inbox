@@ -67,7 +67,7 @@ vi.mock('../../../../electron/services/outbox-service', () => ({
   notifyOutboxChanged: vi.fn(),
 }));
 vi.mock('../../../../electron/services/accounts-runtime', () => ({ ensureAccountRuntime: vi.fn() }));
-vi.mock('../../../../electron/services/account-target', () => ({ resolveAccountTarget: vi.fn() }));
+vi.mock('../../../../electron/services/account-target', () => ({ resolveNamedOrActiveAccountTarget: vi.fn() }));
 
 import { writeLocalDraftRow } from '../../../../electron/ipc/draft-handlers';
 import { writeLocalSentRow } from '../../../../electron/ipc/smtp-handlers';

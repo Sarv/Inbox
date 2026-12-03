@@ -7,18 +7,20 @@
 import * as fs from 'fs';
 import * as path from 'path';
 
-import { folderLogLabel, SMTPClient, emailContentHash, resolveStandardFolder, providerAutoSavesSentCopy, isAuthTokenError, isStarttlsRefusedError, withFolderSelected, messageIdKey, parseAddresses, STARTTLS_UNAVAILABLE, type SMTPConfig, type SendEmailOptions, createLogger } from '@sarvinbox/core';
-import { PGP_ENCRYPTED_PLACEHOLDER } from '@sarvinbox/core/pgp';
+import { folderLogLabel, SMTPClient, emailContentHash, resolveStandardFolder, providerAutoSavesSentCopy, isAuthTokenError, isStarttlsRefusedError, isCertificateUntrustedError, withFolderSelected, messageIdKey, parseAddresses, resolveConnectionSecurity, STARTTLS_UNAVAILABLE, CERTIFICATE_UNTRUSTED, type SMTPConfig, type SendEmailOptions, createLogger } from '@sarvinbox/core';
+import { PGP_ENCRYPTED_PLACEHOLDER, PGP_FAILURE_MESSAGE } from '@sarvinbox/core/pgp';
 import { UPSERT_BODY_SQL, bodyLengthFromParam, relocateBodyForInsert, writeImageLinks, writeThreadKey } from '@sarvinbox/storage-node';
 import { ipcMain, dialog } from 'electron';
 
 import { registryAccountEmail } from '../services/accounts-registry';
 import { ensureAccountRuntime } from '../services/accounts-runtime';
 import { seedAttachmentCache } from '../services/attachment-cache';
+import { applyCertificatePin, requestingWindow, withCertificateApproval, type CertificateTrustRequest } from '../services/certificate-trust';
 import { CalendarInvitationValidationError, getLocalCalendarInvitationService } from '../services/local-calendar-invitations';
 import { getAccessTokenForMailHost } from '../services/oauth-service';
 import { getOutboxQueue, drainOutbox, getOutboxQueueForAccount, drainOutboxForAccount, notifyOutboxChanged } from '../services/outbox-service';
-import { sendTransformFor } from '../services/pgp-service';
+import { lockedSigningKeyFor } from '../services/pgp-failure';
+import { getPgpKeyring, sendTransformFor } from '../services/pgp-service';
 import { pokeReadModel } from '../services/read-model-poke';
 import { getPipelineUserName } from '../services/unified-pipeline-service';
 import { narrowSavedTransport, resolveVaultPassword, vaultIdCandidates, vaultRefusalMessage, withSavedPassword, type VaultPasswordFound } from '../services/vault-credentials';
@@ -66,34 +68,59 @@ function getMimeType(filename: string): string {
 }
 
 /**
- * A password-auth SMTP config with its password filled in from the vault.
+ * A password-auth SMTP config with its password filled in from the vault, and
+ * the certificate this account approved for its sending server (or none).
  * The renderer never holds stored passwords, so a saved account's config
  * arrives without one; main injects it — but only for the host it was saved
  * for, and no more loosely than it was saved for (vault-credentials.ts), since
  * the config comes from the renderer. `saved` is the vault hit, for
  * `narrowSavedTransport` once the connection works.
- * Configs that already carry a password (the user just typed it) or use
- * OAuth pass through unchanged.
+ * A config that already carries a password (the user just typed it) keeps it;
+ * OAuth gets no password and no pin. Every config leaves with exactly main's
+ * pin — the one SMTP entry point for both connect handlers.
  */
 export async function withVaultSmtpPassword(
   config: SMTPConfig,
   accountId: string | undefined,
 ): Promise<{ config: SMTPConfig; saved?: VaultPasswordFound }> {
-  if (config.authMethod === 'oauth2' || config.password) return { config };
-  const vaulted = await resolveVaultPassword(vaultIdCandidates(accountId, config.username, config.host), 'smtp', config.host);
+  const ids = vaultIdCandidates(accountId, config.username, config.host);
+  if (config.authMethod === 'oauth2' || config.password) return { config: await applyCertificatePin(config, 'smtp', ids) };
+  const vaulted = await resolveVaultPassword(ids, 'smtp', config.host);
   if (vaulted.status !== 'found') {
     throw new Error(vaultRefusalMessage('smtp', config.host, vaulted) ?? `No sending password saved for ${config.host} — set up sending for this account.`);
   }
   const applied = withSavedPassword(config, 'smtp', vaulted);
   if ('refusal' in applied) throw new Error(applied.refusal);
-  return { config: applied.config, saved: vaulted };
+  return { config: await applyCertificatePin(applied.config, 'smtp', ids), saved: vaulted };
+}
+
+/**
+ * Whom to ask when an ARMED SMTP connect was refused over its certificate, or
+ * null for OAuth. What the dialog says about the account comes from main's own
+ * records, never from this config.
+ */
+function smtpCertificateRequest(event: unknown, config: SMTPConfig, accountId: string | undefined): CertificateTrustRequest | null {
+  if (!config || config.authMethod === 'oauth2' || !config.host) return null;
+  return {
+    kind: 'smtp',
+    ids: vaultIdCandidates(accountId, config.username, config.host),
+    host: config.host,
+    port: config.port,
+    security: resolveConnectionSecurity(config),
+    window: requestingWindow(event),
+  };
 }
 
 export function registerSmtpHandlers(): void {
   /**
    * Connect to SMTP server
    */
-  ipcMain.handle('smtp:connect', async (_event, config: SMTPConfig, accountId?: string) => {
+  // Refused over the certificate (CASA 4.1.2): only a connect the user started
+  // from a form (armed) asks, in main's dialog, and on approval connects once
+  // more with the new pin — on the client of the account still on screen, or
+  // not at all. Startup and lazy-send connects get the refusal at once.
+  ipcMain.handle('smtp:connect', (event, original: SMTPConfig, accountId?: string) => withCertificateApproval(async () => {
+    let config = original;
     try {
       const vaulted = await withVaultSmtpPassword(config, accountId);
       config = vaulted.config;
@@ -116,9 +143,9 @@ export function registerSmtpHandlers(): void {
         };
       }
 
-      // Certificate checks are decided in core (resolveTlsOptions): on unless a
-      // password account opted out, and the opt-out of a saved password is the
-      // one saved with it (withVaultSmtpPassword).
+      // Certificate checks are decided in core (resolveTlsOptions): always on,
+      // and a pinned password account accepts exactly its approved certificate
+      // (withVaultSmtpPassword).
       await smtpClient.connect(config);
       logger.info('[SMTP] Connected successfully');
       if (vaulted.saved) await narrowSavedTransport('smtp', vaulted.saved, config);
@@ -132,13 +159,18 @@ export function registerSmtpHandlers(): void {
       if (isStarttlsRefusedError(error)) {
         return { success: false, error: (error as Error).message, code: STARTTLS_UNAVAILABLE };
       }
+      // The sending server's certificate is not trusted (CASA 4.1.2); the
+      // client already said so in one line, before AUTH.
+      if (isCertificateUntrustedError(error)) {
+        return { success: false, error: (error as Error).message, code: CERTIFICATE_UNTRUSTED };
+      }
       logger.error('SMTP connect error:', error);
       return {
         success: false,
         error: (error as Error).message,
       };
     }
-  });
+  }, () => smtpCertificateRequest(event, original, accountId), { sameTarget: () => getCurrentAccountId() }));
 
   /**
    * Disconnect from SMTP server
@@ -185,11 +217,16 @@ export function registerSmtpHandlers(): void {
   // Connect a SPECIFIC account's SMTP on demand (multi-account send-as). The
   // renderer supplies the target account's SMTPConfig (main doesn't store it).
   // Idempotent: no-op if that account's client is already connected.
-  ipcMain.handle('smtp:connectFor', async (_event, accountId: string, config: SMTPConfig) => {
+  ipcMain.handle('smtp:connectFor', (event, accountId: string, config: SMTPConfig) => withCertificateApproval(async () => {
     try {
       if (!accountId || !config) return { success: false, error: 'accountId + config required' };
       if (getSmtpClientFor(accountId)?.isConnected()) return { success: true };
-      await ensureAccountRuntime(accountId); // ensure the runtime slot exists
+      // The runtime slot the client is stored in. Registry-checked: no slot
+      // (and no database) for an account that is not configured — and nothing
+      // connected or vault password read for it either.
+      if (!(await ensureAccountRuntime(accountId))) {
+        return { success: false, error: `Account ${accountId} is not available` };
+      }
       const vaulted = await withVaultSmtpPassword(config, accountId);
       let cfg = vaulted.config;
       if (cfg.authMethod === 'oauth2') {
@@ -204,10 +241,13 @@ export function registerSmtpHandlers(): void {
       drainOutboxForAccount(accountId).catch((e) => logger.warn('[SMTP] connectFor drain failed:', e));
       return { success: true };
     } catch (error) {
+      if (isCertificateUntrustedError(error)) {
+        return { success: false, error: (error as Error).message, code: CERTIFICATE_UNTRUSTED };
+      }
       logger.error('[SMTP] connectFor error:', error);
       return { success: false, error: (error as Error).message };
     }
-  });
+  }, () => (accountId ? smtpCertificateRequest(event, config, accountId) : null)));
 
   ipcMain.handle('smtp:send', async (_event, options: SendEmailOptions) => {
     try {
@@ -245,6 +285,22 @@ export function registerSmtpHandlers(): void {
       ? getOutboxQueueForAccount(accountId)
       : getOutboxQueue();
 
+  // A send that asks to be signed with a key still locked this session is
+  // refused BEFORE it is queued, with the `locked` prompt code: the composer
+  // is still open to ask for the passphrase, and the queued send would only
+  // fail after the undo window. The From address is the one the send will
+  // write (sendEmailFromMain → SMTPClient.sendEmail): the chosen alias, else
+  // the sending account's SMTP identity — and, before that client is
+  // connected (no config yet, or a failed verify), the account's address.
+  const refuseLockedSend = async (options: SendEmailOptions) => {
+    const client = options.accountId && options.accountId !== getCurrentAccountId() ? getSmtpClientFor(options.accountId) : getSmtpClient();
+    const config = client?.getConfig();
+    const fromHeader = options.from || config?.from || config?.username || registryAccountEmail(options.accountId ?? getCurrentAccountId());
+    return (await lockedSigningKeyFor(options.pgp, fromHeader, getPgpKeyring))
+      ? { success: false as const, error: PGP_FAILURE_MESSAGE, code: 'locked' as const }
+      : null;
+  };
+
   // Persist-first undo-send: write the mail to the outbox NOW (durable), held for
   // the undo window. The renderer commits it when the window elapses, or cancels
   // it on Undo. A crash during the window can only DELAY delivery (the outbox
@@ -252,6 +308,8 @@ export function registerSmtpHandlers(): void {
   // memory only, so a quit within 5s destroyed the whole email.
   ipcMain.handle('smtp:sendWithUndo', async (_event, options: SendEmailOptions, undoDelayMs: number) => {
     try {
+      const locked = await refuseLockedSend(options);
+      if (locked) return locked;
       const { id } = await queueFor(options.accountId).enqueueHeld(options, undoDelayMs);
       notifyOutboxChanged();
       return { success: true, id };
@@ -284,6 +342,8 @@ export function registerSmtpHandlers(): void {
    */
   ipcMain.handle('smtp:scheduleSend', async (_event, options: SendEmailOptions, sendAt: number) => {
     try {
+      const locked = await refuseLockedSend(options);
+      if (locked) return locked;
       const { id } = await queueFor(options.accountId).scheduleSend(options, sendAt);
       notifyOutboxChanged();
       return { success: true, id };
@@ -491,6 +551,10 @@ export async function sendEmailFromMain(
     }
   }
   const scoped = !!acctId && acctId !== getCurrentAccountId();
+  // Whose storage `scopedStorage` is, fixed NOW: the post-send draft cleanup
+  // runs after the network round-trip, and an account switch in between must
+  // not re-point it at whichever account became active meanwhile.
+  const sendingAccountId = scoped ? acctId! : getCurrentAccountId();
   const smtpClient = scoped ? getSmtpClientFor(acctId!) : getSmtpClient();
   const scopedStorage = scoped ? getStorageFor(acctId!) : getStorage();
   const scopedSyncEngine = scoped ? getSyncEngineFor(acctId!) : getSyncEngine();
@@ -585,7 +649,7 @@ export async function sendEmailFromMain(
     try {
       const answeredThreadId = await markThreadRepliesAnswered(scopedStorage, options.inReplyTo);
       if (answeredThreadId) {
-        await deleteDraftsForThread(acctId, answeredThreadId);
+        await deleteDraftsForThread(sendingAccountId, answeredThreadId);
       }
     } catch (err) {
       logger.warn('[SMTP] Post-send thread cleanup (proposals/drafts) failed (non-fatal):', err);

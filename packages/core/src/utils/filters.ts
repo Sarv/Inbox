@@ -82,6 +82,16 @@ export function collectFilterActions(email: EmailRecord, rules: FilterRule[]): F
   return actions;
 }
 
+/**
+ * Whether the user's filters keep the background AI away from this email: an
+ * enabled rule that matches it (honouring priority and `stopProcessing`, as at
+ * sync time) carries a `skipAI` action. Checked by every path that would send
+ * the email to the AI, so a filter changed or turned off takes effect at once.
+ */
+export function filterSkipsAI(email: EmailRecord, rules: FilterRule[]): boolean {
+  return collectFilterActions(email, rules).some((action) => action.type === 'skipAI');
+}
+
 interface FolderLike {
   id: string;
   path: string;
@@ -135,6 +145,8 @@ export function computeFilterActionResult(
       case 'archive': moveTo(findFolderByType(folders as any, 'archive') as FolderLike | null); break;
       case 'delete': moveTo(findFolderByType(folders as any, 'trash') as FolderLike | null); break;
       case 'moveToFolder': if (action.value) moveTo(folders.find((f) => f.path === action.value)); break;
+      // Nothing to change on the email: the AI paths ask filterSkipsAI.
+      case 'skipAI': break;
     }
   }
 

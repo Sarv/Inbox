@@ -4,8 +4,8 @@ import { ipcMain, type IpcMainInvokeEvent } from 'electron';
 import { requireTargetAccountId } from '../services/account-target';
 import { readRegistryAccounts } from '../services/accounts-registry';
 import { cancelSarvScannerOAuth, completeSarvScannerOAuth, connectSarvScannerOAuth, getOnboardingScannerSetup } from '../services/antivirus-onboarding';
-import { getAntivirusScanService } from '../services/antivirus-scan-service';
-import { isScannerExtensionAvailable } from '../services/attachment-download-protection';
+import { getAntivirusScanService, peekAntivirusScanService } from '../services/antivirus-scan-service';
+import { enabledScannerSummaries, isScannerExtensionAvailable } from '../services/attachment-download-protection';
 import { getPendingUnscannedAttachmentWarning, respondUnscannedAttachmentWarning } from '../services/attachment-unscanned-warning';
 import { unscannedWarningPreferences } from '../services/attachment-warning-preferences';
 import { getExtensionManager, getMainWindow } from '../shared';
@@ -53,6 +53,8 @@ export function registerAntivirusHandlers(): void {
     await getAntivirusScanService().onExtensionDisabled(id);
     return getAntivirusScanService().getTrustedSetup(id);
   });
+  // Read-only: the saved setup is checked against its scanner and left as it is.
+  register('antivirus:testConnection', (_event, id) => getAntivirusScanService().testConnection(id));
 
   const registerWarning = (channel: string, run: (...args: unknown[]) => Promise<unknown> | unknown) => {
     ipcMain.handle(channel, async (event, ...args) => {
@@ -60,6 +62,11 @@ export function registerAntivirusHandlers(): void {
       catch (error) { return { success: false, error: error instanceof Error ? error.message : 'The antivirus warning could not be updated.' }; }
     });
   };
+  // Which scanners Security → Attachment scanning shows. Asked before any
+  // scanner is set up (or when its code failed to load), so it needs only the
+  // trusted frame, not a working, permitted extension.
+  registerWarning('antivirus:listScanners', () =>
+    enabledScannerSummaries(getExtensionManager(), id => peekAntivirusScanService()?.lastScanFailure(id) ?? null));
   registerWarning('antivirus:getPendingUnscannedWarning', getPendingUnscannedAttachmentWarning);
   registerWarning('antivirus:respondUnscannedWarning', respondUnscannedAttachmentWarning);
   registerWarning('antivirus:getUnscannedWarningPreferences', () => ({

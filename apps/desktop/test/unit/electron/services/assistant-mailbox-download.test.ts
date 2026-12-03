@@ -61,14 +61,19 @@ beforeEach(() => {
 });
 
 describe('automatic account-safe assistant downloads', () => {
+  // Changed deliberately (certificate pinning, CASA 4.1.2): the dialled config
+  // used to carry `allowInsecureTLS: false`; the retired switch is now absent,
+  // and so is any pin when the account approved none.
   it('connects a fresh non-active account with its own vault credentials and preserves TLS validation', async () => {
     await ensureAssistantMailboxConnection('work');
     expect(state.engine.connect).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
       host: 'imap.example.test', username: 'rc@example.test', password: 'synthetic-secret',
-      allowInsecureTLS: false,
     }));
-    expect(transportOptInsOf(state.engine.connect.mock.calls[0][0])).toEqual({ allowInsecureTLS: false, allowPlaintext: false });
-    expect(state.engine.connect.mock.calls[0][0]).not.toHaveProperty('tlsOptions');
+    const dialled = state.engine.connect.mock.calls[0][0];
+    expect(transportOptInsOf(dialled)).toEqual({ allowPlaintext: false });
+    expect(dialled).not.toHaveProperty('tlsOptions');
+    expect(dialled).not.toHaveProperty('allowInsecureTLS');
+    expect(dialled).not.toHaveProperty('certificatePin');
     expect(state.engine.ensureConnection).not.toHaveBeenCalled();
   });
 
@@ -124,8 +129,10 @@ describe('automatic account-safe assistant downloads', () => {
     expect(state.engine.connect).not.toHaveBeenCalled();
   });
 
+  // Changed deliberately (certificate pinning, CASA 4.1.2): the "without
+  // checking" row (allowInsecureTLS) is gone — the switch is retired and
+  // relaxes nothing, so it is not refused either (next test).
   it.each([
-    { allowInsecureTLS: true, message: 'without checking' },
     { security: 'none', secure: false, port: 143, message: 'without encryption' },
   ])('refuses to send a saved password over a newly relaxed transport ($message)', async ({ message, ...patch }) => {
     state.account.imapConfig = { ...state.account.imapConfig, ...patch };
@@ -133,24 +140,38 @@ describe('automatic account-safe assistant downloads', () => {
     expect(state.engine.connect).not.toHaveBeenCalled();
   });
 
-  it('preserves an explicitly saved self-signed opt-in while applying the bound password', async () => {
+  // Replaces 'preserves an explicitly saved self-signed opt-in' (certificate
+  // pinning): a registry config or saved password carrying the retired switch
+  // connects verified, without it. Breaks: an agent download becomes the one
+  // path that still dials an old self-signed account without checks.
+  it('ignores the retired self-signed switch on the registry config and the saved password', async () => {
     state.account.imapConfig = { ...state.account.imapConfig, allowInsecureTLS: true };
     state.secrets.mockResolvedValue({ imap: { password: 'synthetic-secret', host: 'imap.example.test', allowInsecureTLS: true, allowPlaintext: false } });
     await ensureAssistantMailboxConnection('work');
-    expect(state.engine.connect).toHaveBeenCalledWith(expect.objectContaining({ password: 'synthetic-secret', allowInsecureTLS: true }));
-    expect(transportOptInsOf(state.engine.connect.mock.calls[0][0])).toEqual({ allowInsecureTLS: true, allowPlaintext: false });
+    expect(state.engine.connect).toHaveBeenCalledWith(expect.objectContaining({ password: 'synthetic-secret' }));
+    expect(state.engine.connect.mock.calls[0][0]).not.toHaveProperty('allowInsecureTLS');
     expect(state.narrowTransport).not.toHaveBeenCalled();
   });
 
-  it('narrows unused saved transport relaxations only after this exact configuration connected', async () => {
-    state.secrets.mockResolvedValue({ imap: { password: 'synthetic-secret', host: 'imap.example.test', allowInsecureTLS: true, allowPlaintext: true } });
+  // CASA 4.1.2. Breaks: an agent download dials an approved self-signed server
+  // without its pin (fails), or with a pin a registry write supplied.
+  it('dials with the certificate approved for this server, never one from the registry config', async () => {
+    const approved = { host: 'imap.example.test', port: 993, sha256: Array(32).fill('AB').join(':'), pem: 'APPROVED-PEM', approvedAt: 1, subject: 's', issuer: 'i', validFrom: 'f', validTo: 't' };
+    state.account.imapConfig = { ...state.account.imapConfig, certificatePin: { sha256: 'CD', pem: 'REGISTRY-PEM' } };
+    state.secrets.mockResolvedValue({ imap: { password: 'synthetic-secret', host: 'imap.example.test', allowPlaintext: false }, certificates: { imap: approved } });
     await ensureAssistantMailboxConnection('work');
-    expect(state.narrowTransport).toHaveBeenCalledExactlyOnceWith('work', 'imap', 'synthetic-secret', ['allowInsecureTLS', 'allowPlaintext']);
+    expect(state.engine.connect.mock.calls[0][0].certificatePin).toEqual({ sha256: approved.sha256, pem: 'APPROVED-PEM' });
+  });
+
+  it('narrows unused saved transport relaxations only after this exact configuration connected', async () => {
+    state.secrets.mockResolvedValue({ imap: { password: 'synthetic-secret', host: 'imap.example.test', allowPlaintext: true } });
+    await ensureAssistantMailboxConnection('work');
+    expect(state.narrowTransport).toHaveBeenCalledExactlyOnceWith('work', 'imap', 'synthetic-secret', ['allowPlaintext']);
     expect(state.engine.isConnectedWith).toHaveBeenCalledWith(state.engine.connect.mock.calls[0][0]);
   });
 
   it('does not narrow transport for a concurrent connection that used another configuration', async () => {
-    state.secrets.mockResolvedValue({ imap: { password: 'synthetic-secret', host: 'imap.example.test', allowInsecureTLS: true, allowPlaintext: true } });
+    state.secrets.mockResolvedValue({ imap: { password: 'synthetic-secret', host: 'imap.example.test', allowPlaintext: true } });
     state.engine.isConnectedWith.mockReturnValue(false);
     await ensureAssistantMailboxConnection('work');
     expect(state.narrowTransport).not.toHaveBeenCalled();

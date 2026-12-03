@@ -7,6 +7,175 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **"Filter messages like this" works.** On an email's menu it used to say the
+  feature was coming; it now opens Settings → Filters with a new filter for
+  that sender, ready to save.
+- **Filters can keep the AI away from the mail they match.** A new **Skip AI
+  checks** option on each filter stops the AI from sorting matching emails
+  into categories, scoring their priority, judging them as spam, acting on them
+  or drafting replies to them. It is ticked for every new filter, including
+  one made with "Filter messages like this", and can be unticked. Filters you
+  already have are unchanged until you tick it. A filter can do only this, and
+  Inbox Agent can set it up when you ask.
+- **Make a label without leaving a filter.** A filter's "Apply label" action
+  now offers **Create new label**, which opens the New label window and picks
+  the label you make, so you no longer have to go to Settings → Labels and come
+  back.
+- **Security → Attachment scanning.** While an antivirus scanner extension is
+  turned on, the Security page has a tab for it. It shows whether scanning is
+  set up, the scanner's address, which accounts it may scan, and whether its
+  sign-in is kept in the system keychain or only until you quit (and when the
+  saved one is locked). **Test connection** asks the scanner, with your saved
+  setup, whether it still answers and accepts your sign-in, and says which
+  ClamAV version it runs and how old its virus definitions are, or why not; it
+  changes nothing. **Set up scanning** (or **Sign in again or change setup**)
+  opens the scanner setup from there, and the tab shows when the last scan
+  failed since Inbox started, and why. When the scanner no longer accepts your
+  saved Sarv sign-in (for example once it has expired), setup now offers
+  **Sign in with Sarv again**.
+
+### Security
+- **OpenPGP failures no longer say what went wrong inside.** When an
+  encrypted message cannot be opened, a key cannot be imported, created,
+  unlocked or backed up, or a message or draft cannot be encrypted or signed,
+  the app now always says "The OpenPGP operation could not be completed."
+  Before, the wording changed with the cause (a wrong passphrase, a missing
+  key, a damaged or altered message, the system keychain), which could tell
+  whoever sent a crafted message how far decryption got, and the encryption
+  library's own explanation was written to the app's log file. The log now
+  records only the kind of failure. A locked key still offers its passphrase
+  prompt, and Settings → Encryption still asks for a passphrase when a key
+  needs one and offers to unlock a key before backing it up. A message that
+  cannot be opened now offers **Try again** and the same tip whatever the
+  reason: if it was encrypted to a key you haven't added, import that key in
+  Settings → Encryption. Recipients without a key are still named in the
+  composer before you send.
+- **Sending a signed message with a locked key asks for its passphrase.**
+  When a message you sign needs a key that is still locked this session, the
+  composer now comes back with your message and asks for the key's
+  passphrase; once it is unlocked, press **Send** again. It comes back with
+  the address you chose to send from, so the message is still encrypted and
+  signed as that address. A message already waiting in the Outbox that needs
+  a locked key (a scheduled send after you restarted the app) now says
+  "Unlock your key in Settings → Encryption, then retry."; **Retry** sends it
+  once the key is unlocked. Before, such a message failed with no way to tell
+  what to do.
+- **A link asks before it opens a site the app does not know.** Clicking a
+  link in a message, a sender's unsubscribe page, a scanner provider's privacy
+  policy or an extension's homepage now shows a warning first. It names the
+  site on its own line (a look-alike name written in other alphabets shows in
+  its `xn--` form), shows the address, and says when the link is not secure
+  (`http`). Nothing opens unless you choose **Open link**; **Cancel** is the
+  default. Tick **Don't ask again** for a site you trust and its links open
+  without asking from then on; that site only, not other names under it.
+  Security → Trusted & blocked links shows how many sites you allowed, and
+  **Forget all** takes them back. Links that pass through a link-checking,
+  redirect or tracking service (Microsoft Safe Links, Google redirects and
+  Translate, t.co, lnkd.in, Proofpoint, Mailchimp, SendGrid, Mandrill) always
+  ask and cannot be set to **Don't ask again**, because one such site forwards
+  to any other; when the link says where it goes, the warning names that site
+  too. The pages the app itself links to (sarv.com, the privacy policy, the
+  account pages it points you to), the message menu's **Translate** command
+  and email addresses open as before; other pages on Sarv's sites ask like any
+  other link.
+- **A mail server with its own certificate is trusted only for that exact
+  certificate.** The "Allow self-signed / invalid certificates" box is gone: it
+  made Sarv Inbox accept any certificate at all for that account. Now, when you
+  add a password account, test it, or reconnect it or verify sending in
+  Settings → Accounts, and its server presents a certificate your system does
+  not trust (a self-signed certificate, or one from your company's own
+  authority), Sarv Inbox shows it to you before sending anything: the server,
+  who issued it, its dates and its SHA-256 fingerprint. Choose **Trust this
+  certificate** only if it matches what your administrator gave you. From then
+  on that account accepts exactly that certificate from that server and port,
+  and refuses every other one, including a renewed certificate. An expired
+  certificate cannot be approved. The account's settings show the trusted
+  certificate's fingerprint and when you approved it, with **Remove**.
+- **Sarv Inbox never asks about a certificate on its own.** A reconnect after
+  waking, a change of network or background syncing that meets a certificate it
+  does not trust stops before sending your password and shows a banner instead;
+  you review the certificate by reconnecting the account in Settings →
+  Accounts. So someone on a public network cannot make a trust question pop up
+  for you to click. Accounts that signed in with Google, Microsoft or Sarv are
+  not affected: their certificates are always checked as before.
+- **Accounts set up with "allow self-signed" need one review.** After this
+  update they stop connecting until you open Settings → Accounts and reconnect
+  them; you then see the certificate their server presents, once. Approve it and
+  they carry on as before.
+- **Extensions are unpacked with an up-to-date archive reader.** Installing
+  an extension from the marketplace, and the extensions that come with the app,
+  now use tar 8. Version 7 had security problems published in December 2026:
+  a link that could point outside the extension's folder, archive headers that
+  could rename or resize a file, and small archives that could use up memory or
+  stop an install from finishing. Extensions were already checked against their
+  published checksum and could not include links, so this is an extra layer of
+  protection.
+
+### Fixed
+- **macOS no longer asks to let "Electron" find devices on your local
+  network.** On a network whose DNS server is a local device, such as an office
+  router, the app looked up names by asking that server directly, so macOS
+  asked for Local Network access, and named the request after a part of the app
+  that was still called "Electron". Names are now looked up through macOS
+  itself, which needs no such permission, and every part of the app carries the
+  Sarv Inbox name. If macOS does ask, for the app's own checks of senders
+  against spam blocklists, the request now says Sarv Inbox and why.
+- **Inbox Agent remembers the conversation.** Every question in a chat now
+  carries the earlier questions and answers of that chat. Before, it did so
+  only when the question looked like a follow-up, so a reply such as "find it
+  from the email signature" or "yes" lost track of who you were asking about.
+  Answers that drew on accounts you have since deselected are still left out.
+- **"Draft" shows on every conversation that has one.** A conversation with
+  an unsent reply, including one the AI drafted, showed the red "Draft" label
+  in the inbox list but not in search results or in category tabs such as
+  Needs Response. It now shows in all of them, on every page of a tab, as does the star of a
+  conversation starred on another copy. A draft kept in your provider's own
+  Drafts folder (for example `INBOX.Drafts`) now counts too.
+- **Inbox Agent's "reviewed" count includes the emails it sorted.** After
+  sorting every email that matched a request, such as all your unread mail,
+  the coverage line under the answer still said "0 of 389 matching messages
+  reviewed", because it counted only the emails the agent opened in full. Each
+  email the agent sorted now counts, once. An email it could not sort, because
+  the AI provider did not answer for its batch, still does not.
+- **A change you make for one mailbox never lands in another.** With more than
+  one account, trusting a sender, removing a trusted sender, saving or
+  discarding a draft, reopening a reply draft, creating or applying a label,
+  and caching a conversation summary could, if that account was briefly
+  unavailable (for example while it was being compacted), be applied to the
+  mailbox you had open instead. A trusted sender's mail skips the spam filter,
+  so that one could let a sender's mail through in the wrong account. These now
+  stop with an error, and nothing changes in the other mailbox. Thread
+  summaries are also kept per account now, so a summary made in All Inboxes is
+  shown only on that account's copy of the conversation.
+- **A removed account no longer comes back.** A late request for an account
+  you had removed (a background check, a switch, a sending connection) could
+  recreate a blank database for it, and a change saved while the removal was
+  still finishing could put the account back in the list at the next start. The
+  app now opens a mailbox only for an account that is set up on this computer,
+  and a removed account stays removed until you add it again.
+- **Switching accounts that cannot be opened keeps you where you were.** If the
+  account you pick (or, after you remove the open account, the next one) cannot
+  be opened right now, the app stays on a working mailbox, or shows no account,
+  instead of showing one account's name over another account's mail.
+- **Compressing the database of the account you have open** no longer leaves
+  the app without a mailbox until you restart it.
+- **A blocked attachment says why the scan failed.** Viewing, opening or saving
+  an attachment that could not be scanned used to say only "scanning failed.
+  Try again when the scanner is available.", whatever went wrong. It now says
+  which: the scanner is busy with other files, its sign-in is no longer valid
+  (sign in again under Security → Attachment scanning), its operator's policy
+  refused the request, it could not be reached, its certificate or a redirect
+  could not be trusted, it is not accepting files right now, it could not
+  finish the file, the attachment could not be fetched from your mail server,
+  the scanner changed its privacy terms or scan policy, its virus definitions
+  are out of date, or the attachment is too large to scan. An attachment over
+  the scanner's size limit no longer tells you to check your connection, and a
+  saved scanner sign-in that cannot be opened (a locked keychain) now says so
+  instead of a general error. A scan the scanner itself cancelled is no longer
+  shown as cancelled by you. The app's log records the kind of failure, never
+  the file or the message.
+
 ## [1.5.0] - 2026-11-25
 
 ### Added

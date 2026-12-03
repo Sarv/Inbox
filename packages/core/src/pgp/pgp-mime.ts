@@ -17,7 +17,7 @@ import {
   splitMultipartBody,
 } from './mime-structure';
 import type { MimeEntity } from './mime-structure';
-import { PGP_DECRYPT_FAILED_MESSAGE, PGP_SIGNATURE_FAILED_MESSAGE, PgpOpenError, pgpFailureDetail } from './types';
+import { PgpOpenError } from './types';
 import type { PgpOpenResult, PgpSignatureResult } from './types';
 
 export interface PgpOpenKeys {
@@ -36,7 +36,12 @@ const NO_SIGNATURE: PgpSignatureResult = { status: 'none' };
 
 // ── Opening received mail ────────────────────────────────────────────────────
 
-/** Decrypt and/or verify an RFC 3156 message. Throws `PgpOpenError`. */
+/**
+ * Decrypt and/or verify an RFC 3156 message. Throws `PgpOpenError`, whose
+ * message is the same for every cause (CASA 4.1.4) — a structural fault, an
+ * armor or packet error, a session key that will not open, a failed integrity
+ * check — and whose code alone says which ('no-key', 'locked', 'bad-data').
+ */
 export async function openPgpMime(raw: Buffer, keys: PgpOpenKeys): Promise<PgpOpenResult> {
   const kind = detectPgpMime(raw);
   if (kind === 'encrypted') return openEncrypted(parseMimeEntity(raw), keys);
@@ -44,13 +49,13 @@ export async function openPgpMime(raw: Buffer, keys: PgpOpenKeys): Promise<PgpOp
     const { signedBytes, signature } = await verifyDetached(parseMimeEntity(raw), keys.verificationKeys);
     return { kind, wasEncrypted: false, content: { type: 'mime', bytes: signedBytes }, signature };
   }
-  throw new PgpOpenError('Not a PGP/MIME message', 'bad-data');
+  throw new PgpOpenError('bad-data');
 }
 
 async function openEncrypted(top: MimeEntity, keys: PgpOpenKeys): Promise<PgpOpenResult> {
   const parts = splitMultipartBody(top.body, top.params.boundary ?? '');
   // Part 1 is the "Version: 1" control part; part 2 carries the ciphertext.
-  if (parts.length < 2) throw new PgpOpenError('Encrypted message is missing its data part', 'bad-data');
+  if (parts.length < 2) throw new PgpOpenError('bad-data');
   const dataPart = parseMimeEntity(parts[1]);
   const ciphertext = decodeTransferEncoding(dataPart.body, dataPart.transferEncoding);
   const { data, signatures } = await decryptMessage(await readPgpMessage(ciphertext), keys);
@@ -76,10 +81,10 @@ async function readPgpMessage(ciphertext: Buffer): Promise<openpgp.Message<Uint8
     return text.includes('-----BEGIN PGP MESSAGE-----')
       ? ((await openpgp.readMessage({ armoredMessage: text })) as openpgp.Message<Uint8Array>)
       : await openpgp.readMessage({ binaryMessage: new Uint8Array(ciphertext) });
-  } catch (error) {
-    // Reading the packets is part of decrypting: an armor or packet error must
-    // read exactly like a failed integrity check (CASA 4.1.4).
-    throw new PgpOpenError(PGP_DECRYPT_FAILED_MESSAGE, 'bad-data', pgpFailureDetail(error));
+  } catch {
+    // Reading the packets is part of decrypting: an armor or packet error
+    // must read exactly like a failed integrity check (CASA 4.1.4).
+    throw new PgpOpenError('bad-data');
   }
 }
 
@@ -91,10 +96,8 @@ async function decryptMessage(
   const holds = (candidates: readonly openpgp.PrivateKey[]) =>
     candidates.some((key) => recipientIds.some((id) => key.getKeys().some((sub) => sub.getKeyID().toHex() === id)));
   if (!holds(keys.decryptionKeys)) {
-    if (holds(keys.lockedKeys ?? [])) {
-      throw new PgpOpenError('The key for this message is locked', 'locked');
-    }
-    throw new PgpOpenError('None of your keys can decrypt this message', 'no-key');
+    // Decided from the recipient key IDs alone, before the cipher runs.
+    throw new PgpOpenError(holds(keys.lockedKeys ?? []) ? 'locked' : 'no-key');
   }
   try {
     const result = await openpgp.decrypt({
@@ -104,10 +107,10 @@ async function decryptMessage(
       format: 'binary',
     });
     return { data: result.data as Uint8Array, signatures: result.signatures };
-  } catch (error) {
+  } catch {
     // "Session key decryption failed", "Modification detected", an unsupported
-    // cipher: one message to the user, the library's reason to the log only.
-    throw new PgpOpenError(PGP_DECRYPT_FAILED_MESSAGE, 'bad-data', pgpFailureDetail(error));
+    // cipher: one error, and none of the library's words in it.
+    throw new PgpOpenError('bad-data');
   }
 }
 
@@ -116,7 +119,7 @@ async function verifyDetached(
   verificationKeys: openpgp.Key[],
 ): Promise<{ signedBytes: Buffer; signature: PgpSignatureResult }> {
   const parts = splitMultipartBody(top.body, top.params.boundary ?? '');
-  if (parts.length < 2) throw new PgpOpenError('Signed message is missing its signature part', 'bad-data');
+  if (parts.length < 2) throw new PgpOpenError('bad-data');
   const [signedBytes, signaturePart] = parts;
   const signatureEntity = parseMimeEntity(signaturePart);
   const signatureData = decodeTransferEncoding(signatureEntity.body, signatureEntity.transferEncoding);
@@ -128,8 +131,8 @@ async function verifyDetached(
     const message = await openpgp.createMessage({ binary: new Uint8Array(toCanonicalCrlf(signedBytes)) });
     const result = await openpgp.verify({ message, signature, verificationKeys });
     return { signedBytes, signature: await evaluateSignatures(result.signatures, verificationKeys) };
-  } catch (error) {
-    return { signedBytes, signature: invalidSignature(error) };
+  } catch {
+    return { signedBytes, signature: { status: 'invalid' } };
   }
 }
 
@@ -147,8 +150,8 @@ export async function openInlinePgp(text: string, keys: PgpOpenKeys): Promise<Pg
         content: { type: 'text', text: `${block.before}${message.getText()}${block.after}` },
         signature: await evaluateSignatures(result.signatures, keys.verificationKeys),
       };
-    } catch (error) {
-      throw new PgpOpenError(PGP_SIGNATURE_FAILED_MESSAGE, 'bad-data', pgpFailureDetail(error));
+    } catch {
+      throw new PgpOpenError('bad-data');
     }
   }
   if (kind === 'inline-encrypted') {
@@ -162,14 +165,14 @@ export async function openInlinePgp(text: string, keys: PgpOpenKeys): Promise<Pg
       signature: await evaluateSignatures(signatures, keys.verificationKeys),
     };
   }
-  throw new PgpOpenError('No PGP block in this text', 'bad-data');
+  throw new PgpOpenError('bad-data');
 }
 
 function armoredBlock(text: string, begin: string, end: string): { before: string; armored: string; after: string } {
   const start = text.indexOf(`-----BEGIN PGP ${begin}-----`);
   const endMarker = `-----END PGP ${end}-----`;
   const stop = text.indexOf(endMarker, start);
-  if (start < 0 || stop < 0) throw new PgpOpenError('Incomplete PGP block', 'bad-data');
+  if (start < 0 || stop < 0) throw new PgpOpenError('bad-data');
   const blockEnd = stop + endMarker.length;
   return { before: text.slice(0, start), armored: text.slice(start, blockEnd), after: text.slice(blockEnd) };
 }
@@ -208,17 +211,11 @@ async function evaluateOne(
     await verification.verified;
     const packet = (await verification.signature).packets[0];
     return { status: 'valid', ...identity, signedAt: packet?.created?.toISOString() };
-  } catch (error) {
-    return { ...invalidSignature(error), ...identity };
+  } catch {
+    // The verdict only: why the library said no is not kept anywhere.
+    return { status: 'invalid', ...identity };
   }
 }
-
-/** A signature that does not verify: our wording for anyone who shows it, the library's for the log. */
-const invalidSignature = (error: unknown): PgpSignatureResult => ({
-  status: 'invalid',
-  error: PGP_SIGNATURE_FAILED_MESSAGE,
-  detail: pgpFailureDetail(error),
-});
 
 // ── Wrapping outgoing mail ──────────────────────────────────────────────────
 

@@ -6,7 +6,8 @@ import { useOAuthSignIn } from '../../hooks/useOAuthSignIn';
 import { useReauthSessions } from '../../hooks/useReauthSessions';
 import { aiProvidersUsingSignIn } from '../../services/ai-service';
 import { useEmailStore } from '../../store/email-store';
-import { accountHost, isAccountEmailDuplicated, effectiveSmtpConfig } from '../../store/helpers';
+import { accountHost, connectAccountId, isAccountEmailDuplicated, effectiveSmtpConfig } from '../../store/helpers';
+import { allowCertificateReview } from '../../utils/certificate-review';
 import { findReauthSession } from '../../utils/reauth-sessions';
 import { savedAccountSecurity } from '../../utils/saved-account-security';
 import { AddAccountModal } from '../AddAccountModal';
@@ -14,6 +15,7 @@ import { ConnectionSecuritySelect } from '../ConnectionSecuritySelect';
 import { GmailPrivacyNotice, openInboxPrivacyPolicy } from '../GmailPrivacyNotice';
 import { SmtpConfigForm } from '../SmtpConfigForm';
 import { Tooltip } from '../Tooltip';
+import { TrustedCertificate } from '../TrustedCertificate';
 import { VaultPasswordField } from '../VaultPasswordField';
 
 import { RemovalAccessNote, RevokeFailedNotice, revokeFailureWorthNoticing } from './AccountRemovalNotes';
@@ -96,6 +98,10 @@ export function AccountsTab({ settings, updateSetting, openAddAccount, onAddAcco
     setImapError('');
     setImapLoading(true);
     try {
+      // The user asked to reconnect: this connect may ask (in main) about an
+      // untrusted certificate — armed for the account id the connect runs as.
+      const host = imapForm.host.trim() || imapConfig.host;
+      allowCertificateReview(connectAccountId(accounts, imapConfig.username, host), 'imap');
       await connect({
         ...imapConfig,
         ...(imapForm.host.trim() ? { host: imapForm.host.trim() } : {}),
@@ -235,6 +241,11 @@ export function AccountsTab({ settings, updateSetting, openAddAccount, onAddAcco
     setImapLoading(true);
     setImapSuccess(false);
     try {
+      // The user asked to reconnect: this connect may ask (in main) about an
+      // untrusted certificate — armed for the account id the connect runs as.
+      if (savedAccount.authMethod !== 'oauth2') {
+        allowCertificateReview(connectAccountId(accounts, savedAccount.username, imapForm.host.trim() || savedAccount.host), 'imap');
+      }
       await connect({
         ...savedAccount,
         ...(imapForm.host.trim() ? { host: imapForm.host.trim() } : {}),
@@ -714,6 +725,10 @@ export function AccountsTab({ settings, updateSetting, openAddAccount, onAddAcco
                       </span>
                     </div>
                   </div>
+                  {/* The certificate approved for this server, if any (never for OAuth). */}
+                  {!dIsOAuth && detailAccount && (
+                    <TrustedCertificate accountId={detailAccount.id} kind="imap" host={String(dImap.host || '')} port={Number(dImap.port) || undefined} />
+                  )}
                   {detailReauth && (
                     <div className="flex items-start gap-2 p-3 bg-destructive/10 border border-destructive/20 rounded-md">
                       <AlertTriangle className="h-4 w-4 mt-0.5 shrink-0 text-destructive" />
@@ -823,6 +838,9 @@ export function AccountsTab({ settings, updateSetting, openAddAccount, onAddAcco
                         </span>
                       </div>
                     </div>
+                  )}
+                  {dSmtpConfigured && !showSmtpForm && !dIsOAuth && detailAccount && dSmtpConfig && (
+                    <TrustedCertificate accountId={detailAccount.id} kind="smtp" host={String(dSmtpConfig.host || '')} port={Number(dSmtpConfig.port) || undefined} />
                   )}
                   {/* Gate on detailIsActive (stable), NOT detailLive — otherwise a
                       transient connection flicker (connected→reconnecting) would

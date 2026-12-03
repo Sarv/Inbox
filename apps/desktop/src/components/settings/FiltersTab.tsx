@@ -5,6 +5,7 @@ import { useState, useEffect } from 'react';
 import { useEmailStore } from '../../store/email-store';
 import { consumePendingFilterDraft } from '../../utils/filter-draft-bridge';
 import { useConfirm } from '../ConfirmDialog';
+import { NewLabelDialog } from '../NewLabelDialog';
 import { Tooltip } from '../Tooltip';
 
 import { BlockedSendersPanel } from './BlockedSendersPanel';
@@ -18,7 +19,13 @@ const OPERATOR_LABELS: Record<FilterOperator, string> = {
 const ACTION_LABELS: Record<FilterActionType, string> = {
   markRead: 'Mark as read', star: 'Star', archive: 'Archive', delete: 'Delete (move to Trash)',
   moveToSpam: 'Move to Spam', moveToFolder: 'Move to folder', applyLabel: 'Apply label',
+  skipAI: 'Skip AI checks',
 };
+/** The actions offered in the "Then" rows. "Skip AI checks" is its own tickbox. */
+/** The "Apply label" dropdown's entry that opens the New label dialog; never saved. */
+const NEW_LABEL_OPTION = '__new_label__';
+
+const ROW_ACTION_TYPES = (Object.keys(ACTION_LABELS) as FilterActionType[]).filter(t => t !== 'skipAI');
 
 const emptyCondition = (): FilterCondition => ({ field: 'from', operator: 'contains', value: '' });
 const emptyAction = (): FilterAction => ({ type: 'markRead' });
@@ -31,11 +38,22 @@ interface DraftRule {
   actions: FilterAction[];
   stopProcessing: boolean;
   applyToExisting: boolean;
+  /** Keep the background AI away from matching mail (a `skipAI` action when saved). */
+  skipAI: boolean;
 }
 
 const emptyDraft = (): DraftRule => ({
   name: '', matchType: 'all', conditions: [emptyCondition()], actions: [emptyAction()], stopProcessing: false, applyToExisting: false,
+  // On by default for every new filter: mail the user set a filter for is
+  // mail they have decided about, and the AI leaves it alone.
+  skipAI: true,
 });
+
+/** The actions a draft saves: its rows, plus `skipAI` when ticked. */
+const draftActions = (draft: Pick<DraftRule, 'actions' | 'skipAI'>): FilterAction[] => [
+  ...draft.actions.filter(a => a.type !== 'skipAI'),
+  ...(draft.skipAI ? [{ type: 'skipAI' as const }] : []),
+];
 
 const summarize = (rule: FilterRule): string => {
   const conds = rule.conditions
@@ -53,6 +71,8 @@ export function FiltersTab() {
   const [rules, setRules] = useState<FilterRule[]>([]);
   const [loading, setLoading] = useState(false);
   const [draft, setDraft] = useState<DraftRule | null>(null);
+  /** The action row whose "Apply label" is creating a label, or null. */
+  const [newLabelFor, setNewLabelFor] = useState<number | null>(null);
   const [saving, setSaving] = useState(false);
   const [dragIndex, setDragIndex] = useState<number | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -84,6 +104,7 @@ export function FiltersTab() {
       name: seed.name,
       matchType: seed.matchType,
       conditions: seed.conditions.length ? seed.conditions : [emptyCondition()],
+      ...(seed.actions ? { actions: seed.actions } : {}),
     });
   }, []);
 
@@ -111,7 +132,8 @@ export function FiltersTab() {
   const saveDraft = async () => {
     if (!draft) return;
     const cleanConditions = draft.conditions.filter(c => c.value.trim());
-    if (!draft.name.trim() || cleanConditions.length === 0 || draft.actions.length === 0) return;
+    const actions = draftActions(draft);
+    if (!draft.name.trim() || cleanConditions.length === 0 || actions.length === 0) return;
     setSaving(true);
     const wantApply = draft.applyToExisting;
     try {
@@ -119,7 +141,7 @@ export function FiltersTab() {
         name: draft.name.trim(),
         matchType: draft.matchType,
         conditions: cleanConditions,
-        actions: draft.actions,
+        actions,
         stopProcessing: draft.stopProcessing,
       };
       const res = draft.id
@@ -167,9 +189,11 @@ export function FiltersTab() {
       name: rule.name,
       matchType: rule.matchType,
       conditions: rule.conditions.length ? rule.conditions : [emptyCondition()],
-      actions: rule.actions.length ? rule.actions : [emptyAction()],
+      // A filter that only skips the AI opens with no action rows.
+      actions: rule.actions.filter(a => a.type !== 'skipAI'),
       stopProcessing: rule.stopProcessing,
       applyToExisting: false,
+      skipAI: rule.actions.some(a => a.type === 'skipAI'),
     });
   };
 
@@ -200,6 +224,12 @@ export function FiltersTab() {
   return (
     <div className="w-full min-w-0">
       {confirmDialog}
+      {newLabelFor !== null && (
+        // The new label is picked for the row that asked for it, so the user
+        // does not have to leave the filter to make one and come back.
+        <NewLabelDialog labels={labels} onClose={() => setNewLabelFor(null)}
+          onCreated={(name) => patchAction(newLabelFor, { value: name })} />
+      )}
       {/* Sub-tabs: Filters | Blocked (nested inside the one Settings tab) */}
       <div className="flex gap-1 border-b border-border mb-6">
         {([['filters', 'Filters'], ['blocked', 'Blocked']] as const).map(([id, label]) => (
@@ -322,7 +352,7 @@ export function FiltersTab() {
                 <div key={i} className="flex items-center gap-2">
                   <select value={a.type} onChange={(e) => patchAction(i, { type: e.target.value as FilterActionType, value: undefined })}
                     className="px-2 py-1.5 border border-border rounded-md bg-background text-sm">
-                    {(Object.keys(ACTION_LABELS) as FilterActionType[]).map(t => <option key={t} value={t}>{ACTION_LABELS[t]}</option>)}
+                    {ROW_ACTION_TYPES.map(t => <option key={t} value={t}>{ACTION_LABELS[t]}</option>)}
                   </select>
                   {a.type === 'moveToFolder' && (
                     <select value={a.value ?? ''} onChange={(e) => patchAction(i, { value: e.target.value })}
@@ -333,19 +363,24 @@ export function FiltersTab() {
                   )}
                   {a.type === 'applyLabel' && (
                     labels.length > 0 ? (
-                      <select value={a.value ?? ''} onChange={(e) => patchAction(i, { value: e.target.value })}
+                      <select value={a.value ?? ''}
+                        onChange={(e) => (e.target.value === NEW_LABEL_OPTION ? setNewLabelFor(i) : patchAction(i, { value: e.target.value }))}
                         className="flex-1 px-2 py-1.5 border border-border rounded-md bg-background text-sm">
                         <option value="">Select label…</option>
                         {labels.map(l => <option key={l.id} value={l.name}>{l.name}</option>)}
+                        <option value={NEW_LABEL_OPTION}>+ Create new label…</option>
                       </select>
                     ) : (
-                      <span className="flex-1 text-xs text-muted-foreground px-1">No labels yet — create one in Settings → Labels.</span>
+                      <button type="button" onClick={() => setNewLabelFor(i)}
+                        className="flex-1 flex items-center gap-1 px-1 text-xs text-primary hover:underline">
+                        <Plus className="h-3 w-3" /> Create new label
+                      </button>
                     )
                   )}
                   <Tooltip content="Remove action" delayMs={40}>
                     <button
                       onClick={() => setDraft({ ...draft, actions: draft.actions.filter((_, idx) => idx !== i) })}
-                      disabled={draft.actions.length === 1}
+                      disabled={draft.actions.length === 1 && !draft.skipAI}
                       className="p-1.5 text-muted-foreground hover:text-destructive disabled:opacity-30"
                       aria-label="Remove action"
                     >
@@ -358,6 +393,21 @@ export function FiltersTab() {
                 className="text-xs text-primary hover:underline flex items-center gap-1">
                 <Plus className="h-3 w-3" /> Add action
               </button>
+              <label className="flex items-start gap-2 pt-1 text-sm">
+                <input
+                  type="checkbox"
+                  className="mt-0.5"
+                  checked={draft.skipAI}
+                  disabled={draft.skipAI && draft.actions.length === 0}
+                  onChange={(e) => setDraft({ ...draft, skipAI: e.target.checked })}
+                />
+                <span>
+                  Skip AI checks
+                  <span className="block text-xs text-muted-foreground">
+                    The AI won't categorize, prioritize, act on or draft replies to matching emails.
+                  </span>
+                </span>
+              </label>
             </div>
 
             <div className="flex items-end justify-between gap-4 border-t border-border pt-3">
@@ -382,7 +432,7 @@ export function FiltersTab() {
               </div>
               <button
                 onClick={saveDraft}
-                disabled={saving || !draft.name.trim() || !draft.conditions.some(c => c.value.trim())}
+                disabled={saving || !draft.name.trim() || !draft.conditions.some(c => c.value.trim()) || draftActions(draft).length === 0}
                 className="shrink-0 px-4 py-2 bg-primary text-primary-foreground rounded-md text-sm font-medium hover:bg-primary/90 disabled:opacity-50 flex items-center gap-2"
               >
                 {saving && <Loader2 className="h-4 w-4 animate-spin" />}

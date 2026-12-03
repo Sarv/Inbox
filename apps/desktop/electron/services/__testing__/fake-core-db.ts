@@ -214,6 +214,13 @@ export function setBlob(key: string, data: Buffer): void {
   state.blobs.set(key, Buffer.from(data));
 }
 
+/** The throwing write (core-db's `writeBlob`); fails like setBlob under `failBlobWrite`. */
+export function writeBlob(key: string, data: Buffer): void {
+  if (!key) throw new Error('A blob needs a key');
+  if (state.failBlobWrite) throw new Error('fake core-db: writeBlob failed');
+  state.blobs.set(key, Buffer.from(data));
+}
+
 export function deleteBlob(key: string): void {
   state.blobs.delete(key);
 }

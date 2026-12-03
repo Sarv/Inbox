@@ -1,4 +1,4 @@
-import type { AiAction, EmailRecord, FolderRecord, Label, SyncStatus, RealtimeEvent, SMTPConfig, SendEmailOptions, ViewFilter } from '@sarvinbox/core';
+import type { AiAction, EmailRecord, FolderRecord, Label, SyncStatus, RealtimeEvent, SMTPConfig, SendEmailOptions, SendPgpRequest, ViewFilter } from '@sarvinbox/core';
 import type { StateCreator } from 'zustand';
 
 import type { AccountRevocation } from '../../electron/services/account-revocation';
@@ -8,6 +8,9 @@ import type { LocalCalendarAvailability } from '../types/local-calendar';
 import type { EmailThread } from '../utils/thread-utils';
 
 // Compose email types
+/** Why a connect was refused before any credential was sent. */
+export type SecurityRefusalCode = 'STARTTLS_UNAVAILABLE' | 'CERTIFICATE_UNTRUSTED';
+
 export type ComposeMode = 'new' | 'reply' | 'replyAll' | 'forward';
 
 export interface ComposeState {
@@ -38,6 +41,8 @@ export interface ComposeState {
     /** Saved encrypted — reopens with encryption on. */
     pgpEncrypted?: boolean;
     calendarAvailability?: LocalCalendarAvailability;
+    /** A send refused for a locked signing key — see RestoreDraft.pgpUnlock. */
+    pgpUnlock?: SendPgpRequest;
   };
 }
 
@@ -159,6 +164,13 @@ export interface ConnectionSlice {
    * account switch.
    */
   smtpSecurityIssue: string | null;
+  /**
+   * What kind of refusal each issue above is, for the banner's headline:
+   * 'CERTIFICATE_UNTRUSTED' = the server's certificate is not approved (CASA
+   * 4.1.2), else a STARTTLS refusal. Set with the issue; read only while it is.
+   */
+  connectionSecurityCode?: SecurityRefusalCode | null;
+  smtpSecurityCode?: SecurityRefusalCode | null;
   handleDisconnection: () => void;
   handleReconnection: () => void;
   setConnectionStatus: (status: ConnectionStatus) => void;
@@ -172,8 +184,10 @@ export interface ConnectionSlice {
    *  outgoing mail queues in the Outbox until SMTP is set up again. */
   removeSmtp: () => Promise<void>;
   /** Switch the active account: point the main process at it, then reconnect +
-   *  reload that account's mailbox. No-op if it's already active. */
-  selectAccount: (accountId: string) => Promise<void>;
+   *  reload that account's mailbox. No-op if it's already active. Resolves
+   *  `true` when that account is the active one afterwards, `false` when it is
+   *  unknown or main refused the switch (the previous account stays active). */
+  selectAccount: (accountId: string) => Promise<boolean>;
   /** Connect a brand-new account (its own DB) and make it active. SMTP setup is
    *  then prompted by the usual overlay. */
   /** Verifies the credentials before persisting anything. Pass
@@ -563,6 +577,16 @@ export interface RestoreDraft {
    *  10s), so closing the reopened composer unedited must still save it. */
   unsaved?: boolean;
   calendarAvailability?: LocalCalendarAvailability;
+  /** The send-as alias the composer had chosen (undefined = the account's own
+   *  address). Reopened without it, the composer would send — sign, and encrypt
+   *  or not — as the primary address instead. */
+  from?: string;
+  /**
+   * Set when main refused the send because it asked to be signed with a key
+   * still locked this session (its `locked` code): the reopened composer shows
+   * the unlock prompt, with encrypt/sign as this send asked.
+   */
+  pgpUnlock?: SendPgpRequest;
 }
 
 export interface ComposeSlice {

@@ -10,7 +10,7 @@ import { folderLogLabel, createDeferredFetchError, errorDiagnostic, fetchBodyQue
 import { app, ipcMain, dialog, shell, type IpcMainInvokeEvent } from 'electron';
 import ICAL from 'ical.js';
 
-import { resolveAccountTarget, resolveNamedOrActiveAccountTarget, requireTargetAccountId } from '../services/account-target';
+import { resolveNamedOrActiveAccountTarget, requireTargetAccountId } from '../services/account-target';
 import { getAntivirusScanService } from '../services/antivirus-scan-service';
 import { attachmentErrorMessage, MAX_ATTACHMENT_BYTES, readCachedAttachment, resolveAttachmentFile } from '../services/attachment-cache';
 import { AttachmentDownloadProtection, downloadScanners, setAttachmentOperationProtection, writeProtectedAttachment } from '../services/attachment-download-protection';
@@ -743,7 +743,7 @@ export function registerEmailHandlers(): void {
       deferBodyPrefetch();
 
       // Unified view: read/fetch from the email's own account (DB + engine).
-      const { storage, syncEngine } = await resolveAccountTarget(accountId);
+      const { storage, syncEngine } = await resolveNamedOrActiveAccountTarget(accountId);
 
       const email = await storage.getEmail(emailId);
       if (!email) {
@@ -1236,7 +1236,7 @@ export function registerEmailHandlers(): void {
       params: { query: ParsedSearchQuery; folderId?: string; accountId?: string; maxFetch?: number },
     ) => {
       try {
-        const { storage, syncEngine } = await resolveAccountTarget(params.accountId);
+        const { storage, syncEngine } = await resolveNamedOrActiveAccountTarget(params.accountId);
         if (!syncEngine) return { success: false, error: 'No sync engine for account' };
         if (typeof (syncEngine as any).serverSearch !== 'function') {
           return { success: false, error: 'Server search unsupported' };
@@ -1271,7 +1271,7 @@ export function registerEmailHandlers(): void {
   ipcMain.handle('emails:markRead', async (_event, emailId: string, read: boolean, accountId?: string) => {
     try {
       // Route to the row's own account (unified view) or the active one.
-      const { storage, syncEngine } = await resolveAccountTarget(accountId);
+      const { storage, syncEngine } = await resolveNamedOrActiveAccountTarget(accountId);
 
       const email = await storage.getEmail(emailId);
       if (!email) {
@@ -1325,7 +1325,7 @@ export function registerEmailHandlers(): void {
    */
   ipcMain.handle('emails:markStarred', async (_event, emailId: string, starred: boolean, accountId?: string) => {
     try {
-      const { storage, syncEngine } = await resolveAccountTarget(accountId);
+      const { storage, syncEngine } = await resolveNamedOrActiveAccountTarget(accountId);
 
       const email = await storage.getEmail(emailId);
       if (!email) {
@@ -1417,7 +1417,7 @@ export function registerEmailHandlers(): void {
    */
   ipcMain.handle('emails:moveToFolder', async (_event, emailId: string, destinationFolderId: string, accountId?: string) => {
     try {
-      const { storage, syncEngine } = await resolveAccountTarget(accountId);
+      const { storage, syncEngine } = await resolveNamedOrActiveAccountTarget(accountId);
       const res = await moveOrCopyOne(storage, syncEngine, emailId, destinationFolderId, 'move');
       if (!res.ok) return { success: false, error: res.error };
       // Recount once. Await so the renderer's follow-up loadFolders() reads fresh
@@ -1434,7 +1434,7 @@ export function registerEmailHandlers(): void {
   /** Restore tagged Trash members to Inbox, including rows whose primary copy is elsewhere. */
   ipcMain.handle('emails:restoreFromTrash', async (_event, emailIds: string[], accountId?: string) => {
     try {
-      const { storage, syncEngine } = await resolveAccountTarget(accountId);
+      const { storage, syncEngine } = await resolveNamedOrActiveAccountTarget(accountId);
       const data = await restoreEmailsFromTrash(storage, syncEngine, emailIds);
       return { success: data.failedIds.length === 0, data };
     } catch (error) {
@@ -1449,7 +1449,7 @@ export function registerEmailHandlers(): void {
    */
   ipcMain.handle('emails:copyToFolder', async (_event, emailId: string, destinationFolderId: string, accountId?: string) => {
     try {
-      const { storage, syncEngine } = await resolveAccountTarget(accountId);
+      const { storage, syncEngine } = await resolveNamedOrActiveAccountTarget(accountId);
       const res = await moveOrCopyOne(storage, syncEngine, emailId, destinationFolderId, 'copy');
       if (!res.ok) return { success: false, error: res.error };
       try { await storage.recalculateFolderCounts(); } catch (err) { logger.error('[email-handlers] recalculateFolderCounts failed:', err); }
@@ -1463,7 +1463,7 @@ export function registerEmailHandlers(): void {
   /** Bulk Move / Copy many emails to one destination folder (toolbar/bulk-bar picker). */
   ipcMain.handle('emails:bulkMoveToFolder', async (_event, emailIds: string[], destinationFolderId: string, accountId?: string) => {
     try {
-      const { storage, syncEngine } = await resolveAccountTarget(accountId);
+      const { storage, syncEngine } = await resolveNamedOrActiveAccountTarget(accountId);
       let moved = 0;
       for (const id of emailIds) {
         const res = await moveOrCopyOne(storage, syncEngine, id, destinationFolderId, 'move');
@@ -1479,7 +1479,7 @@ export function registerEmailHandlers(): void {
 
   ipcMain.handle('emails:bulkCopyToFolder', async (_event, emailIds: string[], destinationFolderId: string, accountId?: string) => {
     try {
-      const { storage, syncEngine } = await resolveAccountTarget(accountId);
+      const { storage, syncEngine } = await resolveNamedOrActiveAccountTarget(accountId);
       let copied = 0;
       for (const id of emailIds) {
         const res = await moveOrCopyOne(storage, syncEngine, id, destinationFolderId, 'copy');
@@ -1496,7 +1496,7 @@ export function registerEmailHandlers(): void {
   /** Mailbox storage quota (bytes) for the account, or null when unavailable. */
   ipcMain.handle('account:getQuota', async (_event, accountId?: string) => {
     try {
-      const { syncEngine } = await resolveAccountTarget(accountId);
+      const { syncEngine } = await resolveNamedOrActiveAccountTarget(accountId);
       const quota = syncEngine ? await syncEngine.getQuota() : null;
       return { success: true, data: quota };
     } catch (error) {
@@ -1510,7 +1510,7 @@ export function registerEmailHandlers(): void {
    */
   ipcMain.handle('emails:moveToTrash', async (_event, emailId: string, accountId?: string) => {
     try {
-      const { storage, syncEngine } = await resolveAccountTarget(accountId);
+      const { storage, syncEngine } = await resolveNamedOrActiveAccountTarget(accountId);
 
       const email = await storage.getEmail(emailId);
       if (!email) {
@@ -1583,7 +1583,7 @@ export function registerEmailHandlers(): void {
    */
   ipcMain.handle('emails:moveToSpam', async (_event, emailId: string, accountId?: string) => {
     try {
-      const { storage, syncEngine } = await resolveAccountTarget(accountId);
+      const { storage, syncEngine } = await resolveNamedOrActiveAccountTarget(accountId);
       const outcome = await applyUserSpamVerdict({
         storage,
         queue: (syncEngine as any)?.operationQueue ?? null,
@@ -1609,7 +1609,7 @@ export function registerEmailHandlers(): void {
    */
   ipcMain.handle('emails:moveFromSpam', async (_event, emailId: string, accountId?: string) => {
     try {
-      const { storage, syncEngine } = await resolveAccountTarget(accountId);
+      const { storage, syncEngine } = await resolveNamedOrActiveAccountTarget(accountId);
       const outcome = await applyUserSpamVerdict({
         storage,
         queue: (syncEngine as any)?.operationQueue ?? null,
@@ -1627,7 +1627,7 @@ export function registerEmailHandlers(): void {
    */
   ipcMain.handle('emails:archive', async (_event, emailId: string, accountId?: string) => {
     try {
-      const { storage, syncEngine } = await resolveAccountTarget(accountId);
+      const { storage, syncEngine } = await resolveNamedOrActiveAccountTarget(accountId);
 
       const email = await storage.getEmail(emailId);
       if (!email) {
@@ -1694,7 +1694,7 @@ export function registerEmailHandlers(): void {
    */
   ipcMain.handle('emails:delete', async (_event, emailId: string, accountId?: string) => {
     try {
-      const { storage, syncEngine } = await resolveAccountTarget(accountId);
+      const { storage, syncEngine } = await resolveNamedOrActiveAccountTarget(accountId);
 
       const email = await storage.getEmail(emailId);
       if (!email) {
@@ -1832,10 +1832,11 @@ export function registerEmailHandlers(): void {
       if (typeof emailId !== 'string' || !emailId) {
         return { success: false, error: 'Invalid emailId' };
       }
-      // Route to the email's OWNING account (falls back to active). In All
+      // Route to the email's OWNING account (the active one when none is named;
+      // a named one that cannot be resolved is an error). In All
       // Inboxes the opened mail can belong to a non-active account, so
       // requireStorage() (active account) missed it → "Email not found".
-      const { storage, syncEngine } = await resolveAccountTarget(accountId);
+      const { storage, syncEngine } = await resolveNamedOrActiveAccountTarget(accountId);
       const email = await storage.getEmail(emailId);
       if (!email) return { success: false, error: 'Email not found' };
 
@@ -1891,7 +1892,7 @@ export function registerEmailHandlers(): void {
       return await downloads.operations.run(emailId, targetAccountId, 'calendar-event.ics', async operation => {
         // Owning-account routing — otherwise "Add to calendar" on an All-Inboxes
         // mail from a non-active account failed with "Email not found".
-        const { storage, syncEngine } = await resolveAccountTarget(targetAccountId);
+        const { storage, syncEngine } = await resolveNamedOrActiveAccountTarget(targetAccountId);
         await operation.assertCurrent();
         const email = await storage.getEmail(emailId);
         await operation.assertCurrent();
@@ -1958,7 +1959,7 @@ export function registerEmailHandlers(): void {
         return { success: false, error: 'Invalid emailId' };
       }
       // Owning-account routing so the persisted flag lands in the RIGHT DB.
-      const { storage } = await resolveAccountTarget(accountId);
+      const { storage } = await resolveNamedOrActiveAccountTarget(accountId);
       await storage.updateEmail(emailId, { calendarAdded: Boolean(added) });
       return { success: true };
     } catch (error) {

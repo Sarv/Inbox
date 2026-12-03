@@ -1,11 +1,16 @@
 import { createHash, randomUUID } from 'node:crypto';
 
 import type { AntivirusScanJob, AntivirusScanTarget, AntivirusSetupStatus, ExtensionSecurityBackend } from '@sarvinbox/core';
-import { waitForAbortableOperation } from '@sarvinbox/core';
+import { createLogger, errorDiagnostic, failureCause, isAttachmentSizeLimitError, isTimeoutError, waitForAbortableOperation } from '@sarvinbox/core';
 
-import { consentFingerprint, hasControlCharacters, object, opaqueId, ScannerTransport, scannerOrigin, timestamp, validateCapabilities, validateEngine,
-  type ScannerCapabilities } from './antivirus-transport';
+import { isTransientScanFailure, SCAN_FAILURE_DOWNLOAD_MESSAGES, type ScanFailureReason, type ScanFailureRecord,
+  type ScannerConnectionTest } from '../../src/utils/attachment-scan-failures';
+
+import { consentFingerprint, hasControlCharacters, object, opaqueId, ScannerError, scanFailureReason, ScannerTransport, scannerOrigin, timestamp,
+  validateCapabilities, validateEngine, type ScannerCapabilities } from './antivirus-transport';
 import type { AttachmentTransferBytes } from './attachment-download-protection';
+
+const logger = createLogger('antivirus-scan');
 
 export interface ScanSource {
   accountId: string;
@@ -57,6 +62,8 @@ interface Work {
   transport: ScannerTransport;
   ticketId?: string;
   finishedAt?: number;
+  /** Why the scan gave no verdict, once `run` has recorded it. */
+  failure?: ScanFailureReason;
   download?: { content?: Buffer; onProgress?: (phase: 'downloading' | 'uploading' | 'scanning', bytes?: AttachmentTransferBytes) => void };
 }
 export interface VerifiedAttachmentDownload {
@@ -71,6 +78,50 @@ export interface AttachmentSetupRequirement {
 const terminal = new Set(['completed', 'cancelled', 'error', 'expired']);
 const safeError = (error: unknown): string => error instanceof Error ? error.message : 'The scan could not be completed.';
 
+/**
+ * A view, open or save the scanner did not clear, saying why in the user's
+ * words. `code` is the reason, so the IPC handler's `errorDiagnostic` line
+ * names it too; the message never carries the file, the message or the server.
+ */
+export class AttachmentScanBlockedError extends Error {
+  readonly code: ScanFailureReason;
+  constructor(reason: ScanFailureReason) {
+    super(SCAN_FAILURE_DOWNLOAD_MESSAGES[reason]);
+    this.name = 'AttachmentScanBlockedError';
+    this.code = reason;
+  }
+}
+
+/** The innermost cause of a failure (a fetch error inside a scanner error), as one log token. */
+function underlyingCause(error: unknown): string {
+  let current = error;
+  for (let depth = 0; depth < 4; depth++) {
+    const next = current instanceof Error ? (current as { cause?: unknown }).cause : undefined;
+    if (next === undefined || next === null) break;
+    current = next;
+  }
+  return failureCause(current);
+}
+
+/**
+ * What a per-item verdict that is not a clean one says about the scan, by the
+ * scanner's own reason code (the same codes the panel words). Anything else is
+ * read from the verdict: `incomplete` could not cover the file, `error` failed.
+ */
+const VERDICT_FAILURES: Readonly<Record<string, ScanFailureReason>> = {
+  stale_definitions: 'outdated-definitions', engine_unavailable: 'scanner-unavailable',
+  scan_timeout: 'scanner-error', scan_failed: 'scanner-error', ticket_deadline_expired: 'scanner-error', cancelled: 'scanner-error',
+  encrypted_archive: 'incomplete-scan', scan_limit: 'incomplete-scan', coverage_unknown: 'incomplete-scan', invalid_content: 'incomplete-scan',
+};
+function verdictFailure(verdict?: { verdict: string; code: string }): ScanFailureReason {
+  if (verdict && Object.prototype.hasOwnProperty.call(VERDICT_FAILURES, verdict.code)) return VERDICT_FAILURES[verdict.code]!;
+  return verdict?.verdict === 'incomplete' ? 'incomplete-scan' : 'scanner-error';
+}
+
+/** Who a saved credential is, without keeping it: a rejection is remembered for this pair only. */
+const credentialIdentity = (config: Pick<ScannerConfiguration, 'endpoint' | 'credential'>): string =>
+  createHash('sha256').update(JSON.stringify([config.endpoint, config.credential])).digest('hex');
+
 /** Content/credentials remain in main. The extension receives opaque handles and verdicts only. */
 export class AntivirusScanService implements ExtensionSecurityBackend {
   private contexts = new Map<string, { messageId?: string; accountId?: string; targets: Target[]; generation: number }>();
@@ -78,6 +129,10 @@ export class AntivirusScanService implements ExtensionSecurityBackend {
   private accountGenerations = new Map<string, number>();
   private jobs = new Map<string, Work>();
   private probes = new Map<string, { extensionId: string; config: ScannerConfiguration; expires: number; credentialStorage?: AntivirusSetupStatus['credentialStorage'] }>();
+  /** The most recent failed scan per extension, this session. Codes and times only. */
+  private lastFailures = new Map<string, ScanFailureRecord>();
+  /** Per extension: the saved credential the scanner last refused (by identity, never the value). */
+  private rejectedSignIns = new Map<string, string>();
   private sweep: ReturnType<typeof setInterval>;
   private disposed = false;
   constructor(private deps: AntivirusDependencies) {
@@ -94,6 +149,7 @@ export class AntivirusScanService implements ExtensionSecurityBackend {
     const accounts = this.deps.accounts();
     return { endpoint: config?.endpoint ?? '', configured: !!config, enabled: !!config,
       ...(extensionId && this.deps.credentialStorage ? { credentialStorage: this.deps.credentialStorage(extensionId) } : {}),
+      ...(config && extensionId && this.signInRejected(extensionId, config) ? { signInRejected: true } : {}),
       allowedAccountIds: config?.allowedAccountIds.filter(id => accounts.some(a => a.id === id)) ?? [],
       allowBody: config?.allowBody ?? false, accounts,
       operator: config?.capabilities.operator.name, region: config?.capabilities.operator.region,
@@ -127,6 +183,16 @@ export class AntivirusScanService implements ExtensionSecurityBackend {
         throw new Error('The attachment account or antivirus service is unavailable.');
       }
     };
+    // A saved setup that cannot be opened (a locked keychain) or is damaged is
+    // never "setup missing": the view, open or save stops with its own reason,
+    // which is kept as the last failure and logged once.
+    const unreadable = (error: unknown): never => {
+      throw new AttachmentScanBlockedError(this.recordFailure(extensionId, 'setup-unreadable', error));
+    };
+    const read = async (): Promise<ScannerConfiguration | undefined> => {
+      try { return await this.deps.readConfiguration(extensionId); }
+      catch (error) { return unreadable(error); }
+    };
     const identity = (config?: ScannerConfiguration) => {
       if (config !== undefined) {
         try {
@@ -139,7 +205,7 @@ export class AntivirusScanService implements ExtensionSecurityBackend {
           // Stored engine metadata may be old; freshness is checked against the live scanner when scanning.
           const capabilities = validateCapabilities(config.capabilities, timestamp(config.capabilities?.engine?.signaturesUpdatedAt));
           if (consentFingerprint(capabilities) !== config.fingerprint) throw new Error('Invalid configuration');
-        } catch { throw new Error('Scanner configuration cannot be securely read.'); }
+        } catch (error) { unreadable(error); }
       }
       return createHash('sha256').update(JSON.stringify(config ?? null)).digest('hex');
     };
@@ -147,7 +213,7 @@ export class AntivirusScanService implements ExtensionSecurityBackend {
     const generation = this.generation(extensionId);
     const accountGeneration = this.accountGenerations.get(accountId) ?? 0;
     // An unreadable configuration must throw; it is never proof of missing setup.
-    const config = await this.deps.readConfiguration(extensionId);
+    const config = await read();
     assertAvailable();
     if (generation !== this.generation(extensionId) || accountGeneration !== (this.accountGenerations.get(accountId) ?? 0)) {
       throw new Error('Antivirus setup changed. Try again.');
@@ -156,7 +222,7 @@ export class AntivirusScanService implements ExtensionSecurityBackend {
     if (config?.allowedAccountIds.includes(accountId)) return undefined;
     return { assertCurrent: async () => {
       assertAvailable();
-      const current = await this.deps.readConfiguration(extensionId);
+      const current = await read();
       assertAvailable();
       if (generation !== this.generation(extensionId) || accountGeneration !== (this.accountGenerations.get(accountId) ?? 0) || identity(current) !== fingerprint) {
         throw new Error('Antivirus setup changed. Try again.');
@@ -164,6 +230,77 @@ export class AntivirusScanService implements ExtensionSecurityBackend {
     } };
   }
   async openSetup(extensionId: string): Promise<void> { this.deps.openSetup(extensionId); }
+
+  /** The most recent failed scan for this scanner since the app started, if any. */
+  lastScanFailure(extensionId: string): ScanFailureRecord | null {
+    const record = this.lastFailures.get(extensionId);
+    return record ? { ...record } : null;
+  }
+
+  private signInRejected(extensionId: string, config: Pick<ScannerConfiguration, 'endpoint' | 'credential'>): boolean {
+    return this.rejectedSignIns.get(extensionId) === credentialIdentity(config);
+  }
+
+  /** A credential the scanner accepted again is no longer reported as refused. */
+  private signInAccepted(extensionId: string, config: Pick<ScannerConfiguration, 'endpoint' | 'credential'>): void {
+    if (this.signInRejected(extensionId, config)) this.rejectedSignIns.delete(extensionId);
+  }
+
+  /**
+   * Note one failed scan: kept as this scanner's last failure, and written as
+   * ONE log line of codes (the reason, whether it can clear on its own, and
+   * the underlying cause's class, code or HTTP status). Never the file name,
+   * the message id, the scanner's path or any error's message text.
+   */
+  private recordFailure(extensionId: string, reason: ScanFailureReason, error?: unknown,
+    config?: Pick<ScannerConfiguration, 'endpoint' | 'credential'>): ScanFailureReason {
+    const transient = isTransientScanFailure(reason);
+    this.lastFailures.set(extensionId, { reason, transient, at: this.now() });
+    if (reason === 'sign-in-rejected' && config) this.rejectedSignIns.set(extensionId, credentialIdentity(config));
+    logger.warn('Attachment scan failed', { extension: extensionId, reason, transient,
+      ...(error === undefined ? {} : { cause: underlyingCause(error), error: errorDiagnostic(error) }) });
+    return reason;
+  }
+  /** Each scan ends at most once (a thrown error, or the scanner's own failed ticket), so this runs at most once per scan. */
+  private failWork(work: Work, reason: ScanFailureReason, error?: unknown): void {
+    work.failure = this.recordFailure(work.extensionId, reason, error, work.config);
+  }
+
+  /**
+   * Check the SAVED setup without changing it: ask the saved scanner origin,
+   * with the saved credential, for its capabilities and compare its policy
+   * with the one the user approved. Writes nothing, opens no setup, starts no
+   * consent, and answers codes and engine facts only, never the credential.
+   */
+  async testConnection(extensionId: string): Promise<ScannerConnectionTest> {
+    const checkedAt = this.now();
+    const fail = (reason: ScanFailureReason, error?: unknown): ScannerConnectionTest => {
+      logger.info('Scanner connection test failed', { extension: extensionId, reason,
+        ...(error === undefined ? {} : { cause: underlyingCause(error), error: errorDiagnostic(error) }) });
+      return { ok: false, checkedAt, reason, transient: isTransientScanFailure(reason) };
+    };
+    let config: ScannerConfiguration | undefined;
+    try { config = await this.deps.readConfiguration(extensionId); }
+    catch (error) { return fail('setup-unreadable', error); }
+    if (!config) return fail('not-set-up');
+    let transport: ScannerTransport;
+    try {
+      // Only the saved origin, re-validated, ever receives the saved credential.
+      transport = this.transport({ endpoint: scannerOrigin(config.endpoint, this.deps.allowDevelopmentLoopback), credential: config.credential });
+    } catch (error) { return fail('setup-unreadable', error); }
+    let capabilities: ScannerCapabilities;
+    try { capabilities = await transport.capabilities(); }
+    catch (error) {
+      const reason = scanFailureReason(error);
+      if (reason === 'sign-in-rejected') this.rejectedSignIns.set(extensionId, credentialIdentity(config));
+      return fail(reason, error);
+    }
+    this.signInAccepted(extensionId, config);
+    if (consentFingerprint(capabilities) !== config.fingerprint) return fail('policy-changed');
+    const { name, version, signatureVersion, signaturesUpdatedAt } = capabilities.engine;
+    logger.info('Scanner connection test passed', { extension: extensionId });
+    return { ok: true, checkedAt, engine: { name, version, signatureVersion, signaturesUpdatedAt } };
+  }
 
   async probe(extensionId: string, endpoint: string, credential?: string): Promise<{ challenge: string; setup: AntivirusSetupStatus }> {
     const origin = scannerOrigin(endpoint, this.deps.allowDevelopmentLoopback);
@@ -209,6 +346,9 @@ export class AntivirusScanService implements ExtensionSecurityBackend {
     // write; verifying again can explicitly select OS-backed persistence.
     await this.deps.writeConfiguration(extensionId, config, probe.credentialStorage);
     this.probes.delete(input.challenge);
+    // A failure under the replaced setup says nothing about this one.
+    this.lastFailures.delete(extensionId);
+    this.rejectedSignIns.delete(extensionId);
     return this.publicSetup(config, extensionId);
   }
 
@@ -240,17 +380,22 @@ export class AntivirusScanService implements ExtensionSecurityBackend {
   private checkAccounts(config: ScannerConfiguration, accountIds: string[]): void {
     const existing = new Set(this.deps.accounts().map(a => a.id));
     if (accountIds.some(id => !existing.has(id) || !config.allowedAccountIds.includes(id))) {
-      throw new Error('This account is removed or has not consented to scanner uploads.');
+      throw new ScannerError('This account is removed or has not consented to scanner uploads.', 'setup-changed');
     }
   }
   private async assertCurrent(work: Work, ignoreAbort = false): Promise<void> {
-    if (this.disposed) throw new Error('The antivirus service is unavailable.');
-    const current = await this.deps.readConfiguration(work.extensionId);
+    if (this.disposed) throw new ScannerError('The antivirus service is unavailable.', 'setup-changed');
+    let current: ScannerConfiguration | undefined;
+    try { current = await this.deps.readConfiguration(work.extensionId); }
+    catch (error) {
+      // An unreadable store is never "setup removed": it keeps its own reason.
+      throw new ScannerError(error instanceof Error ? error.message : 'Scanner configuration cannot be securely read.', 'setup-unreadable', { cause: error });
+    }
     if (this.disposed || (!ignoreAbort && work.abort.signal.aborted) || !current || work.generation !== this.generation(work.extensionId) ||
       current.endpoint !== work.config.endpoint || current.fingerprint !== work.config.fingerprint ||
-      current.credential !== work.config.credential) throw new Error('Scanner consent was revoked or changed.');
+      current.credential !== work.config.credential) throw new ScannerError('Scanner consent was revoked or changed.', 'setup-changed');
     this.checkAccounts(current, work.targets.map(t => t.accountId));
-    if (work.targets.some(t => t.kind === 'email-body') && !current.allowBody) throw new Error('Message text sharing is not enabled.');
+    if (work.targets.some(t => t.kind === 'email-body') && !current.allowBody) throw new ScannerError('Message text sharing is not enabled.', 'setup-changed');
   }
   private prune(): void {
     for (const [id, probe] of this.probes) if (probe.expires <= this.now()) this.probes.delete(id);
@@ -294,19 +439,30 @@ export class AntivirusScanService implements ExtensionSecurityBackend {
         throw new Error('Download blocked: scanner settings changed. Review scanner setup and try again.');
       }
     };
+    // The host's own deadline (a TimeoutError as the abort reason) is a scan
+    // that took too long, kept and logged; the user's own cancel is neither.
+    const cancelled = (): Error => {
+      if (isTimeoutError(options.signal?.reason)) this.recordFailure(extensionId, 'timed-out', options.signal?.reason);
+      return new Error('Download cancelled.');
+    };
     assertLookupCurrent();
-    const config = await this.deps.readConfiguration(extensionId);
+    let config: ScannerConfiguration | undefined;
+    try { config = await this.deps.readConfiguration(extensionId); }
+    catch (error) {
+      assertLookupCurrent();
+      throw new AttachmentScanBlockedError(this.recordFailure(extensionId, 'setup-unreadable', error));
+    }
     assertLookupCurrent();
     if (!config) {
       this.deps.openSetup(extensionId);
-      throw new Error('Configure ClamAV Scan before downloading attachments.');
+      throw new Error(SCAN_FAILURE_DOWNLOAD_MESSAGES['not-set-up']);
     }
     try { this.checkAccounts(config, [accountId]); }
     catch {
       this.deps.openSetup(extensionId);
       throw new Error('This account is not approved for attachment scanning. Review scanner setup.');
     }
-    if (options.signal?.aborted) throw new Error('Download cancelled.');
+    if (options.signal?.aborted) throw cancelled();
     options.onProgress?.('downloading');
     const metadataAbort = new AbortController();
     const metadataSignal = options.signal ? AbortSignal.any([options.signal, metadataAbort.signal]) : metadataAbort.signal;
@@ -315,7 +471,7 @@ export class AntivirusScanService implements ExtensionSecurityBackend {
     try {
       sources = await waitForAbortableOperation(this.deps.sources(messageId, accountId, metadataSignal), metadataSignal);
     } catch {
-      if (options.signal?.aborted) throw new Error('Download cancelled.');
+      if (options.signal?.aborted) throw cancelled();
       throw new Error(metadataAbort.signal.aborted
         ? 'Download blocked: attachment details timed out. Reconnect this account and try again.'
         : 'Download blocked: attachment details are unavailable. Reopen this email and try again.');
@@ -337,7 +493,7 @@ export class AntivirusScanService implements ExtensionSecurityBackend {
     this.prune();
     const running = [...this.jobs.values()].filter(work => !terminal.has(work.job.state));
     if (running.length >= 4 || running.filter(work => work.extensionId === extensionId).length >= 2 || this.jobs.size >= 100) {
-      throw new Error('Download blocked: scanning failed. Try again when the scanner is available.');
+      throw new AttachmentScanBlockedError(this.recordFailure(extensionId, 'busy'));
     }
     const target: Target = { ...source, targetId: randomUUID(), extensionId, generation };
     const job: AntivirusScanJob = { id: randomUUID(), state: 'preparing', createdAt: this.iso(), updatedAt: this.iso(),
@@ -352,10 +508,12 @@ export class AntivirusScanService implements ExtensionSecurityBackend {
     const dispose = () => { disposed = true; work.download?.content?.fill(0); this.jobs.delete(job.id); };
     try {
       await this.run(work);
-      if (work.abort.signal.aborted || options.signal?.aborted || job.state === 'cancelled') throw new Error('Download cancelled.');
-      if (job.state !== 'completed' || !work.download?.content) throw new Error('Download blocked: scanning failed. Try again when the scanner is available.');
+      if (work.abort.signal.aborted || options.signal?.aborted || job.state === 'cancelled') throw cancelled();
+      // `run` recorded why; a finished scan without a receipt is the scanner's failure.
+      if (job.state !== 'completed' || !work.download?.content) throw new AttachmentScanBlockedError(work.failure ?? 'scanner-error');
       if (job.items[0]?.status === 'threat-detected') throw new Error('Download blocked: ClamAV detected a threat.');
-      if (job.items[0]?.status !== 'no-threat-detected') throw new Error('Download blocked: the attachment could not be fully scanned.');
+      // An error or incomplete verdict: `run` recorded the scanner's reason for it.
+      if (job.items[0]?.status !== 'no-threat-detected') throw new AttachmentScanBlockedError(work.failure ?? 'incomplete-scan');
       const content = work.download.content;
       const assertCurrent = async () => {
         if (options.signal?.aborted || work.abort.signal.aborted) throw new Error('Download cancelled.');
@@ -378,22 +536,34 @@ export class AntivirusScanService implements ExtensionSecurityBackend {
     try {
       await this.assertCurrent(work);
       const cap = await work.transport.capabilities(work.abort.signal);
-      if (consentFingerprint(cap) !== work.config.fingerprint) throw new Error('The scanner policy changed. Review setup before uploading.');
+      this.signInAccepted(work.extensionId, work.config);
+      if (consentFingerprint(cap) !== work.config.fingerprint) throw new ScannerError('The scanner policy changed. Review setup before uploading.', 'policy-changed');
       const items: Array<{ clientItemId: string; kind: string; byteLength: number; sha256: string; content: Buffer }> = [];
       let total = 0;
       for (const target of work.targets) {
         await this.assertCurrent(work);
+        // A size known up front (message text) over the limit is not worth fetching.
+        if (target.byteLength !== null && target.byteLength > cap.maxItemBytes) throw new ScannerError('Selected content exceeds the scanner limits.', 'too-large');
         let lastProgress = 0;
-        const content = await (work.download
-          ? this.deps.read(target, cap.maxItemBytes, work.abort.signal, transferredBytes => {
-            if (!work.abort.signal.aborted && Date.now() - lastProgress >= 100) {
-              lastProgress = Date.now();
-              work.download?.onProgress?.('downloading', { transferredBytes });
-            }
-          })
-          : this.deps.read(target, cap.maxItemBytes, work.abort.signal));
+        let content: Buffer;
+        try {
+          content = await (work.download
+            ? this.deps.read(target, cap.maxItemBytes, work.abort.signal, transferredBytes => {
+              if (!work.abort.signal.aborted && Date.now() - lastProgress >= 100) {
+                lastProgress = Date.now();
+                work.download?.onProgress?.('downloading', { transferredBytes });
+              }
+            })
+            : this.deps.read(target, cap.maxItemBytes, work.abort.signal));
+        } catch (error) {
+          // The reader stops at the scanner's limit: a file over it is too large, which no retry changes.
+          if (isAttachmentSizeLimitError(error)) throw new ScannerError('Selected content exceeds the scanner limits.', 'too-large', { cause: error });
+          // The mail server, not the scanner: nothing was sent yet.
+          throw new ScannerError('The attachment could not be read from the mail server.', 'read-failed', { cause: error });
+        }
         held.push(content);
-        if (!content.length || content.length > cap.maxItemBytes || (total += content.length) > cap.maxTotalBytes) throw new Error('Selected content exceeds the scanner limits.');
+        if (!content.length) throw new ScannerError('The attachment could not be read from the mail server.', 'read-failed');
+        if (content.length > cap.maxItemBytes || (total += content.length) > cap.maxTotalBytes) throw new ScannerError('Selected content exceeds the scanner limits.', 'too-large');
         if (work.download) {
           work.download.content = Buffer.from(content);
           work.download.onProgress?.('downloading', { transferredBytes: content.length, totalBytes: content.length });
@@ -441,6 +611,8 @@ export class AntivirusScanService implements ExtensionSecurityBackend {
           ticket.items.length !== bindings.length || !['awaiting_upload', 'queued', 'scanning', 'completed', 'failed', 'cancelled', 'expired'].includes(ticket.status)) {
           throw new Error('The scanner returned a mismatched ticket.');
         }
+        // Each item's verdict and the scanner's reason code for it, for the failure record.
+        const verdicts: Array<{ verdict: string; code: string } | undefined> = [];
         const mapped = bindings.map((binding, index) => {
           const matches = ticket.items.filter((entry: any) => entry.itemId === binding.itemId && entry.clientItemId === binding.clientItemId);
           if (matches.length !== 1) throw new Error('The scanner returned missing or duplicate results.');
@@ -473,6 +645,7 @@ export class AntivirusScanService implements ExtensionSecurityBackend {
           if (result.verdict === 'threat_detected' && (!result.signatures.length || reason.code !== 'signature_match')) throw new Error('The scanner omitted its detection signature.');
           if (['incomplete', 'error'].includes(result.verdict) && result.fullCoverage !== false) throw new Error('The scanner returned inconsistent coverage.');
           local.status = ({ no_threat_detected: 'no-threat-detected', threat_detected: 'threat-detected', incomplete: 'incomplete', error: 'error' } as const)[result.verdict as 'no_threat_detected'];
+          verdicts[index] = { verdict: result.verdict, code: reason.code };
           const reasons: Record<string, string> = { scan_completed: 'ClamAV found no threat within the evaluated scan limits.',
             signature_match: 'ClamAV detected a threat. Avoid opening this item.', encrypted_archive: 'An encrypted archive could not be fully inspected.',
             scan_limit: 'A scanner processing limit prevented a complete scan.', coverage_unknown: 'Full scanner coverage could not be established.',
@@ -490,7 +663,18 @@ export class AntivirusScanService implements ExtensionSecurityBackend {
           const expires = timestamp(ticket.resultExpiresAt);
           if (expires <= this.now() || expires > this.now() + cap.resultLifetimeSeconds * 1000 + 5000) throw new Error('The scanner returned an invalid result expiry.');
           work.job.expiresAt = ticket.resultExpiresAt;
-          this.touch(work, ({ completed: 'completed', failed: 'error', cancelled: 'cancelled', expired: 'expired' } as const)[ticket.status as 'completed']);
+          // A ticket the scanner cancelled is its failure, not the user's cancel: the
+          // user's cancel stops polling, so it is never observed here.
+          this.touch(work, ({ completed: 'completed', failed: 'error', cancelled: 'error', expired: 'expired' } as const)[ticket.status as 'completed']);
+          if (ticket.status === 'cancelled') work.job.error = 'The scanner cancelled this scan.';
+          if (work.job.state === 'error' || work.job.state === 'expired') {
+            // The scanner itself gave up on the ticket (failed, cancelled or expired on its side).
+            this.failWork(work, 'scanner-error');
+          } else {
+            // Completed, but an item could not be cleared: say why, by the scanner's own reason code.
+            const failed = work.job.items.findIndex(item => item.status === 'error' || item.status === 'incomplete');
+            if (failed >= 0) this.failWork(work, verdictFailure(verdicts[failed]));
+          }
           break;
         }
         this.touch(work, ticket.status === 'scanning' ? 'scanning' : 'queued');
@@ -507,6 +691,8 @@ export class AntivirusScanService implements ExtensionSecurityBackend {
         this.touch(work, work.abort.signal.aborted ? 'cancelled' : 'error');
         work.job.error = safeError(error);
         work.job.items = work.job.items.map(item => ({ ...item, status: 'error', reason: 'No usable verdict is available.' }));
+        // A cancellation is the user's choice (or a setup change that cancels work), not a failure.
+        if (work.job.state === 'error') this.failWork(work, scanFailureReason(error), error);
       }
     } finally {
       for (const buffer of held) buffer.fill(0);
@@ -540,6 +726,8 @@ export class AntivirusScanService implements ExtensionSecurityBackend {
     this.generations.set(extensionId, this.generation(extensionId) + 1);
     await this.cancelExtensionWork(extensionId);
     this.contexts.delete(extensionId);
+    this.lastFailures.delete(extensionId);
+    this.rejectedSignIns.delete(extensionId);
     for (const [id, p] of this.probes) if (p.extensionId === extensionId) this.probes.delete(id);
     for (const [id, work] of this.jobs) if (work.extensionId === extensionId) this.jobs.delete(id);
     await this.deps.writeConfiguration(extensionId, undefined);

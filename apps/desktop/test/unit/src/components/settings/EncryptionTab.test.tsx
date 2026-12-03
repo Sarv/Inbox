@@ -1,7 +1,9 @@
 // @vitest-environment happy-dom
+import { PGP_FAILURE_MESSAGE } from '@sarvinbox/core/pgp-failure';
 import { act } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { IMPORT_PASSPHRASE_HINT, UNLOCK_HINT } from '../../../../../src/components/settings/encryption-view';
 import { EncryptionTab } from '../../../../../src/components/settings/EncryptionTab';
 import type { AppSettings } from '../../../../../src/components/settings/types';
 import type { SecureStorageStatus } from '../../../../../src/types/secure-storage';
@@ -58,6 +60,8 @@ const contactKey = {
 
 const ok = <T,>(data: T) => ({ success: true as const, data });
 const fail = (error: string) => ({ success: false as const, error });
+/** What main answers for every OpenPGP failure, with a prompt code when there is one. */
+const pgpFail = (code?: 'locked' | 'passphrase-required') => ({ success: false as const, error: PGP_FAILURE_MESSAGE, ...(code ? { code } : {}) });
 
 const api = {
   status: vi.fn(),
@@ -181,16 +185,17 @@ describe('EncryptionTab', () => {
     expect(view.find(`[data-own-key="${FP}"]`)?.textContent).not.toContain('Saved with encryption');
   });
 
-  // Breaks: a failing key list reads as "no keys" with no hint anything went wrong.
+  // Changed deliberately (CASA 4.1.4): a rejected bridge used to show its own text ("IPC gone").
+  // Breaks: a failing key list reads as "no keys" with no hint anything went wrong, or a rejection's text reaches the screen.
   it('shows a list failure, and a rejected bridge', async () => {
-    api.listOwnKeys.mockResolvedValue(fail('Keyring unreadable'));
+    api.listOwnKeys.mockResolvedValue(pgpFail());
     const view = await mount();
-    expect(view.find('[role="alert"]')?.textContent).toBe('Keyring unreadable');
+    expect(view.find('[role="alert"]')?.textContent).toBe(PGP_FAILURE_MESSAGE);
     view.unmount();
 
     api.status.mockRejectedValue(new Error('IPC gone'));
     mounted = await mount();
-    expect(mounted.find('[role="alert"]')?.textContent).toBe('IPC gone');
+    expect(mounted.find('[role="alert"]')?.textContent).toBe(PGP_FAILURE_MESSAGE);
     expect(mounted.container.textContent).toContain('You have no OpenPGP key yet');
   });
 
@@ -251,9 +256,10 @@ describe('EncryptionTab', () => {
     expect(textarea.value).toBe('');
   });
 
-  // Breaks: a failed import wipes what the user pasted, or a non-Error rejection shows nothing.
+  // Changed deliberately (CASA 4.1.4): a rejected import used to show the rejection itself ("boom").
+  // Breaks: a failed import wipes what the user pasted, or a non-Error rejection shows nothing — or shows its own text.
   it('keeps the pasted key when the import fails', async () => {
-    api.importOwnKey.mockResolvedValueOnce(ok([ownKey()])).mockResolvedValueOnce(fail('Not a key')).mockRejectedValueOnce('boom');
+    api.importOwnKey.mockResolvedValueOnce(ok([ownKey()])).mockResolvedValueOnce(pgpFail()).mockRejectedValueOnce('boom');
     const view = await mount();
     const textarea = view.byLabel('Paste your private key') as HTMLTextAreaElement;
     typeInto(textarea, 'KEY');
@@ -262,10 +268,44 @@ describe('EncryptionTab', () => {
     expect(view.find('[role="status"]')?.textContent).toBe('Imported your key');
     typeInto(textarea, 'JUNK');
     await submit(formOf(textarea));
-    expect(view.find('[role="alert"]')?.textContent).toBe('Not a key');
+    expect(view.find('[role="alert"]')?.textContent).toBe(PGP_FAILURE_MESSAGE);
     expect(textarea.value).toBe('JUNK');
+    // No prompt code: no passphrase hint either.
+    expect(view.find('[data-passphrase-hint]')).toBeNull();
     await submit(formOf(textarea));
-    expect(view.find('[role="alert"]')?.textContent).toBe('boom');
+    expect(view.find('[role="alert"]')?.textContent).toBe(PGP_FAILURE_MESSAGE);
+  });
+
+  // Breaks: importing a protected key without its passphrase (or any key
+  // where there is no keychain) fails with no hint that a passphrase is the
+  // way through, or the hint stays after the import worked.
+  it('asks for a passphrase when main says one is needed, with fixed guidance', async () => {
+    api.importOwnKey.mockResolvedValueOnce(pgpFail('passphrase-required')).mockResolvedValueOnce(ok([ownKey()]));
+    const view = await mount();
+    const textarea = view.byLabel('Paste your private key') as HTMLTextAreaElement;
+    typeInto(textarea, 'PROTECTED KEY');
+    await submit(formOf(textarea));
+    expect(view.find('[role="alert"]')?.textContent).toBe(PGP_FAILURE_MESSAGE);
+    expect(view.find('[data-passphrase-hint]')?.textContent).toBe(IMPORT_PASSPHRASE_HINT);
+    expect(textarea.value).toBe('PROTECTED KEY');
+    typeInto(view.byLabel('Its passphrase, if it has one'), 'pw');
+    await submit(formOf(textarea));
+    expect(api.importOwnKey).toHaveBeenLastCalledWith('PROTECTED KEY', 'pw');
+    expect(view.find('[data-passphrase-hint]')).toBeNull();
+  });
+
+  // Breaks: a create refused for want of a passphrase (the keychain check said
+  // none was needed, main found no keychain) leaves the user no field to give one.
+  it('shows the passphrase field when main says a new key needs one', async () => {
+    api.generateKey.mockResolvedValueOnce(pgpFail('passphrase-required')).mockResolvedValueOnce(ok(ownKey()));
+    const view = await mount();
+    expect(view.byLabel('Passphrase for the new key')).toBeNull();
+    await submit(formOf(buttonNamed(view, 'Create key')));
+    expect(view.find('[role="alert"]')?.textContent).toBe(PGP_FAILURE_MESSAGE);
+    expect((buttonNamed(view, 'Create key') as HTMLButtonElement).disabled).toBe(true);
+    typeInto(view.byLabel('Passphrase for the new key'), 'secret');
+    await submit(formOf(buttonNamed(view, 'Create key')));
+    expect(api.generateKey).toHaveBeenLastCalledWith({ name: '', email: 'me@work.example', passphrase: 'secret' });
   });
 
   // Breaks: a key file cannot be picked, or an unreadable file fails silently.
@@ -303,17 +343,20 @@ describe('EncryptionTab', () => {
     expect(view.find('[role="status"]')?.textContent).toBe('Imported 2 keys');
   });
 
-  // Breaks: a locked key cannot be unlocked from Settings, or the form never closes.
+  // Changed deliberately (CASA 4.1.4): main used to answer a wrong passphrase with "Wrong passphrase".
+  // Breaks: a locked key cannot be unlocked from Settings, a wrong passphrase
+  // gives no chance to retry, or the form never closes.
   it('unlocks a locked key with its passphrase', async () => {
     api.listOwnKeys.mockResolvedValue(ok([ownKey({ protection: 'passphrase', unlocked: false })]));
-    api.unlock.mockResolvedValueOnce(fail('Wrong passphrase')).mockResolvedValueOnce(ok(undefined));
+    api.unlock.mockResolvedValueOnce(pgpFail()).mockResolvedValueOnce(ok(undefined));
     const view = await mount();
     expect(view.find(`[data-own-key="${FP}"]`)?.textContent).toContain('Locked');
     await click(buttonNamed(view, 'Unlock'));
     const field = view.byLabel('Passphrase of this key');
+    expect(view.container.textContent).toContain(UNLOCK_HINT);
     typeInto(field, 'wrong');
     await submit(formOf(field));
-    expect(view.find('[role="alert"]')?.textContent).toBe('Wrong passphrase');
+    expect(view.find('[role="alert"]')?.textContent).toBe(PGP_FAILURE_MESSAGE);
     expect(view.byLabel('Passphrase of this key')).not.toBeNull();
     typeInto(view.byLabel('Passphrase of this key'), 'right');
     await submit(formOf(view.byLabel('Passphrase of this key')));
@@ -337,6 +380,44 @@ describe('EncryptionTab', () => {
     await submit(formOf(field));
     expect(api.exportOwnKey).toHaveBeenCalledWith(FP, 'backup-pw');
     expect(view.find('[role="status"]')?.textContent).toBe('Backup saved to /keys/me.asc');
+  });
+
+  // Breaks: backing up a key that is locked this session fails with no way
+  // forward — main's 'locked' must swap the backup form for the unlock form,
+  // fresh (the backup passphrase typed so far must not become the unlock try).
+  it('offers to unlock a locked key whose backup was refused, then backs it up', async () => {
+    api.listOwnKeys.mockResolvedValue(ok([ownKey({ protection: 'passphrase', unlocked: false })]));
+    api.exportOwnKey.mockResolvedValueOnce(pgpFail('locked')).mockResolvedValueOnce(ok({ saved: true, filePath: '/keys/me.asc' }));
+    api.unlock.mockResolvedValue(ok(undefined));
+    const view = await mount();
+    await click(buttonNamed(view, 'Back up secret key'));
+    typeInto(view.byLabel('Passphrase for the backup file'), 'backup-pw');
+    await submit(formOf(view.byLabel('Passphrase for the backup file')));
+    expect(view.find('[role="alert"]')?.textContent).toBe(PGP_FAILURE_MESSAGE);
+    expect(view.byLabel('Passphrase for the backup file')).toBeNull();
+    const unlockField = view.byLabel('Passphrase of this key') as HTMLInputElement;
+    expect(unlockField.value).toBe('');
+    expect(view.container.textContent).toContain(UNLOCK_HINT);
+
+    typeInto(unlockField, 'key-pw');
+    await submit(formOf(unlockField));
+    expect(api.unlock).toHaveBeenCalledWith(FP, 'key-pw');
+    await click(buttonNamed(view, 'Back up secret key'));
+    typeInto(view.byLabel('Passphrase for the backup file'), 'backup-pw');
+    await submit(formOf(view.byLabel('Passphrase for the backup file')));
+    expect(view.find('[role="status"]')?.textContent).toBe('Backup saved to /keys/me.asc');
+  });
+
+  // Breaks: a backup failure that is not a prompt opens a form it did not ask for, or closes the backup form.
+  it('keeps the backup form after a failure with no prompt code', async () => {
+    api.exportOwnKey.mockResolvedValue(pgpFail());
+    const view = await mount();
+    await click(buttonNamed(view, 'Back up secret key'));
+    typeInto(view.byLabel('Passphrase for the backup file'), 'backup-pw');
+    await submit(formOf(view.byLabel('Passphrase for the backup file')));
+    expect(view.find('[role="alert"]')?.textContent).toBe(PGP_FAILURE_MESSAGE);
+    expect(view.byLabel('Passphrase for the backup file')).not.toBeNull();
+    expect(view.byLabel('Passphrase of this key')).toBeNull();
   });
 
   // Breaks: exporting the public key does nothing, or a cancelled save claims success.
@@ -376,6 +457,7 @@ describe('EncryptionTab', () => {
     expect(view.find('[role="status"]')?.textContent).toBe('Key deleted');
   });
 
+  // Changed deliberately (CASA 4.1.4): a rejected removal used to show its own text ("bridge down").
   // Breaks: a contact's key cannot be removed, or a rejected removal leaves the tab stuck busy.
   it('removes a contact’s key after confirming, and recovers from a rejection', async () => {
     api.deleteContactKey.mockRejectedValueOnce(new Error('bridge down')).mockResolvedValueOnce(ok(true));
@@ -384,7 +466,7 @@ describe('EncryptionTab', () => {
     await click(remove());
     await click([...(view.find('[role="dialog"]')?.querySelectorAll('button') ?? [])].find((button) => button.textContent === 'Remove') ?? null);
     expect(api.deleteContactKey).toHaveBeenCalledWith('gee@example.org', 'B'.repeat(40));
-    expect(view.find('[role="alert"]')?.textContent).toBe('bridge down');
+    expect(view.find('[role="alert"]')?.textContent).toBe(PGP_FAILURE_MESSAGE);
     expect((remove() as HTMLButtonElement).disabled).toBe(false);
   });
 

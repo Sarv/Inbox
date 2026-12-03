@@ -11,8 +11,10 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
  * POST from the reader's network to an address the attacker chose.
  *
  * Also pinned: the multi-account read (an All-Inboxes message must be read from
- * ITS account's database), and that every failure path answers rather than
- * throwing — this handler is driven by a user action with a dialog in front of it.
+ * ITS account's database), that every failure path answers rather than
+ * throwing — this handler is driven by a user action with a dialog in front of
+ * it — and that the sender's page opens only through the external-link gate,
+ * which names the sender's host in a warning first (CASA 5.1.2).
  */
 
 const ONE_CLICK_HEADER = '<https://brand.example/u/abc>, <mailto:leave@brand.example>';
@@ -22,7 +24,10 @@ const h = vi.hoisted(() => ({
   handlers: new Map<string, (...a: any[]) => any>(),
   emails: new Map<string, Record<string, unknown>>(),
   otherEmails: new Map<string, Record<string, unknown>>(),
-  openExternal: vi.fn(async (_url: string) => undefined),
+  // The external-link gate. Its own rules are tested in external-link-gate.test.ts.
+  openExternal: vi.fn(async (_url: string, _parent: unknown): Promise<string> => 'opened'),
+  window: { id: 'main-window' },
+  sender: { id: 'renderer' },
   // The result type is spelled out so a test can hand back a failure with a
   // null status (a request that never got an answer) without widening it.
   postOneClick: vi.fn(
@@ -36,7 +41,10 @@ const h = vi.hoisted(() => ({
 
 vi.mock('electron', () => ({
   ipcMain: { handle: (name: string, fn: (...a: any[]) => any) => h.handlers.set(name, fn) },
-  shell: { openExternal: (url: string) => h.openExternal(url) },
+}));
+vi.mock('../../../../electron/services/external-link-gate', () => ({
+  openExternalUrl: (url: string, parent: unknown) => h.openExternal(url, parent),
+  windowOfSender: (event: { sender?: unknown } | null) => (event?.sender === h.sender ? h.window : null),
 }));
 vi.mock('../../../../electron/shared', () => ({
   requireStorage: () => ({ getEmail: async (id: string) => h.emails.get(id) ?? null }),
@@ -57,13 +65,14 @@ import { registerUnsubscribeHandlers } from '../../../../electron/ipc/unsubscrib
 
 registerUnsubscribeHandlers();
 const run = (emailId: string, route: string, accountId?: string) =>
-  h.handlers.get('unsubscribe:run')!(null, emailId, route, accountId);
+  h.handlers.get('unsubscribe:run')!({ sender: h.sender }, emailId, route, accountId);
 
 beforeEach(() => {
   h.emails.clear();
   h.otherEmails.clear();
   h.notified = 0;
   vi.clearAllMocks();
+  h.openExternal.mockResolvedValue('opened');
   h.postOneClick.mockResolvedValue({ ok: true, status: 200 });
   h.emails.set('bulk-1', {
     id: 'bulk-1',
@@ -95,7 +104,27 @@ describe('unsubscribe:run', () => {
     h.emails.set('page-only', { id: 'page-only', listUnsubscribe: ONE_CLICK_HEADER, listUnsubscribePost: null });
 
     expect(await run('page-only', 'page')).toEqual({ success: true, route: 'page', needsBrowser: true });
-    expect(h.openExternal).toHaveBeenCalledWith('https://brand.example/u/abc');
+    // Through the gate, attached to the window that asked: the address is the
+    // sender's choice, so its host is named in a warning before it opens.
+    expect(h.openExternal).toHaveBeenCalledWith('https://brand.example/u/abc', h.window);
+  });
+
+  // Breaks: Cancel on the link warning reads as a failure ("The unsubscribe
+  // request failed") or as done ("Finish unsubscribing in your browser").
+  it('answers cancelled when the reader declines the link warning', async () => {
+    h.emails.set('page-only', { id: 'page-only', listUnsubscribe: ONE_CLICK_HEADER, listUnsubscribePost: null });
+    h.openExternal.mockResolvedValueOnce('cancelled');
+
+    expect(await run('page-only', 'page')).toEqual({ success: false, cancelled: true });
+  });
+
+  // Breaks: a page the gate refused or could not open is reported as opened,
+  // so the reader is told to finish in a browser that never opened.
+  it.each(['failed', 'refused', 'busy'])('reports a page the gate answered %s as not opened', async (outcome) => {
+    h.emails.set('page-only', { id: 'page-only', listUnsubscribe: ONE_CLICK_HEADER, listUnsubscribePost: null });
+    h.openExternal.mockResolvedValueOnce(outcome);
+
+    expect(await run('page-only', 'page')).toEqual({ success: false, error: "The sender's unsubscribe page could not be opened" });
   });
 
   it('sends a mailto unsubscribe through the outbox', async () => {

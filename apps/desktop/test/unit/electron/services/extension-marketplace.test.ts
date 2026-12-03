@@ -3,7 +3,7 @@ import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync, mkdirSyn
 import { tmpdir } from 'os';
 import { join } from 'path';
 
-import { c as createTar } from 'tar';
+import { createSync as createTarSync } from 'tar';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
 /**
@@ -138,7 +138,7 @@ function buildArchive(files: Record<string, string>): Buffer {
     writeFileSync(target, content, 'utf-8');
   }
   const out = join(staging, 'out.tgz');
-  createTar({ gzip: true, cwd: staging, file: out, sync: true }, Object.keys(files));
+  createTarSync({ gzip: true, cwd: staging, file: out }, Object.keys(files));
   const bytes = readFileSync(out);
   rmSync(staging, { recursive: true, force: true });
   return bytes;
@@ -172,7 +172,7 @@ function publishedArchive(): Buffer {
   // half-finished tarball into itself.
   const out = mkdtempSync(join(tmpdir(), 'sarvinbox-published-out-'));
   const archivePath = join(out, 'out.tgz');
-  createTar({ gzip: true, cwd: staging, file: archivePath, sync: true }, ['.']);
+  createTarSync({ gzip: true, cwd: staging, file: archivePath }, ['.']);
   const bytes = readFileSync(archivePath);
   rmSync(staging, { recursive: true, force: true });
   rmSync(out, { recursive: true, force: true });
@@ -906,7 +906,7 @@ describe('installFromRegistry', () => {
     symlinkSync(join(outside, 'secret.txt'), join(staging, 'README.md'));
     linkSync(join(staging, 'dist', 'index.js'), join(staging, 'LICENSE'));
     const out = join(outside, 'out.tgz');
-    createTar({ gzip: true, cwd: staging, file: out, sync: true }, ['sarvinbox-extension.json', 'dist/index.js', 'README.md', 'LICENSE']);
+    createTarSync({ gzip: true, cwd: staging, file: out }, ['sarvinbox-extension.json', 'dist/index.js', 'README.md', 'LICENSE']);
     const archive = readFileSync(out);
     h.responses.set(REGISTRY_URL, { body: registryFor(archive) });
     h.responses.set(ASSET_URL, { body: archive });

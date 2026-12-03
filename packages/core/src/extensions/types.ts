@@ -607,6 +607,12 @@ export interface AntivirusSetupStatus {
   credentialStorage?: 'os-keychain' | 'session';
   /** Saved credentials exist but cannot be opened; fresh session sign-in is available. */
   savedCredentialsLocked?: boolean;
+  /**
+   * The scanner refused the saved credential (401/403) the last time this
+   * session asked it, and that credential is still the saved one. Signing in
+   * again may replace it.
+   */
+  signInRejected?: boolean;
   operator?: string;
   region?: string;
   privacyPolicyUrl?: string;

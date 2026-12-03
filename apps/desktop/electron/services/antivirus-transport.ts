@@ -1,6 +1,8 @@
 import { createHash } from 'node:crypto';
 
-import { isBareOrigin, isLoopbackHost } from '@sarvinbox/core';
+import { isBareOrigin, isCertificateUntrustedError, isLoopbackHost } from '@sarvinbox/core';
+
+import type { ScanFailureReason } from '../../src/utils/attachment-scan-failures';
 
 export interface ScannerCapabilities {
   protocolVersion: 1;
@@ -14,6 +16,49 @@ export interface ScannerCapabilities {
   contentStorage: { mode: 'ephemeral'; noPersistentRetention: true };
   authenticationRetentionSeconds?: number;
 }
+
+/**
+ * A scanner failure that knows why it happened. The message stays what the
+ * setup dialog and the extension panel already show; `reason` is what the
+ * download path turns into its own message, and `status` the HTTP status the
+ * scanner answered (read by `errorDiagnostic` for the log line). Anything else
+ * thrown on the way to a verdict is classified as `scanner-error`.
+ */
+export class ScannerError extends Error {
+  readonly status?: number;
+  /** What failed underneath (a fetch error), for the log's one-word diagnosis only. */
+  readonly cause?: unknown;
+  constructor(message: string, readonly reason: ScanFailureReason, options: { status?: number; cause?: unknown } = {}) {
+    super(message);
+    this.name = 'ScannerError';
+    if (options.status !== undefined) this.status = options.status;
+    if (options.cause !== undefined) this.cause = options.cause;
+  }
+}
+
+/** The reason a scan step failed: a `ScannerError`'s own, else the scanner's answer could not be used. */
+export function scanFailureReason(error: unknown): ScanFailureReason {
+  return error instanceof ScannerError ? error.reason : 'scanner-error';
+}
+
+/**
+ * Statuses the scanner protocol names (docs/antivirus/scan-api.openapi.json),
+ * with the message and reason each one carries. Only 401 says the credential
+ * itself is bad; 403 is an accepted credential that operator policy refuses.
+ */
+const STATUS_FAILURES: Record<number, [string, ScanFailureReason]> = {
+  401: ['Scanner credential is invalid or expired.', 'sign-in-rejected'],
+  403: ['Scanner permission denied.', 'forbidden-by-policy'],
+  404: ['Scan ticket expired or is unavailable.', 'scanner-error'],
+  408: ['Scanner upload timed out.', 'unreachable'],
+  410: ['Scan ticket expired.', 'scanner-error'],
+  413: ['Selected content exceeds the scanner limit.', 'too-large'],
+  429: ['Scanner quota reached. Try again later.', 'scanner-unavailable'],
+  // A gateway in front of the scanner answering for it: the scanner is down or overloaded.
+  502: ['Scanner is busy or unavailable.', 'scanner-unavailable'],
+  503: ['Scanner is busy or unavailable.', 'scanner-unavailable'],
+  504: ['Scanner is busy or unavailable.', 'scanner-unavailable'],
+};
 
 export function scannerOrigin(value: string, allowDevelopmentLoopback = false): string {
   let url: URL;
@@ -66,9 +111,9 @@ export function validateEngine(value: unknown, policy?: string, now = Date.now()
     signaturesUpdatedAt: text(engine.signaturesUpdatedAt, 40), scanPolicyVersion: text(engine.scanPolicyVersion) };
   const updated = timestamp(result.signaturesUpdatedAt);
   if (updated > now + 300_000 || now - updated > 48 * 60 * 60 * 1000) {
-    throw new Error('Scanner definitions are stale or their update time is invalid.');
+    throw new ScannerError('Scanner definitions are stale or their update time is invalid.', 'outdated-definitions');
   }
-  if (policy && result.scanPolicyVersion !== policy) throw new Error('The scan policy changed. Review scanner setup again.');
+  if (policy && result.scanPolicyVersion !== policy) throw new ScannerError('The scan policy changed. Review scanner setup again.', 'policy-changed');
   return result;
 }
 
@@ -107,7 +152,12 @@ export function opaqueId(value: unknown): string {
   return value;
 }
 
-/** No redirects, custom TLS bypass, arbitrary returned URLs, or unbounded responses. */
+/**
+ * No redirects, custom TLS bypass, arbitrary returned URLs, or unbounded responses.
+ * A redirect is never followed (`redirect: 'manual'`): it is refused as an
+ * untrusted answer, which `redirect: 'error'` could only report as an
+ * undifferentiated network failure.
+ */
 export class ScannerTransport {
   constructor(readonly origin: string, private credential: string, private requestFetch: typeof fetch = fetch) {
     if (!credential || credential.length > 8192 || /\s/.test(credential) || hasControlCharacters(credential)) throw new Error('Enter a valid scanner API credential.');
@@ -126,16 +176,27 @@ export class ScannerTransport {
         headers: { Authorization: 'Bearer ' + this.credential,
           ...(idempotencyKey ? { 'Idempotency-Key': idempotencyKey } : {}),
           ...(body === undefined ? {} : { 'Content-Type': typeof body === 'string' ? 'application/json' : 'application/octet-stream' }) },
-        redirect: 'error', signal: combined, cache: 'no-store' });
-    } catch {
-      throw new Error(signal?.aborted ? 'Scan cancelled.' : 'The scanner connection failed or timed out.');
+        redirect: 'manual', signal: combined, cache: 'no-store' });
+    } catch (error) {
+      if (signal?.aborted) throw new Error('Scan cancelled.');
+      // A certificate that fails verification is settled and security-relevant,
+      // not a blip: told apart by its code (Node's, in the cause chain).
+      if (isCertificateUntrustedError(error)) {
+        throw new ScannerError('The scanner certificate could not be verified.', 'untrusted-connection', { cause: error });
+      }
+      // The cause is kept for the log's one-word diagnosis (ECONNREFUSED, a
+      // timeout); its message never reaches the user.
+      throw new ScannerError('The scanner connection failed or timed out.', 'unreachable', { cause: error });
+    }
+    // A browser-style fetch reports a manual redirect as `opaqueredirect`; Node's as the 3xx itself.
+    if (response.type === 'opaqueredirect' || (response.status >= 300 && response.status < 400)) {
+      await response.body?.cancel().catch(() => {});
+      throw new ScannerError('The scanner answered with a redirect, which is never followed.', 'untrusted-connection', { status: response.status });
     }
     if (!accepted.includes(response.status)) {
       await response.body?.cancel().catch(() => {});
-      const messages: Record<number, string> = { 401: 'Scanner credential is invalid or expired.', 403: 'Scanner permission denied.',
-        404: 'Scan ticket expired or is unavailable.', 408: 'Scanner upload timed out.', 410: 'Scan ticket expired.',
-        413: 'Selected content exceeds the scanner limit.', 429: 'Scanner quota reached. Try again later.', 503: 'Scanner is busy or unavailable.' };
-      throw new Error(messages[response.status] ?? 'The scanner could not complete this request.');
+      const [message, reason] = STATUS_FAILURES[response.status] ?? ['The scanner could not complete this request.', 'scanner-error'];
+      throw new ScannerError(message, reason, { status: response.status });
     }
     if (response.status === 204) return null;
     const reader = response.body?.getReader();
@@ -148,7 +209,12 @@ export class ScannerTransport {
         if (size > 256 * 1024) { await reader.cancel(); throw new Error('The scanner response exceeded the limit.'); }
         chunks.push(part.value);
       }
-    } catch { throw new Error('The scanner response was incomplete or exceeded the limit.'); }
+    } catch (error) {
+      if (signal?.aborted) throw new Error('Scan cancelled.');
+      // A body that stopped arriving before the deadline is the connection's
+      // fault; one that was too large or broken is the scanner's.
+      throw new ScannerError('The scanner response was incomplete or exceeded the limit.', timeout.aborted ? 'unreachable' : 'scanner-error', { cause: error });
+    }
     try { return JSON.parse(Buffer.concat(chunks).toString('utf8')); }
     catch { throw new Error('The scanner returned no usable result.'); }
   }

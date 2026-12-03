@@ -354,8 +354,32 @@ export const THREAD_FIRST_SENDER_SQL = `(SELECT COALESCE(tfs.from_name, tfs.from
 export const THREAD_LAST_SENDER_SQL = `(SELECT COALESCE(tls.from_name, tls.from_address) FROM emails tls WHERE tls.thread_id = emails.thread_id ${threadFolderExclusion('tls')} ORDER BY tls.date DESC LIMIT 1)`;
 
 /**
- * Thread metadata subqueries shared by list AND search SELECTs. EmailRepository
- * appends its extra tag aggregates (starred/important/draft) after these.
+ * The conversation-wide flags a list row shows, whichever copy carries them:
+ *
+ *   - `thread_is_starred` / `thread_is_important` — ANY live copy is tagged.
+ *     Gmail keeps a starred message in `[Gmail]/Starred` with no `|INBOX|` tag,
+ *     so the loaded subset alone would show the row unstarred.
+ *   - `thread_has_draft` — the conversation holds an unsent draft: a row
+ *     {@link draftRowSql} calls a draft (so a Sent copy with a stale `|draft|`
+ *     tag is not one), outside Trash/Spam/Junk (a discarded draft is not one).
+ *     The same rule that keeps drafts out of the row's "(N)", so the "Draft"
+ *     label and the count agree, and it knows this account's own Drafts folder
+ *     (`INBOX.Drafts`), not only the standard names.
+ */
+function threadListFlagsSql(folders?: ConversationFolders | null): string {
+  return `
+  ${threadTagExists('e5', `instr(e5.tags, '|starred|') > 0`)} as thread_is_starred,
+  ${threadTagExists('e6', `instr(e6.tags, '|important|') > 0`)} as thread_is_important,
+  ${threadTagExists('e7', draftRowSql('e7', folders))} as thread_has_draft
+`;
+}
+
+/**
+ * Thread metadata subqueries shared by list AND search SELECTs — the row's
+ * "(N)", its first and last sender, and its conversation-wide flags
+ * ({@link threadListFlagsSql}). One block for both, so a search result or a
+ * category tab (category tabs load through search) shows the same "Draft"
+ * label and star as the same conversation in the inbox list.
  *
  * A function of the account's Drafts and Sent folders (see
  * {@link threadMessageCountSql}); callers build it per query from
@@ -365,8 +389,8 @@ export function threadMetaSharedSql(folders?: ConversationFolders | null): strin
   return `
   ${threadMessageCountSql(folders)} as thread_message_count,
   ${THREAD_FIRST_SENDER_SQL} as thread_first_sender,
-  ${THREAD_LAST_SENDER_SQL} as thread_last_sender
-`;
+  ${THREAD_LAST_SENDER_SQL} as thread_last_sender,
+  ${threadListFlagsSql(folders)}`;
 }
 
 /**

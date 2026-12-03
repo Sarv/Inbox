@@ -9,7 +9,7 @@ const log = createLogger('Compose');
  * message and logging stay consistent.
  *
  * The log line names the KIND of failure only: a send's error text (the mail
- * server's reply, "No encryption key for <recipients>") can quote the
+ * server's reply, such as "550 <bob@…>: no such user") can quote the
  * recipients, and the renderer's errors reach app.log. The user still sees the
  * full text in the dialog.
  */

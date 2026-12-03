@@ -79,9 +79,21 @@ describe('main.ts main-window wiring', () => {
   // Breaks: the navigation guards are not installed, or not with the app URL,
   // and a local HTML page can replace the app or the email frame.
   it('installs the navigation guards on the window with the app URL', () => {
-    expect(code).toContain('installNavigationGuards(mainWindow.webContents, APP_URL, {');
+    expect(code).toContain('installNavigationGuards(mainWindow.webContents, APP_URL, leaveWindow);');
     expect(code).not.toContain("'will-navigate'");
     expect(code).not.toContain("'will-frame-navigate'");
+  });
+
+  // Breaks (CASA 5.1.2): a web address leaves the window — a window-open
+  // request or a navigation the policy sends to the browser — without the
+  // external-link gate, so a link from a message opens with no warning; or an
+  // inline window-open handler with its own scheme check comes back.
+  it('sends every address leaving the window through the external-link gate', () => {
+    expect(code).toContain('openExternal: (url: string) => openExternalUrl(url, mainWindow),');
+    expect(code).toContain('installWindowOpenGuard(mainWindow.webContents, leaveWindow);');
+    expect(code).not.toContain('setWindowOpenHandler(');
+    expect(code).not.toContain('shell.openExternal(');
+    expect(code).not.toMatch(/\bshell\b/);
   });
 
   // Breaks: extension code runs in-process with full Node in main, the fallback the

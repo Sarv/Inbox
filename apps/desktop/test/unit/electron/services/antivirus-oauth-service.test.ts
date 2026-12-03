@@ -201,6 +201,41 @@ describe('native scanner OAuth and private credential activation', () => {
     expect(h.scan.configure).not.toHaveBeenCalled();
   });
 
+  // Breaks: a scanner that refuses its saved credential (an expired 90-day Sarv token) leaves the user no
+  // way to sign in again from the app, since "a scanner is already configured" blocks every Sarv sign-in.
+  it('replaces a saved sign-in the scanner refused, still only after consent, and only while it stays refused', async () => {
+    const h = fixture();
+    const refused = { ...EMPTY, endpoint: SARV_SCANNER_ORIGIN, configured: true, enabled: true, allowedAccountIds: ['account-a', 'account-b'], signInRejected: true };
+    h.scan.getTrustedSetup.mockResolvedValue(refused);
+    await h.service.connect('account-a');
+    await expect(h.service.complete({ challenge: 'synthetic-challenge', accountId: 'account-a', attachmentConsent: false })).rejects.toThrow('approve sharing');
+    expect(h.scan.configure).not.toHaveBeenCalled();
+    await h.service.connect('account-a');
+    expect(await h.service.complete({ challenge: 'synthetic-challenge', accountId: 'account-a', attachmentConsent: true })).toMatchObject({ enabled: true });
+    expect(h.scan.configure).toHaveBeenCalledExactlyOnceWith(SARV_SCANNER_EXTENSION_ID, expect.objectContaining({ allowedAccountIds: ['account-a'], attachmentConsent: true }));
+
+    // Accepted again (another check found it working) before saving: the working setup is kept.
+    const again = fixture(); again.scan.getTrustedSetup.mockResolvedValue(refused);
+    await again.service.connect('account-a');
+    again.scan.getTrustedSetup.mockResolvedValue({ ...refused, signInRejected: undefined });
+    await expect(again.service.complete({ challenge: 'synthetic-challenge', accountId: 'account-a', attachmentConsent: true })).rejects.toThrow(/setup changed/);
+    expect(again.scan.configure).not.toHaveBeenCalled();
+  });
+
+  // Breaks: a refused sign-in for ANOTHER scanner (or an endpoint field cleared in the renderer) lets a
+  // Sarv sign-in silently take over a custom scanner's setup; main must check the saved origin itself.
+  it('never replaces a refused custom scanner, at connect or at save', async () => {
+    const h = fixture();
+    const custom = { ...EMPTY, endpoint: 'https://scanner.example.test', configured: true, enabled: true, allowedAccountIds: ['account-a'], signInRejected: true };
+    h.scan.getTrustedSetup.mockResolvedValue(custom);
+    await expect(h.service.connect('account-a')).rejects.toThrow(/already configured/);
+    expect(h.requestFetch).not.toHaveBeenCalled(); expect(h.openExternal).not.toHaveBeenCalled();
+    h.scan.getTrustedSetup.mockResolvedValue(EMPTY); await h.service.connect('account-a');
+    h.scan.getTrustedSetup.mockResolvedValue(custom);
+    await expect(h.service.complete({ challenge: 'synthetic-challenge', accountId: 'account-a', attachmentConsent: true })).rejects.toThrow(/setup changed/);
+    expect(h.scan.configure).not.toHaveBeenCalled();
+  });
+
   // Regression: policy changes or storage failures must not leave a newly created token in a failed app setup.
   it.each(['policy-change', 'vault-failure', 'removed-account', 'malformed-token'] as const)('revokes only the newly issued token when %s prevents activation', async reason => {
     const h = fixture(); await h.service.connect('account-a');

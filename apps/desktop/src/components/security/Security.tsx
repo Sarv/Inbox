@@ -5,6 +5,7 @@ import { useCallback, useEffect, useId, useMemo, useState } from 'react';
 
 import { useEmailStore } from '../../store/email-store';
 import { accountDisplayLabel } from '../../store/helpers';
+import type { AttachmentScannerSummary } from '../../utils/attachment-scan-failures';
 import { LEVEL_COPY, type SecurityLevel } from '../../utils/email-security';
 import {
   forgetImagesAllowed,
@@ -21,11 +22,13 @@ import { useConfirm } from '../ConfirmDialog';
 import { BlockedSendersPanel } from '../settings/BlockedSendersPanel';
 import { Tooltip } from '../Tooltip';
 
+import { AttachmentScanningTab } from './AttachmentScanningTab';
 import { BlocklistsTab } from './BlocklistsTab';
 import { CredentialStorageStatus } from './CredentialStorageStatus';
+import { RememberedLinkSites } from './RememberedLinkSites';
 import { TrustedSendersPanel } from './TrustedSendersPanel';
 
-type SecurityTab = 'overview' | 'links' | 'senders' | 'images' | 'identity' | 'blocklists' | 'spam';
+type SecurityTab = 'overview' | 'links' | 'senders' | 'images' | 'identity' | 'blocklists' | 'spam' | 'scanning';
 
 const tabs: { id: SecurityTab; label: string }[] = [
   { id: 'overview', label: 'Overview' },
@@ -35,7 +38,27 @@ const tabs: { id: SecurityTab; label: string }[] = [
   { id: 'identity', label: 'Sender identity' },
   { id: 'blocklists', label: 'Blocklists' },
   { id: 'spam', label: 'Spam' },
+  // Listed only while a scanner extension is turned on.
+  { id: 'scanning', label: 'Attachment scanning' },
 ];
+
+/**
+ * The scanner extensions that are turned on, as main reports them. `null`
+ * until the first answer, so a tab asked for by name is not dropped before
+ * main has said whether it exists.
+ */
+function useEnabledScanners(): { scanners: AttachmentScannerSummary[] | null; reload: () => void } {
+  const [scanners, setScanners] = useState<AttachmentScannerSummary[] | null>(null);
+  const reload = useCallback(() => {
+    const api = window.electronAPI?.antivirus;
+    if (!api?.listScanners) { setScanners([]); return; }
+    api.listScanners()
+      .then((r) => setScanners(r?.success && Array.isArray(r.data) ? r.data : []))
+      .catch(() => setScanners([]));
+  }, []);
+  useEffect(() => { reload(); }, [reload]);
+  return { scanners, reload };
+}
 
 const LEVEL_ICON: Record<SecurityLevel, typeof Shield> = {
   verified: ShieldCheck, authenticated: Shield, unverified: ShieldQuestion, caution: ShieldAlert, danger: ShieldX,
@@ -56,6 +79,13 @@ const LEVEL_ORDER: SecurityLevel[] = ['verified', 'authenticated', 'unverified',
  */
 export function Security({ initialTab }: { initialTab?: SecurityTab } = {}) {
   const [activeTab, setActiveTab] = useState<SecurityTab>(initialTab ?? 'overview');
+  const { scanners, reload: reloadScanners } = useEnabledScanners();
+  const hasScanner = (scanners?.length ?? 0) > 0;
+  const visibleTabs = hasScanner ? tabs : tabs.filter((tab) => tab.id !== 'scanning');
+  // A scanner turned off elsewhere takes its tab with it.
+  useEffect(() => {
+    if (scanners !== null && !hasScanner && activeTab === 'scanning') setActiveTab('overview');
+  }, [scanners, hasScanner, activeTab]);
 
   return (
     <div className="flex flex-col min-w-0 w-full h-full bg-background">
@@ -68,7 +98,7 @@ export function Security({ initialTab }: { initialTab?: SecurityTab } = {}) {
 
       <div className="px-6 border-b border-border">
         <nav className="flex gap-1 -mb-px overflow-x-auto" aria-label="Security sections">
-          {tabs.map((tab) => (
+          {visibleTabs.map((tab) => (
             <button
               key={tab.id}
               onClick={() => setActiveTab(tab.id)}
@@ -94,6 +124,7 @@ export function Security({ initialTab }: { initialTab?: SecurityTab } = {}) {
         {activeTab === 'identity' && <IdentityTab />}
         {activeTab === 'blocklists' && <BlocklistsTab />}
         {activeTab === 'spam' && <SpamTab />}
+        {activeTab === 'scanning' && hasScanner && <AttachmentScanningTab scanners={scanners ?? []} onChanged={reloadScanners} />}
       </div>
     </div>
   );
@@ -103,13 +134,13 @@ export function Security({ initialTab }: { initialTab?: SecurityTab } = {}) {
 
 const PROTECTIONS: Array<{ title: string; detail: string }> = [
   { title: 'Isolated message rendering', detail: 'Every email body renders inside a sandboxed frame. Scripts, stylesheets, fonts and imports are stripped before it loads.' },
-  { title: 'Links open in your browser', detail: 'Clicking a link never navigates inside the app — it hands the address to your system browser with referrer and opener stripped.' },
+  { title: 'Links open in your browser', detail: 'Clicking a link never navigates inside the app — it hands the address to your system browser with referrer and opener stripped. Before a link opens a site the app did not put there, a warning names the site, unless you chose “Don’t ask again” for it (Trusted & blocked links).' },
   { title: 'Sender authentication', detail: 'SPF, DKIM and DMARC verdicts are read from the receiving server’s Authentication-Results header and shown on the shield beside each sender.' },
   { title: 'Impersonation checks', detail: 'A display name that names one domain while the message came from another, and links whose text says one domain while pointing to another, are flagged.' },
   { title: 'Brand verification (BIMI)', detail: 'A sender domain’s published logo is shown only on mail that passed DMARC, and the blue verified tick only when its Verified Mark Certificate chains to a pinned Mark Verifying Authority for that exact logo and domain. Details per domain under Sender identity.' },
   { title: 'Sender reputation', detail: 'As a message arrives, its sending server’s address and its sender domains are checked against spam blocklists through this computer’s DNS, and a listing adds to the spam score before the message is filed. The domains a message links to can be checked too, and how recently its domains were registered. All of it under Security → Blocklists.' },
   { title: 'Spam filter', detail: 'Every arriving message is scored from its headers before the AI sees it — failed authentication, a spoofed sender name, a forged reply, missing or mis-dated headers, bulk mail with no unsubscribe, your mail server’s own spam verdict, and senders you have reported. A message over the line is filed as spam with its reasons shown on the shield.' },
-  { title: 'Verified TLS to your mail server', detail: 'Certificates are verified and TLS 1.2 is the floor, unless you explicitly allow a self-signed server per account.' },
+  { title: 'Verified TLS to your mail server', detail: 'Certificates are always verified and TLS 1.2 is the floor. A server with its own certificate is trusted only for the exact certificate you approve when you add or reconnect the account (Sarv Inbox never asks on its own), and every other certificate is refused.' },
 ];
 
 function HeaderBackfillStatus() {
@@ -313,6 +344,7 @@ function LinksTab() {
         onRevoke={revoke}
         revokeLabel="Unblock"
       />
+      <RememberedLinkSites />
     </div>
   );
 }

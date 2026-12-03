@@ -1,3 +1,4 @@
+import { AttachmentSizeLimitError, isAttachmentSizeLimitError } from '@sarvinbox/core';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { createAntivirusDesktopBackend, requireScannerSecureStorage } from '../../../../electron/services/antivirus-desktop-backend';
@@ -248,6 +249,28 @@ describe('scanner exact mailbox source adapter', () => {
   it('does not expose underlying IMAP errors, subjects, or secrets to the extension', async () => {
     const { engine } = mailbox(); engine.listAttachmentScanParts.mockRejectedValue(new Error('private mail subject or token'));
     await expect(deps().sources('message-b', 'account-b')).rejects.toThrow('Attachment metadata could not be retrieved. Reconnect this account and try again.');
+  });
+
+  // Breaks: a failed attachment fetch leaks the IMAP error's text in its message, or loses the
+  // cause the scan log names in one word (its code), so the read failure is undiagnosable.
+  it('keeps the IMAP failure only as the cause of a fixed read error', async () => {
+    const { engine } = mailbox(); const [target] = await deps().sources('message-b', 'account-b');
+    const cause = Object.assign(new Error('private mail subject in an IMAP response'), { code: 'ETIMEDOUT' });
+    engine.fetchAttachmentScanPart.mockRejectedValue(cause);
+    const error: unknown = await deps().read(target!, 128).then(() => null, (caught: unknown) => caught);
+    expect(error).toMatchObject({ message: 'The exact attachment could not be downloaded for scanning.', cause });
+    expect(isAttachmentSizeLimitError(error)).toBe(false);
+  });
+
+  // Breaks: content over the scanner's limit (an attachment the IMAP download stopped at, or message
+  // text longer than the limit) reaches the scan as a failed download instead of "too large to scan".
+  it('reports content over the limit with the typed size error', async () => {
+    const { engine } = mailbox(); const targets = await deps().sources('message-b', 'account-b');
+    const limit = new AttachmentSizeLimitError('Attachment exceeds the scan byte limit');
+    engine.fetchAttachmentScanPart.mockRejectedValue(limit);
+    expect(await deps().read(targets[0]!, 128).then(() => null, (error: unknown) => error)).toBe(limit);
+    const body = targets.find(target => target.kind === 'email-body') as ScanSource;
+    expect(isAttachmentSizeLimitError(await deps().read(body, 4).then(() => null, (error: unknown) => error))).toBe(true);
   });
 
   it('passes cancellation into MIME discovery and refuses a pre-cancelled lookup', async () => {

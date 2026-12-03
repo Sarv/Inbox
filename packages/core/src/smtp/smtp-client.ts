@@ -8,7 +8,7 @@ import type { OutgoingMimeTransform, SMTPConfig, SendEmailOptions, SendResult } 
 import { resolveConnectionSecurity, starttlsUnavailableMessage } from '../utils/connection-security';
 import { failureCause } from '../utils/error-diagnostic';
 import { createLogger } from '../utils/logger';
-import { resolveTlsOptions } from '../utils/tls';
+import { CERTIFICATE_UNTRUSTED, certificateUntrustedMessage, resolveTlsOptions, untrustedCertificateCode } from '../utils/tls';
 import { isValidEmail, extractEmailAddress } from '../utils/validators';
 
 const logger = createLogger('SMTPClient');
@@ -88,7 +88,8 @@ export class SMTPClient {
    */
   async connect(config: SMTPConfig): Promise<void> {
     const security = resolveConnectionSecurity(config);
-    logger.info('[SMTPClient] Connecting to SMTP server:', config.host, `(security: ${security})`);
+    const tlsOptions = resolveTlsOptions(config);
+    logger.info('[SMTPClient] Connecting to SMTP server:', config.host, `(security: ${security}, certificate: ${tlsOptions.ca ? 'approved certificate only' : 'system trust'})`);
 
     // This client is a reused singleton — smtp:connect re-calls connect() on
     // every (re)auth / token refresh. Close the previous transporter before
@@ -127,15 +128,15 @@ export class SMTPClient {
       // for 'ssl'; for 'starttls' the upgrade is REQUIRED, so a server that will
       // not encrypt — or a network that strips STARTTLS — stops the session
       // before AUTH instead of sending the password or token in cleartext. Only
-      // the user's explicit 'none' upgrades opportunistically. allowInsecureTLS
-      // (self-signed certificates) no longer turns the requirement off: it
-      // relaxes certificate checks (resolveTlsOptions), not encryption.
+      // the user's explicit 'none' upgrades opportunistically.
       secure: security === 'ssl',
       requireTLS: security === 'starttls',
       opportunisticTLS: security === 'none',
       auth: auth as any,
-      // TLS verification ON by default + TLS 1.2 floor (see resolveTlsOptions).
-      tls: resolveTlsOptions(config),
+      // Verification always on + TLS 1.2 floor; a pinned password account
+      // accepts exactly its approved certificate (see resolveTlsOptions).
+      // nodemailer opens a fresh session per send, each with these options.
+      tls: tlsOptions,
     });
 
     // Verify connection
@@ -148,6 +149,16 @@ export class SMTPClient {
       if (isStarttlsRefusedError(error)) {
         logger.warn(`[SMTPClient] Refused: STARTTLS is required for ${config.host} but the server did not encrypt the session`);
         throw withStarttlsMessage(error as Error, config.host);
+      }
+      // The handshake refused the server's certificate (CASA 4.1.2), before
+      // AUTH: settled until the user approves a certificate, never a blip.
+      const certificateCode = untrustedCertificateCode(error);
+      if (certificateCode) {
+        logger.warn(`[SMTPClient] Refused: the server's certificate is not trusted (${certificateCode})`);
+        throw Object.assign(new Error(certificateUntrustedMessage('outgoing', config.host, config.port)), {
+          code: CERTIFICATE_UNTRUSTED,
+          certificateFailure: certificateCode,
+        });
       }
       logger.error('[SMTPClient] Connection failed:', error);
       throw error;
@@ -305,8 +316,7 @@ export class SMTPClient {
       const failure = failureCause(error);
       // The kind of failure and the server's reply CODE, never the error: its
       // message (and nodemailer's `response`) quotes the server's reply, which
-      // names the rejected recipient, and our own PGP refusal lists the
-      // recipients that have no key.
+      // names the rejected recipient.
       const responseCode = (error as { responseCode?: unknown } | null)?.responseCode;
       const reply = typeof responseCode === 'number' && Number.isInteger(responseCode) ? responseCode : 'none';
       logger.error(`[SMTPClient] Failed to send email (${failure}, reply code ${reply}, transient=${transient})`);

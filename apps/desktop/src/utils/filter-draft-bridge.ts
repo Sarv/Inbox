@@ -1,14 +1,36 @@
-// Hands a pre-filled filter draft from the Advanced Search panel to the Filters
-// settings tab. A tiny module-level singleton rather than a CustomEvent so there
-// is no mount-timing race: the search panel stashes the draft and navigates to
-// Settings → Filters, and FiltersTab consumes it once, on mount.
+// Hands a pre-filled filter draft (from Advanced Search, or "Filter messages
+// like this" on an email) to the Filters settings tab. A tiny module-level
+// singleton rather than a CustomEvent so there is no mount-timing race: the
+// caller stashes the draft and navigates to Settings → Filters, and FiltersTab
+// consumes it once, on mount.
 
-import type { FilterCondition } from '@sarvinbox/core';
+import type { FilterAction, FilterCondition } from '@sarvinbox/core';
 
 export interface PendingFilterDraft {
   name: string;
   matchType: 'all' | 'any';
   conditions: FilterCondition[];
+  /**
+   * The actions to start with, besides "Skip AI checks" (always ticked on a
+   * new filter). Omitted: the editor's usual first action row.
+   */
+  actions?: FilterAction[];
+}
+
+/**
+ * The draft "Filter messages like this" opens: mail from this sender, with
+ * only "Skip AI checks" chosen, so saving as is keeps the AI away from it and
+ * any other action is the user's own pick. Null when there is no address.
+ */
+export function filterDraftFromSender(address: string | null | undefined): PendingFilterDraft | null {
+  const sender = typeof address === 'string' ? address.trim() : '';
+  if (!sender) return null;
+  return {
+    name: `From ${sender}`,
+    matchType: 'all',
+    conditions: [{ field: 'from', operator: 'contains', value: sender }],
+    actions: [],
+  };
 }
 
 let pending: PendingFilterDraft | null = null;
@@ -23,4 +45,14 @@ export function consumePendingFilterDraft(): PendingFilterDraft | null {
   const draft = pending;
   pending = null;
   return draft;
+}
+
+/**
+ * Open Settings → Filters with this draft in the editor. The one way any
+ * screen starts a pre-filled filter (Advanced Search's "Create filter", an
+ * email's "Filter messages like this").
+ */
+export function openFilterEditor(draft: PendingFilterDraft): void {
+  setPendingFilterDraft(draft);
+  document.dispatchEvent(new CustomEvent('sarvinbox:open-settings', { detail: { tab: 'filters' } }));
 }

@@ -14,6 +14,7 @@
  * because whoever copies the profile directory would then read the user's mail.
  */
 import { createLogger, errorClassName } from '@sarvinbox/core';
+import { PGP_FAILURE_MESSAGE } from '@sarvinbox/core/pgp';
 import { safeStorage } from 'electron';
 
 import { isOsBackedEncryption } from './os-encryption';
@@ -24,15 +25,6 @@ const logger = createLogger('pgp-secret-seal');
 
 const MAGIC_KEYCHAIN = 'ENC1:';
 const MAGIC_PASSPHRASE = 'LOCK1:';
-
-/**
- * What opening a keychain-sealed key says when the keychain is there but will
- * not decrypt it: macOS Keychain access denied, a locked or re-created Linux
- * keyring, a profile copied from another machine or user. The user can act on
- * this; the platform's own error text is neither actionable nor theirs to read.
- */
-export const KEYCHAIN_REFUSED_MESSAGE =
-  'This key is sealed by the OS keychain, which would not open it. Unlock the keychain or allow Sarv Inbox to use it, then try again.';
 
 /** The keychain operations sealing needs — injectable so tests run without Electron. */
 export interface Keychain {
@@ -62,19 +54,22 @@ export type SealedSecret =
   | { protection: 'keychain'; armoredPrivateKey: string }
   | { protection: 'passphrase'; armoredProtectedKey: string };
 
+/**
+ * A private key that cannot be sealed or opened. Its message is always
+ * PGP_FAILURE_MESSAGE, like every other key failure (CASA 4.1.4); the cause is
+ * the code: `keychain-unavailable` (no keychain, or one that refused to open
+ * this key), `unknown-format` (not one of our envelopes).
+ */
 export class SealError extends Error {
-  constructor(
-    message: string,
-    public readonly code: 'keychain-unavailable' | 'unknown-format',
-  ) {
-    super(message);
+  constructor(public readonly code: 'keychain-unavailable' | 'unknown-format') {
+    super(PGP_FAILURE_MESSAGE);
     this.name = 'SealError';
   }
 }
 
 /** Keychain-seal an UNPROTECTED armored key. Throws when there is no keychain. */
 export function sealWithKeychain(keychain: Keychain, armoredPrivateKey: string): Buffer {
-  if (!keychain.isAvailable()) throw new SealError('The OS keychain is not available', 'keychain-unavailable');
+  if (!keychain.isAvailable()) throw new SealError('keychain-unavailable');
   return Buffer.concat([Buffer.from(MAGIC_KEYCHAIN, 'utf8'), keychain.encrypt(armoredPrivateKey)]);
 }
 
@@ -90,7 +85,7 @@ const hasMagic = (sealed: Buffer, magic: string): boolean =>
 export function protectionOf(sealed: Buffer): OwnKeyProtection {
   if (hasMagic(sealed, MAGIC_KEYCHAIN)) return 'keychain';
   if (hasMagic(sealed, MAGIC_PASSPHRASE)) return 'passphrase';
-  throw new SealError('Unknown private-key envelope', 'unknown-format');
+  throw new SealError('unknown-format');
 }
 
 /**
@@ -104,19 +99,18 @@ export function unseal(keychain: Keychain, sealed: Buffer): SealedSecret {
     return { protection: 'passphrase', armoredProtectedKey: sealed.subarray(MAGIC_PASSPHRASE.length).toString('utf8') };
   }
   if (!(keychain.canOpen ? keychain.canOpen() : keychain.isAvailable())) {
-    throw new SealError('This key is sealed by the OS keychain, which is not available', 'keychain-unavailable');
+    throw new SealError('keychain-unavailable');
   }
   // `canOpen` only says a keychain exists; whether it will decrypt THIS key is
   // known only by asking. A refusal is the same fact as a missing keychain —
-  // the key is there and cannot be read — so it throws the same typed error,
-  // whose sentence reaches the user (pgpUserMessage keeps our own wording).
+  // the key is there and cannot be read — so it throws the same typed error.
   let armoredPrivateKey: string;
   try {
     armoredPrivateKey = keychain.decrypt(sealed.subarray(MAGIC_KEYCHAIN.length));
   } catch (error) {
     // The class only: safeStorage's message is the platform's, and nothing of a key is ever logged.
     logger.warn(`The OS keychain would not open an OpenPGP private key (${errorClassName(error)})`);
-    throw new SealError(KEYCHAIN_REFUSED_MESSAGE, 'keychain-unavailable');
+    throw new SealError('keychain-unavailable');
   }
   return { protection: 'keychain', armoredPrivateKey };
 }

@@ -1494,6 +1494,20 @@ describe('setting changes', () => {
     expect(harness.engine.ops).toEqual([]);
   });
 
+  // Breaks: the agent cannot set up "Skip AI checks" when asked, its card
+  // describes it wrongly, or approving it changes existing mail (it has
+  // nothing to change on mail: the AI checks the filter when it would run).
+  it('creates a filter that keeps the AI away, with nothing to do to existing mail', async () => {
+    const tagsBefore = await tags('primary', 'n1');
+    script(call('create_filter', { account: ME, name: 'Shop', conditions: [{ field: 'domain', operator: 'equals', value: 'shop.test' }], actions: [{ type: 'skipAI' }] }), answer('ok'));
+    const exchange = await ask('Stop the AI from looking at shop mail');
+    expect(JSON.stringify(exchange.settingChanges![0])).toContain('Then: Skip AI checks');
+    await decideSetting(exchange, 'approve', { includeExisting: true });
+    expect((await storage().getFilterRules()).map(rule => rule.actions)).toEqual([[{ type: 'skipAI' }]]);
+    expect(await tags('primary', 'n1')).toBe(tagsBefore);
+    expect(harness.engine.ops).toEqual([]);
+  });
+
   // Breaks: a filter edit is applied to a different filter, or delete cannot be undone.
   it('lists filters by id, and updates or deletes one only after approval, with Undo', async () => {
     await storage().createFilterRule({ name: 'Old', conditions: [{ field: 'subject', operator: 'contains', value: 'promo' }], actions: [{ type: 'star' }] });

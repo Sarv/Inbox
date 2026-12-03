@@ -1,3 +1,4 @@
+import type { SendPgpRequest } from '@sarvinbox/core';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 
 import {
@@ -29,12 +30,20 @@ export interface PgpComposeControls {
  * their own. A lookup can ask the recipient's mail domain for a key (WKD),
  * which tells that domain someone is writing to the address — not something
  * to do on behalf of a user who has never set up encryption.
+ *
+ * `restored` is what a send refused for a locked key asked for: the reopened
+ * composer starts with exactly those toggles, as the user's own choice.
  */
-export function usePgpCompose(fromEmail: string | undefined, recipients: string[], replyToEncrypted: boolean): PgpComposeControls {
+export function usePgpCompose(
+  fromEmail: string | undefined,
+  recipients: string[],
+  replyToEncrypted: boolean,
+  restored?: SendPgpRequest,
+): PgpComposeControls {
   const [defaults, setDefaults] = useState<PgpComposeDefaults | null>(null);
   const [resolved, setResolved] = useState<{ forList: string; keys: RecipientKeyStatus[] } | null>(null);
-  const [encryptOverride, setEncryptOverride] = useState<boolean | null>(null);
-  const [signOverride, setSignOverride] = useState<boolean | null>(null);
+  const [encryptOverride, setEncryptOverride] = useState<boolean | null>(restored ? restored.encrypt : null);
+  const [signOverride, setSignOverride] = useState<boolean | null>(restored ? restored.sign : null);
 
   useEffect(() => {
     let cancelled = false;

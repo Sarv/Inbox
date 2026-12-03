@@ -15,6 +15,7 @@ import type { InboxAgentChangeSetRequest } from '../src/types/inbox-assistant-ch
 import type { LocalCalendarAPI, LocalCalendarAvailability, LocalCalendarOpenEvent } from '../src/types/local-calendar';
 import type { LocalDataAPI } from '../src/types/local-data';
 import type { SecureStorageAccessResult, SecureStorageStatus } from '../src/types/secure-storage';
+import type { AttachmentScannerSummary, ScannerConnectionTest } from '../src/utils/attachment-scan-failures';
 
 
 import type { PgpComposeDefaults, PgpIpcResult } from './ipc/pgp-handlers';
@@ -52,6 +53,21 @@ interface SecureAccountSecrets {
   imap?: { password?: string; accessToken?: string; refreshToken?: string; host?: string };
   smtp?: { password?: string; accessToken?: string; refreshToken?: string; host?: string };
 }
+
+/** An approved mail-server certificate as the account settings show it (CASA 4.1.2). */
+interface ApprovedCertificate {
+  host: string;
+  port: number;
+  /** SHA-256 fingerprint, Node's colon-separated form. */
+  sha256: string;
+  approvedAt: number;
+  subject: string;
+  issuer: string;
+  validTo: string;
+}
+
+/** Why a connect was refused before any credential was sent. */
+type SecurityRefusalCode = 'STARTTLS_UNAVAILABLE' | 'CERTIFICATE_UNTRUSTED';
 
 interface AntivirusConfigureRequest {
   challenge: string;
@@ -186,6 +202,9 @@ contextBridge.exposeInMainWorld('electronAPI', {
   app: {
     getVersion: () => ipcRenderer.invoke('app:version'),
     openExternal: (url: string) => ipcRenderer.invoke('app:openExternal', url),
+    // The Translate menu item: the text and target language only — main builds the address.
+    openTranslation: (text: string, targetLanguage: string) =>
+      ipcRenderer.invoke('app:openTranslation', text, targetLanguage),
   },
 
   // Appearance. The renderer owns the setting (it lives in localStorage, mirrored
@@ -260,7 +279,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   // IMAP operations
   imap: {
     connect: (config: IMAPConfig, accountId?: string) => ipcRenderer.invoke('imap:connect', config, accountId),
-    probeCredentials: (config: IMAPConfig) => ipcRenderer.invoke('imap:probeCredentials', config),
+    probeCredentials: (config: IMAPConfig, accountId?: string) => ipcRenderer.invoke('imap:probeCredentials', config, accountId),
     disconnect: () => ipcRenderer.invoke('imap:disconnect'),
     getSavedConfig: () => ipcRenderer.invoke('imap:getSavedConfig'),
     clearSavedConfig: () => ipcRenderer.invoke('imap:clearSavedConfig'),
@@ -327,9 +346,10 @@ contextBridge.exposeInMainWorld('electronAPI', {
     removeAuthErrorListener: () => {
       ipcRenderer.removeAllListeners('imap:auth-error');
     },
-    /** A STARTTLS account's server stopped encrypting mid-session (CASA M-5). */
-    onSecurityError: (callback: (message: string) => void) => {
-      ipcRenderer.on('imap:security-error', (_e, message: string) => callback(message));
+    /** Reconnects stopped before sending anything: a STARTTLS account's server
+     *  stopped encrypting (CASA M-5), or its certificate is not trusted (4.1.2). */
+    onSecurityError: (callback: (message: string, code: SecurityRefusalCode) => void) => {
+      ipcRenderer.on('imap:security-error', (_e, message: string, code?: SecurityRefusalCode) => callback(message, code ?? 'STARTTLS_UNAVAILABLE'));
     },
     removeSecurityErrorListener: () => {
       ipcRenderer.removeAllListeners('imap:security-error');
@@ -504,6 +524,10 @@ contextBridge.exposeInMainWorld('electronAPI', {
     removeLinkRule: (id: number) => ipcRenderer.invoke('security:removeLinkRule', id),
     getHeaderBackfillState: () => ipcRenderer.invoke('security:getHeaderBackfillState'),
     kickHeaderBackfill: () => ipcRenderer.invoke('security:kickHeaderBackfill'),
+    // The sites the user chose "Don't ask again" for on the link warning: a
+    // count and "Forget all". The hosts never cross this bridge.
+    getRememberedLinkSites: () => ipcRenderer.invoke('security:getRememberedLinkSites'),
+    forgetRememberedLinkSites: () => ipcRenderer.invoke('security:forgetRememberedLinkSites'),
     onHeaderBackfillProgress: (cb: (state: HeaderBackfillState) => void) => {
       const listener = (_e: unknown, state: HeaderBackfillState) => cb(state);
       ipcRenderer.on('header-backfill:progress', listener);
@@ -524,6 +548,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
     configure: (extensionId: string, config: AntivirusConfigureRequest) =>
       ipcRenderer.invoke('antivirus:configure', extensionId, config),
     disable: (extensionId: string) => ipcRenderer.invoke('antivirus:disable', extensionId),
+    listScanners: () => ipcRenderer.invoke('antivirus:listScanners'),
+    testConnection: (extensionId: string) => ipcRenderer.invoke('antivirus:testConnection', extensionId),
     getPendingUnscannedWarning: () => ipcRenderer.invoke('antivirus:getPendingUnscannedWarning'),
     respondUnscannedWarning: (response: UnscannedWarningResponse) => ipcRenderer.invoke('antivirus:respondUnscannedWarning', response),
     getUnscannedWarningPreferences: () => ipcRenderer.invoke('antivirus:getUnscannedWarningPreferences'),
@@ -698,6 +724,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
     deleteContactKey: (email: string, fingerprint: string) => ipcRenderer.invoke('pgp:deleteContactKey', email, fingerprint),
     resolveRecipients: (emails: string[]) => ipcRenderer.invoke('pgp:resolveRecipients', emails),
     composeDefaults: (fromEmail: string) => ipcRenderer.invoke('pgp:composeDefaults', fromEmail),
+    signingKeyLocked: (fromEmail: string) => ipcRenderer.invoke('pgp:signingKeyLocked', fromEmail),
     open: (emailId: string, accountId?: string) => ipcRenderer.invoke('pgp:open', emailId, accountId),
     openDraft: (emailId: string, accountId?: string) => ipcRenderer.invoke('pgp:openDraft', emailId, accountId),
     saveAttachment: (emailId: string, accountId: string | undefined, index: number) =>
@@ -783,10 +810,10 @@ contextBridge.exposeInMainWorld('electronAPI', {
     upsertCategoryDefinition: (def: any) => ipcRenderer.invoke('ai:upsertCategoryDefinition', def),
     deleteCategoryDefinition: (slug: string) => ipcRenderer.invoke('ai:deleteCategoryDefinition', slug),
     toggleCategoryDefinition: (slug: string, enabled: boolean) => ipcRenderer.invoke('ai:toggleCategoryDefinition', slug, enabled),
-    getThreadSummary: (threadId: string) =>
-      ipcRenderer.invoke('ai:getThreadSummary', threadId),
-    saveThreadSummary: (summary: any) =>
-      ipcRenderer.invoke('ai:saveThreadSummary', summary),
+    getThreadSummary: (threadId: string, accountId?: string) =>
+      ipcRenderer.invoke('ai:getThreadSummary', threadId, accountId),
+    saveThreadSummary: (summary: any, accountId?: string) =>
+      ipcRenderer.invoke('ai:saveThreadSummary', summary, accountId),
     // First-email split cache — every call names its account (never the active one by default).
     getFirstSplit: (accountId: string, threadId: string, options?: { withSource?: boolean }) =>
       ipcRenderer.invoke('ai:firstSplit:get', accountId, threadId, options),
@@ -870,7 +897,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
 
   // Multi-account: flip the active account (main resolves storage/sync/SMTP to it)
   accounts: {
-    setActive: (accountId: string) => ipcRenderer.invoke('accounts:setActive', accountId),
+    setActive: (accountId: string, options?: { adding?: boolean }) => ipcRenderer.invoke('accounts:setActive', accountId, options),
     rekey: (oldId: string, newId: string) => ipcRenderer.invoke('accounts:rekey', oldId, newId),
     remove: (accountId: string) => ipcRenderer.invoke('accounts:remove', accountId),
     // Durable DB-backed registry (source of truth). list → hydrate on startup;
@@ -917,6 +944,15 @@ contextBridge.exposeInMainWorld('electronAPI', {
     available: () => ipcRenderer.invoke('secureCreds:available'),
     status: () => ipcRenderer.invoke('secureCreds:status'),
     requestAccess: () => ipcRenderer.invoke('secureCreds:requestAccess'),
+  },
+
+  // Approved mail-server certificates (CASA 4.1.2). Read and remove only:
+  // approving one happens in main's own dialog, during a connect the user
+  // started from a form (which the form announces with `review`).
+  certificates: {
+    list: (accountId: string) => ipcRenderer.invoke('certificates:list', accountId),
+    remove: (accountId: string, kind: 'imap' | 'smtp') => ipcRenderer.invoke('certificates:remove', accountId, kind),
+    review: (accountId: string, kind: 'imap' | 'smtp') => ipcRenderer.invoke('certificates:review', accountId, kind),
   },
 
   // New-mail OS notifications. The renderer pushes the live config (mode, sound,
@@ -1362,7 +1398,16 @@ export interface ElectronAPI {
   inboxAssistant: InboxAssistantAPI;
   app: {
     getVersion: () => Promise<{ success: boolean; data?: string; error?: string }>;
-    openExternal: (url: string) => Promise<{ success: boolean; error?: string }>;
+    /**
+     * Open a URL in the browser through main's external-link gate, which warns
+     * before an untrusted host. `cancelled`: the user chose Cancel.
+     */
+    openExternal: (url: string) => Promise<{ success: boolean; cancelled?: boolean; error?: string }>;
+    /**
+     * Translate a message's text in Google Translate. Main builds the address
+     * from the text (at most TRANSLATE_MAX_CHARS) and the target language.
+     */
+    openTranslation: (text: string, targetLanguage: string) => Promise<{ success: boolean; error?: string }>;
   };
   appearance: {
     setZoomFactor: (factor: number) => void;
@@ -1402,11 +1447,15 @@ export interface ElectronAPI {
     /** `healedAuthMethod` is set when main repaired an account that was marked
      *  oauth2 but whose server rejected the token; persist it to make it stick. */
     /** `code` 'STARTTLS_UNAVAILABLE': a STARTTLS account's server would not
-     *  encrypt; `error` says what the user can change. */
-    connect: (config: IMAPConfig, accountId?: string) => Promise<{ success: boolean; error?: string; healedAuthMethod?: 'password'; code?: 'STARTTLS_UNAVAILABLE' }>;
+     *  encrypt; 'CERTIFICATE_UNTRUSTED': its certificate is not approved (main
+     *  asked only if the connect was armed with certificates.review). `error`
+     *  says what the user can do. */
+    connect: (config: IMAPConfig, accountId?: string) => Promise<{ success: boolean; error?: string; healedAuthMethod?: 'password'; code?: SecurityRefusalCode }>;
     /** Verify credentials against the server without touching the active
-     *  connection or any stored account. Used to gate account overwrites. */
-    probeCredentials: (config: IMAPConfig) => Promise<{ success: boolean; error?: string }>;
+     *  connection or any stored account. Used to gate account overwrites.
+     *  `accountId` is the account these settings are for (or will be), whose
+     *  approved certificate the probe uses. */
+    probeCredentials: (config: IMAPConfig, accountId?: string) => Promise<{ success: boolean; error?: string; code?: SecurityRefusalCode }>;
     disconnect: () => Promise<{ success: boolean; error?: string }>;
     getSavedConfig: () => Promise<{ success: boolean; data?: any; error?: string }>;
     clearSavedConfig: () => Promise<{ success: boolean; error?: string }>;
@@ -1439,7 +1488,7 @@ export interface ElectronAPI {
     removeReconnectingListener: () => void;
     onAuthError: (callback: () => void) => void;
     removeAuthErrorListener: () => void;
-    onSecurityError: (callback: (message: string) => void) => void;
+    onSecurityError: (callback: (message: string, code: SecurityRefusalCode) => void) => void;
     removeSecurityErrorListener: () => void;
   };
   folders: {
@@ -1544,6 +1593,10 @@ export interface ElectronAPI {
     removeLinkRule: (id: number) => Promise<{ success: boolean; error?: string }>;
     getHeaderBackfillState: () => Promise<{ success: boolean; data?: HeaderBackfillState; error?: string }>;
     kickHeaderBackfill: () => Promise<{ success: boolean; data?: HeaderBackfillState; error?: string }>;
+    /** How many sites open from a link without the warning ("Don't ask again"). */
+    getRememberedLinkSites: () => Promise<{ success: boolean; data?: { count: number }; error?: string }>;
+    /** Forget them all; answers the count read back afterwards. */
+    forgetRememberedLinkSites: () => Promise<{ success: boolean; data?: { count: number }; error?: string }>;
     /** Subscribe to backfill progress. Returns an unsubscribe fn. */
     onHeaderBackfillProgress: (cb: (state: HeaderBackfillState) => void) => () => void;
   };
@@ -1562,6 +1615,10 @@ export interface ElectronAPI {
     probe: (extensionId: string, endpoint: string, credential?: string) => Promise<{ success: boolean; data?: AntivirusProbeResult; error?: string }>;
     configure: (extensionId: string, config: AntivirusConfigureRequest) => Promise<{ success: boolean; data?: AntivirusSetupStatus; error?: string }>;
     disable: (extensionId: string) => Promise<{ success: boolean; data?: AntivirusSetupStatus; error?: string }>;
+    /** Scanner extensions that are turned on, each with its last failed scan this session. */
+    listScanners: () => Promise<{ success: boolean; data?: AttachmentScannerSummary[]; error?: string }>;
+    /** Read-only check of the saved scanner setup; never returns the credential. */
+    testConnection: (extensionId: string) => Promise<{ success: boolean; data?: ScannerConnectionTest; error?: string }>;
     getPendingUnscannedWarning: () => Promise<{ success: boolean; data?: UnscannedWarningRequest | null; error?: string }>;
     respondUnscannedWarning: (response: UnscannedWarningResponse) => Promise<{ success: boolean; error?: string }>;
     getUnscannedWarningPreferences: () => Promise<{ success: boolean; data?: { suppressedAccountIds: string[] }; error?: string }>;
@@ -1664,16 +1721,18 @@ export interface ElectronAPI {
   };
   smtp: {
     /** `code` 'STARTTLS_UNAVAILABLE': the sending server would not encrypt a
-     *  STARTTLS account; `error` says what the user can change. */
-    connect: (config: SMTPConfig, accountId?: string) => Promise<{ success: boolean; error?: string; code?: 'STARTTLS_UNAVAILABLE' }>;
-    connectFor: (accountId: string, config: SMTPConfig) => Promise<{ success: boolean; error?: string }>;
+     *  STARTTLS account; 'CERTIFICATE_UNTRUSTED': its certificate is not
+     *  approved. `error` says what the user can do. */
+    connect: (config: SMTPConfig, accountId?: string) => Promise<{ success: boolean; error?: string; code?: SecurityRefusalCode }>;
+    connectFor: (accountId: string, config: SMTPConfig) => Promise<{ success: boolean; error?: string; code?: SecurityRefusalCode }>;
     disconnect: () => Promise<{ success: boolean; error?: string }>;
     isConnected: () => Promise<{ success: boolean; data?: boolean; error?: string }>;
     send: (options: SendEmailOptions) => Promise<{ success: boolean; queued?: boolean; messageId?: string; error?: string }>;
-    sendWithUndo: (options: SendEmailOptions, undoDelayMs: number) => Promise<{ success: boolean; id?: number; error?: string }>;
+    /** `code` 'locked': the send asked to be signed with a key still locked this session; nothing was queued. */
+    sendWithUndo: (options: SendEmailOptions, undoDelayMs: number) => Promise<{ success: boolean; id?: number; error?: string; code?: 'locked' }>;
     commitSend: (id: number, accountId?: string) => Promise<{ success: boolean; failed?: number; deferred?: boolean }>;
     cancelSend: (id: number, accountId?: string) => Promise<{ success: boolean; cancelled: boolean; error?: string }>;
-    scheduleSend: (options: SendEmailOptions, sendAt: number) => Promise<{ success: boolean; id?: number; error?: string }>;
+    scheduleSend: (options: SendEmailOptions, sendAt: number) => Promise<{ success: boolean; id?: number; error?: string; code?: 'locked' }>;
     rescheduleSend: (id: number, sendAt: number, accountId?: string) => Promise<{ success: boolean; moved: boolean; error?: string }>;
   };
   unsubscribe: {
@@ -1681,7 +1740,7 @@ export interface ElectronAPI {
       emailId: string,
       route: 'one-click' | 'page' | 'mailto',
       accountId?: string,
-    ) => Promise<{ success: boolean; route?: 'one-click' | 'page' | 'mailto'; needsBrowser?: boolean; error?: string }>;
+    ) => Promise<{ success: boolean; route?: 'one-click' | 'page' | 'mailto'; needsBrowser?: boolean; cancelled?: boolean; error?: string }>;
   };
   pgp: {
     status: () => Promise<PgpIpcResult<{ keychainAvailable: boolean }>>;
@@ -1698,6 +1757,8 @@ export interface ElectronAPI {
     deleteContactKey: (email: string, fingerprint: string) => Promise<PgpIpcResult<boolean>>;
     resolveRecipients: (emails: string[]) => Promise<PgpIpcResult<RecipientKeyStatus[]>>;
     composeDefaults: (fromEmail: string) => Promise<PgpIpcResult<PgpComposeDefaults>>;
+    /** Whether the key for this From address is locked this session — the composer's unlock prompt re-checks with it. */
+    signingKeyLocked: (fromEmail: string) => Promise<PgpIpcResult<boolean>>;
     open: (emailId: string, accountId?: string) => Promise<PgpViewResult>;
     openDraft: (emailId: string, accountId?: string) => Promise<PgpDraftResult>;
     saveAttachment: (emailId: string, accountId: string | undefined, index: number) => Promise<PgpIpcResult<{ saved: boolean; filePath?: string; notScanned?: boolean }>>;
@@ -1764,9 +1825,16 @@ export interface ElectronAPI {
       Promise<{ success: boolean; data?: { deleted: boolean }; error?: string }>;
     toggleCategoryDefinition: (slug: string, enabled: boolean) =>
       Promise<{ success: boolean; error?: string }>;
-    getThreadSummary: (threadId: string) =>
+    /**
+     * The cached summary of a thread, in the account that owns it (the
+     * active one when `accountId` is omitted). Thread ids repeat across
+     * accounts, so a named account that cannot be resolved fails rather than
+     * answering from the active account's cache.
+     */
+    getThreadSummary: (threadId: string, accountId?: string) =>
       Promise<{ success: boolean; data?: ThreadSummaryRecord | null; error?: string }>;
-    saveThreadSummary: (summary: any) =>
+    /** Cache a summary in the account that owns the thread — strictly, as above. */
+    saveThreadSummary: (summary: any, accountId?: string) =>
       Promise<{ success: boolean; error?: string }>;
     /**
      * The first-email split cache row plus main's CURRENT key for the thread
@@ -1859,7 +1927,13 @@ export interface ElectronAPI {
     discardAll: () => Promise<{ success: boolean; data?: { removed: number }; error?: string }>;
   };
   accounts: {
-    setActive: (accountId: string) => Promise<{ success: boolean; error?: string }>;
+    /**
+     * Point main at a configured account. `adding: true` only from the add
+     * flow, whose new account is not in the registry until its first connect
+     * succeeds; any other id the registry does not list is refused
+     * (`success: false`) and main stays where it was.
+     */
+    setActive: (accountId: string, options?: { adding?: boolean }) => Promise<{ success: boolean; error?: string }>;
     rekey: (oldId: string, newId: string) => Promise<{ success: boolean; error?: string }>;
     /**
      * `revocation` (OAuth accounts only): what happened to the grant at the
@@ -1893,6 +1967,14 @@ export interface ElectronAPI {
     available: () => Promise<{ success: boolean; data?: boolean; error?: string }>;
     status: () => Promise<{ success: boolean; data?: SecureStorageStatus; error?: string }>;
     requestAccess: () => Promise<{ success: boolean; data?: SecureStorageAccessResult; error?: string }>;
+  };
+  certificates: {
+    list: (accountId: string) => Promise<{ success: boolean; data?: { imap?: ApprovedCertificate; smtp?: ApprovedCertificate }; error?: string }>;
+    remove: (accountId: string, kind: 'imap' | 'smtp') => Promise<{ success: boolean; data?: { removed: boolean }; error?: string }>;
+    /** The user just started a connect for this account's `kind` server from a
+     *  form: that connect may ask (in main) about an untrusted certificate.
+     *  Rate-limited; `armed` false when asked again too soon. */
+    review: (accountId: string, kind: 'imap' | 'smtp') => Promise<{ success: boolean; data?: { armed: boolean }; error?: string }>;
   };
   notifications: {
     setConfig: (config: unknown) => Promise<{ success: boolean; error?: string }>;

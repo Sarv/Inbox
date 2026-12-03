@@ -13,6 +13,7 @@ import type { EmailRecord , AIErrorInfo, EmailSecurityContext, SenderSignals } f
 import { getMainWindow, requireStorage } from '../shared';
 
 import { ensureBundledAgentPrompts } from './agent-prompt-defaults';
+import { filterAiVerdict } from './filter-ai-skip';
 import { chromiumFetch } from './net-fetch';
 import { readCategorizationSenderHistory } from './sender-history-context';
 const logger = createLogger('ai-categorization-service');
@@ -774,6 +775,11 @@ export class AICategorizationService {
       }
       if (existingCategoryClassification(email) || automaticCategorizationDeferred(email) ||
           isSpamProtectedEmail(email, await storage.getFolder?.(email.folderId), await storage.getFolders?.())) continue;
+      // A filter with "Skip AI checks": never sent, and marked handled so the
+      // run does not pick it again. Unreadable rules: left pending, not sent.
+      const filterVerdict = await filterAiVerdict(storage, email);
+      if (filterVerdict === 'skip') storage.getRepositories?.()?.agent?.markAgentGaveUp?.(email.id, {});
+      if (filterVerdict !== 'run') continue;
       // Body for the LLM prompt — see categorizationBodyOf.
       const body = categorizationBodyOf(email);
       const fromAddr = (email.fromAddress || '').toLowerCase();

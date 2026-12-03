@@ -42,6 +42,8 @@ vi.mock('electron', () => ({
 vi.mock('@sarvinbox/core', async () => ({
   // The real transport rules (pure): which relaxations a config asks for and may have.
   ...(await import('@sarvinbox/core/connection-security')),
+  // The real certificate rules (pure): which failures are an untrusted certificate, and the pin options.
+  ...(await import('../../../../../../packages/core/src/utils/tls')),
   withTimeout: (p: Promise<unknown>) => p,
   accountIdFor: (user: string, host: string) => `acct-${user}-${host}`,
   ImapFlowClient: class {},

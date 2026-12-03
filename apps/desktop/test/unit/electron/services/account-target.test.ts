@@ -6,8 +6,8 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 // strict resolver must never quietly hand back the ACTIVE account's storage for
 // another account — that is a silent read of the wrong cache, or a write of
 // account B's split into account A's database — nor CREATE a database for an id
-// that is not a configured account. The lenient resolver keeps its documented
-// fallback for row actions.
+// that is not a configured account. There is no lenient resolver any more: a
+// named account that cannot be resolved is an error for every caller.
 
 const h = vi.hoisted(() => ({
   current: 'acct-a' as string | null,
@@ -32,8 +32,10 @@ vi.mock('../../../../electron/shared', () => ({
   getSyncEngineFor: (id: string) => h.engines.get(id) ?? null,
   getAllAccountRuntimes: () => h.runtimes,
 }));
-// As in production: ensureAccountRuntime OPENS (creates, migrates, registers)
-// a database for ANY id it is handed — it has no notion of "unknown account".
+// Deliberately PERMISSIVE: this ensureAccountRuntime opens (creates, migrates,
+// registers) a database for ANY id it is handed. Production's checks the
+// registry too, but these tests prove account-target's OWN check — its promise
+// must not rest on a check two modules away.
 vi.mock('../../../../electron/services/accounts-runtime', () => ({
   ensureAccountRuntime: vi.fn(async (id: string) => {
     h.created.push(id);
@@ -43,19 +45,20 @@ vi.mock('../../../../electron/services/accounts-runtime', () => ({
     return rt;
   }),
 }));
-vi.mock('../../../../electron/services/accounts-registry', () => ({
-  readRegistryAccounts: vi.fn(() => {
+vi.mock('../../../../electron/services/accounts-registry', () => {
+  const readRegistryAccounts = vi.fn(() => {
     if (h.registryError) throw h.registryError;
     return h.registry.map((id) => ({ id, email: `${id}@x.test` }));
-  }),
-}));
+  });
+  // As in production: the membership check reads through the THROWING reader.
+  return { readRegistryAccounts, isRegisteredAccountId: (id: string) => readRegistryAccounts().some((a) => a.id === id) };
+});
 
 import {
   openAccountStorages,
   requireAccountStorage,
   requireNamedOrActiveStorage,
   requireTargetAccountId,
-  resolveAccountTarget,
   resolveNamedOrActiveAccountTarget,
 } from '../../../../electron/services/account-target';
 import { readRegistryAccounts } from '../../../../electron/services/accounts-registry';
@@ -176,92 +179,79 @@ describe('requireNamedOrActiveStorage — strict when named, active when not', (
   });
 });
 
-describe('resolveAccountTarget — lenient, unchanged', () => {
-  // Breaks: a row action on another account's message (unified view) hits the
-  // active account's database — the mark-read "Email not found" loop.
-  // Changed deliberately (CASA M-7): the result also names the account whose
-  // storage it is, which the per-account attachment store keys by.
-  it("returns the named account's storage and engine, opening its runtime when needed", async () => {
-    await expect(resolveAccountTarget('acct-b')).resolves.toEqual({
-      storage: B, syncEngine: { name: 'engine-b' }, accountId: 'acct-b',
-    });
-    await expect(resolveAccountTarget('acct-c')).resolves.toEqual({
-      storage: { name: 'storage-acct-c' }, syncEngine: { name: 'engine-acct-c' }, accountId: 'acct-c',
-    });
-    expect(readRegistryAccounts).not.toHaveBeenCalled();
-  });
-
-  // Pinned as the documented contract of the LENIENT resolver (row actions),
-  // which is why the cache handlers must not use it.
-  // Changed deliberately (CASA M-7): the result also names its account. After a
-  // fallback that is the ACTIVE account, never the id that was asked for —
-  // otherwise an attachment read from the active account's mail would be filed
-  // under (and removed with) an account it does not belong to.
-  it('falls back to the active account for no id, the active id, or an unresolvable one', async () => {
+describe('resolveNamedOrActiveAccountTarget — the one resolver, strict when named', () => {
+  // Breaks: the single-account path (a renderer call that names no account,
+  // or names the active one) stops reaching the active account, or pays a
+  // registry read on every call.
+  it('uses the active storage and engine for no id or the active id, naming the active account', async () => {
     const active = { storage: h.active, syncEngine: h.activeEngine, accountId: 'acct-a' };
-    vi.mocked(ensureAccountRuntime).mockResolvedValueOnce(null);
-    await expect(resolveAccountTarget()).resolves.toEqual(active);
-    await expect(resolveAccountTarget('acct-a')).resolves.toEqual(active);
-    await expect(resolveAccountTarget('acct-gone')).resolves.toEqual(active);
-  });
-
-  // Breaks: on the pre-account default slot (no active id yet) the fallback
-  // invents an owner — the requested id, or the literal "undefined" — for
-  // storage that belongs to no account.
-  it('names no account for the default slot before an account is active', async () => {
-    h.current = null;
-    vi.mocked(ensureAccountRuntime).mockResolvedValueOnce(null);
-    await expect(resolveAccountTarget()).resolves.toEqual({
-      storage: h.active, syncEngine: h.activeEngine, accountId: null,
-    });
-    await expect(resolveAccountTarget('acct-gone')).resolves.toMatchObject({ storage: h.active, accountId: null });
-    // A named account that resolves keeps its own id even then.
-    await expect(resolveAccountTarget('acct-b')).resolves.toMatchObject({ storage: B, accountId: 'acct-b' });
-  });
-});
-
-describe('resolveNamedOrActiveAccountTarget — mutations use the named account', () => {
-  it('uses active storage and engine for no id or the active id', async () => {
-    const active = { storage: h.active, syncEngine: h.activeEngine };
     await expect(resolveNamedOrActiveAccountTarget()).resolves.toEqual(active);
+    await expect(resolveNamedOrActiveAccountTarget(null)).resolves.toEqual(active);
     await expect(resolveNamedOrActiveAccountTarget('acct-a')).resolves.toEqual(active);
     expect(ensureAccountRuntime).not.toHaveBeenCalled();
     expect(readRegistryAccounts).not.toHaveBeenCalled();
   });
 
-  it('returns the other account storage and engine together', async () => {
+  // Breaks: a row action on another account's message (unified view) hits the
+  // active account's database — the mark-read "Email not found" loop. The
+  // result names the account whose storage it is (the attachment store and
+  // draft meeting metadata key by it).
+  it("returns a non-active account's own storage and engine together, with its id", async () => {
     await expect(resolveNamedOrActiveAccountTarget('acct-b')).resolves.toEqual({
-      storage: B, syncEngine: { name: 'engine-b' },
+      storage: B, syncEngine: { name: 'engine-b' }, accountId: 'acct-b',
     });
     expect(ensureAccountRuntime).not.toHaveBeenCalled();
   });
 
+  // Breaks: an account whose runtime is not open yet (never viewed this
+  // session) cannot be served at all.
   it('opens only a configured account whose runtime is not open', async () => {
     await expect(resolveNamedOrActiveAccountTarget('acct-c')).resolves.toEqual({
-      storage: { name: 'storage-acct-c' }, syncEngine: { name: 'engine-acct-c' },
+      storage: { name: 'storage-acct-c' }, syncEngine: { name: 'engine-acct-c' }, accountId: 'acct-c',
     });
     expect(ensureAccountRuntime).toHaveBeenCalledWith('acct-c');
   });
 
+  // Breaks: a removed account's late request recreates a blank database, or
+  // writes into the ACTIVE account's — the lenient resolver's old fallback.
   it('rejects a removed account without creating it or using the active account', async () => {
     await expect(resolveNamedOrActiveAccountTarget('acct-gone')).rejects.toThrow(/acct-gone is not available/);
     expect(ensureAccountRuntime).not.toHaveBeenCalled();
     expect(h.created).toEqual([]);
   });
 
-  it('rejects an unavailable configured account instead of falling back', async () => {
+  // Changed deliberately (CASA 3.1.3 / 3.1.4): this USED to be the lenient
+  // resolver's pinned contract — an unresolvable named account fell back to
+  // the active one. A thread id, Message-ID, sender address or label name is
+  // in every account's database, so that fallback trusted senders, deleted
+  // drafts and created labels in the wrong mailbox. It is an error now.
+  it('rejects an unavailable configured account (held for maintenance) instead of falling back', async () => {
     vi.mocked(ensureAccountRuntime).mockResolvedValueOnce(null);
     await expect(resolveNamedOrActiveAccountTarget('acct-c')).rejects.toThrow(/acct-c is not available/);
   });
 
-  it('surfaces registry failures and resolves named accounts before an active account exists', async () => {
+  // Breaks: on the pre-account default slot (no active id yet) the result
+  // invents an owner for storage that belongs to no account, or a named
+  // account is matched to "active" and not resolved at all.
+  it('names no account for the default slot, and still resolves named accounts strictly there', async () => {
     h.current = null;
-    await expect(resolveNamedOrActiveAccountTarget('acct-b')).resolves.toEqual({
-      storage: B, syncEngine: { name: 'engine-b' },
+    await expect(resolveNamedOrActiveAccountTarget()).resolves.toEqual({
+      storage: h.active, syncEngine: h.activeEngine, accountId: null,
     });
+    await expect(resolveNamedOrActiveAccountTarget('acct-b')).resolves.toEqual({
+      storage: B, syncEngine: { name: 'engine-b' }, accountId: 'acct-b',
+    });
+    await expect(resolveNamedOrActiveAccountTarget('acct-gone')).rejects.toThrow(/not available/);
+  });
+
+  // Breaks: an unreadable registry read as "not configured" (or as
+  // "configured") — it must be an error the caller sees, opening nothing. An
+  // account already open needs no registry read.
+  it('surfaces registry failures, opening nothing', async () => {
     h.registryError = new Error('core DB unreadable');
     await expect(resolveNamedOrActiveAccountTarget('acct-c')).rejects.toThrow(/core DB unreadable/);
     expect(ensureAccountRuntime).not.toHaveBeenCalled();
+    await expect(resolveNamedOrActiveAccountTarget('acct-b')).resolves.toMatchObject({ storage: B, accountId: 'acct-b' });
   });
 });
 

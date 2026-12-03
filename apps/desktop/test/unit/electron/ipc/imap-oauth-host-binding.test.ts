@@ -1,3 +1,4 @@
+import { accountIdFor } from '@sarvinbox/core';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 // What breaks if this file fails: an IMAP connect path mints the user's OAuth
@@ -29,6 +30,8 @@ vi.mock('@sarvinbox/core', async () => ({
   ...(await import('../../../helpers/core-log-helpers')),
   // The real transport rules (pure): which relaxations a config asks for and may have.
   ...(await import('@sarvinbox/core/connection-security')),
+  // The real certificate rules (pure): which failures are an untrusted certificate, and the pin options.
+  ...(await import('../../../../../../packages/core/src/utils/tls')),
   withTimeout: (p: Promise<unknown>) => p,
   accountIdFor: (user: string, host?: string) => `acct-${user}-${host ?? ''}`,
   ImapFlowClient: class {
@@ -90,6 +93,7 @@ vi.mock('../../../../electron/services/unified-pipeline-service', () => ({
 }));
 
 import { registerSyncHandlers } from '../../../../electron/ipc/sync-handlers';
+import { clearVerifiedAccounts, takeVerifiedAccount } from '../../../../electron/services/account-add-proof';
 
 const SAVED_APP_PW = { password: 'app-pw', host: 'mail.example.org', allowInsecureTLS: false, allowPlaintext: false };
 
@@ -110,6 +114,7 @@ beforeEach(() => {
   h.probeConnect.mockReset().mockResolvedValue(undefined);
   h.engine.isConnected.mockReset().mockReturnValue(false);
   h.engine.connect.mockReset().mockResolvedValue(undefined);
+  clearVerifiedAccounts();
   registerSyncHandlers();
 });
 
@@ -127,6 +132,25 @@ describe('imap:probeCredentials', () => {
     expect(h.getToken).toHaveBeenCalledWith('gmail', 'me@gmail.com', 'imap', 'imap.evil.example');
     expect(res.success).toBe(false);
     expect(h.probeConnect).not.toHaveBeenCalled();
+  });
+
+  // Breaks (item 4): adding an account. accounts:setActive opens a database for
+  // an account not yet in the registry ONLY on main's own proof that it signed
+  // in — the successful probe every add path makes first.
+  it('records a sign-in proof for exactly the probed address and host when the probe succeeds', async () => {
+    expect(await h.handlers.get('imap:probeCredentials')!({}, GMAIL)).toEqual({ success: true });
+    expect(takeVerifiedAccount(accountIdFor('me@gmail.com', 'imap.evil.example'))).toBe(false);
+    expect(takeVerifiedAccount(accountIdFor('me@gmail.com', 'imap.gmail.com'))).toBe(true);
+  });
+
+  // Breaks: a probe that FAILED (bad password, refused token destination)
+  // still let the window activate an unlisted account.
+  it('records no proof when the probe fails or is refused', async () => {
+    h.probeConnect.mockRejectedValueOnce(new Error('AUTHENTICATIONFAILED'));
+    expect((await h.handlers.get('imap:probeCredentials')!({}, GMAIL)).success).toBe(false);
+    expect((await h.handlers.get('imap:probeCredentials')!({}, EVIL)).success).toBe(false);
+    expect(takeVerifiedAccount(accountIdFor('me@gmail.com', 'imap.gmail.com'))).toBe(false);
+    expect(takeVerifiedAccount(accountIdFor('me@gmail.com', 'imap.evil.example'))).toBe(false);
   });
 });
 
@@ -162,12 +186,19 @@ describe('imap:connect', () => {
   // relaxations for the password. Breaks: a stale (or forged) "allow
   // self-signed" / 'none' on the OAuth config sends the vaulted password to a
   // man-in-the-middle the moment the account heals.
+  //
+  // Changed deliberately (certificate pinning, CASA 4.1.2): the dialled config
+  // used to carry `allowInsecureTLS: false`; the retired switch is now dropped,
+  // and a pin on the OAuth config is dropped too (only main's store has pins).
   it('sends the healed password no more loosely than it was saved for', async () => {
     h.getAccountSecrets.mockResolvedValue({ imap: SAVED_APP_PW });
-    await h.handlers.get('imap:connect')!({}, { ...GMAIL, host: 'mail.example.org', port: 143, secure: false, security: 'none', allowInsecureTLS: true }, 'acct-1');
+    await h.handlers.get('imap:connect')!({}, { ...GMAIL, host: 'mail.example.org', port: 143, secure: false, security: 'none', allowInsecureTLS: true, certificatePin: { sha256: 'AB', pem: 'FROM-THE-WINDOW' } }, 'acct-1');
     expect(h.engine.connect).toHaveBeenCalledWith(expect.objectContaining({
-      authMethod: 'password', password: 'app-pw', allowInsecureTLS: false, security: 'starttls',
+      authMethod: 'password', password: 'app-pw', security: 'starttls',
     }));
+    const dialled = (h.engine.connect.mock.calls.at(-1) as unknown[])[0];
+    expect(dialled).not.toHaveProperty('allowInsecureTLS');
+    expect(dialled).not.toHaveProperty('certificatePin');
   });
 
   // The fallback password is bound to its server too. Breaks: a refused token

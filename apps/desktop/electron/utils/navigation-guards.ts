@@ -16,9 +16,15 @@
  * For a subframe the frame guard also passes where the navigation comes from:
  * the frame's current URL and the URL of the frame that started it. Only the
  * extension-panel rule reads them (see isPanelNavigationAllowed).
+ *
+ * The window-open guard sits here too: a `window.open` / `target="_blank"`
+ * request never opens an Electron window, and its address goes to the same
+ * `openExternal` dependency. main.ts passes the external-link gate as that
+ * dependency for both, so every web address leaving the window — however it
+ * was asked for — is checked and, when untrusted, warned about first.
  */
 
-import { urlSchemeForLog } from '@sarvinbox/core';
+import { errorDiagnostic, urlSchemeForLog } from '@sarvinbox/core';
 
 import {
   classifyNavigation,
@@ -44,8 +50,14 @@ export interface GuardedNavigation {
 }
 
 export interface NavigationGuardDeps {
-  openExternal: (url: string) => Promise<void>;
+  /** Hands a web address to the OS. main.ts passes the external-link gate. */
+  openExternal: (url: string) => Promise<unknown>;
   warn: (message: string, ...args: unknown[]) => void;
+}
+
+/** The slice of a WebContents the window-open guard needs. */
+export interface WindowOpenGuardTarget {
+  setWindowOpenHandler(handler: (details: { url: string }) => { action: 'deny' }): void;
 }
 
 /**
@@ -84,7 +96,8 @@ export function installNavigationGuards(
     if (verdict === 'allow') return;
     event.preventDefault();
     if (verdict === 'external') {
-      deps.openExternal(url).catch((err) => deps.warn('[Main] openExternal failed:', err));
+      // The failure's kind only: its message can quote the address.
+      deps.openExternal(url).catch((err) => deps.warn('[Main] openExternal failed:', errorDiagnostic(err)));
     } else {
       // The scheme only: a frame navigation starts inside an email body, so
       // the rest of the URL is the mail's (its host, path and query).
@@ -102,4 +115,19 @@ export function installNavigationGuards(
   // but not from replacing its own content. This is the backstop that markup
   // the renderer did not anticipate cannot get past.
   contents.on('will-frame-navigate', (event) => apply(event, event.isMainFrame ? 'top' : 'frame'));
+}
+
+/**
+ * Every `window.open` / `target="_blank"` request in the window: no Electron
+ * window ever opens, and the address goes to `deps.openExternal` (the
+ * external-link gate, which refuses anything but http, https and mailto and
+ * warns before an untrusted host). An email's links are rewritten to
+ * `target="_blank"` (forceLinksExternal), so this is the path a link click
+ * takes whenever the frame's click listener has not attached yet.
+ */
+export function installWindowOpenGuard(contents: WindowOpenGuardTarget, deps: NavigationGuardDeps): void {
+  contents.setWindowOpenHandler(({ url }) => {
+    deps.openExternal(url).catch((err) => deps.warn('[Main] openExternal failed:', errorDiagnostic(err)));
+    return { action: 'deny' };
+  });
 }

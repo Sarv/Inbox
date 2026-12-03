@@ -8,15 +8,20 @@
  * user is pointed at the pages where they can do it themselves. A password
  * account keeps nothing but the password.
  */
+import {
+  GOOGLE_PERMISSIONS_URL,
+  MICROSOFT_PERSONAL_CONSENT_URL,
+  MICROSOFT_WORK_APPS_URL,
+} from '@sarvinbox/core/app-links';
 import { X } from 'lucide-react';
 import type { ReactNode } from 'react';
 
 import { openExternalLink } from '../../utils/open-external';
 import { Tooltip } from '../Tooltip';
 
-export const MICROSOFT_PERSONAL_CONSENT_URL = 'https://account.live.com/consent/Manage';
-export const MICROSOFT_WORK_APPS_URL = 'https://myapps.microsoft.com';
-export const GOOGLE_PERMISSIONS_URL = 'https://myaccount.google.com/permissions';
+// The addresses live on the app-links list, which main's external-link gate
+// opens without a warning; re-exported under the names this module always had.
+export { GOOGLE_PERMISSIONS_URL, MICROSOFT_PERSONAL_CONSENT_URL, MICROSOFT_WORK_APPS_URL };
 
 const linkClass = 'font-medium text-primary underline underline-offset-2 hover:text-primary/80';
 

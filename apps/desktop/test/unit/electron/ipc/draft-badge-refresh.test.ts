@@ -44,10 +44,10 @@ vi.mock('../../../../electron/services/outbox-service', () => ({
   notifyOutboxChanged: vi.fn(),
 }));
 vi.mock('../../../../electron/services/accounts-runtime', () => ({ ensureAccountRuntime: vi.fn() }));
-vi.mock('../../../../electron/services/account-target', () => ({ resolveAccountTarget: vi.fn() }));
+vi.mock('../../../../electron/services/account-target', () => ({ resolveNamedOrActiveAccountTarget: vi.fn() }));
 
 import { registerDraftHandlers, deleteDraftsForThread } from '../../../../electron/ipc/draft-handlers';
-import { resolveAccountTarget } from '../../../../electron/services/account-target';
+import { resolveNamedOrActiveAccountTarget } from '../../../../electron/services/account-target';
 
 /** A storage whose raw handle answers the draft queries, and which records the
  *  read-model catch-up the badge depends on. */
@@ -88,7 +88,7 @@ describe('discarding a draft refreshes the folder badge', () => {
   // 5-second safety pump gets to it.
   it('asks for the read-model catch-up after the local delete', async () => {
     const storage = makeStorage([{ message_id: '<d1@x>', uid: 7 }]);
-    vi.mocked(resolveAccountTarget).mockResolvedValue({
+    vi.mocked(resolveNamedOrActiveAccountTarget).mockResolvedValue({
       storage,
       syncEngine: onlineEngine({ selectFolder: async () => {}, deleteAndExpunge: vi.fn(async () => {}) }),
     } as never);
@@ -103,7 +103,7 @@ describe('discarding a draft refreshes the folder badge', () => {
   // when the IMAP half fails — offline, or on a connection that just died.
   it('asks for it even when the server copy cannot be removed', async () => {
     const storage = makeStorage([{ message_id: '<d1@x>', uid: 7 }]);
-    vi.mocked(resolveAccountTarget).mockResolvedValue({
+    vi.mocked(resolveNamedOrActiveAccountTarget).mockResolvedValue({
       storage,
       syncEngine: {
         isConnected: () => true,
@@ -123,7 +123,7 @@ describe('discarding a draft refreshes the folder badge', () => {
   // same raw delete, same stale badge, with nobody around to blame it on.
   it('asks for it when the send path clears a thread\'s drafts', async () => {
     const storage = makeStorage([{ message_id: '<d1@x>', uid: 7 }]);
-    vi.mocked(resolveAccountTarget).mockResolvedValue({
+    vi.mocked(resolveNamedOrActiveAccountTarget).mockResolvedValue({
       storage,
       syncEngine: onlineEngine({ selectFolder: async () => {}, deleteAndExpunge: vi.fn(async () => {}) }),
     } as never);
@@ -138,7 +138,7 @@ describe('discarding a draft refreshes the folder badge', () => {
   it('still completes the discard when the storage cannot drain', async () => {
     const storage = makeStorage([{ message_id: '<d1@x>', uid: 7 }]) as Partial<ReturnType<typeof makeStorage>>;
     delete storage.scheduleReadModelDrain;
-    vi.mocked(resolveAccountTarget).mockResolvedValue({
+    vi.mocked(resolveNamedOrActiveAccountTarget).mockResolvedValue({
       storage,
       syncEngine: onlineEngine({ selectFolder: async () => {}, deleteAndExpunge: vi.fn(async () => {}) }),
     } as never);

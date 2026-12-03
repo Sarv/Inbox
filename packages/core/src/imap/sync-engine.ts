@@ -23,6 +23,7 @@ import { detectProvider, type EmailProvider } from '../utils/provider';
 import { withStallTimeout, isTimeoutError } from '../utils/timeout';
 
 import { attachmentScanNodes } from './attachment-scan-metadata';
+import { AttachmentSizeLimitError } from './attachment-size-limit';
 import {
   base64DecodeShort,
   countNonBase64Bytes,
@@ -36,7 +37,7 @@ import { mapEnvelopeFields } from './envelope-mapper';
 import { isFolderSyncEnabled, folderHeadersOnly } from './folder-sync-policy';
 import { FolderSyncer, type FolderSyncResult } from './folder-syncer';
 import type { AutocryptSink } from './header-stage';
-import { getSuggestedBackoffMs, isStartTlsUnavailableError } from './imap-errors';
+import { getSuggestedBackoffMs, isSecurityRefusalError } from './imap-errors';
 import { fetchPaceFor, fetchSizeAfterFailure, nextFetchSize, type FetchPace } from './incremental-fetch';
 import { isSarvHost } from './label-strategy';
 import { MessageProcessor, isExpectedMessage, type IngestServerActions } from './message-processor';
@@ -2253,11 +2254,12 @@ export class SyncEngine {
               this.requeueBodyFetch(item);
               return 'connection_error';
             }
-            // The server would not encrypt a new connection (CASA M-5). Not this
-            // message's fault: no strike, keep it queued, and stop draining —
-            // the account is now refused (no reconnects) until it connects
-            // again, which resumes the queue like any reconnect.
-            if (isStartTlsUnavailableError(error)) {
+            // The server would not encrypt a new connection (CASA M-5), or its
+            // certificate is not trusted (CASA 4.1.2). Not this message's fault:
+            // no strike, keep it queued, and stop draining — the account is now
+            // refused (no reconnects) until it connects again, which resumes the
+            // queue like any reconnect.
+            if (isSecurityRefusalError(error)) {
               this.requeueBodyFetch(item);
               return 'security_error';
             }
@@ -2533,7 +2535,8 @@ export class SyncEngine {
       if (!node || name !== expectedName || !client.downloadPart) throw new Error('The selected MIME attachment changed or is unavailable');
       const content = await client.downloadPart(uid, partId, { maxBytes, signal, timeoutMs: 90_000, ...(onProgress ? { onProgress } : {}) });
       if (signal?.aborted) { content?.fill(0); throw new Error('Attachment scan cancelled'); }
-      if (!content?.length || content.length > maxBytes) throw new Error('Attachment is empty or exceeds the scan limit');
+      if (!content?.length) throw new Error('Attachment is empty');
+      if (content.length > maxBytes) { content.fill(0); throw new AttachmentSizeLimitError('Attachment exceeds the scan limit'); }
       // A short decode may be text mislabelled base64, which the open path then
       // serves RAW — bytes this scan never saw. It cannot read the raw part to
       // tell (that would be a second, unbounded fetch), so it refuses the same

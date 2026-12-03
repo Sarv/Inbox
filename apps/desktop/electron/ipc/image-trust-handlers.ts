@@ -6,8 +6,9 @@
  * Every channel takes an optional `accountId`. The reading pane can show a
  * message of an account that is not the active one (the unified "All Inboxes"
  * view), and "Load images" on it must be remembered in THAT account's database
- * — a sender address exists in every mailbox, so the lenient resolver's
- * fall-back-to-active would silently file account B's choice under account A.
+ * — a sender address exists in every mailbox, so a fall-back-to-active (what
+ * the since-removed lenient resolver did) would silently file account B's
+ * choice under account A.
  * A named account is therefore resolved strictly (an unknown one is an error
  * the renderer sees and retries); no id means the active account, as before.
  */

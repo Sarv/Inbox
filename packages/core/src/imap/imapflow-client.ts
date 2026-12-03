@@ -54,8 +54,9 @@ import { logger } from '../utils/logger';
 import { messageIdKey } from '../utils/message-id';
 import { createMutex, type Mutex } from '../utils/mutex';
 import { withTimeout, withStallTimeout, isTimeoutError } from '../utils/timeout';
-import { resolveTlsOptions } from '../utils/tls';
+import { CERTIFICATE_UNTRUSTED, certificateUntrustedMessage, resolveTlsOptions, untrustedCertificateCode } from '../utils/tls';
 
+import { AttachmentSizeLimitError } from './attachment-size-limit';
 import { acquireConnectionSlot, type ConnectionPriority } from './connection-budget';
 import { GMAIL_NATIVE_CATEGORY_SLUGS, modifyGmailNativeCategories, type GmailNativeCategory } from './gmail-category-api';
 import { isConnectionError, isAuthError, STARTTLS_UNAVAILABLE } from './imap-errors';
@@ -301,8 +302,10 @@ export class ImapFlowClient extends EventEmitter implements IIMAPClient {
       // maxIdleTime (10 min) so a healthy IDLE refresh always resets it first;
       // 13 min gives the refresh room without letting a wedged socket linger.
       socketTimeout: 13 * 60 * 1000,
-      // Certificate verification ON unless the account opted out (never for
-      // OAuth), plus the TLS 1.2 floor — the same resolver the SMTP client uses.
+      // Certificate verification is always on, with the TLS 1.2 floor; a pinned
+      // password account accepts exactly its approved certificate. The same
+      // resolver the SMTP client uses. Plain data on the config, so every
+      // pooled, background and reconnecting connection builds the same check.
       tls: resolveTlsOptions(config),
     };
 
@@ -312,6 +315,7 @@ export class ImapFlowClient extends EventEmitter implements IIMAPClient {
       secure: options.secure,
       security: resolveConnectionSecurity(config),
       starttls: options.doSTARTTLS ? 'required' : options.secure ? 'n/a' : 'if offered',
+      certificate: options.tls?.ca ? 'approved certificate only' : 'system trust',
     });
 
     const client = new ImapFlow(options);
@@ -414,6 +418,14 @@ export class ImapFlowClient extends EventEmitter implements IIMAPClient {
       // network error or treats it as a rejected password.
       if (isImapFlowStarttlsRefusal(err)) {
         throw new IMAPError(starttlsUnavailableMessage('incoming', config.host), STARTTLS_UNAVAILABLE, (err as Error).message);
+      }
+      // The handshake refused the server's certificate (CASA 4.1.2): self-signed
+      // or from an unknown issuer with no approved certificate, or not the one
+      // the account approved. Settled until the user approves one, and the
+      // password was never sent — the same treatment as the STARTTLS refusal.
+      const certificateCode = untrustedCertificateCode(err);
+      if (certificateCode) {
+        throw new IMAPError(certificateUntrustedMessage('incoming', config.host, config.port), CERTIFICATE_UNTRUSTED, certificateCode);
       }
       // The connect sequence runs several commands (CAPABILITY, LOGIN, ENABLE
       // QRESYNC/CONDSTORE, NAMESPACE, ID…). A bare "Command failed" hides WHICH
@@ -1376,7 +1388,7 @@ export class ImapFlowClient extends EventEmitter implements IIMAPClient {
       if (!metadata || metadata.uid !== uid || typeof messageSize !== 'number' || !Number.isSafeInteger(messageSize) || messageSize <= 0) {
         throw new Error('Attachment message size is unavailable');
       }
-      if (messageSize > wireLimit) throw new Error('Attachment message exceeds the download byte limit');
+      if (messageSize > wireLimit) throw new AttachmentSizeLimitError('Attachment message exceeds the download byte limit');
       // ImapFlow's limiter truncates at maxBytes. Request one sentinel byte so
       // our actual-byte check can distinguish a complete part from truncation,
       // while bounding the upstream decoding pipeline as well as this collector.
@@ -1400,7 +1412,7 @@ export class ImapFlowClient extends EventEmitter implements IIMAPClient {
         bytes += buffer.length;
         if (bytes > maxBytes) {
           buffer.fill(0);
-          throw new Error('Attachment exceeds the scan byte limit');
+          throw new AttachmentSizeLimitError('Attachment exceeds the scan byte limit');
         }
         chunks.push(buffer);
         options?.onProgress?.(bytes);

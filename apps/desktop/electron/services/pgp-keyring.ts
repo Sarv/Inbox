@@ -25,6 +25,7 @@ import {
   generateKeyPair,
   inspectKey,
   parseAutocryptHeader,
+  PGP_FAILURE_MESSAGE,
   PgpKeyError,
   pickEncryptionKey,
   protectPrivateKey,
@@ -59,14 +60,21 @@ export const FAILED_LOOKUP_TTL_MS = 5 * 60 * 1000;
 /** Source tiers, most trusted first. */
 const SOURCE_ORDER: readonly PgpKeySource[] = ['manual', 'wkd', 'keyserver', 'autocrypt'];
 
-export type PgpKeyringErrorCode = 'passphrase-required' | 'not-found' | 'locked' | 'address-mismatch';
+/**
+ * Why the keyring refused — for the caller's branch and the local log only:
+ * - `passphrase-required`: a passphrase is needed and none was given.
+ * - `not-found`: no such own key, or none for the address.
+ * - `locked`: the key needed is passphrase-protected and not unlocked this session.
+ */
+export type PgpKeyringErrorCode = 'passphrase-required' | 'not-found' | 'locked';
 
+/**
+ * A keyring refusal. Its message is always PGP_FAILURE_MESSAGE, whatever the
+ * cause (CASA 4.1.4) — it names no key and no address; the cause is the code.
+ */
 export class PgpKeyringError extends Error {
-  constructor(
-    message: string,
-    public readonly code: PgpKeyringErrorCode,
-  ) {
-    super(message);
+  constructor(public readonly code: PgpKeyringErrorCode) {
+    super(PGP_FAILURE_MESSAGE);
     this.name = 'PgpKeyringError';
   }
 }
@@ -157,7 +165,7 @@ export class PgpKeyring {
   async generateOwnKey(input: { name: string; email: string; passphrase?: string }): Promise<OwnKeySummary> {
     const useKeychain = this.keychainAvailable();
     if (!useKeychain && !input.passphrase) {
-      throw new PgpKeyringError('A passphrase is needed: this system has no keychain to protect the key', 'passphrase-required');
+      throw new PgpKeyringError('passphrase-required');
     }
     const generated = await generateKeyPair({
       name: input.name,
@@ -178,7 +186,7 @@ export class PgpKeyring {
   async importOwnKey(armored: string, passphrase?: string): Promise<OwnKeySummary[]> {
     const keys = (await readAllKeys(armored)).filter((key) => key.isPrivate());
     if (keys.length === 0) {
-      throw new PgpKeyError('This is a public key; importing your own key needs the private key', 'not-private');
+      throw new PgpKeyError('not-private');
     }
     const useKeychain = this.keychainAvailable();
     const imported: OwnKeySummary[] = [];
@@ -186,16 +194,14 @@ export class PgpKeyring {
       const original = key.armor();
       const protectedOnDisk = (await inspectKey(original)).isPassphraseProtected;
       if (protectedOnDisk && !passphrase) {
-        throw new PgpKeyringError('This key is protected by a passphrase', 'passphrase-required');
+        throw new PgpKeyringError('passphrase-required');
       }
       const unlocked = protectedOnDisk ? await unlockPrivateKey(original, passphrase as string) : original;
       if (useKeychain) {
         imported.push(await this.storeOwn(unlocked, null));
         continue;
       }
-      if (!passphrase) {
-        throw new PgpKeyringError('A passphrase is needed: this system has no keychain to protect the key', 'passphrase-required');
-      }
+      if (!passphrase) throw new PgpKeyringError('passphrase-required');
       const lockedCopy = protectedOnDisk ? original : await protectPrivateKey(unlocked, passphrase);
       imported.push(await this.storeOwn(unlocked, lockedCopy));
     }
@@ -229,7 +235,7 @@ export class PgpKeyring {
 
   private requireOwn(fingerprint: string): OwnKeyRow {
     const row = this.deps.store.getOwnKey(fingerprint);
-    if (!row) throw new PgpKeyringError('No such key', 'not-found');
+    if (!row) throw new PgpKeyringError('not-found');
     return row;
   }
 
@@ -255,10 +261,10 @@ export class PgpKeyring {
 
   /** A backup of an own key, protected with `passphrase` whatever it is protected with here. */
   async exportOwnKey(fingerprint: string, passphrase: string): Promise<string> {
-    if (!passphrase) throw new PgpKeyringError('A backup needs a passphrase', 'passphrase-required');
+    if (!passphrase) throw new PgpKeyringError('passphrase-required');
     const row = this.requireOwn(fingerprint);
     const privateKey = await this.openOwn(row);
-    if (!privateKey) throw new PgpKeyringError('Unlock this key before backing it up', 'locked');
+    if (!privateKey) throw new PgpKeyringError('locked');
     return protectPrivateKey(privateKey.armor(), passphrase);
   }
 
@@ -301,7 +307,7 @@ export class PgpKeyring {
   /**
    * The key to sign mail from `email` with. Null when the user has no key for
    * that address; THROWS `locked` when the only one is locked, so the send
-   * fails with "unlock your key" rather than going out unsigned.
+   * fails rather than going out unsigned.
    */
   async signingKeyFor(email: string): Promise<PrivateKey | null> {
     const rows = await this.ownRowsFor(email);
@@ -310,7 +316,7 @@ export class PgpKeyring {
       const key = await this.openOwn(row);
       if (key) return key;
     }
-    throw new PgpKeyringError(`The key for ${normalizeEmail(email)} is locked`, 'locked');
+    throw new PgpKeyringError('locked');
   }
 
   /**

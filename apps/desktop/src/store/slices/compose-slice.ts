@@ -2,7 +2,7 @@ import type { EmailRecord, SendAttachment } from '@sarvinbox/core';
 
 import { readUndoSendDelayMs } from '../../utils/app-settings';
 import { effectiveSmtpConfig } from '../helpers';
-import type { ComposeSlice, SliceCreator } from '../types';
+import type { ComposeSlice, RestoreDraft, SliceCreator } from '../types';
 
 /** A Message-ID is `<...>`; a row id is `<base36>-<hex>` (see core's generateId). */
 export function looksLikeMessageId(value: string): boolean {
@@ -71,6 +71,16 @@ function attachmentByteLength(file: SendAttachment): number {
 // delayed send immediately instead of silently cancelling it. Cleared by
 // undoSend (intentional cancel) and when the timeout fires naturally.
 let pendingFlush: ((early?: boolean) => Promise<void>) | null = null;
+
+/**
+ * What reopens the composer a send came from, holding what it held: the inline
+ * reply or forward through `restoreDraft` (the thread view seeds itself from
+ * it), the popup by reopening the compose window too (App hands it the draft).
+ */
+const reopenComposer = (draft: RestoreDraft) => ({
+  restoreDraft: draft,
+  ...(draft.isInline === false ? { compose: { isOpen: true, mode: draft.mode, replyToEmail: draft.replyToEmail } } : {}),
+});
 
 export const createComposeSlice: SliceCreator<ComposeSlice> = (set, get) => ({
   compose: {
@@ -160,19 +170,8 @@ export const createComposeSlice: SliceCreator<ComposeSlice> = (set, get) => ({
       threadEmails: filtered,
       pendingSend: null,
       sendingStatus: 'idle',
-      restoreDraft: pendingSend.draft,
+      ...reopenComposer(pendingSend.draft),
     });
-
-    // For popup compose (not inline), reopen the compose window
-    if (pendingSend.draft.isInline === false) {
-      set({
-        compose: {
-          isOpen: true,
-          mode: pendingSend.draft.mode,
-          replyToEmail: pendingSend.draft.replyToEmail,
-        },
-      });
-    }
 
     console.log('[Store] Undo send — cancelled held outbox send, restoring draft');
   },
@@ -319,6 +318,18 @@ export const createComposeSlice: SliceCreator<ComposeSlice> = (set, get) => ({
     // Store draft info and schedule actual send after delay
     const { draft, draftCleanup, ...sendOptions } = options;
 
+    // Main refused the send because it must be signed with a key still locked
+    // this session (`code: 'locked'`, the only cause it names; nothing was
+    // queued). The composer closed when Send was pressed, so it is reopened
+    // with what it held — the draft row was never deleted — and the unlock
+    // prompt; after unlocking, the user sends again. Without a draft there is
+    // no composer to reopen, and it is an ordinary failure.
+    const refusedLocked = (result: { code?: 'locked' } | undefined): boolean => {
+      if (result?.code !== 'locked' || !draft) return false;
+      set({ sendingStatus: 'idle', ...reopenComposer({ ...draft, pgpUnlock: { encrypt: sendOptions.pgp?.encrypt === true, sign: true } }) });
+      return true;
+    };
+
     const payload = {
       to: sendOptions.to,
       cc: sendOptions.cc,
@@ -343,6 +354,7 @@ export const createComposeSlice: SliceCreator<ComposeSlice> = (set, get) => ({
     if (scheduledAt !== null) {
       try {
         const res = await window.electronAPI.smtp.scheduleSend(payload, scheduledAt);
+        if (refusedLocked(res)) return;
         if (!res?.success) throw new Error(res?.error || 'Failed to schedule send');
       } catch (error) {
         // Nothing was persisted: keep the draft and surface the failure rather
@@ -374,6 +386,10 @@ export const createComposeSlice: SliceCreator<ComposeSlice> = (set, get) => ({
     let sendId: number | null = null;
     try {
       const enq = await window.electronAPI.smtp.sendWithUndo(payload, undoDelayMs);
+      if (refusedLocked(enq)) {
+        set({ threadEmails: get().threadEmails.filter(e => e.id !== optimisticId) });
+        return;
+      }
       if (enq?.success && typeof enq.id === 'number') {
         sendId = enq.id;
       } else {

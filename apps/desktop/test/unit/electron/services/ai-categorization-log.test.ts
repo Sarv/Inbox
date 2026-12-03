@@ -30,6 +30,8 @@ vi.mock('../../../../electron/shared', () => ({
   requireStorage: () => ({
     getEmail: async () => email(),
     getEligibleEmailsForAI: () => { if (h.eligibleFails) throw h.eligibleFails; return [email()]; },
+    // No filters in this mailbox (the categorizer asks before sending).
+    getEnabledFilterRules: async () => [],
     getFolders: async () => [{ path: 'INBOX' }],
     getFolder: async () => ({ path: 'INBOX' }),
     getEnabledCategoryDefinitions: () => h.defs,

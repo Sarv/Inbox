@@ -1,6 +1,9 @@
 // @vitest-environment happy-dom
+import { getLogLevel, setLogLevel, setLogSink } from '@sarvinbox/core/logger';
+import { PGP_FAILURE_MESSAGE } from '@sarvinbox/core/pgp-failure';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import { captureLogs } from '../../../../../../packages/core/src/test-support/log-capture';
 import type { LocalCalendarAvailability } from '../../../../src/types/local-calendar';
 import { savedDraftContent, textToParagraphsHtml } from '../../../../src/utils/saved-draft-content';
 
@@ -102,7 +105,7 @@ describe('savedDraftContent, app-local calendar availability', () => {
   it('still refuses encrypted placeholder content when metadata exists but the key is locked', async () => {
     vi.spyOn(console, 'warn').mockImplementation(() => {});
     const lookup = vi.fn(async () => ({ success: true, data: availability }));
-    const api = bridge({ getCalendarAvailability: lookup, openDraft: { ok: false, code: 'locked', error: 'Unlock your key' } });
+    const api = bridge({ getCalendarAvailability: lookup, openDraft: { ok: false, code: 'locked', error: PGP_FAILURE_MESSAGE } });
     expect(await savedDraftContent({ id: 'encrypted-row', messageId: '<locked@example.test>', pgpStatus: 'encrypted', cleanBody: 'Encrypted message' })).toBeNull();
     expect(api.emails.getAttachmentBase64).not.toHaveBeenCalled();
   });
@@ -147,13 +150,24 @@ describe('savedDraftContent, encrypted drafts', () => {
     expect((await savedDraftContent({ id: 'd1', pgpStatus: 'encrypted' }))?.htmlContent).toBe('<p>a</p><p>b</p>');
   });
 
+  // Changed deliberately: the line used to be a raw console.warn that also carried main's sentence.
   // Breaks: a draft that cannot be decrypted (no key, locked key) opens as its placeholder —
-  // and the next autosave replaces the real draft with the word "Encrypted message".
+  // and the next autosave replaces the real draft with the word "Encrypted message". The log
+  // line names the code only, through the shared logger.
   it('opens nothing when the draft cannot be decrypted', async () => {
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
-    bridge({ openDraft: { ok: false, code: 'locked', error: 'Unlock your key' } });
-    expect(await savedDraftContent({ id: 'd1', pgpStatus: 'encrypted' })).toBeNull();
-    expect(warn).toHaveBeenCalledWith('[Draft] Encrypted draft could not be opened:', 'locked', 'Unlock your key');
+    const logs = captureLogs({ setLogSink, setLogLevel, getLogLevel });
+    try {
+      for (const code of ['locked', 'failed'] as const) {
+        bridge({ openDraft: { ok: false, code, error: PGP_FAILURE_MESSAGE } });
+        expect(await savedDraftContent({ id: 'd1', pgpStatus: 'encrypted' })).toBeNull();
+      }
+      expect(logs.lines).toEqual([
+        "[WARN] [Draft] Encrypted draft could not be opened { code: 'locked' }",
+        "[WARN] [Draft] Encrypted draft could not be opened { code: 'failed' }",
+      ]);
+    } finally {
+      logs.stop();
+    }
   });
 
   // Breaks: a signed (not encrypted) draft is sent to the decrypter and fails to open.

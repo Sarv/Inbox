@@ -2,7 +2,7 @@ import { describe, it, expect } from 'vitest';
 
 import type { FilterAction, FilterCondition, FilterRule } from '../../../src/types/filters';
 import type { EmailRecord } from '../../../src/types/models';
-import { collectFilterActions, computeFilterActionResult, emailMatchesRule } from '../../../src/utils/filters';
+import { collectFilterActions, computeFilterActionResult, emailMatchesRule, filterSkipsAI } from '../../../src/utils/filters';
 
 // Filter rules run on EVERY ingested message and can mark read / move / delete.
 // A false positive silently files away real mail, so each operator, the AND/OR
@@ -388,6 +388,43 @@ describe('computeFilterActionResult', () => {
 
   it('returns the email untouched for an empty action list', () => {
     expect(computeFilterActionResult(inboxEmail(), [], folders))
+      .toEqual({ tags: '|INBOX|', folderId: 'f-inbox', changed: false });
+  });
+});
+
+describe('filterSkipsAI ("Skip AI checks")', () => {
+  const fromAcme = cond('from', 'contains', 'billing@acmecorp.com');
+
+  // Breaks: a filter with "Skip AI checks" stops keeping the AI away from the
+  // mail it matches, or keeps it away from mail it does not match.
+  it('is true only for mail an enabled skipAI rule matches', () => {
+    const rules = [rule({ conditions: [fromAcme], actions: [{ type: 'skipAI' }] })];
+    expect(filterSkipsAI(makeEmail(), rules)).toBe(true);
+    expect(filterSkipsAI(makeEmail({ fromAddress: 'someone@else.test', fromName: 'Else' }), rules)).toBe(false);
+  });
+
+  // Breaks: a turned-off filter, or a matching filter without the option,
+  // still keeps the AI away.
+  it('ignores disabled rules and rules without the option', () => {
+    expect(filterSkipsAI(makeEmail(), [rule({ enabled: false, conditions: [fromAcme], actions: [{ type: 'skipAI' }] })])).toBe(false);
+    expect(filterSkipsAI(makeEmail(), [rule({ conditions: [fromAcme], actions: [{ type: 'star' }] })])).toBe(false);
+    expect(filterSkipsAI(makeEmail(), [])).toBe(false);
+  });
+
+  // Breaks: the AI decision disagrees with sync-time filtering about which
+  // rules run, when a higher-priority rule says "stop processing".
+  it('honours priority and stopProcessing exactly as sync does', () => {
+    const stopper = rule({ id: 'stop', priority: 10, conditions: [fromAcme], actions: [{ type: 'star' }], stopProcessing: true });
+    const skipper = rule({ id: 'skip', priority: 1, conditions: [fromAcme], actions: [{ type: 'skipAI' }] });
+    expect(filterSkipsAI(makeEmail(), [skipper, stopper])).toBe(false);
+    expect(filterSkipsAI(makeEmail(), [{ ...skipper, priority: 20 }, stopper])).toBe(true);
+  });
+
+  // Breaks: "Skip AI checks" changes the email itself at sync time (a tag, a
+  // flag or a move), which the server would never hear about.
+  it('changes nothing on the email when applied', () => {
+    const folders = [{ id: 'f-inbox', path: 'INBOX' }];
+    expect(computeFilterActionResult({ tags: '|INBOX|', folderId: 'f-inbox' }, [{ type: 'skipAI' }], folders))
       .toEqual({ tags: '|INBOX|', folderId: 'f-inbox', changed: false });
   });
 });

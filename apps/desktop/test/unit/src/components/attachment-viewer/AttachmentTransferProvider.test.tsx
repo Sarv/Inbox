@@ -253,11 +253,12 @@ describe('App-owned nonblocking attachment preparation', () => {
   });
 
   it('retries a failed prepared preview through the host scan gate', async () => {
-    prepareAttachmentPreview.mockResolvedValueOnce({ success: false, error: 'Download blocked: scanning failed. Try again when the scanner is available.' });
+    prepareAttachmentPreview.mockResolvedValueOnce({ success: false, error: 'Download blocked: the scanner could not be reached. Check your connection and try again.' });
     const mounted = render(screen());
     fire(mounted.byLabel('Open report.pdf'), 'click');
     await settle();
-    expect(mounted.find('[role="alert"]')?.textContent).toContain('scanning failed');
+    // A failed scan says why (it was one generic "scanning failed" message for every cause).
+    expect(mounted.find('[role="alert"]')?.textContent).toContain('the scanner could not be reached');
     expect(mounted.find('iframe')).toBeNull();
     fire(openButton('Try again'), 'click');
     await settle();
@@ -364,7 +365,7 @@ describe('App-owned nonblocking attachment preparation', () => {
     expect(prepareAttachmentPreview).toHaveBeenLastCalledWith('email-1', 'report.pdf', 'account-a', expect.any(String));
     selectedAccount = 'account-b';
     mounted.rerender(content());
-    await resolve(pending, { success: false, error: 'Download blocked: scanning failed. Try again when the scanner is available.' });
+    await resolve(pending, { success: false, error: 'Download blocked: the scanner could not be reached. Check your connection and try again.' });
     fire(openButton('Try again'), 'click');
     await settle();
     expect(prepareAttachmentPreview).toHaveBeenCalledTimes(2);
@@ -469,7 +470,7 @@ describe('App-owned saved downloads', () => {
 
 describe('Dismissed attachment transfers', () => {
   it('keeps dismissed failed and saved notifications hidden when another attachment opens', async () => {
-    prepareAttachmentPreview.mockResolvedValueOnce({ success: false, error: 'Download blocked: scanning failed. Try again when the scanner is available.' });
+    prepareAttachmentPreview.mockResolvedValueOnce({ success: false, error: 'Download blocked: the scanner could not be reached. Check your connection and try again.' });
     const mounted = render(screen(<Mail filenames={['blocked.pdf', 'saved.pdf', 'new.pdf']} />));
     fire(mounted.byLabel('Open blocked.pdf'), 'click');
     await settle();
@@ -506,7 +507,7 @@ describe('Dismissed attachment transfers', () => {
   });
 
   it('keeps the failed attempt hidden when retrying its preview', async () => {
-    prepareAttachmentPreview.mockResolvedValueOnce({ success: false, error: 'Download blocked: scanning failed. Try again when the scanner is available.' });
+    prepareAttachmentPreview.mockResolvedValueOnce({ success: false, error: 'Download blocked: the scanner could not be reached. Check your connection and try again.' });
     const mounted = render(screen());
     fire(mounted.byLabel('Open report.pdf'), 'click');
     await settle();
@@ -520,7 +521,7 @@ describe('Dismissed attachment transfers', () => {
 
   it('does not restore an older failed attempt when reopening a cached retry', async () => {
     const pending = deferred<HostResult>();
-    prepareAttachmentPreview.mockResolvedValueOnce({ success: false, error: 'Download blocked: scanning failed. Try again when the scanner is available.' })
+    prepareAttachmentPreview.mockResolvedValueOnce({ success: false, error: 'Download blocked: the scanner could not be reached. Check your connection and try again.' })
       .mockReturnValueOnce(pending.promise);
     const mounted = render(screen());
     fire(mounted.byLabel('Open report.pdf'), 'click');

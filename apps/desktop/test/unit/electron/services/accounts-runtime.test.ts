@@ -38,9 +38,23 @@ const h = vi.hoisted(() => ({
   secretsDeleted: [] as string[],
   secretsRekeyed: [] as Array<[string, string]>,
   secretsDeleteThrows: false,
+  /** The registry read fails (the throwing reader's "could not find out"). */
+  registryThrows: false,
+  /** Every account id `isRegisteredAccountId` was asked about. */
+  registryAsked: [] as string[],
+  /** The active-account pointer, as `setCurrentAccount` left it. */
+  current: null as string | null,
 }));
 
-vi.mock('../../../../electron/services/accounts-registry', () => ({ listRegistryAccounts: () => h.registry }));
+vi.mock('../../../../electron/services/accounts-registry', () => ({
+  listRegistryAccounts: () => h.registry,
+  // The throwing membership check ensureAccountRuntime gates on.
+  isRegisteredAccountId: (id: string) => {
+    h.registryAsked.push(id);
+    if (h.registryThrows) throw new Error('core DB unreadable');
+    return h.registry.some((account) => account.id === id);
+  },
+}));
 
 vi.mock('electron', () => ({
   app: { getPath: () => h.userData, getName: () => 'Sarv Inbox Test', isPackaged: false },
@@ -150,6 +164,7 @@ vi.mock('../../../../electron/shared', () => ({
     return null;
   },
   sendToWindow: (channel: string, payload: unknown) => { h.sent.push([channel, payload]); },
+  setCurrentAccount: (accountId: string) => { h.current = accountId; },
   unregisterRuntime: (accountId: string) => { h.unregistered.push(accountId); h.runtimes.delete(accountId); },
 }));
 
@@ -159,6 +174,7 @@ import {
   PRIMARY_DB_FILE,
   accountDbExists,
   accountInboxUnread,
+  activatePersistedAccount,
   canResolveAccountRuntimes,
   cleanupOrphanedAccountDbs,
   cleanupStaleUserDataArtifacts,
@@ -195,8 +211,16 @@ beforeAll(() => {
   h.userData = mkdtempSync(join(tmpdir(), 'sarvinbox-runtime-'));
 });
 
+/** Make `ids` configured accounts (the registry rows ensureAccountRuntime checks). */
+const configure = (...ids: string[]): void => {
+  h.registry = ids.map((id) => ({ id, imapConfig: null }));
+};
+
 beforeEach(() => {
   h.registry = [];
+  h.registryThrows = false;
+  h.registryAsked.length = 0;
+  h.current = null;
   resetFakeCoreDb();
   h.storages.length = 0;
   h.engines.length = 0;
@@ -371,6 +395,10 @@ describe('legacyDbExists / accountDbExists', () => {
 });
 
 describe('ensureAccountRuntime', () => {
+  // Changed deliberately: ensureAccountRuntime opens only CONFIGURED accounts
+  // now, so every account these tests open is configured first.
+  beforeEach(() => configure('acct-a', 'acct-first', 'acct-second', 'acct-primary', 'acct-fresh'));
+
   it('returns an already-open runtime without touching the disk', async () => {
     const existing = { storage: { tag: 'open' }, syncEngine: {}, smtpClient: null };
     h.runtimes.set('acct-a', existing);
@@ -452,6 +480,166 @@ describe('ensureAccountRuntime', () => {
 });
 
 /**
+ * The registry gate (CASA 3.1.3 / 3.1.4). Opening a runtime CREATES its
+ * database file when it is missing, so an id the registry does not list — a
+ * removed account's late background request, a stale unified-inbox id — used
+ * to bring a blank, migrated mailbox back from the dead, which then joined
+ * every all-accounts loop.
+ */
+describe('ensureAccountRuntime — only configured accounts', () => {
+  // Breaks: THE resurrection bug — an unknown id gets a new empty database,
+  // a sync engine and a registered runtime.
+  it('refuses an id the registry does not list, creating no database, file or runtime', async () => {
+    configure('acct-a');
+    await expect(ensureAccountRuntime('acct-gone')).resolves.toBeNull();
+    expect(h.storages).toHaveLength(0);
+    expect(h.engines).toHaveLength(0);
+    expect(h.runtimes.has('acct-gone')).toBe(false);
+    expect(existsSync(join(h.userData, dbFileForAccount('acct-gone')))).toBe(false);
+    expect(logLines.some((line) => line.includes('not a configured account'))).toBe(true);
+  });
+
+  // Breaks: an unreadable registry read as "not configured" (a quiet null the
+  // caller cannot tell from a removed account) or as "configured" (open it
+  // anyway). "Could not find out" must be an error, and open nothing.
+  it('throws when the registry cannot be read, opening nothing', async () => {
+    h.registryThrows = true;
+    await expect(ensureAccountRuntime('acct-a')).rejects.toThrow(/core DB unreadable/);
+    expect(h.storages).toHaveLength(0);
+    expect(h.runtimes.has('acct-a')).toBe(false);
+  });
+
+  // Breaks: an account already open is cut off (or pays a registry read on
+  // every call) the moment the registry cannot be read.
+  it('serves an already-open runtime without asking the registry', async () => {
+    h.registryThrows = true;
+    const existing = { storage: { tag: 'open' }, syncEngine: {}, smtpClient: null };
+    h.runtimes.set('acct-a', existing);
+    await expect(ensureAccountRuntime('acct-a')).resolves.toBe(existing);
+    expect(h.registryAsked).toEqual([]);
+  });
+
+  // Breaks: adding an account — the add flow points main at the new account
+  // BEFORE its first connect, and its registry row is written only once that
+  // connect succeeds, so its first open must be allowed while it is unlisted.
+  // (accounts:setActive decides that, from main's own sign-in proof, and says
+  // so with `registryChecked`; the registry is then not read a second time.)
+  it('opens an unlisted id only when the caller has already decided, without reading the registry again', async () => {
+    await expect(ensureAccountRuntime('acct-new', { registryChecked: true })).resolves.not.toBeNull();
+    expect(h.storages[0].opts.dbPath).toBe(join(h.userData, dbFileForAccount('acct-new')));
+    expect(h.runtimes.has('acct-new')).toBe(true);
+    expect(h.registryAsked).toEqual([]);
+    // Being added never skips the maintenance hold.
+    await quiesceAccountRuntime('acct-new', 'compact', { hold: true });
+    try {
+      await expect(ensureAccountRuntime('acct-new', { registryChecked: true })).resolves.toBeNull();
+    } finally {
+      releaseAccountMaintenance('acct-new');
+    }
+  });
+
+  // Breaks: an account being ADDED on a legacy install whose primary was never
+  // recorded opens (and so owns) the existing sarvinbox.db — a new account
+  // taking over the old mailbox. It refuses to guess instead, as for anyone.
+  it('never opens the legacy sarvinbox.db for an account being added', async () => {
+    touch(PRIMARY_DB_FILE);
+    await expect(ensureAccountRuntime('acct-new', { registryChecked: true })).resolves.toBeNull();
+    expect(h.storages).toHaveLength(0);
+    expect(h.claimed).toEqual([]);
+    expect(loadPrimaryAccountId()).toBeNull();
+  });
+
+  // Breaks (multi-account): one account's registry row admits another id.
+  it('checks the exact id, not a prefix or a sibling account', async () => {
+    configure('acct-a', 'acct-b');
+    await expect(ensureAccountRuntime('acct-a')).resolves.not.toBeNull();
+    await expect(ensureAccountRuntime('acct-a-old')).resolves.toBeNull();
+    await expect(ensureAccountRuntime('')).resolves.toBeNull();
+    expect(h.storages).toHaveLength(1);
+  });
+});
+
+/**
+ * Startup auto-activation of the registry's persisted active account (moved out
+ * of main.ts so it can be tested). It used to move the active pointer FIRST and
+ * open second, with no registry check at all.
+ */
+describe('activatePersistedAccount', () => {
+  // Breaks: a normal launch no longer opens the last-used account before the
+  // window asks for it (first paint waits on the renderer's own activation).
+  it('opens a configured account whose DB is on disk, then points at it', async () => {
+    configure('acct-a');
+    touch(dbFileForAccount('acct-a'));
+    await expect(activatePersistedAccount('acct-a')).resolves.toBe(true);
+    expect(h.current).toBe('acct-a');
+    expect(h.runtimes.has('acct-a')).toBe(true);
+  });
+
+  // Breaks: an add that crashed before its registry row was written leaves
+  // its id as the persisted pointer; the next launch made that ghost the
+  // active account — and, on a legacy install, the owner of sarvinbox.db.
+  it('refuses an unconfigured id before the legacy adopt, leaving the pointer alone', async () => {
+    configure('acct-a');
+    touch(PRIMARY_DB_FILE);
+    touch(dbFileForAccount('acct-ghost'));
+    await expect(activatePersistedAccount('acct-ghost')).resolves.toBe(false);
+    expect(loadPrimaryAccountId()).toBeNull();
+    expect(h.current).toBeNull();
+    expect(h.storages).toHaveLength(0);
+  });
+
+  // Breaks: a launch spins up a blank mailbox for an id whose data is not on disk.
+  it('defers when the account has no DB on disk yet', async () => {
+    configure('acct-a');
+    await expect(activatePersistedAccount('acct-a')).resolves.toBe(false);
+    expect(h.current).toBeNull();
+    expect(h.storages).toHaveLength(0);
+  });
+
+  // Breaks: a held account (a compaction that outlived the last session's
+  // window) left main pointing at an empty slot: every first IPC failed with
+  // "Storage not initialized".
+  it('does not move the pointer when the runtime cannot be opened', async () => {
+    configure('acct-a');
+    touch(dbFileForAccount('acct-a'));
+    await quiesceAccountRuntime('acct-a', 'compact', { hold: true });
+    try {
+      await expect(activatePersistedAccount('acct-a')).resolves.toBe(false);
+    } finally {
+      releaseAccountMaintenance('acct-a');
+    }
+    expect(h.current).toBeNull();
+  });
+
+  // Breaks: the legacy install's first account no longer claims sarvinbox.db.
+  it('lets the first configured account adopt the legacy DB, as accounts:setActive does', async () => {
+    configure('acct-a');
+    touch(PRIMARY_DB_FILE);
+    await expect(activatePersistedAccount('acct-a')).resolves.toBe(true);
+    expect(loadPrimaryAccountId()).toBe('acct-a');
+    expect(h.claimed).toEqual(['acct-a']);
+    expect(h.current).toBe('acct-a');
+  });
+
+  // Breaks: an already-open account is re-opened (a second handle) at launch.
+  it('reuses an already-open runtime', async () => {
+    configure('acct-a');
+    touch(dbFileForAccount('acct-a'));
+    h.runtimes.set('acct-a', { storage: { tag: 'open' }, syncEngine: {}, smtpClient: null });
+    await expect(activatePersistedAccount('acct-a')).resolves.toBe(true);
+    expect(h.storages).toHaveLength(0);
+  });
+
+  // Breaks: an unreadable registry read as "not configured" (a quiet skip that
+  // hides the failure) — it surfaces to main.ts's catch, which logs it.
+  it('throws when the registry cannot be read', async () => {
+    h.registryThrows = true;
+    await expect(activatePersistedAccount('acct-a')).rejects.toThrow(/core DB unreadable/);
+    expect(h.current).toBeNull();
+  });
+});
+
+/**
  * The exclusive-maintenance hold.
  *
  * The regression, OBSERVED on a 9.8 GB account: a VACUUM closed the runtime and
@@ -463,6 +651,9 @@ describe('ensureAccountRuntime', () => {
  * keep it closed; only the hold does.
  */
 describe('exclusive maintenance holds', () => {
+  // Changed deliberately: only configured accounts are opened (see above).
+  beforeEach(() => configure('acct-a', 'acct-b'));
+
   // The hold lives in module state, so a test that leaves one set would wedge
   // every test after it. Clear both ids whatever the test did.
   afterEach(() => {

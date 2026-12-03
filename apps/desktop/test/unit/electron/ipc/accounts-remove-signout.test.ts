@@ -11,6 +11,8 @@ const h = vi.hoisted(() => ({
   registry: [] as Array<{ id: string; imapConfig: Record<string, unknown> | null }>,
   registryThrows: false,
   calls: [] as string[],
+  /** Each tombstone written, and whether the registry row was still there then. */
+  tombstones: [] as Array<{ id: string; rowStillThere: boolean }>,
   signOut: vi.fn(),
   clearWarning: vi.fn(),
   session: {
@@ -45,6 +47,9 @@ vi.mock('../../../../electron/services/accounts-registry', async () => {
     removeRegistryAccount: (id: string) => {
       h.calls.push(`registry-remove:${id}`);
       h.registry = h.registry.filter((a) => a.id !== id);
+    },
+    markAccountRemoved: (id: string) => {
+      h.tombstones.push({ id, rowStillThere: h.registry.some((a) => a.id === id) });
     },
     upsertRegistryAccounts: () => {},
     getRegistryActiveAccountId: () => null,
@@ -93,12 +98,36 @@ beforeEach(() => {
   h.registry = [];
   h.registryThrows = false;
   h.calls.length = 0;
+  h.tombstones.length = 0;
   h.signOut.mockReset().mockResolvedValue({ revocation: Promise.resolve('revoked') });
   h.clearWarning.mockReset();
   h.session.clearStorageData.mockReset().mockResolvedValue(undefined);
   h.session.clearCache.mockReset().mockResolvedValue(undefined);
   h.session.cookies.flushStore.mockReset().mockResolvedValue(undefined);
   registerAccountsHandlers();
+});
+
+// The window keeps a removed account in its list until accounts:remove returns
+// (it waits for the provider's sign-out answer), and a snapshot it mirrors in
+// that time used to write the registry row straight back — the next launch then
+// treated the removed account as configured again.
+describe('accounts:remove — the removed account cannot come back', () => {
+  // Breaks: the row is dropped with no tombstone, or the tombstone lands only
+  // after the row is gone (a snapshot mirrored in between re-adds the row).
+  it('tombstones the id BEFORE its registry row is dropped', async () => {
+    h.registry = [oauth('a1', 'gmail', 'me@gmail.com'), oauth('a2', 'microsoft', 'me@outlook.com')];
+    await expect(remove('a1')).resolves.toMatchObject({ success: true });
+    expect(h.tombstones).toEqual([{ id: 'a1', rowStillThere: true }]);
+    expect(h.calls).toContain('registry-remove:a1');
+  });
+
+  // Breaks: a removal that failed before anything was deleted still tombstones
+  // the account — it stays in the switcher but can never be saved again.
+  it('writes no tombstone when the removal fails before deleting anything', async () => {
+    h.clearWarning.mockImplementation(() => { throw new Error('warning store unreadable'); });
+    await expect(remove('a1')).resolves.toMatchObject({ success: false });
+    expect(h.tombstones).toEqual([]);
+  });
 });
 
 describe('accounts:remove — OAuth sign-out', () => {

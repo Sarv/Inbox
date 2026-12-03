@@ -11,6 +11,7 @@ import {
   setAttachmentOperationProtection,
   attachmentScanRequired,
   downloadScanners,
+  enabledScannerSummaries,
   isScannerExtensionAvailable,
   writeProtectedAttachment,
   type AttachmentDownloadDependencies,
@@ -746,5 +747,50 @@ describe('download scanner recognition', () => {
     } as unknown as Parameters<typeof downloadScanners>[0];
     expect(attachmentScanRequired(manager)).toBe(false);
     expect(attachmentScanRequired(null)).toBe(false);
+  });
+});
+
+// Breaks: Security → Attachment scanning lists a turned-off or unrelated extension, hides a scanner
+// whose code could not load (the user then has nowhere to see why), or shows another scanner's failure.
+describe('scanner summaries for the Security page', () => {
+  it('lists exactly the enabled scanners the download gate scans with', () => {
+    const installed = [
+      { id: 'clamav-scan', enabled: true, grantedPermissions: ['security:scan-attachments'] },
+      { id: 'broken-scanner', enabled: true, grantedPermissions: ['security:scan-attachments'] },
+      { id: 'off-scanner', enabled: false, grantedPermissions: ['security:scan-attachments'] },
+      { id: 'other-extension', enabled: true, grantedPermissions: [] },
+    ];
+    const manifests: Record<string, { name: unknown; permissions: string[] } | undefined> = {
+      'clamav-scan': { name: '  ClamAV Scan  ', permissions: ['security:scan-attachments'] },
+      'broken-scanner': undefined,
+      'off-scanner': { name: 'Off', permissions: ['security:scan-attachments'] },
+      'other-extension': { name: 'Other', permissions: [] },
+    };
+    const manager = {
+      getRegistry: () => ({
+        getAll: () => installed,
+        get: (id: string) => installed.find((extension) => extension.id === id),
+        getLoaded: (id: string) => (manifests[id] ? { manifest: manifests[id] } : undefined),
+      }),
+    } as unknown as Parameters<typeof downloadScanners>[0];
+    const failure = { reason: 'unreachable' as const, transient: true, at: 5 };
+    const lastFailure = vi.fn((id: string) => (id === 'clamav-scan' ? failure : null));
+    expect(enabledScannerSummaries(manager, lastFailure)).toEqual([
+      { extensionId: 'clamav-scan', name: 'ClamAV Scan', available: true, granted: true, lastFailure: failure },
+      { extensionId: 'broken-scanner', name: 'broken-scanner', available: false, granted: true, lastFailure: null },
+    ]);
+    expect(lastFailure).not.toHaveBeenCalledWith('off-scanner');
+    expect(enabledScannerSummaries(null, lastFailure)).toEqual([]);
+  });
+
+  it('bounds an extension-supplied name and falls back to its id', () => {
+    const manager = {
+      getRegistry: () => ({
+        getAll: () => [{ id: 'clamav-scan', enabled: true, grantedPermissions: [] }],
+        get: () => ({ id: 'clamav-scan', enabled: true, grantedPermissions: [] }),
+        getLoaded: () => ({ manifest: { name: 'N'.repeat(200), permissions: [] } }),
+      }),
+    } as unknown as Parameters<typeof downloadScanners>[0];
+    expect(enabledScannerSummaries(manager, () => null)[0]).toMatchObject({ name: 'N'.repeat(80), granted: false });
   });
 });

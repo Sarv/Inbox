@@ -3,7 +3,9 @@ import { createReadStream } from 'node:fs';
 import * as fs from 'node:fs/promises';
 import path from 'node:path';
 
-import { waitForAbortableOperation, type ExtensionManager } from '@sarvinbox/core';
+import { TimeoutError, waitForAbortableOperation, type ExtensionManager } from '@sarvinbox/core';
+
+import type { AttachmentScannerSummary, ScanFailureRecord } from '../../src/utils/attachment-scan-failures';
 
 import { markDownloadedFromInternet } from './mark-downloaded';
 
@@ -69,6 +71,31 @@ export function downloadScanners(manager?: ExtensionManager | null): DownloadSca
 
 export function attachmentScanRequired(manager?: ExtensionManager | null): boolean {
   return downloadScanners(manager).some((extension) => extension.enabled && extension.scanner);
+}
+
+/**
+ * The scanner extensions that are turned on, for Security → Attachment
+ * scanning: the same set the download gate scans with (`downloadScanners`),
+ * whether each can be used, and its last failed scan this session.
+ */
+export function enabledScannerSummaries(
+  manager: ExtensionManager | null | undefined,
+  lastFailure: (extensionId: string) => ScanFailureRecord | null
+): AttachmentScannerSummary[] {
+  if (!manager) return [];
+  const registry = manager.getRegistry();
+  return downloadScanners(manager)
+    .filter((extension) => extension.enabled && extension.scanner)
+    .map((extension) => {
+      const name = registry.getLoaded(extension.id)?.manifest.name;
+      return {
+        extensionId: extension.id,
+        name: typeof name === 'string' && name.trim() ? name.trim().slice(0, 80) : extension.id,
+        available: isScannerExtensionAvailable(manager, extension.id),
+        granted: extension.granted,
+        lastFailure: lastFailure(extension.id),
+      };
+    });
 }
 
 export interface ProtectedDownloadContent {
@@ -205,8 +232,9 @@ export class AttachmentOperationProtection {
     const controller = new AbortController();
     const { signal } = controller;
     this.requests.set(requestId, controller);
+    // A TimeoutError, so the scanner can tell its deadline from the user's cancel.
     const timer = setTimeout(
-      () => controller.abort(new Error('Attachment download timed out.')),
+      () => controller.abort(new TimeoutError('Attachment download timed out.')),
       this.deps.timeoutMs ?? 300_000
     );
     timer.unref?.();

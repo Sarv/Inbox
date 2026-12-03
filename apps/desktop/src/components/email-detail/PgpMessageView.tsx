@@ -1,20 +1,16 @@
-import { Download, Loader2, Lock, LockKeyhole, RotateCw, ShieldAlert, ShieldCheck, ShieldQuestion } from 'lucide-react';
-import { useEffect, useState, type FormEvent, type ReactNode } from 'react';
+import { PGP_FAILURE_MESSAGE } from '@sarvinbox/core/pgp-failure';
+import { Download, Loader2, Lock, RotateCw, ShieldAlert, ShieldCheck, ShieldQuestion } from 'lucide-react';
+import { useEffect, useState, type ReactNode } from 'react';
 
 import { messageAccountOf } from '../../utils/pane-account';
 import { remoteImageFactsOf } from '../../utils/remote-images';
 import { UnscannedAttachmentNotice } from '../attachment-viewer/AttachmentDownloadStatus';
 import { formatSize } from '../attachment-viewer/AttachmentViewer';
+import { PgpNotice, PgpUnlockForm } from '../PgpUnlockPrompt';
 import { SandboxedEmailBody } from '../SandboxedEmailBody';
 import { Tooltip } from '../Tooltip';
 
-import {
-  pgpBadge,
-  pgpFailureView,
-  unlockLockedKeys,
-  type PgpBadge,
-  type PgpViewResult,
-} from './pgp-view-model';
+import { pgpBadge, pgpFailureView, type PgpBadge, type PgpViewResult } from './pgp-view-model';
 
 export interface PgpMessageViewProps {
   email: {
@@ -56,54 +52,6 @@ function PgpBadgeChip({ badge, encrypted }: { badge: PgpBadge; encrypted: boolea
   );
 }
 
-function UnlockForm({ onUnlocked }: { onUnlocked: () => void }) {
-  const [passphrase, setPassphrase] = useState('');
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-
-  const submit = async (event: FormEvent) => {
-    event.preventDefault();
-    if (!passphrase || busy) return;
-    setBusy(true);
-    setError(null);
-    try {
-      const unlocked = await unlockLockedKeys(window.electronAPI.pgp, passphrase);
-      if (unlocked > 0) {
-        setPassphrase('');
-        onUnlocked();
-      } else {
-        setError('That passphrase did not unlock any of your keys.');
-      }
-    } catch (caught) {
-      setError((caught as Error).message);
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  return (
-    <form onSubmit={submit} className="mt-3 flex flex-wrap items-center gap-2">
-      <input
-        type="password"
-        autoFocus
-        value={passphrase}
-        onChange={(event) => setPassphrase(event.target.value)}
-        placeholder="Key passphrase"
-        aria-label="Key passphrase"
-        className="h-8 min-w-0 flex-1 rounded-md border border-border bg-background px-2 text-sm"
-      />
-      <button
-        type="submit"
-        disabled={!passphrase || busy}
-        className="h-8 rounded-md bg-primary px-3 text-sm font-medium text-primary-foreground disabled:opacity-50"
-      >
-        {busy ? 'Unlocking…' : 'Unlock'}
-      </button>
-      {error && <p className="w-full text-xs text-red-600 dark:text-red-400">{error}</p>}
-    </form>
-  );
-}
-
 /**
  * The reader for OpenPGP mail. An encrypted message's stored body is only a
  * placeholder, so this opens it from the message source (in the main process)
@@ -125,7 +73,8 @@ export function PgpMessageView({ email, paneAccountId, children }: PgpMessageVie
     window.electronAPI.pgp
       .open(email.id, accountId)
       .then((view) => current && setState({ phase: 'done', view }))
-      .catch((error: Error) => current && setState({ phase: 'done', view: { ok: false, code: 'unavailable', error: error.message } }));
+      // A rejected bridge reads like any other failure to open — never the rejection's own text.
+      .catch(() => current && setState({ phase: 'done', view: { ok: false, code: 'failed', error: PGP_FAILURE_MESSAGE } }));
     return () => {
       current = false;
     };
@@ -161,26 +110,28 @@ export function PgpMessageView({ email, paneAccountId, children }: PgpMessageVie
 
   if (!view.ok) {
     const failure = pgpFailureView(view.code, view.error);
+    // After the passphrase was tried: open the message again. Still locked →
+    // the form says so (the one sentence) and stays for another try; anything
+    // else is what the reader shows now. Never a count of keys unlocked.
+    const recheckOpen = async () => {
+      const reopened = await window.electronAPI.pgp.open(email.id, accountId);
+      if (!reopened.ok && reopened.code === 'locked') return false;
+      setState({ phase: 'done', view: reopened });
+      return true;
+    };
     return (
-      <div className="rounded-lg border border-amber-500/40 bg-amber-500/[0.07] p-4 dark:bg-amber-400/[0.10]" role="alert">
-        <div className="flex items-start gap-3">
-          <LockKeyhole className="mt-0.5 h-5 w-5 flex-shrink-0 text-amber-600 dark:text-amber-400" />
-          <div className="min-w-0 flex-1">
-            <div className="text-sm font-semibold text-amber-700 dark:text-amber-300">{failure.title}</div>
-            <p className="mt-1 text-xs text-muted-foreground break-words">{failure.detail}</p>
-            {failure.canUnlock && <UnlockForm onUnlocked={() => setAttempt((n) => n + 1)} />}
-            {failure.canRetry && (
-              <button
-                onClick={() => setAttempt((n) => n + 1)}
-                className="mt-2 inline-flex items-center gap-1 rounded px-3 py-1 text-sm text-primary hover:bg-primary/10"
-              >
-                <RotateCw className="h-3.5 w-3.5" />
-                Try again
-              </button>
-            )}
-          </div>
-        </div>
-      </div>
+      <PgpNotice title={failure.title} detail={failure.detail} hint={failure.hint}>
+        {failure.canUnlock && <PgpUnlockForm recheck={recheckOpen} />}
+        {failure.canRetry && (
+          <button
+            onClick={() => setAttempt((n) => n + 1)}
+            className="mt-2 inline-flex items-center gap-1 rounded px-3 py-1 text-sm text-primary hover:bg-primary/10"
+          >
+            <RotateCw className="h-3.5 w-3.5" />
+            Try again
+          </button>
+        )}
+      </PgpNotice>
     );
   }
 

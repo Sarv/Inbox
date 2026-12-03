@@ -7,19 +7,33 @@ import { BannerBar } from './BannerBar';
 
 /**
  * Non-blocking banner shown when the ACTIVE account's mail server would not
- * encrypt a STARTTLS session (CASA M-5) — the incoming (IMAP) server, the
- * sending (SMTP) server, or both. Sarv Inbox stopped before sending the
- * password, so this is not a sign-in problem: the remedy is the account's
- * Connection security — or a different network, if someone on this one is
- * stripping encryption. The local mailbox stays readable meanwhile, and
- * outgoing mail waits in the Outbox.
+ * encrypt a STARTTLS session (CASA M-5), or presents a certificate the account
+ * has not approved (CASA 4.1.2) — the incoming (IMAP) server, the sending
+ * (SMTP) server, or both. Sarv Inbox stopped before sending the password, so
+ * this is not a sign-in problem: the remedy is the account's Connection
+ * security, or reviewing the certificate by reconnecting from the account
+ * settings — or a different network, if someone on this one is interfering.
+ * The local mailbox stays readable meanwhile, and outgoing mail waits in the
+ * Outbox.
  *
- * "Account settings" deep-links to Settings → Accounts, where the security can
- * be changed.
+ * "Account settings" deep-links to Settings → Accounts.
  */
+const HEADLINES = {
+  STARTTLS_UNAVAILABLE: {
+    incoming: 'Not connected: the mail server would not use encryption.',
+    outgoing: "Can't send: the outgoing mail server would not use encryption.",
+  },
+  CERTIFICATE_UNTRUSTED: {
+    incoming: "Not connected: the mail server's certificate is not trusted.",
+    outgoing: "Can't send: the outgoing mail server's certificate is not trusted.",
+  },
+} as const;
+
 export function ConnectionSecurityBanner({ onFix }: { onFix: () => void }) {
   const issue = useEmailStore((s) => s.connectionSecurityIssue);
   const smtpIssue = useEmailStore((s) => s.smtpSecurityIssue);
+  const incomingCode = useEmailStore((s) => s.connectionSecurityCode) ?? 'STARTTLS_UNAVAILABLE';
+  const outgoingCode = useEmailStore((s) => s.smtpSecurityCode) ?? 'STARTTLS_UNAVAILABLE';
   const connected = useEmailStore((s) => s.connected);
   const [dismissed, setDismissed] = useState(false);
 
@@ -51,13 +65,13 @@ export function ConnectionSecurityBanner({ onFix }: { onFix: () => void }) {
     >
       {incoming ? (
         <>
-          <span className="font-semibold">Not connected: the mail server would not use encryption.</span>{' '}
+          <span className="font-semibold">{HEADLINES[incomingCode].incoming}</span>{' '}
           <span className="opacity-90">{incoming} Your existing mail is still available.</span>
-          {smtpIssue && <span className="opacity-90"> Sending is refused the same way.</span>}
+          {smtpIssue && <span className="opacity-90"> {outgoingCode === incomingCode ? 'Sending is refused the same way.' : smtpIssue}</span>}
         </>
       ) : (
         <>
-          <span className="font-semibold">Can&apos;t send: the outgoing mail server would not use encryption.</span>{' '}
+          <span className="font-semibold">{HEADLINES[outgoingCode].outgoing}</span>{' '}
           <span className="opacity-90">{smtpIssue} Your messages wait in the Outbox until it can.</span>
         </>
       )}

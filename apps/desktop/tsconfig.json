@@ -29,8 +29,12 @@
       // Same: the one dot-anchored "host is or is under domain" rule, shared
       // with core's provider detection.
       "@sarvinbox/core/host-match": ["../../packages/core/src/utils/host-match.ts"],
+      // Same: the pages the app's own buttons link to, which main's external-link
+      // gate opens without a warning — one list, so a button cannot drift off it.
+      "@sarvinbox/core/app-links": ["../../packages/core/src/utils/app-links.ts"],
       // Mirror the Vite aliases: linear trailing-slash trim and address scans.
       "@sarvinbox/core/trailing-slash": ["../../packages/core/src/utils/trailing-slash.ts"],
+      "@sarvinbox/core/truncate-middle": ["../../packages/core/src/utils/truncate-middle.ts"],
       "@sarvinbox/core/address-tokens": ["../../packages/core/src/utils/address-tokens.ts"],
       // Mirrors the Vite alias — subpath import of the pure contact-enrichment
       // module, so renderer and main share one implementation.
@@ -93,6 +97,8 @@
       // Same: pure OpenPGP preference reader, shared so the Encryption tab
       // shows exactly which lookups main makes.
       "@sarvinbox/core/pgp-prefs": ["../../packages/core/src/pgp/prefs.ts"],
+      // Same: the one sentence every OpenPGP failure shows (CASA 4.1.4).
+      "@sarvinbox/core/pgp-failure": ["../../packages/core/src/pgp/failure.ts"],
       // Same: what a failure was, without the text its message quotes.
       "@sarvinbox/core/error-diagnostic": ["../../packages/core/src/utils/error-diagnostic.ts"],
       // Same: where a Sarv token may be sent (the Blocklists tab's reputation warning).

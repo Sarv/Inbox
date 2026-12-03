@@ -1,4 +1,5 @@
 import type { SendFollowUpRequest } from '@sarvinbox/core';
+import { PGP_FAILURE_MESSAGE } from '@sarvinbox/core/pgp-failure';
 import {
   X,
   Paperclip,
@@ -29,6 +30,7 @@ import { CalendarDraftBanner } from './assistant/CalendarDraftBanner';
 import { ComposeToolbar } from './ComposeToolbar';
 import { EmailInput } from './EmailInput';
 import { ForwardAttachmentStatus } from './ForwardAttachmentStatus';
+import { PgpSendUnlockPrompt } from './PgpUnlockPrompt';
 import { PolishModal } from './PolishModal';
 import { QuotedOriginalPreview } from './QuotedOriginalPreview';
 import { EMPTY_EDITOR_HTML, RichTextEditor } from './RichTextEditor';
@@ -88,7 +90,10 @@ export function ComposeEmail({ mode, replyToEmail, draft, draftBody, onClose }: 
   const canPickIdentity = identities.length > 1;
   // Chosen From header (undefined = the account's own address / default). Resolved
   // through sendAsFrom on send so a stale/unknown value can never spoof an alias.
-  const [fromIdentity, setFromIdentity] = useState<string | undefined>(undefined);
+  // A composer reopened by Undo send, or after a send refused for a locked
+  // key, starts on the alias it had: on the primary instead, it would sign —
+  // and encrypt, or not — as another identity.
+  const [fromIdentity, setFromIdentity] = useState<string | undefined>(draft?.from);
   const resolvedFrom = sendingAccount ? sendAsFrom(sendingAccount.email, fromIdentity, sendingAccount.identities) : undefined;
   const FromBar = () =>
     (fromAccount || canPickIdentity) ? (
@@ -154,7 +159,10 @@ export function ComposeEmail({ mode, replyToEmail, draft, draftBody, onClose }: 
     resolvedFrom ?? sendingAccount?.email,
     [...mergeEmails(to, pendingTo), ...mergeEmails(cc, pendingCc), ...mergeEmails(bcc, pendingBcc)],
     (mode !== 'new' && replyToEmail?.pgpStatus === 'encrypted') || draft?.pgpEncrypted === true,
+    draft?.pgpUnlock,
   );
+  // Reopened after main refused the send for a locked signing key: ask for the passphrase.
+  const [unlockPrompt, setUnlockPrompt] = useState(() => !!draft?.pgpUnlock);
 
   // Auto-save draft to IMAP. When EDITING an existing standalone draft (opened
   // from the Drafts list), thread the draft's own thread/message-id/account so it
@@ -371,6 +379,12 @@ ${createQuotedHeader(prefix, extraInfo)}
   /** @param sendAt UTC epoch SECONDS to deliver at; omitted = send now. */
   const handleSend = async (sendAt?: number) => {
     if (sending || forwardAttachments.blocked) return;
+    // Encryption was asked for but nothing can carry it now (an address with
+    // no key, defaults not loaded): never let it go out in the clear.
+    if (pgp.state.downgrade) {
+      reportSendFailure(new Error(PGP_FAILURE_MESSAGE));
+      return;
+    }
     if (composeAccountId && !sendingAccount) {
       reportSendFailure(new Error('The sending account is no longer connected. Reopen this draft after connecting its account.'));
       return;
@@ -445,6 +459,7 @@ ${createQuotedHeader(prefix, extraInfo)}
           accountId: cleanupAccountId,
           unsaved: true,
           calendarAvailability: draft?.calendarAvailability,
+          from: resolvedFrom,
         },
       });
     } catch (error) {
@@ -619,6 +634,7 @@ ${createQuotedHeader(prefix, extraInfo)}
           {/* Sending not set up — message will queue in the Outbox */}
           <FromBar />
           <SmtpNotConfiguredBanner />
+          {unlockPrompt && <PgpSendUnlockPrompt fromEmail={resolvedFrom ?? sendingAccount?.email} onUnlocked={() => setUnlockPrompt(false)} />}
 
           {/* Form - flex column layout */}
           <div className="flex-1 flex flex-col overflow-hidden">
@@ -836,6 +852,7 @@ ${createQuotedHeader(prefix, extraInfo)}
       {/* Sending not set up — message will queue in the Outbox */}
       <FromBar />
       <SmtpNotConfiguredBanner />
+      {unlockPrompt && <PgpSendUnlockPrompt fromEmail={resolvedFrom ?? sendingAccount?.email} onUnlocked={() => setUnlockPrompt(false)} />}
 
       {/* Form - flex column layout */}
       <div className="flex-1 flex flex-col overflow-hidden">

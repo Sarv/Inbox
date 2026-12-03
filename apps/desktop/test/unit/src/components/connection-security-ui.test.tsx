@@ -97,20 +97,47 @@ describe('SmtpConfigForm', () => {
     expect(connectSmtp).toHaveBeenCalledWith(expect.objectContaining({ security: 'none', secure: false, port: 25 }));
   });
 
-  // An OAuth connection always checks the certificate (core resolveTlsOptions),
-  // so the box would do nothing. Breaks: an OAuth user ticks a box that is
-  // silently ignored, or a saved stale opt-in rides along on every send.
-  it('offers "allow self-signed" for a password account only, and never sends it for OAuth', async () => {
+  // Changed deliberately (certificate pinning, CASA 4.1.2): this used to pin
+  // that the form offered "Allow self-signed / invalid certificates" to a
+  // password account. The switch is retired — a server's own certificate is
+  // shown by main to approve during the connect — so the form offers no
+  // certificate setting, says how a self-signed server works, and sends nothing
+  // certificate-related, even when a saved config still carries the old switch.
+  it('offers no "allow self-signed" switch and never sends one, for password or OAuth', async () => {
     state.smtpConfig = { host: 'smtp.x.com', port: 465, secure: true, username: 'me@x.com', allowInsecureTLS: true };
     mounted = render(<SmtpConfigForm onVerified={vi.fn()} />);
-    expect(text()).toContain('Allow self-signed');
+    expect(text()).not.toContain('Allow self-signed');
+    expect(mounted.container.querySelector('input[type="checkbox"]')).toBeNull();
+    expect(text()).toContain('shows it to you to approve');
+    typeInto(mounted.find('input[type="password"]'), 'pw');
+    await submitForm();
+    expect((connectSmtp.mock.calls.at(-1) as unknown[])[0]).not.toHaveProperty('allowInsecureTLS');
     mounted.unmount();
     state.imapConfig = { host: 'imap.gmail.com', username: 'me@gmail.com', authMethod: 'oauth2', oauthProvider: 'gmail' };
     state.smtpConfig = { host: 'smtp.gmail.com', port: 465, secure: true, username: 'me@gmail.com', authMethod: 'oauth2', allowInsecureTLS: true };
     mounted = render(<SmtpConfigForm onVerified={vi.fn()} />);
-    expect(text()).not.toContain('Allow self-signed');
+    expect(text()).not.toContain('shows it to you to approve');
     await submitForm();
-    expect(connectSmtp).toHaveBeenCalledWith(expect.objectContaining({ authMethod: 'oauth2', allowInsecureTLS: undefined }));
+    expect((connectSmtp.mock.calls.at(-1) as unknown[])[0]).not.toHaveProperty('allowInsecureTLS');
+  });
+
+  // CASA 4.1.2. Breaks: "Verify" on a self-signed sending server can never
+  // ask (the form does not arm main's question), or an OAuth form arms it.
+  it('arms main\'s certificate question for SMTP when the user verifies, and never for OAuth', async () => {
+    const review = vi.fn(async () => ({ success: true, data: { armed: true } }));
+    (window.electronAPI as unknown as { certificates: unknown }).certificates = { review };
+    Object.assign(state, { activeAccountId: 'acct-a', smtpConfig: { host: 'smtp.x.com', port: 465, secure: true, username: 'me@x.com' } });
+    mounted = render(<SmtpConfigForm onVerified={vi.fn()} />);
+    typeInto(mounted.find('input[type="password"]'), 'pw');
+    await submitForm();
+    expect(review).toHaveBeenCalledWith('acct-a', 'smtp');
+    expect(review.mock.invocationCallOrder[0]).toBeLessThan(connectSmtp.mock.invocationCallOrder.at(-1)!);
+    mounted.unmount();
+    review.mockClear();
+    state.imapConfig = { host: 'imap.gmail.com', username: 'me@gmail.com', authMethod: 'oauth2', oauthProvider: 'gmail' };
+    mounted = render(<SmtpConfigForm onVerified={vi.fn()} />);
+    await submitForm();
+    expect(review).not.toHaveBeenCalled();
   });
 });
 
@@ -120,13 +147,30 @@ describe('ConnectionDialog (re-auth)', () => {
 
   // Breaks: re-entering a password turns a STARTTLS or None account into
   // implicit TLS on its old port (it sent `secure: true`), so it cannot
-  // reconnect, and drops the self-signed choice.
-  it('keeps the account\'s connection security and self-signed choice', async () => {
+  // reconnect. Changed deliberately (certificate pinning, CASA 4.1.2): this
+  // used to also keep the "allow self-signed" choice; the switch is retired, so
+  // the re-auth no longer sends it (main applies an approved certificate itself).
+  it('keeps the account\'s connection security, and drops the retired self-signed switch', async () => {
     state.imapConfig = { host: 'mail.x.com', port: 143, username: 'me@x.com', secure: false, security: 'none', allowInsecureTLS: true };
     mounted = render(<ConnectionDialog />);
     typeInto(mounted.find('input[type="password"]'), 'new-pw');
     await submitForm();
-    expect(connect).toHaveBeenCalledWith(expect.objectContaining({ host: 'mail.x.com', port: 143, security: 'none', secure: false, allowInsecureTLS: true }));
+    expect(connect).toHaveBeenCalledWith(expect.objectContaining({ host: 'mail.x.com', port: 143, security: 'none', secure: false }));
+    expect((connect.mock.calls.at(-1) as unknown[])[0]).not.toHaveProperty('allowInsecureTLS');
+  });
+
+  // CASA 4.1.2. Breaks: re-entering the password for a self-signed account can
+  // never ask about its certificate, or arms an id the connect does not run as.
+  it('arms main\'s certificate question for the account the connect runs as', async () => {
+    const review = vi.fn(async () => ({ success: true, data: { armed: true } }));
+    (window.electronAPI as unknown as { certificates: unknown }).certificates = { review };
+    state.accounts = [{ id: 'acct-existing', email: 'me@x.com', imapConfig: { host: 'mail.x.com' } }];
+    state.imapConfig = { host: 'mail.x.com', port: 993, username: 'me@x.com', secure: true };
+    mounted = render(<ConnectionDialog />);
+    typeInto(mounted.find('input[type="password"]'), 'new-pw');
+    await submitForm();
+    expect(review).toHaveBeenCalledWith('acct-existing', 'imap');
+    expect(review.mock.invocationCallOrder[0]).toBeLessThan(connect.mock.invocationCallOrder.at(-1)!);
   });
 
   it('resolves a legacy account from `secure`', async () => {
@@ -181,6 +225,35 @@ describe('ConnectionSecurityBanner', () => {
     mounted = render(<ConnectionSecurityBanner onFix={vi.fn()} />);
     expect(text()).toContain('Not connected: the mail server would not use encryption.');
     expect(text()).toContain('Sending is refused the same way.');
+  });
+
+  // CASA 4.1.2. Breaks: an untrusted certificate is headlined as "would not use
+  // encryption" — sending the user to the wrong setting (None).
+  it('headlines an untrusted certificate as such, for either server', () => {
+    Object.assign(state, {
+      connectionSecurityIssue: 'The incoming mail server x:993 presented a certificate Sarv Inbox does not trust …',
+      connectionSecurityCode: 'CERTIFICATE_UNTRUSTED',
+      smtpSecurityIssue: null,
+      connected: false,
+    });
+    mounted = render(<ConnectionSecurityBanner onFix={vi.fn()} />);
+    expect(text()).toContain("Not connected: the mail server's certificate is not trusted.");
+    expect(text()).not.toContain('would not use encryption');
+    mounted.unmount();
+    Object.assign(state, { connectionSecurityIssue: null, smtpSecurityIssue: 'The outgoing mail server y:465 presented a certificate …', smtpSecurityCode: 'CERTIFICATE_UNTRUSTED', connected: true });
+    mounted = render(<ConnectionSecurityBanner onFix={vi.fn()} />);
+    expect(text()).toContain("Can't send: the outgoing mail server's certificate is not trusted.");
+  });
+
+  // Breaks: two different refusals on the two servers read as "the same way".
+  it('spells out a sending refusal of a different kind', () => {
+    Object.assign(state, {
+      connectionSecurityIssue: 'incoming would not encrypt', connectionSecurityCode: 'STARTTLS_UNAVAILABLE',
+      smtpSecurityIssue: 'outgoing certificate not approved', smtpSecurityCode: 'CERTIFICATE_UNTRUSTED', connected: false,
+    });
+    mounted = render(<ConnectionSecurityBanner onFix={vi.fn()} />);
+    expect(text()).toContain('outgoing certificate not approved');
+    expect(text()).not.toContain('Sending is refused the same way.');
   });
 
   // Breaks: dismissing one refusal hides a later, different one.

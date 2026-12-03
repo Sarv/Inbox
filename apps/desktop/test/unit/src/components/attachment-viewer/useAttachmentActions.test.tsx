@@ -7,6 +7,7 @@ import {
   useAttachmentActions,
   type AttachmentActions,
 } from '../../../../../src/components/attachment-viewer/useAttachmentActions';
+import { SCAN_FAILURE_DOWNLOAD_MESSAGES } from '../../../../../src/utils/attachment-scan-failures';
 import { act, render } from '../../../../helpers/render';
 
 /**
@@ -141,6 +142,14 @@ describe('error reporting', () => {
     expect(actions.getStatus('email-1', 'report.pdf')?.notScanned).toBeUndefined();
   });
 
+  // Breaks: why a scan failed (a refused sign-in, an unreachable scanner, a busy queue…) is
+  // replaced by "could not be opened" in the viewer, which is the bug this message set exists for.
+  it.each(Object.entries(SCAN_FAILURE_DOWNLOAD_MESSAGES))('shows why a scan failed (%s) word for word', async (_reason, error) => {
+    prepareAttachmentPreview.mockResolvedValueOnce({ success: false, error });
+    await run(() => actions.preparePreview({ emailId: 'email-1', filename: 'report.pdf' }));
+    expect(actions.getStatus('email-1', 'report.pdf')?.error).toBe(error);
+  });
+
   // Breaks: a punctuation mismatch hides the host's bounded-download timeout
   // behind an unrelated generic error and leaves the user unable to explain a failed scan.
   it('preserves the host-owned timeout message exactly', async () => {
@@ -215,7 +224,7 @@ describe('trusted download progress', () => {
   it.each([
     { success: false, error: 'Download blocked: ClamAV detected a threat.' },
     { success: false, error: 'Download blocked: the attachment could not be fully scanned.' },
-    { success: false, error: 'Download blocked: scanning failed. Try again when the scanner is available.' },
+    { success: false, error: SCAN_FAILURE_DOWNLOAD_MESSAGES.unreachable },
     { success: true, url: '' },
   ])('never substitutes an unscanned outcome for a failure (%j)', async (reply) => {
     prepareAttachmentPreview.mockResolvedValueOnce({ ...reply, notScanned: true });

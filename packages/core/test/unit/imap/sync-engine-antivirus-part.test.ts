@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 
+import { AttachmentSizeLimitError, isAttachmentSizeLimitError } from '../../../src/imap/attachment-size-limit';
 import { SyncEngine } from '../../../src/imap/sync-engine';
 import type { BodyStructure } from '../../../src/types/imap';
 
@@ -151,6 +152,17 @@ describe('exact MIME attachment antivirus source', () => {
     await expect(engine.fetchAttachmentScanPart('INBOX', 42, '7', 'same.txt', 128)).rejects.toThrow(/unavailable/);
     client.downloadPart.mockImplementation(contentDownload(Buffer.alloc(0))); await expect(engine.fetchAttachmentScanPart('INBOX', 42, '3', 'same.txt', 128)).rejects.toThrow(/empty/);
     client.downloadPart.mockImplementation(contentDownload(Buffer.alloc(129))); await expect(engine.fetchAttachmentScanPart('INBOX', 42, '3', 'same.txt', 128)).rejects.toThrow(/exceeds/);
+  });
+
+  // Breaks: an attachment over the scan limit reads as a failed download, so the scan says
+  // "check your connection" for a file that no retry will ever fit (and an empty one reads as too large).
+  it('reports a part over the limit as a size limit, and an empty part as something else', async () => {
+    const { engine, client, contentDownload } = fixture();
+    client.downloadPart.mockImplementation(contentDownload(Buffer.alloc(129)));
+    const over = await engine.fetchAttachmentScanPart('INBOX', 42, '3', 'same.txt', 128).catch((error: unknown) => error);
+    expect(over).toBeInstanceOf(AttachmentSizeLimitError); expect(isAttachmentSizeLimitError(over)).toBe(true);
+    client.downloadPart.mockImplementation(contentDownload(Buffer.alloc(0)));
+    expect(isAttachmentSizeLimitError(await engine.fetchAttachmentScanPart('INBOX', 42, '3', 'same.txt', 128).catch((error: unknown) => error))).toBe(false);
   });
 
   it('does not compete with a syncing primary connection or use an offline socket', async () => {

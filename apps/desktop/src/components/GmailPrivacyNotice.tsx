@@ -1,4 +1,8 @@
-export const INBOX_PRIVACY_POLICY_URL = 'https://inbox.sarv.com/privacy-policy.html';
+import { INBOX_PRIVACY_POLICY_URL } from '@sarvinbox/core/app-links';
+
+// One copy of the address: main's external-link gate opens it without a
+// warning because it is on the app-links list, not because it is spelled here.
+export { INBOX_PRIVACY_POLICY_URL };
 
 export function openInboxPrivacyPolicy(): void {
   void window.electronAPI.app.openExternal(INBOX_PRIVACY_POLICY_URL);

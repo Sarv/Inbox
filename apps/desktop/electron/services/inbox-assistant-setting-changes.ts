@@ -107,6 +107,7 @@ export function describeAction(action: FilterAction): string {
     case 'moveToSpam': return 'Move to Spam';
     case 'moveToFolder': return `Move to ${action.value}`;
     case 'applyLabel': return `Label "${action.value}"`;
+    case 'skipAI': return 'Skip AI checks';
   }
 }
 

@@ -2,6 +2,7 @@ import { createLogger } from '@sarvinbox/core/logger';
 import { useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 
 import type { AttachmentDownloadPhase } from '../../../electron/preload';
+import { SCAN_FAILURE_DOWNLOAD_MESSAGES } from '../../utils/attachment-scan-failures';
 
 import { AttachmentActionsContext } from './attachment-actions-context';
 import type { AttachmentTransfer } from './attachment-transfer-types';
@@ -59,11 +60,10 @@ export interface AttachmentActions {
 // reveal credentials, internal paths, or remote response bodies in the renderer.
 const SAFE_ATTACHMENT_ERRORS = new Set([
   'Download blocked: ClamAV detected a threat.',
-  'Download blocked: the attachment could not be fully scanned.',
-  'Download blocked: scanning failed. Try again when the scanner is available.',
-  'Configure ClamAV Scan before downloading attachments.',
+  // Why a scan gave no verdict, one message per reason (busy, sign-in
+  // rejected, unreachable…), from the table main words them with.
+  ...Object.values(SCAN_FAILURE_DOWNLOAD_MESSAGES),
   'This account is not approved for attachment scanning. Review scanner setup.',
-  'Download blocked: scanner settings changed. Review scanner setup and try again.',
   'Download blocked: this attachment is unavailable or exceeds the scanner limits.',
   'Download blocked: attachment details timed out. Reconnect this account and try again.',
   'Download blocked: attachment details are unavailable. Reopen this email and try again.',

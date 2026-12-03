@@ -1,4 +1,5 @@
 import type { SendFollowUpRequest } from '@sarvinbox/core';
+import { PGP_FAILURE_MESSAGE } from '@sarvinbox/core/pgp-failure';
 import {
   MoreHorizontal,
   X,
@@ -28,6 +29,7 @@ import { ComposeToolbar } from './ComposeToolbar';
 import { EmailInput } from './EmailInput';
 import { ForwardAttachmentStatus } from './ForwardAttachmentStatus';
 import { FromAccountBar } from './FromAccountBar';
+import { PgpSendUnlockPrompt } from './PgpUnlockPrompt';
 import { PolishModal } from './PolishModal';
 import { RichTextEditor } from './RichTextEditor';
 import { SandboxedEmailBody } from './SandboxedEmailBody';
@@ -88,7 +90,9 @@ export function InlineForward({ forwardEmail, draft, onClose, embedded = false }
   const subject = forwardSubject(forwardEmail.subject);
 
   // OpenPGP over the same recipient list the send uses. Forwarding encrypted mail stays encrypted by default.
-  const pgp = usePgpCompose(sendingEmail, mergeRecipientEmails(to, pendingTo), forwardEmail.pgpStatus === 'encrypted');
+  const pgp = usePgpCompose(sendingEmail, mergeRecipientEmails(to, pendingTo), forwardEmail.pgpStatus === 'encrypted', draft?.pgpUnlock);
+  // Reopened after main refused the send for a locked signing key: ask for the passphrase.
+  const [unlockPrompt, setUnlockPrompt] = useState(() => !!draft?.pgpUnlock);
 
   // Auto-save the forward as a draft. It is a STANDALONE draft (no threadId /
   // inReplyTo): kept in the original's thread, the thread view would reopen it
@@ -146,6 +150,12 @@ export function InlineForward({ forwardEmail, draft, onClose, embedded = false }
 
   const handleSend = async () => {
     if (sending || forwardAttachments.blocked) return;
+    // Encryption was asked for but nothing can carry it now (an address with
+    // no key, defaults not loaded): never let it go out in the clear.
+    if (pgp.state.downgrade) {
+      reportSendFailure(new Error(PGP_FAILURE_MESSAGE));
+      return;
+    }
     const finalTo = mergeRecipientEmails(to, pendingTo);
 
     if (finalTo.length === 0) return;
@@ -312,6 +322,7 @@ export function InlineForward({ forwardEmail, draft, onClose, embedded = false }
       {/* From: which account this forward is sent AS (All Inboxes, when it
           isn't the active one). */}
       {fromAccount && <FromAccountBar account={fromAccount} accounts={accounts} />}
+      {unlockPrompt && <PgpSendUnlockPrompt fromEmail={sendingEmail} onUnlocked={() => setUnlockPrompt(false)} />}
 
       {/* To field - always visible */}
       <div className="flex items-center border-b border-border">

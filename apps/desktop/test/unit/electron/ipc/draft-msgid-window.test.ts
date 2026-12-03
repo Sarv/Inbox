@@ -47,10 +47,10 @@ vi.mock('../../../../electron/services/outbox-service', () => ({
   notifyOutboxChanged: vi.fn(),
 }));
 vi.mock('../../../../electron/services/accounts-runtime', () => ({ ensureAccountRuntime: vi.fn() }));
-vi.mock('../../../../electron/services/account-target', () => ({ resolveAccountTarget: vi.fn() }));
+vi.mock('../../../../electron/services/account-target', () => ({ resolveNamedOrActiveAccountTarget: vi.fn() }));
 
 import { registerDraftHandlers, resolveDraftServerUids } from '../../../../electron/ipc/draft-handlers';
-import { resolveAccountTarget } from '../../../../electron/services/account-target';
+import { resolveNamedOrActiveAccountTarget } from '../../../../electron/services/account-target';
 
 /**
  * A connection whose Message-ID scan answers from `windowed` when a window was
@@ -225,7 +225,7 @@ describe('drafts:delete — the scan it puts on the wire', () => {
   // the connection recycle that kills the EXPUNGE — is exactly as it was.
   it('bounds the scan it runs for the delete', async () => {
     const conn = { selectFolder: async () => {}, deleteAndExpunge: vi.fn(async () => {}), ...scannerOver([['d1@x', 88]]) };
-    vi.mocked(resolveAccountTarget).mockResolvedValue({
+    vi.mocked(resolveNamedOrActiveAccountTarget).mockResolvedValue({
       storage: makeStorage(),
       syncEngine: { isConnected: () => true, deleteEmail: vi.fn(), getClient: () => conn },
     } as any);
@@ -241,7 +241,7 @@ describe('drafts:delete — the scan it puts on the wire', () => {
   // change that was supposed to make the removal reliable.
   it('still deletes a draft that only the widened scan can find', async () => {
     const conn = { selectFolder: async () => {}, deleteAndExpunge: vi.fn(async () => {}), ...scannerOver([], [['d1@x', 12]]) };
-    vi.mocked(resolveAccountTarget).mockResolvedValue({
+    vi.mocked(resolveNamedOrActiveAccountTarget).mockResolvedValue({
       storage: makeStorage(),
       syncEngine: { isConnected: () => true, deleteEmail: vi.fn(), getClient: () => conn },
     } as any);
@@ -258,7 +258,7 @@ describe('drafts:delete — the scan it puts on the wire', () => {
   it('queues a durable removal when the scan times out', async () => {
     const deleteEmail = vi.fn(async () => ({ success: true }));
     rows[0] = { message_id: '<d1@x>', uid: 41 };
-    vi.mocked(resolveAccountTarget).mockResolvedValue({
+    vi.mocked(resolveNamedOrActiveAccountTarget).mockResolvedValue({
       storage: makeStorage(),
       syncEngine: {
         isConnected: () => true,

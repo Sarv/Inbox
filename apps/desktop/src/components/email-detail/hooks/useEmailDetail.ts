@@ -1,5 +1,5 @@
 import { hasGlobalDomParser } from '@sarv-in/email-chat-view/transform';
-import type { EmailRecord } from '@sarvinbox/core';
+import type { EmailRecord, SendPgpRequest } from '@sarvinbox/core';
 import {
   compareConversationOrder,
   conversationFoldersOf,
@@ -26,10 +26,12 @@ import { useEmailStore } from '../../../store/email-store';
 import type { LocalCalendarAvailability } from '../../../types/local-calendar';
 import { needsAttachmentMetadata } from '../../../utils/attachment-metadata';
 import { collapseDuplicateMessages } from '../../../utils/duplicate-messages';
+import { filterDraftFromSender, openFilterEditor } from '../../../utils/filter-draft-bridge';
 import { toForwardSource } from '../../../utils/forward-quote';
 import { paneAccountOf } from '../../../utils/pane-account';
 import { savedDraftContent } from '../../../utils/saved-draft-content';
 import { isDraftEmail } from '../../../utils/thread-utils';
+import { openTranslation } from '../../../utils/translate';
 import { composeAiTurns, firstEmailFacts } from '../ai-view-compose';
 import { polishEntriesOf, threadTurns } from '../chat-message-adapter';
 import { chatViewRulesFor } from '../chat-view-rules';
@@ -209,13 +211,13 @@ export function useEmailDetail(options: EmailReaderOptions = {}): EmailDetailCon
   // written for. Composers get it only on that message (see inlineReplyDraft
   // below); moving the composer elsewhere does NOT drop it, so coming back to
   // that message brings the draft (and its stored Message-ID) back with it.
-  const [inlineReplySeed, setInlineReplySeed] = useState<ComposerSeed<{ to: string; cc: string; subject?: string; htmlContent: string; attachments: any[]; draftMessageId?: string; unsaved?: boolean; isAIDraft?: boolean; aiReasoning?: string; agentDecisionId?: string; pgpEncrypted?: boolean; calendarAvailability?: LocalCalendarAvailability }> | undefined>(undefined);
+  const [inlineReplySeed, setInlineReplySeed] = useState<ComposerSeed<{ to: string; cc: string; subject?: string; htmlContent: string; attachments: any[]; draftMessageId?: string; unsaved?: boolean; isAIDraft?: boolean; aiReasoning?: string; agentDecisionId?: string; pgpEncrypted?: boolean; calendarAvailability?: LocalCalendarAvailability; pgpUnlock?: SendPgpRequest }> | undefined>(undefined);
   const inlineReplyHandlerRef = useRef<(mode: 'reply' | 'replyAll') => void>(() => { });
   const consumedReplyRequestRef = useRef<number | null>(null);
   const [showInlineForward, setShowInlineForward] = useState(false);
   const [forwardingEmail, setForwardingEmail] = useState<any | null>(null);
   // The forward's seed (what Undo send restored), on the same terms as the reply's.
-  const [inlineForwardSeed, setInlineForwardSeed] = useState<ComposerSeed<{ to: string; cc: string; htmlContent: string; attachments: any[]; draftMessageId?: string; unsaved?: boolean; calendarAvailability?: LocalCalendarAvailability }> | undefined>(undefined);
+  const [inlineForwardSeed, setInlineForwardSeed] = useState<ComposerSeed<{ to: string; cc: string; htmlContent: string; attachments: any[]; draftMessageId?: string; unsaved?: boolean; calendarAvailability?: LocalCalendarAvailability; pgpUnlock?: SendPgpRequest }> | undefined>(undefined);
   const inlineForwardHandlerRef = useRef<() => void>(() => { });
   // What each open composer is handed: its seed, only when the seed was written
   // for the message that composer is open on — never another message's.
@@ -1125,6 +1127,8 @@ export function useEmailDetail(options: EmailReaderOptions = {}): EmailDetailCon
         draftMessageId: restoreDraft.draftMessageId,
         unsaved: restoreDraft.unsaved,
         ...(restoreDraft.calendarAvailability ? { calendarAvailability: restoreDraft.calendarAvailability } : {}),
+        // A send refused for a locked signing key reopens with the unlock prompt.
+        ...(restoreDraft.pgpUnlock ? { pgpUnlock: restoreDraft.pgpUnlock } : {}),
       });
       setShowInlineReply(true);
       setShowInlineForward(false);
@@ -1140,6 +1144,7 @@ export function useEmailDetail(options: EmailReaderOptions = {}): EmailDetailCon
         draftMessageId: restoreDraft.draftMessageId,
         unsaved: restoreDraft.unsaved,
         ...(restoreDraft.calendarAvailability ? { calendarAvailability: restoreDraft.calendarAvailability } : {}),
+        ...(restoreDraft.pgpUnlock ? { pgpUnlock: restoreDraft.pgpUnlock } : {}),
       });
       setShowInlineForward(true);
       setShowInlineReply(false);
@@ -1560,18 +1565,16 @@ export function useEmailDetail(options: EmailReaderOptions = {}): EmailDetailCon
     }
   };
 
+  // Open Settings → Filters with a new filter for this sender, "Skip AI
+  // checks" ticked; the user picks any other action and saves.
   const handleFilterLikeThis = (email: any) => {
-    if (!email) return;
-    alert(`Create filter for emails from: ${email.fromAddress}\n\nThis feature will be available in a future update.`);
+    const draft = filterDraftFromSender(email?.fromAddress);
+    if (draft) openFilterEditor(draft);
   };
 
-  const handleTranslate = (email: any) => {
-    if (!email) return;
-    const text = email.cleanBody || email.rawBody || '';
-    const truncatedText = text.substring(0, 5000);
-    const url = `https://translate.google.com/?sl=auto&tl=en&text=${encodeURIComponent(truncatedText)}`;
-    window.open(url, '_blank');
-  };
+  // Main builds and opens the Translate address (no link warning: the user
+  // chose the app's own command); only the text and language cross over.
+  const handleTranslate = (email: any) => openTranslation(email);
 
   const handleDetectSignature = async (email: any) => {
     if (!email) return;

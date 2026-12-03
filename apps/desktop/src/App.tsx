@@ -72,6 +72,7 @@ import { setImageTrustAccount } from './utils/remote-images';
 // provider here, and a provider's error can carry its response body, which can
 // quote that mail. Lines name the request and the failure's class, never text.
 const aiBridgeLog = createLogger('AIBridge');
+const connectionLog = createLogger('Connection');
 
 function App() {
   const attachmentActions = useAttachmentActions();
@@ -590,14 +591,17 @@ function App() {
         useEmailStore.setState({ needsReauth: true });
       });
     }
-    // The server stopped encrypting a STARTTLS account mid-session (CASA M-5):
+    // The server stopped encrypting a STARTTLS account mid-session (CASA M-5),
+    // or now presents a certificate the account does not trust (CASA 4.1.2):
     // reconnects stopped. Show what to change — NOT the re-auth prompt, the
     // password was never sent or rejected.
     if (window.electronAPI?.imap?.onSecurityError) {
-      window.electronAPI.imap.onSecurityError((message) => {
-        console.warn('[App] IMAP server would not encrypt a STARTTLS account');
+      window.electronAPI.imap.onSecurityError((message, code) => {
+        connectionLog.warn(code === 'CERTIFICATE_UNTRUSTED'
+          ? 'IMAP server presented a certificate the account does not trust'
+          : 'IMAP server would not encrypt a STARTTLS account');
         useEmailStore.getState().handleDisconnection?.();
-        useEmailStore.setState({ connectionSecurityIssue: message });
+        useEmailStore.setState({ connectionSecurityIssue: message, connectionSecurityCode: code ?? 'STARTTLS_UNAVAILABLE' });
       });
     }
 

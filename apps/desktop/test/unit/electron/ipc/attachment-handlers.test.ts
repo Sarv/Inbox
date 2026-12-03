@@ -90,9 +90,11 @@ vi.mock('../../../../electron/services/body-prefetch-scheduler', () => ({
   deferBodyPrefetch: vi.fn(),
 }));
 vi.mock('../../../../electron/services/accounts-runtime', () => ({ ensureAccountRuntime: vi.fn() }));
-vi.mock('../../../../electron/services/accounts-registry', () => ({
-  readRegistryAccounts: () => [{ id: 'acct-1' }, { id: 'acct-2' }],
-}));
+vi.mock('../../../../electron/services/accounts-registry', () => {
+  const readRegistryAccounts = () => [{ id: 'acct-1' }, { id: 'acct-2' }];
+  // The shared membership check, read through this mock's registry.
+  return { readRegistryAccounts, isRegisteredAccountId: (id: string) => readRegistryAccounts().some((a) => a.id === id) };
+});
 vi.mock('../../../../electron/services/antivirus-scan-service', () => ({
   getAntivirusScanService: () => ({
     getAttachmentSetupRequirement: async (extensionId: string, accountId: string) => {
@@ -907,7 +909,10 @@ describe('per-action missing antivirus setup warnings', () => {
   });
 
   it.each(['Download blocked: ClamAV detected a threat.', 'Download blocked: the attachment could not be fully scanned.',
-    'Download blocked: scanning failed. Try again when the scanner is available.'])('offers no warning for configured scan failure: %s', async error => {
+    // The scanner's own failures now say why (they were one generic "scanning failed" message).
+    'Download blocked: the scanner sign-in is no longer valid. Sign in again in Security → Attachment scanning.',
+    'Download blocked: the scanner could not be reached. Check your connection and try again.',
+    'Download blocked: the scanner is busy with other files. Try again in a moment.'])('offers no warning for configured scan failure: %s', async error => {
     enableScanner(); h.scanDownload.mockRejectedValue(new Error(error));
     expect(await download()(downloadEvent(), EMAIL_ID, FILENAME)).toEqual({ success: false, error });
     expect(await prepare()(downloadEvent(), EMAIL_ID, FILENAME)).toEqual({ success: false, error });

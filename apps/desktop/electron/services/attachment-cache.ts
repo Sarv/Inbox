@@ -17,7 +17,7 @@ import {
 } from '@sarvinbox/core';
 import { app } from 'electron';
 
-import { resolveAccountTarget } from './account-target';
+import { resolveNamedOrActiveAccountTarget } from './account-target';
 import { getDbEncryptionKey } from './db-key-store';
 
 const logger = createLogger('attachment-cache');
@@ -624,7 +624,7 @@ export async function resolveAttachmentFile(
     throw new AttachmentError('Invalid attachment request', 400);
   }
 
-  const { storage, syncEngine, accountId: owner } = await resolveAccountTarget(accountId);
+  const { storage, syncEngine, accountId: owner } = await resolveNamedOrActiveAccountTarget(accountId);
 
   const email = await storage.getEmail(emailId);
   if (!email) throw new AttachmentError('Email not found', 404);

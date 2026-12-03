@@ -1,10 +1,10 @@
 import * as openpgp from 'openpgp';
 import { describe, expect, it } from 'vitest';
 
+import { PGP_FAILURE_MESSAGE } from '../../../src/pgp/failure';
 import {
   generateKeyPair,
   inspectKey,
-  PGP_UNREADABLE_KEY_MESSAGE,
   PgpKeyError,
   pickEncryptionKey,
   protectPrivateKey,
@@ -46,7 +46,7 @@ describe('generateKeyPair', () => {
 });
 
 describe('unlock / protect', () => {
-  // Breaks: a wrong passphrase must be a distinct, user-explainable error, and the right one must unlock.
+  // Breaks: a wrong passphrase must carry its own code (for the log and the caller), and the right one must unlock.
   it('unlocks with the right passphrase and rejects the wrong one', async () => {
     const { armoredPrivateKey } = await generateKeyPair({ name: 'A', email: 'a@x.com', passphrase: 'right' });
     await expect(unlockPrivateKey(armoredPrivateKey, 'wrong')).rejects.toMatchObject({ code: 'bad-passphrase' });
@@ -86,28 +86,33 @@ describe('reading keys', () => {
     await expect(readAllKeys('junk')).rejects.toMatchObject({ code: 'bad-key' });
   });
 
-  // Breaks (CASA 4.1.4): the import dialog shows the library's reason, so the
-  // text differs with how the key file is broken — the user-facing message of
-  // a crypto failure must be one sentence, the reason kept only for the log.
-  it('gives every unreadable key the same message and keeps the library reason as detail', async () => {
+  // Changed deliberately (CASA 4.1.4): these used to keep the library's reason
+  // as `detail` and give a wrong passphrase or a public key its own sentence.
+  // Breaks: a key failure's text varies with its cause (the import dialog says
+  // "wrong passphrase" for one key and "public key" or a parse error for
+  // another), or the library's text rides along on the error where a log line
+  // or the renderer could pick it up.
+  it('gives every key failure the one sentence, its cause only as the code, and none of the library text', async () => {
     const a = await generateKeyPair({ name: 'A', email: 'a@x.com' });
-    const failures: PgpKeyError[] = await Promise.all([
-      readAnyKey('not a key').catch((error) => error),
-      readAnyKey(new Uint8Array([1, 2, 3])).catch((error) => error),
-      readAllKeys(`${a.armoredPublicKey}\n-----BEGIN PGP PUBLIC KEY BLOCK-----\njunk`).catch((error) => error),
+    const locked = await generateKeyPair({ name: 'L', email: 'l@x.com', passphrase: 'right' });
+    const libraryText = await openpgp.readKey({ armoredKey: 'not a key' }).catch((error: Error) => error.message);
+    const failures: Array<[PgpKeyError, string]> = await Promise.all([
+      readAnyKey('not a key').catch((error) => [error, 'bad-key']),
+      readAnyKey(new Uint8Array([1, 2, 3])).catch((error) => [error, 'bad-key']),
+      readAllKeys(`${a.armoredPublicKey}\n-----BEGIN PGP PUBLIC KEY BLOCK-----\njunk`).catch((error) => [error, 'bad-key']),
+      unlockPrivateKey(locked.armoredPrivateKey, 'wrong').catch((error) => [error, 'bad-passphrase']),
+      readUnlockedPrivateKey(locked.armoredPrivateKey).catch((error) => [error, 'bad-passphrase']),
+      unlockPrivateKey(a.armoredPublicKey, 'x').catch((error) => [error, 'not-private']),
+      publicKeyOf(a.armoredPublicKey).catch((error) => [error, 'not-private']),
     ]);
-    failures.forEach((failure) => expect(failure).toMatchObject({ code: 'bad-key', message: PGP_UNREADABLE_KEY_MESSAGE }));
-    failures.forEach((failure) => expect(failure.detail).toEqual(expect.any(String)));
-    // Different library reasons — proof these are different failures, every one kept for the log.
-    expect(new Set(failures.map((failure) => failure.detail)).size).toBeGreaterThan(1);
-  });
-
-  // Breaks: a wrong passphrase loses the library's reason (a damaged key reads the same), so the log cannot tell them apart.
-  it('keeps the library reason for a passphrase that does not unlock the key', async () => {
-    const locked = await generateKeyPair({ name: 'A', email: 'a@x.com', passphrase: 'right' });
-    const failure: PgpKeyError = await unlockPrivateKey(locked.armoredPrivateKey, 'wrong').catch((error) => error);
-    expect(failure).toMatchObject({ code: 'bad-passphrase', message: 'Wrong passphrase for this key' });
-    expect(failure.detail).toEqual(expect.any(String));
+    for (const [failure, code] of failures) {
+      expect(failure).toBeInstanceOf(PgpKeyError);
+      expect(failure).toMatchObject({ name: 'PgpKeyError', code, message: PGP_FAILURE_MESSAGE });
+      // Nothing else is carried: no detail, no cause, nothing of the library's words.
+      expect(Object.keys(failure).sort()).toEqual(['code', 'name']);
+      expect(failure.cause).toBeUndefined();
+      expect(JSON.stringify({ ...failure, message: failure.message })).not.toContain(libraryText);
+    }
   });
 
   // Breaks: WKD/Autocrypt deliver BINARY keys; those must read the same as armored ones.
