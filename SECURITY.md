@@ -125,10 +125,67 @@ A handful cannot be fixed that way. Those are listed in
 pnpm 8 offers — and every entry must be justified here. An undocumented entry is
 a bug: the point of the gate is that nothing high-severity is silently carried.
 
-Reviewed 2026-11-19: `pnpm audit --audit-level=high` exits 0 with **no ignore
-list**, and the full report shows no high or critical advisory. The list was
-emptied because GitHub withdrew both advisories it held, so there is nothing
-left to accept:
+Reviewed 2026-12-03: `pnpm audit --audit-level=high` exits 0. The ignore list
+holds 18 CVEs, all in `tar` 7, published on 1–2 December 2026:
+[CVE-2026-140230](https://github.com/advisories/GHSA-xm6h-2993-3ch9),
+[CVE-2026-140231](https://github.com/advisories/GHSA-9hmx-4f52-v64x),
+[CVE-2026-140234](https://github.com/advisories/GHSA-wpwg-r92p-fjjh),
+[CVE-2026-140235](https://github.com/advisories/GHSA-rgjp-p5j7-w36x),
+[CVE-2026-140236](https://github.com/advisories/GHSA-qv2w-fc3h-pm27),
+[CVE-2026-140238](https://github.com/advisories/GHSA-mpg7-vg3p-wc3m),
+[CVE-2026-140239](https://github.com/advisories/GHSA-ffhw-4r4q-5cwv),
+[CVE-2026-140240](https://github.com/advisories/GHSA-7c32-79xj-j3jp),
+[CVE-2026-140241](https://github.com/advisories/GHSA-72fp-85cc-g945),
+[CVE-2026-140244](https://github.com/advisories/GHSA-mhqm-9wj8-w7r4),
+[CVE-2026-140245](https://github.com/advisories/GHSA-jmj2-9c5q-vw73),
+[CVE-2026-140246](https://github.com/advisories/GHSA-hqgx-p3r3-2cfg),
+[CVE-2026-140247](https://github.com/advisories/GHSA-gvrf-jx37-rjv5),
+[CVE-2026-140248](https://github.com/advisories/GHSA-6wwr-g865-f46r),
+[CVE-2026-140249](https://github.com/advisories/GHSA-4pf9-5fpx-xmr6),
+[CVE-2026-140250](https://github.com/advisories/GHSA-3wwj-8j6r-q339),
+[CVE-2026-140251](https://github.com/advisories/GHSA-98v3-7xjr-fg83) and
+[CVE-2026-140252](https://github.com/advisories/GHSA-25mm-r35j-6hgm). They cover
+symbolic links that escape the extraction folder, PAX headers that rename or
+resize an entry, and archives that exhaust memory or never finish. Every one is
+fixed only in tar 8, a rewrite with a new API.
+
+- **The app's own tar is fixed.** The desktop app unpacks extension archives with
+  tar (`extension-marketplace.ts`, and `scripts/prefetch-default-extensions.mjs`
+  when the build seeds the default extensions), and now requires tar 8.1.0.
+- **What still has tar 7 is build tooling.** `electron-builder` (through
+  `app-builder-lib`) and `node-gyp` require `^7.5.7`, including their latest
+  releases (26.18 and 13.1), and call tar 7's stream API, so forcing tar 8 on
+  them would break the build. Both are desktop devDependencies and neither ships
+  in the app. `app-builder-lib` packs the project's own build output and unpacks
+  the tool archives `electron-builder` downloads for itself. `node-gyp` unpacks
+  the Node and Electron headers, which it checks against their published
+  SHA-256 sums. A `tar@7` override keeps them on 7.5.24, which fixes the one
+  advisory 7.x did get a fix for,
+  [GHSA-ph3c-p786-j4rp](https://github.com/advisories/GHSA-ph3c-p786-j4rp).
+- **The ignore list applies to every path, the app's own included,** so the gate
+  would no longer catch the app going back to tar 7. A unit test takes that job:
+  `apps/desktop/test/unit/electron/services/extension-archive-tar.test.ts` fails
+  if the tar that the installer or the seed script loads, or the desktop
+  package's declared range, is older than 8.0.2.
+- **Remove these entries** when `electron-builder` and `node-gyp` move to tar 8.
+  The non-blocking full report in CI shows them until then.
+
+Fixed in the same review by overrides, all in tooling the desktop app does not
+ship:
+[GHSA-ghv9-86vm-4v8m](https://github.com/advisories/GHSA-ghv9-86vm-4v8m)
+(critical, `cross-spawn` < 7.1.0, command injection when spawning a batch file
+on Windows), used by React Native's debugger, ESLint and `electron-builder`, is
+fixed by `cross-spawn@7` ^7.1.2.
+[GHSA-37g9-w4hg-h9qr](https://github.com/advisories/GHSA-37g9-w4hg-h9qr)
+(high, `ws`, unbounded automatic pong replies) is fixed by `ws@7` ^7.5.14 for
+React Native and Metro, and by `ws@8` ^8.23.1 for `happy-dom`, which runs the
+renderer tests.
+[GHSA-6jpm-p5cq-9q44](https://github.com/advisories/GHSA-6jpm-p5cq-9q44)
+(moderate, `terser` < 5.51.3, which Metro uses) is fixed by `terser@5` ^5.51.4.
+
+Reviewed 2026-11-19: `pnpm audit --audit-level=high` exited 0 with **no ignore
+list**. The list had been emptied because GitHub withdrew both advisories it
+held:
 
 - [CVE-2026-93748](https://github.com/advisories/GHSA-ch52-4w7c-c8xp),
   `http-cache-semantics` <= 4.2.0, withdrawn 2026-10-28. It was reached only
@@ -157,17 +214,29 @@ Moderate, no fixed version these tools accept (below the gate, so not in
   after its `AbortSignal` fires). Fixed only in 14.0.2. 13.0.6 comes from
   `@electron/asar` and `@sentry/vite-plugin`, both desktop devDependencies used
   while packaging. They walk the project's own build output and never cancel a
-  walk to bound untrusted input.
+  walk to bound untrusted input. The same 13.0.6 also has
+  [CVE-2026-137196](https://github.com/advisories/GHSA-qxr8-q827-836c)
+  (13.0.5 to 14.0.5, `ignore` patterns skip the brace-expansion limit; fixed
+  only in 14.0.6). Its patterns come from the same build configuration.
 - [CVE-2026-118764](https://github.com/advisories/GHSA-g3hv-75wg-m249),
   `minimatch` 7.0.0 to 11.0.0 (denial of service through globparts
   amplification). Fixed only in 11.0.1. 9.0.9 comes from `@typescript-eslint`
   6 (lint) and `electron-builder` → `@electron/universal`; 10.2.6 from
   `@electron/asar`, `electron-builder` → `app-builder-lib` and
   `@sentry/bundler-plugins`. Every pattern is one the project's own build or
-  lint configuration supplies; none comes from mail or the user.
+  lint configuration supplies; none comes from mail or the user. The same
+  versions also have
+  [CVE-2026-140006](https://github.com/advisories/GHSA-c859-jr93-m5j4)
+  (7.4.0 to 11.0.7, `minimatch.escape()` output can match more or less than the
+  text; fixed only in 11.0.8). These tools escape no text from mail or the user.
+- [CVE-2026-140237](https://github.com/advisories/GHSA-p96f-8xj2-g85p),
+  `tar` 7 (a PAX size applied again to a later entry; fixed only in 8.0.0).
+  Only the build tools' tar 7.5.24 has it, for the reasons given for the high
+  tar advisories above.
 
-Forcing either onto its new major line would be an incompatible major-version
-override on those tools. Neither package is in the shipped app.
+Forcing any of them onto its new major line would be an incompatible
+major-version override on those tools. None of these packages is in the shipped
+app.
 
 The 2026-10-12 review also listed two moderates that are now gone:
 [CVE-2026-97058](https://github.com/advisories/GHSA-hp3w-g68c-fv3c)

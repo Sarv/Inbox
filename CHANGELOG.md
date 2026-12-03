@@ -91,6 +91,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   update they stop connecting until you open Settings → Accounts and reconnect
   them; you then see the certificate their server presents, once. Approve it and
   they carry on as before.
+- **Extensions are unpacked with an up-to-date archive reader.** Installing
+  an extension from the marketplace, and the extensions that come with the app,
+  now use tar 8. Version 7 had security problems published in December 2026:
+  a link that could point outside the extension's folder, archive headers that
+  could rename or resize a file, and small archives that could use up memory or
+  stop an install from finishing. Extensions were already checked against their
+  published checksum and could not include links, so this is an extra layer of
+  protection.
 
 ### Fixed
 - **macOS no longer asks to let "Electron" find devices on your local
