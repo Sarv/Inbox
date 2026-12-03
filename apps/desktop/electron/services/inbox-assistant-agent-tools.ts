@@ -59,6 +59,12 @@ export class InboxAgentRegistry {
   private resultCount = 0;
   /** Messages whose body (not just a list row) was read. */
   readonly bodiesRead = new Set<string>();
+  /**
+   * Messages already counted in their account's "reviewed" total: read in
+   * full, sorted from an excerpt by classify_messages, or returned by deep
+   * search. Each counts once, however many tools looked at it.
+   */
+  readonly reviewed = new Set<string>();
 
   /** The id for one email or attachment, created on first sight. Undefined once the run holds the maximum. */
   source(key: string, create: () => Omit<InboxAssistantEvidence, 'id'>): string | undefined {
@@ -262,6 +268,15 @@ export async function openAccount(context: InboxAgentToolContext, account: Inbox
     coverage.status = 'unavailable';
     return undefined;
   }
+}
+
+/** Count one email as reviewed in its account's coverage, once per run. */
+function countReviewed(context: InboxAgentToolContext, source: Pick<InboxAssistantEvidence, 'id' | 'accountId'>): void {
+  if (context.registry.reviewed.has(source.id)) return;
+  const account = context.accounts.find(item => item.id === source.accountId);
+  if (!account) return;
+  context.registry.reviewed.add(source.id);
+  coverageFor(context, account).reviewedMessages++;
 }
 
 export function coverageFor(context: Pick<InboxAgentToolContext, 'coverage'>, account: InboxAssistantAccount): InboxAssistantAccountCoverage {
@@ -641,9 +656,9 @@ const readMessage: InboxAgentTool = {
     }
     if (!context.registry.bodiesRead.has(source.id)) {
       context.registry.bodiesRead.add(source.id);
-      coverage.reviewedMessages++;
       if (!body || unavailable) coverage.missingBodies++;
     }
+    countReviewed(context, source);
     const declared = await opened.mailbox.storage.getAttachments(email.id);
     const names = attachmentNames(email, declared);
     const header = `CC: ${addresses(email.ccAddress).join(', ')}\n`;
@@ -777,7 +792,11 @@ const deepSearch: InboxAgentTool = {
       const block = inboxAssistantEvidenceText({ ...item, id });
       if (used + block.length > INBOX_AGENT_LIMITS.deepSearchChars) break;
       used += block.length;
-      if (item.kind === 'message') context.registry.bodiesRead.add(id);
+      // Already in the coverage merged above: marked so no later tool counts it again.
+      if (item.kind === 'message') {
+        context.registry.bodiesRead.add(id);
+        context.registry.reviewed.add(id);
+      }
       context.registry.update(id, { text: item.text });
       context.registry.show(id, block);
       blocks.push(block);
@@ -859,6 +878,9 @@ const classifyMessages: InboxAgentTool = {
     for (let index = 0; index < batches.length; index += INBOX_AGENT_LIMITS.classifyParallel) {
       await Promise.all(batches.slice(index, index + INBOX_AGENT_LIMITS.classifyParallel).map(runBatch));
     }
+    // An email the model judged was reviewed (from its excerpt), and the
+    // footer's "N of M reviewed" says so. One in a batch that failed was not.
+    for (const source of sources as InboxAssistantEvidence[]) if (verdicts.has(source.id)) countReviewed(context, source);
     const counts = new Map(labels.map(label => [label, 0]));
     const lines = ids.map(id => {
       const verdict = verdicts.get(id) ?? { label: UNSURE, reason: 'not classified' };
