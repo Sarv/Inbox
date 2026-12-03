@@ -18,6 +18,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   one made with "Filter messages like this", and can be unticked. Filters you
   already have are unchanged until you tick it. A filter can do only this, and
   Inbox Agent can set it up when you ask.
+- **Make a label without leaving a filter.** A filter's "Apply label" action
+  now offers **Create new label**, which opens the New label window and picks
+  the label you make, so you no longer have to go to Settings → Labels and come
+  back.
 
 ### Fixed
 - **macOS no longer asks to let "Electron" find devices on your local
