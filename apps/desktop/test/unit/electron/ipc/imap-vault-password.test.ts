@@ -44,6 +44,8 @@ vi.mock('@sarvinbox/core', async () => ({
   ...(await import('../../../helpers/core-log-helpers')),
   // The real transport rules (pure): which relaxations a config asks for and may have.
   ...(await import('@sarvinbox/core/connection-security')),
+  // The real certificate rules (pure): which failures are an untrusted certificate, and the pin options.
+  ...(await import('../../../../../../packages/core/src/utils/tls')),
   withTimeout: (p: Promise<unknown>) => p,
   accountIdFor: (user: string, host?: string) => (host ? `acct-${user}--${host}` : `acct-${user}`),
   ImapFlowClient: class {},
@@ -196,36 +198,48 @@ describe('accounts:backgroundSync (multi-account)', () => {
 // self-signed" (or picks 'none') for a saved account and main sends the real
 // password to a man-in-the-middle; a self-signed account stops connecting; or
 // unticking "allow self-signed" never sticks.
+// Changed deliberately (certificate pinning, CASA 4.1.2): this block used to
+// exercise the transport binding through "allow self-signed"
+// (`allowInsecureTLS`). That switch is retired — certificates are approved per
+// server in main (certificate-approval.test.ts) — so the binding is exercised
+// through the remaining relaxation, security 'none', with the same intent, and
+// the retired switch is checked to relax nothing.
+const UNENCRYPTED = { ...SAVED, port: 143, secure: false, security: 'none' };
+
 describe('imap:connect — the transport saved with the password', () => {
   const dialled = () => h.engine.connect.mock.calls[0][0];
 
-  it('refuses certificate checks off when the password was not saved that way, non-retryably, and never dials', async () => {
+  // Breaks: an old config's "allow self-signed" either refuses the saved
+  // password ("re-enter it") or reaches the dialled config, where anything
+  // still reading it would relax certificate checks.
+  it('ignores the retired allowInsecureTLS switch: dials verified, without it', async () => {
     const res = await h.handlers.get('imap:connect')!({}, { ...SAVED, allowInsecureTLS: true }, 'acct-a');
+    expect(res).not.toMatchObject({ error: expect.stringContaining('Re-enter') });
+    expect(dialled()).toMatchObject({ password: 'imap-pw' });
+    expect(dialled()).not.toHaveProperty('allowInsecureTLS');
+  });
+
+  it('refuses an unencrypted connection the password was not saved for, non-retryably, and never dials', async () => {
+    const res = await h.handlers.get('imap:connect')!({}, UNENCRYPTED, 'acct-a');
     expect(res).toEqual({
       success: false,
-      error: "Your saved mailbox password was saved for a connection that checks imap.x.com's certificate. Re-enter your password to connect without checking it.",
+      error: 'Your saved mailbox password was saved for an encrypted connection to imap.x.com. Re-enter your password to connect without encryption.',
       retryable: false,
     });
     expect(h.engine.connect).not.toHaveBeenCalled();
   });
 
-  it('refuses an unencrypted connection the password was not saved for', async () => {
-    const res = await h.handlers.get('imap:connect')!({}, { ...SAVED, port: 143, secure: false, security: 'none' }, 'acct-a');
-    expect(res).toMatchObject({ success: false, retryable: false, error: expect.stringContaining('without encryption') });
-    expect(h.engine.connect).not.toHaveBeenCalled();
-  });
-
   it('dials with the relaxation the password was saved with', async () => {
-    await setAccountSecrets('acct-a', { imap: { password: 'imap-pw', host: 'imap.x.com', allowInsecureTLS: true } });
-    await h.handlers.get('imap:connect')!({}, { ...SAVED, allowInsecureTLS: true }, 'acct-a');
-    expect(dialled()).toMatchObject({ password: 'imap-pw', allowInsecureTLS: true });
+    await setAccountSecrets('acct-a', { imap: { password: 'imap-pw', host: 'imap.x.com', allowPlaintext: true } });
+    await h.handlers.get('imap:connect')!({}, UNENCRYPTED, 'acct-a');
+    expect(dialled()).toMatchObject({ password: 'imap-pw', security: 'none' });
   });
 
   it('switches an unused relaxation off for good once the stricter connection works', async () => {
-    await setAccountSecrets('acct-a', { imap: { password: 'imap-pw', host: 'imap.x.com', allowInsecureTLS: true } });
+    await setAccountSecrets('acct-a', { imap: { password: 'imap-pw', host: 'imap.x.com', allowPlaintext: true } });
     await h.handlers.get('imap:connect')!({}, SAVED, 'acct-a');
-    expect(dialled()).toMatchObject({ password: 'imap-pw', allowInsecureTLS: false });
-    expect((await getAccountSecrets('acct-a'))?.imap?.allowInsecureTLS).toBe(false);
+    expect(dialled()).toMatchObject({ password: 'imap-pw' });
+    expect((await getAccountSecrets('acct-a'))?.imap?.allowPlaintext).toBe(false);
   });
 
   // connect() returns without dialling when another connect is already in
@@ -233,23 +247,23 @@ describe('imap:connect — the transport saved with the password', () => {
   // stricter config that was never dialled drops the saved choice, and the
   // account is refused "re-enter your password" though nothing stricter worked.
   it('keeps the relaxation when the connect did not dial this config', async () => {
-    await setAccountSecrets('acct-a', { imap: { password: 'imap-pw', host: 'imap.x.com', allowInsecureTLS: true } });
+    await setAccountSecrets('acct-a', { imap: { password: 'imap-pw', host: 'imap.x.com', allowPlaintext: true } });
     h.engine.isConnectedWith.mockReturnValue(false);
     await h.handlers.get('imap:connect')!({}, SAVED, 'acct-a');
     expect(h.engine.connect).toHaveBeenCalled();
-    expect((await getAccountSecrets('acct-a'))?.imap?.allowInsecureTLS).toBe(true);
+    expect((await getAccountSecrets('acct-a'))?.imap?.allowPlaintext).toBe(true);
 
     await h.handlers.get('accounts:backgroundSync')!({}, { accountId: 'acct-a', config: SAVED });
-    expect((await getAccountSecrets('acct-a'))?.imap?.allowInsecureTLS).toBe(true);
+    expect((await getAccountSecrets('acct-a'))?.imap?.allowPlaintext).toBe(true);
   });
 
-  // Breaks: one connect from a config that forgot the opt-in costs a
-  // self-signed account its saved choice.
+  // Breaks: one connect from a config that forgot the choice costs an
+  // unencrypted account its saved choice.
   it('keeps the relaxation when the stricter connection fails', async () => {
-    await setAccountSecrets('acct-a', { imap: { password: 'imap-pw', host: 'imap.x.com', allowInsecureTLS: true } });
-    h.engine.connect.mockRejectedValue(new Error('self-signed certificate in certificate chain'));
+    await setAccountSecrets('acct-a', { imap: { password: 'imap-pw', host: 'imap.x.com', allowPlaintext: true } });
+    h.engine.connect.mockRejectedValue(new Error('read ECONNRESET'));
     await h.handlers.get('imap:connect')!({}, SAVED, 'acct-a');
-    expect((await getAccountSecrets('acct-a'))?.imap?.allowInsecureTLS).toBe(true);
+    expect((await getAccountSecrets('acct-a'))?.imap?.allowPlaintext).toBe(true);
   });
 
   // A password saved by an older build records no transport. With no record
@@ -260,23 +274,24 @@ describe('imap:connect — the transport saved with the password', () => {
   it('binds a legacy entry with no registry record strict, refusing a looser connect', async () => {
     captureRegistryForLegacyBinding();
     dbState.blobs.set('secure-credentials', Buffer.from(`PLAIN1:${JSON.stringify({ 'acct-a': { imap: { password: 'imap-pw', host: 'imap.x.com' } } })}`));
-    const res = await h.handlers.get('imap:connect')!({}, { ...SAVED, allowInsecureTLS: true }, 'acct-a');
+    const res = await h.handlers.get('imap:connect')!({}, UNENCRYPTED, 'acct-a');
     expect(res).toMatchObject({ success: false, error: expect.stringContaining('Re-enter your password') });
     expect(h.engine.connect).not.toHaveBeenCalled();
-    expect((await getAccountSecrets('acct-a'))?.imap).toEqual({ password: 'imap-pw', host: 'imap.x.com', allowInsecureTLS: false, allowPlaintext: false });
+    expect((await getAccountSecrets('acct-a'))?.imap).toEqual({ password: 'imap-pw', host: 'imap.x.com', allowPlaintext: false });
   });
 
   // Typing the password IS the choice; the window already holds that secret.
-  it('dials a typed password however the config asks', async () => {
-    await h.handlers.get('imap:connect')!({}, { ...SAVED, password: 'typed', allowInsecureTLS: true, security: 'none' }, 'acct-a');
-    expect(dialled()).toMatchObject({ password: 'typed', allowInsecureTLS: true, security: 'none' });
+  // The retired switch still relaxes nothing (CASA 4.1.2).
+  it('dials a typed password however the config asks, without the retired switch', async () => {
+    await h.handlers.get('imap:connect')!({}, { ...UNENCRYPTED, password: 'typed', allowInsecureTLS: true }, 'acct-a');
+    expect(dialled()).toMatchObject({ password: 'typed', security: 'none' });
   });
 });
 
 describe('accounts:backgroundSync — the transport saved with the password', () => {
   // Breaks: the background path becomes the unguarded route to a loosened connection.
   it('refuses a relaxation the password was not saved with, non-retryably, and never dials', async () => {
-    const res = await h.handlers.get('accounts:backgroundSync')!({}, { accountId: 'acct-a', config: { ...SAVED, allowInsecureTLS: true } });
+    const res = await h.handlers.get('accounts:backgroundSync')!({}, { accountId: 'acct-a', config: UNENCRYPTED });
     expect(res).toMatchObject({ success: false, retryable: false, error: expect.stringContaining('Re-enter your password') });
     expect(h.engine.connect).not.toHaveBeenCalled();
   });

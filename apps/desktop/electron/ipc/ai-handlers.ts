@@ -303,11 +303,17 @@ export function registerAIHandlers(): void {
   });
 
   /**
-   * Get thread summary
+   * Get thread summary, from the account that owns the thread.
+   *
+   * The cache is keyed by thread id, and the same thread id exists in every
+   * account that received the conversation — so it takes the owning account
+   * (All Inboxes shows other accounts' threads) and resolves it STRICTLY: an
+   * unavailable account is an error, never the active account's summary of
+   * its own copy. No id means the active account.
    */
-  ipcMain.handle('ai:getThreadSummary', async (_event, threadId: string) => {
+  ipcMain.handle('ai:getThreadSummary', async (_event, threadId: string, accountId?: string) => {
     try {
-      const storage = requireStorage();
+      const storage = await requireNamedOrActiveStorage(accountId);
       const summary = await storage.getThreadSummary(threadId);
       return { success: true, data: summary };
     } catch (error) {
@@ -317,11 +323,13 @@ export function registerAIHandlers(): void {
   });
 
   /**
-   * Save thread summary
+   * Save thread summary into the account that owns the thread — strictly, as
+   * above: account B's summary must never land in account A's cache under a
+   * thread id both share.
    */
-  ipcMain.handle('ai:saveThreadSummary', async (_event, summary: any) => {
+  ipcMain.handle('ai:saveThreadSummary', async (_event, summary: any, accountId?: string) => {
     try {
-      const storage = requireStorage();
+      const storage = await requireNamedOrActiveStorage(accountId);
       await storage.upsertThreadSummary(summary);
       return { success: true };
     } catch (error) {

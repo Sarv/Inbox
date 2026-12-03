@@ -643,10 +643,12 @@ describe('what the account write paths leave in localStorage', () => {
   });
 });
 
-// Every vault entry now also records the transport relaxations chosen with the
+// Every vault entry now also records the transport relaxation chosen with the
 // secret. Changed deliberately (transport binding): the expected entries that
-// spread this used to be the bare secret and host.
-const STRICT = { allowInsecureTLS: false, allowPlaintext: false };
+// spread this used to be the bare secret and host. Changed deliberately again
+// (certificate pinning, CASA 4.1.2): `allowInsecureTLS: false` is gone — the
+// "allow self-signed" switch is retired and never written.
+const STRICT = { allowPlaintext: false };
 
 describe('vaultEntryFor', () => {
   // Main only injects a saved secret for the host it was saved for. Breaks if
@@ -657,11 +659,13 @@ describe('vaultEntryFor', () => {
   });
 
   // Main sends a saved password no more loosely than it was saved for. Breaks
-  // if dropped: a self-signed or unencrypted account's password is saved
-  // strict and the account stops connecting the next time it reconnects.
-  it('carries the self-signed and no-encryption choices made with the secret', () => {
+  // if dropped: an unencrypted account's password is saved strict and the
+  // account stops connecting the next time it reconnects. Changed deliberately
+  // (certificate pinning): the retired self-signed switch is no longer carried
+  // — certificates are approved in main, never chosen by the window.
+  it('carries the no-encryption choice made with the secret, and never the retired self-signed switch', () => {
     expect(vaultEntryFor({ host: 'imap.x.com', password: 'p', allowInsecureTLS: true, security: 'none' }))
-      .toEqual({ password: 'p', host: 'imap.x.com', allowInsecureTLS: true, allowPlaintext: true });
+      .toEqual({ password: 'p', host: 'imap.x.com', allowPlaintext: true });
     // A legacy secure:false account is a required STARTTLS, not plaintext.
     expect(vaultEntryFor({ host: 'imap.x.com', password: 'p', secure: false })).toEqual({ password: 'p', host: 'imap.x.com', ...STRICT });
   });

@@ -6,6 +6,7 @@ import { useState } from 'react';
 import { defaultPort } from '../config/email-providers';
 import { useEmailStore } from '../store/email-store';
 import { deriveSmtpFromImap, accountIdFor } from '../store/helpers';
+import { allowCertificateReview } from '../utils/certificate-review';
 
 import { ConnectionSecuritySelect } from './ConnectionSecuritySelect';
 import { VaultPasswordField } from './VaultPasswordField';
@@ -50,7 +51,6 @@ export function SmtpConfigForm({ onVerified, onBack, submitLabel = 'Verify & Con
   // `secure` only, so None came back as STARTTLS and was never kept).
   const [security, setSecurity] = useState<ConnectionSecurity>(initial ? resolveConnectionSecurity(initial) : 'ssl');
   const [port, setPort] = useState(String(initial?.port ?? 465));
-  const [allowInsecure, setAllowInsecure] = useState<boolean>(!!initial?.allowInsecureTLS);
   const [username, setUsername] = useState(initial?.username ?? accountEmail);
   // The SMTP password lives in the vault; the field starts empty and is revealed
   // only on an explicit OS-authenticated request (VaultPasswordField handles the
@@ -77,9 +77,10 @@ export function SmtpConfigForm({ onVerified, onBack, submitLabel = 'Verify & Con
         from: accountEmail || username.trim(),
         authMethod: imapConfig?.authMethod,
         oauthProvider: imapConfig?.oauthProvider,
-        // OAuth always verifies (core resolveTlsOptions), so it never asks.
-        allowInsecureTLS: (!isOAuth && allowInsecure) || undefined,
       };
+      // The user asked to verify: this connect (only) may ask about an
+      // untrusted certificate, in main's dialog. Not for OAuth: never asks.
+      if (!isOAuth) allowCertificateReview(vaultAccountId, 'smtp');
       await connectSmtp(config); // verifies via nodemailer transporter.verify()
       markSmtpConfigured(true);
       onVerified();
@@ -128,17 +129,12 @@ export function SmtpConfigForm({ onVerified, onBack, submitLabel = 'Verify & Con
         className={inputCls}
       />
 
-      {/* Not offered for OAuth: the provider's certificate is always checked. */}
+      {/* There is no "allow self-signed" switch any more (CASA 4.1.2): a server
+          with its own certificate is shown to the user, by main, to approve. */}
       {!isOAuth && (
-        <label className="flex items-center gap-2 text-sm text-muted-foreground">
-          <input
-            type="checkbox"
-            checked={allowInsecure}
-            onChange={(e) => setAllowInsecure(e.target.checked)}
-            className="w-4 h-4 rounded"
-          />
-          Allow self-signed / invalid certificates (only if you trust this server)
-        </label>
+        <p className="text-xs text-muted-foreground">
+          If this server uses its own (self-signed) certificate, Sarv Inbox shows it to you to approve when it connects.
+        </p>
       )}
 
       {error && (

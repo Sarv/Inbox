@@ -52,6 +52,8 @@ import {
   migrateSecureCredsFromFile,
   narrowAccountSecretTransport,
   rekeyAccountSecrets,
+  removeAccountCertificatePin,
+  setAccountCertificatePin,
   setAccountSecrets,
 } from '../../../../electron/services/secure-credential-store';
 import { asPlatform } from '../../../helpers/as-platform';
@@ -62,10 +64,13 @@ const LEGACY = 'secure-credentials.json';
 const plainEnvelope = (value: unknown): Buffer => Buffer.from(`PLAIN1:${JSON.stringify(value)}`, 'utf8');
 
 // Every secret written through setAccountSecrets now records the transport
-// relaxations chosen with it, as booleans (see 'transport binding' below).
+// relaxation chosen with it, as a boolean (see 'transport binding' below).
 // Changed deliberately (transport binding): the expected entries in the tests
-// that spread this used to be the bare secret (and host).
-const STRICT = { allowInsecureTLS: false, allowPlaintext: false };
+// that spread this used to be the bare secret (and host). Changed deliberately
+// again (certificate pinning, CASA 4.1.2): it no longer carries
+// `allowInsecureTLS: false` — the "allow self-signed" switch is retired and
+// never written.
+const STRICT = { allowPlaintext: false };
 
 beforeAll(() => { h.userData = mkdtempSync(join(tmpdir(), 'sarvinbox-vault-')); });
 
@@ -161,6 +166,19 @@ describe('an undecodable vault', () => {
     await expect(getAccountSecrets('acct-a')).rejects.toThrow(
       'Credentials are encrypted but safeStorage is unavailable',
     );
+  });
+
+  // Breaks: a core DB that cannot be read (a broken addon, a locked file) reads
+  // as an empty vault, and the next write — a password, or an approved
+  // certificate — replaces every other account's secrets with just itself.
+  it('THROWS when the core DB itself cannot be read, and refuses the write', async () => {
+    await setAccountSecrets('acct-other', { imap: { password: 'precious' } });
+    dbState.fail.add('blob-read');
+    await expect(getAccountSecrets('acct-other')).rejects.toThrow();
+    await expect(setAccountSecrets('acct-a', { imap: { password: 'new' } })).rejects.toThrow();
+    dbState.fail.delete('blob-read');
+    await expect(getAccountSecrets('acct-other')).resolves.toEqual({ imap: { password: 'precious', ...STRICT } });
+    await expect(getAccountSecrets('acct-a')).resolves.toBeNull();
   });
 
   it('fails the WRITE too, so a locked keychain cannot clobber other accounts', async () => {
@@ -321,85 +339,174 @@ describe('transport binding on the vault entry', () => {
   // (vault-credentials.ts). Breaks if dropped: a new secret is written unbound
   // and its first connect — possibly from a compromised window — picks how it
   // is sent.
-  it('stores the relaxations chosen with a secret, always as booleans', async () => {
+  //
+  // Changed deliberately (certificate pinning, CASA 4.1.2): this used to store
+  // `allowInsecureTLS: true` too. That switch is retired, so it is no longer
+  // written — a window sending it changes nothing.
+  it('stores the relaxation chosen with a secret, always as a boolean, and never the retired switch', async () => {
     await setAccountSecrets('acct-a', {
       imap: { password: 'pw', host: 'imap.x.com', allowInsecureTLS: true, allowPlaintext: true },
       smtp: { password: 's', host: 'smtp.x.com' },
     });
     expect(await getAccountSecrets('acct-a')).toEqual({
-      imap: { password: 'pw', host: 'imap.x.com', allowInsecureTLS: true, allowPlaintext: true },
+      imap: { password: 'pw', host: 'imap.x.com', allowPlaintext: true },
       smtp: { password: 's', host: 'smtp.x.com', ...STRICT },
     });
   });
 
   // Only a real `true` relaxes; settings round-trip through IPC as JSON.
   it('reads a truthy non-boolean as not chosen', async () => {
-    await setAccountSecrets('acct-a', { imap: { password: 'pw', allowInsecureTLS: 'true', allowPlaintext: 1 } as never });
+    await setAccountSecrets('acct-a', { imap: { password: 'pw', allowPlaintext: 1 } as never });
     expect((await getAccountSecrets('acct-a'))?.imap).toEqual({ password: 'pw', ...STRICT });
   });
 
-  // THE loosening. Breaks: a window that does not know the password ticks
-  // "allow self-signed" for it, and main sends it to a man-in-the-middle.
+  // THE loosening. Breaks: a window that does not know the password picks
+  // "None" for it, and main sends it in cleartext.
   it('ignores relaxations that arrive without a secret', async () => {
     await setAccountSecrets('acct-a', { imap: { password: 'pw', host: 'imap.x.com' } });
-    await setAccountSecrets('acct-a', { imap: { host: 'imap.x.com', allowInsecureTLS: true, allowPlaintext: true } });
+    await setAccountSecrets('acct-a', { imap: { host: 'imap.x.com', allowPlaintext: true } });
     expect((await getAccountSecrets('acct-a'))?.imap).toEqual({ password: 'pw', host: 'imap.x.com', ...STRICT });
   });
 });
 
+// Changed deliberately (certificate pinning, CASA 4.1.2): these used to bind
+// and narrow `allowInsecureTLS` alongside `allowPlaintext`. The switch is
+// retired, so the plaintext relaxation is the only one left; a legacy entry's
+// stored `allowInsecureTLS` is left as it is (read only to word the approval
+// dialog) and never bound or narrowed.
 describe('bindAccountSecretTransport', () => {
   const legacy = (vault: unknown) => dbState.blobs.set(BLOB_KEY, plainEnvelope(vault));
 
   // Upgrade path: entries saved before transport binding are bound on first use.
-  it('fills in the relaxations a legacy entry lacks, leaving the other kind alone', async () => {
+  it('fills in the relaxation a legacy entry lacks, leaving the other kind alone', async () => {
     legacy({ 'acct-a': { imap: { password: 'pw', host: 'imap.x.com' }, smtp: { password: 's' } } });
-    await bindAccountSecretTransport('acct-a', 'imap', { allowInsecureTLS: true, allowPlaintext: false });
+    await bindAccountSecretTransport('acct-a', 'imap', { allowPlaintext: true });
     expect(await getAccountSecrets('acct-a')).toEqual({
-      imap: { password: 'pw', host: 'imap.x.com', allowInsecureTLS: true, allowPlaintext: false },
+      imap: { password: 'pw', host: 'imap.x.com', allowPlaintext: true },
       smtp: { password: 's' },
     });
   });
 
   // Breaks: a later "first use" asking for more rewrites an existing choice.
   it('never changes a recorded relaxation, and is a no-op for missing entries', async () => {
-    legacy({ 'acct-a': { imap: { password: 'pw', allowInsecureTLS: false } } });
-    await bindAccountSecretTransport('acct-a', 'imap', { allowInsecureTLS: true, allowPlaintext: true });
-    await bindAccountSecretTransport('acct-a', 'smtp', { allowInsecureTLS: true, allowPlaintext: true });
-    await bindAccountSecretTransport('acct-missing', 'imap', { allowInsecureTLS: true, allowPlaintext: true });
-    await bindAccountSecretTransport('', 'imap', { allowInsecureTLS: true, allowPlaintext: true });
-    expect(await getAccountSecrets('acct-a')).toEqual({ imap: { password: 'pw', allowInsecureTLS: false, allowPlaintext: true } });
+    legacy({ 'acct-a': { imap: { password: 'pw', allowInsecureTLS: true, allowPlaintext: false } } });
+    await bindAccountSecretTransport('acct-a', 'imap', { allowPlaintext: true });
+    await bindAccountSecretTransport('acct-a', 'smtp', { allowPlaintext: true });
+    await bindAccountSecretTransport('acct-missing', 'imap', { allowPlaintext: true });
+    await bindAccountSecretTransport('', 'imap', { allowPlaintext: true });
+    expect(await getAccountSecrets('acct-a')).toEqual({ imap: { password: 'pw', allowInsecureTLS: true, allowPlaintext: false } });
     expect(await getAccountSecrets('acct-missing')).toBeNull();
   });
 });
 
 describe('narrowAccountSecretTransport', () => {
-  const both = { password: 'pw', host: 'imap.x.com', allowInsecureTLS: true, allowPlaintext: true };
+  const none = { password: 'pw', host: 'imap.x.com', allowPlaintext: true };
 
   // A stricter connection worked, so the user's stricter choice becomes the
-  // saved one. Breaks: switching "allow self-signed" off never sticks, and a
-  // later config can switch it back on for the saved password.
-  it('switches off only the named relaxations', async () => {
-    await setAccountSecrets('acct-a', { imap: both });
-    await narrowAccountSecretTransport('acct-a', 'imap', 'pw', ['allowInsecureTLS']);
-    expect((await getAccountSecrets('acct-a'))?.imap).toEqual({ ...both, allowInsecureTLS: false });
+  // saved one. Breaks: switching "None" off never sticks, and a later config
+  // can switch it back on for the saved password.
+  it('switches off the named relaxation', async () => {
+    await setAccountSecrets('acct-a', { imap: none });
+    await narrowAccountSecretTransport('acct-a', 'imap', 'pw', ['allowPlaintext']);
+    expect((await getAccountSecrets('acct-a'))?.imap).toEqual({ ...none, allowPlaintext: false });
   });
 
   // Breaks: narrowing becomes a way to loosen.
   it('never switches a relaxation on', async () => {
     await setAccountSecrets('acct-a', { imap: { password: 'pw' } });
-    await narrowAccountSecretTransport('acct-a', 'imap', 'pw', ['allowInsecureTLS', 'allowPlaintext']);
+    await narrowAccountSecretTransport('acct-a', 'imap', 'pw', ['allowPlaintext']);
     expect((await getAccountSecrets('acct-a'))?.imap).toEqual({ password: 'pw', ...STRICT });
   });
 
   // A password saved since the connect started carries its own choice.
   // Breaks: a slow connect with the old password undoes the user's new choice.
   it('leaves the entry alone once it holds a different password, and no-ops without one', async () => {
-    await setAccountSecrets('acct-a', { imap: both });
-    await narrowAccountSecretTransport('acct-a', 'imap', 'old-pw', ['allowInsecureTLS', 'allowPlaintext']);
-    await narrowAccountSecretTransport('acct-a', 'smtp', 'pw', ['allowInsecureTLS']);
-    await narrowAccountSecretTransport('acct-a', 'imap', '', ['allowInsecureTLS']);
-    await narrowAccountSecretTransport('', 'imap', 'pw', ['allowInsecureTLS']);
-    expect(await getAccountSecrets('acct-a')).toEqual({ imap: both });
+    await setAccountSecrets('acct-a', { imap: none });
+    await narrowAccountSecretTransport('acct-a', 'imap', 'old-pw', ['allowPlaintext']);
+    await narrowAccountSecretTransport('acct-a', 'smtp', 'pw', ['allowPlaintext']);
+    await narrowAccountSecretTransport('acct-a', 'imap', '', ['allowPlaintext']);
+    await narrowAccountSecretTransport('', 'imap', 'pw', ['allowPlaintext']);
+    expect(await getAccountSecrets('acct-a')).toEqual({ imap: none });
+  });
+});
+
+describe('approved certificates (CASA 4.1.2)', () => {
+  const PIN = {
+    host: 'imap.office.lan', port: 993, sha256: 'AB:CD', pem: 'PEM', approvedAt: 1,
+    subject: 'CN=imap.office.lan', issuer: 'CN=imap.office.lan', validFrom: 'a', validTo: 'b',
+  };
+
+  // Breaks: an approved certificate is lost when the window re-saves the
+  // password (it does after every successful typed connect), so the user is
+  // asked again on every launch — or the two transports overwrite each other.
+  it('stores a pin per transport, kept across password saves and next to the secrets', async () => {
+    await setAccountSecrets('acct-a', { imap: { password: 'pw', host: 'imap.office.lan' } });
+    await setAccountCertificatePin('acct-a', 'imap', PIN);
+    await setAccountCertificatePin('acct-a', 'smtp', { ...PIN, host: 'smtp.office.lan', port: 465 });
+    await setAccountSecrets('acct-a', { imap: { password: 'pw2', host: 'imap.office.lan' } });
+    expect((await getAccountSecrets('acct-a'))?.certificates).toEqual({ imap: PIN, smtp: { ...PIN, host: 'smtp.office.lan', port: 465 } });
+  });
+
+  // THE boundary. Breaks: the window (which renders untrusted mail) writes a
+  // pin through secureCreds:set and points the saved password at an attacker's
+  // certificate. Only main's approval flow calls setAccountCertificatePin.
+  it('never takes a pin from setAccountSecrets', async () => {
+    await setAccountSecrets('acct-a', { imap: { password: 'pw', certificatePin: PIN }, certificates: { imap: PIN } } as never);
+    expect(await getAccountSecrets('acct-a')).toEqual({ imap: { password: 'pw', ...STRICT } });
+  });
+
+  // Breaks: approving a certificate for a migrated account leaves the retired
+  // switch in place for something to read again.
+  it('drops the retired switch from the entry once a pin is approved', async () => {
+    dbState.blobs.set(BLOB_KEY, plainEnvelope({ 'acct-a': { imap: { password: 'pw', host: 'imap.office.lan', allowInsecureTLS: true, allowPlaintext: false } } }));
+    await setAccountCertificatePin('acct-a', 'imap', PIN);
+    expect((await getAccountSecrets('acct-a'))?.imap).toEqual({ password: 'pw', host: 'imap.office.lan', allowPlaintext: false });
+  });
+
+  // Breaks: a pin approved during a new account's first probe (no password
+  // saved yet) has nowhere to live, or counts as "secrets on file".
+  it('can hold a pin for an account with no saved password, which is not "secrets"', async () => {
+    await setAccountCertificatePin('acct-new', 'imap', PIN);
+    expect(await getAccountSecrets('acct-new')).toEqual({ certificates: { imap: PIN } });
+    await expect(hasAccountSecrets('acct-new')).resolves.toBe(false);
+  });
+
+  // Breaks: Remove leaves the certificate trusted under one of the account's
+  // ids, or removing one transport's pin drops the other.
+  it('removes a pin under every id given, leaving the other transport and no empty shell', async () => {
+    await setAccountCertificatePin('acct-a', 'imap', PIN);
+    await setAccountCertificatePin('acct-a', 'smtp', PIN);
+    await setAccountCertificatePin('acct-legacy', 'imap', PIN);
+    await expect(removeAccountCertificatePin(['acct-a', 'acct-legacy'], 'imap')).resolves.toBe(true);
+    expect((await getAccountSecrets('acct-a'))?.certificates).toEqual({ smtp: PIN });
+    await expect(getAccountSecrets('acct-legacy')).resolves.toBeNull();
+    await expect(removeAccountCertificatePin(['acct-a'], 'imap')).resolves.toBe(false);
+  });
+
+  // Breaks: a pin outlives its account, or the account-id canonicalisation
+  // leaves it behind under the old id.
+  it('goes with the account on delete and on re-key', async () => {
+    await setAccountCertificatePin('acct-old', 'imap', PIN);
+    await rekeyAccountSecrets('acct-old', 'acct-new');
+    expect((await getAccountSecrets('acct-new'))?.certificates).toEqual({ imap: PIN });
+    await deleteAccountSecrets('acct-new');
+    await expect(getAccountSecrets('acct-new')).resolves.toBeNull();
+  });
+
+  // Breaks: an approval or removal against an unreadable vault "succeeds"
+  // into an empty one and wipes every other account.
+  it('refuses to write or remove a pin when the vault cannot be read', async () => {
+    await setAccountSecrets('acct-other', { imap: { password: 'precious' } });
+    dbState.fail.add('blob-read');
+    await expect(setAccountCertificatePin('acct-a', 'imap', PIN)).rejects.toThrow();
+    await expect(removeAccountCertificatePin(['acct-other'], 'imap')).rejects.toThrow();
+    dbState.fail.delete('blob-read');
+    await expect(getAccountSecrets('acct-other')).resolves.toEqual({ imap: { password: 'precious', ...STRICT } });
+  });
+
+  // Breaks: a pin is written under no account at all.
+  it('refuses a pin with no account id', async () => {
+    await expect(setAccountCertificatePin('', 'imap', PIN)).rejects.toThrow();
   });
 });
 

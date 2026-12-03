@@ -6,6 +6,7 @@ import { AddAccountModal } from '../../../../../src/components/AddAccountModal';
 import { EmailSetupStep, type EmailSetupResult } from '../../../../../src/components/onboarding/EmailSetupStep';
 import { EMAIL_PROVIDERS } from '../../../../../src/config/email-providers';
 import { saveOnboardingEmailProgress } from '../../../../../src/services/onboarding-progress';
+import { accountIdFor } from '../../../../../src/store/helpers';
 import type { EmailStore, StoredAccount } from '../../../../../src/store/types';
 import { act, cleanup, fire, render, settle, toggle, typeInto, type Mounted } from '../../../../helpers/render';
 
@@ -234,7 +235,12 @@ describe('provider-first onboarding email', () => {
   });
 
   // Regression: changing security must update ports and preserve first-class IMAP security.
-  it('uses chosen STARTTLS and explicit certificate settings', async () => {
+  // Changed deliberately (certificate pinning, CASA 4.1.2): this used to tick
+  // an "allow self-signed or invalid certificates" box and expect
+  // `allowInsecureTLS: true` on both configs. The box is gone: a server's own
+  // certificate is shown by main to approve during the connect, and the form
+  // sends no certificate setting at all.
+  it('uses chosen STARTTLS and sends no certificate setting', async () => {
     const view = render(<Wizard />);
     await choose(view, 'Other email');
     enterManual(view);
@@ -242,11 +248,35 @@ describe('provider-first onboarding email', () => {
     typeInto(view.byLabel('SMTP server'), 'smtp.private.example');
     setSelect(view.byLabel('IMAP security'), 'starttls');
     setSelect(view.byLabel('SMTP security'), 'starttls');
-    toggle(view.find('details input[type="checkbox"]'));
+    expect(view.find('details input[type="checkbox"]')).toBeNull();
+    expect(view.container.textContent).toContain('shows it to you to approve');
     submit(view);
     await settle();
-    expect(addAccount.mock.calls[0][0]).toMatchObject({ port: 143, secure: false, security: 'starttls', allowInsecureTLS: true });
-    expect(connectSmtp.mock.calls[0][0]).toMatchObject({ port: 587, secure: false, security: 'starttls', allowInsecureTLS: true });
+    expect(addAccount.mock.calls[0][0]).toMatchObject({ port: 143, secure: false, security: 'starttls' });
+    expect(connectSmtp.mock.calls[0][0]).toMatchObject({ port: 587, secure: false, security: 'starttls' });
+    expect(addAccount.mock.calls[0][0]).not.toHaveProperty('allowInsecureTLS');
+    expect(connectSmtp.mock.calls[0][0]).not.toHaveProperty('allowInsecureTLS');
+  });
+
+  // CASA 4.1.2. Breaks: main never asks about a self-signed server for the
+  // user's own "Test & connect" (the form does not arm the question), arms it
+  // for the wrong account or transport, or arms it after the connect; or the
+  // probe dials without the certificate approved for the account it is about
+  // to become.
+  it('arms main\'s certificate question for its own receiving and sending checks, before each', async () => {
+    const review = vi.fn(async () => ({ success: true, data: { armed: true } }));
+    (window.electronAPI as unknown as { certificates: unknown }).certificates = { review };
+    const view = render(<Wizard />);
+    await choose(view, 'Other email');
+    enterManual(view);
+    typeInto(view.byLabel('IMAP server'), 'imap.private.example');
+    typeInto(view.byLabel('SMTP server'), 'smtp.private.example');
+    submit(view);
+    await settle();
+    expect(review).toHaveBeenNthCalledWith(1, accountIdFor('person@example.com', 'imap.private.example'), 'imap');
+    expect(review.mock.invocationCallOrder[0]).toBeLessThan(addAccount.mock.invocationCallOrder[0]);
+    expect(review).toHaveBeenNthCalledWith(2, expect.any(String), 'smtp');
+    expect(review.mock.invocationCallOrder[1]).toBeLessThan(connectSmtp.mock.invocationCallOrder[0]);
   });
 
   // CASA M-5: sending can be set to None too, and the choice is sent as such.
@@ -481,6 +511,28 @@ describe('connected mailbox safety', () => {
     expect(state.accounts).toHaveLength(1);
   });
 
+  // Breaks: "Retry receiving" after a REFUSED switch connected the saved
+  // account's sign-in while another mailbox was active in main — its mail
+  // synced into that mailbox's database.
+  it('never connects a saved account whose switch was refused', async () => {
+    localStorage.setItem('sarvinbox-onboarding-pending', 'true');
+    state.accounts = [{ id: 'saved-mail', email: 'saved@example.com', imapConfig: {
+      host: 'imap.sarv.com', port: 993, secure: true, authMethod: 'oauth2', oauthProvider: 'sarv', password: '',
+    }, smtpConfig: null, smtpConfigured: true }];
+    state.activeAccountId = 'saved-mail'; state.connected = false;
+    saveOnboardingEmailProgress('saved-mail', true);
+    connect.mockRejectedValueOnce(new Error('Network offline'));
+    const view = render(<EmailSetupStep active stage="connection" onStageChange={onStageChange} onConnected={onConnected} />);
+    await settle();
+    fire(button(view, 'Retry receiving connection'), 'click'); await settle();
+    connect.mockClear();
+    state.activeAccountId = 'another-account';
+    selectAccount.mockImplementationOnce(async () => false); // refused: nothing switched
+    fire(button(view, 'Retry receiving connection'), 'click'); await settle();
+    expect(connect).not.toHaveBeenCalled();
+    expect(view.container.textContent).toContain('could not be opened right now');
+  });
+
   // Regression: derived OAuth SMTP configuration must not be treated as a
   // successful sending verification after an interrupted first-run check.
   it('resumes sending as pending when no successful sending progress was saved', async () => {
@@ -585,6 +637,19 @@ describe('connected mailbox safety', () => {
     fire(button(view, 'Continue'), 'click'); await settle();
     expect(onConnected.mock.lastCall?.[0].accountId).toBe('account-1');
     expect(addAccount).toHaveBeenCalledOnce();
+  });
+
+  // Breaks: main REFUSED the switch (selectAccount resolved without switching),
+  // and the wizard completed with another mailbox still active — its next
+  // steps then ran against that mailbox.
+  it('does not continue when the switch to the saved account was refused', async () => {
+    const view = render(<Wizard />); await choose(view, 'Yahoo'); enterManual(view); submit(view); await settle();
+    state.activeAccountId = 'another-account'; onConnected.mockClear();
+    selectAccount.mockImplementationOnce(async () => false); // refused: nothing switched
+    fire(button(view, 'Continue'), 'click'); await settle();
+    expect(view.container.textContent).toContain('could not be opened right now');
+    expect(onConnected).not.toHaveBeenCalled();
+    expect(state.activeAccountId).toBe('another-account');
   });
 
   // Regression: a new active account must not inherit a stale SMTP result from another account.
@@ -720,7 +785,9 @@ describe('adding another mailbox with the onboarding flow', () => {
     expect(view.container.textContent).toContain('configure in AI → Providers');
     fire(button(view, 'Connect as second@sarv.example'), 'click'); await settle();
     expect(startFlow).not.toHaveBeenCalled(); expect(mocks.confirm).not.toHaveBeenCalled();
-    expect(probeCredentials).toHaveBeenCalledWith(expect.objectContaining({ username: 'second@sarv.example', authMethod: 'oauth2' }));
+    // Changed deliberately (certificate pinning): the probe now also names the
+    // account it is for, whose approved certificate main dials with.
+    expect(probeCredentials).toHaveBeenCalledWith(expect.objectContaining({ username: 'second@sarv.example', authMethod: 'oauth2' }), expect.any(String));
     expect(addAccount).toHaveBeenCalledWith(expect.objectContaining({ username: 'second@sarv.example' }), { alreadyVerified: true });
     expect(state.accounts).toHaveLength(2);
     expect(state.accounts.find((item) => item.id === 'existing-mail')?.email).toBe('person@sarv.example');
@@ -791,7 +858,7 @@ describe('adding another mailbox with the onboarding flow', () => {
     savedAccount();
     const view = render(<AddAccountModal onClose={onClose} />); await choose(view, 'Outlook');
     enterManual(view, 'second@example.com'); toggle(view.byLabel('Set up sending later')); submit(view); await settle();
-    expect(probeCredentials).toHaveBeenCalledWith(expect.objectContaining({ host: 'outlook.office365.com', password: ' a secret password ' }));
+    expect(probeCredentials).toHaveBeenCalledWith(expect.objectContaining({ host: 'outlook.office365.com', password: ' a secret password ' }), expect.any(String));
     expect(addAccount).toHaveBeenCalledWith(expect.objectContaining({ username: 'second@example.com', password: ' a secret password ' }), { alreadyVerified: true });
     expect(connectSmtp).not.toHaveBeenCalled(); expect(state.accounts).toHaveLength(2); expect(onClose).toHaveBeenCalledOnce();
   });

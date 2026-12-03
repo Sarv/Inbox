@@ -18,8 +18,14 @@ vi.mock('../../../../electron/shared', () => ({
 vi.mock('../../../../electron/services/account-target', () => ({
   requireTargetAccountId: (id = 'account-a') => { if (!h.accounts.has(id)) throw new Error('Account unavailable'); return id; },
   requireAccountStorage: async (id: string) => { if (!h.accounts.has(id)) throw new Error('Account unavailable'); return h.accounts.get(id); },
-  resolveNamedOrActiveAccountTarget: async (id: string) => { if (!h.accounts.has(id)) throw new Error('Account unavailable'); return { storage: h.accounts.get(id), syncEngine: { isConnected: () => h.connected, getClient: () => ({ appendMessage: h.append }) } }; },
-  resolveAccountTarget: async (id = 'account-a') => ({ storage: h.accounts.get(id), accountId: id, syncEngine: { isConnected: () => h.connected, getClient: () => ({ appendMessage: h.append }) } }),
+  // Changed deliberately: the lenient resolver is gone, so this models the one
+  // strict resolver — no id is the active account ('account-a'), and an
+  // unknown named account throws instead of falling back.
+  resolveNamedOrActiveAccountTarget: async (id?: string) => {
+    const owner = id || 'account-a';
+    if (!h.accounts.has(owner)) throw new Error('Account unavailable');
+    return { storage: h.accounts.get(owner), accountId: owner, syncEngine: { isConnected: () => h.connected, getClient: () => ({ appendMessage: h.append }) } };
+  },
 }));
 vi.mock('../../../../electron/services/attachment-cache', () => ({ seedAttachmentCache: vi.fn() }));
 vi.mock('../../../../electron/services/read-model-poke', () => ({ pokeReadModel: vi.fn() }));

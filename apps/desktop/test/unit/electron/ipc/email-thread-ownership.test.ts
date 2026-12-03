@@ -7,7 +7,6 @@ const h = vi.hoisted(() => ({
   registered: true,
   changed: false,
   strict: vi.fn(),
-  lenient: vi.fn(),
 }));
 vi.mock('electron', () => ({ ipcMain: { handle: (name: string, handler: (...args: unknown[]) => Promise<unknown>) => h.handlers.set(name, handler) }, dialog: {}, shell: {}, app: { getPath: () => '/tmp' } }));
 vi.mock('../../../../electron/shared', () => ({
@@ -17,8 +16,10 @@ vi.mock('../../../../electron/shared', () => ({
 vi.mock('../../../../electron/services/body-prefetch-scheduler', () => ({ deferBodyPrefetch: vi.fn() }));
 vi.mock('../../../../electron/services/accounts-runtime', () => ({ ensureAccountRuntime: vi.fn() }));
 vi.mock('../../../../electron/ipc/agent-handlers', () => ({ logUserAction: vi.fn() }));
+// Changed deliberately: the lenient resolver no longer exists (every caller
+// resolves strictly), so there is no fallback resolver left to mock or to
+// assert unused — the module cannot reach one.
 vi.mock('../../../../electron/services/account-target', () => ({
-  resolveAccountTarget: h.lenient,
   resolveNamedOrActiveAccountTarget: h.strict,
   requireTargetAccountId: (id: string) => { if (id !== 'cited' || !h.registered) throw new Error('Source account unavailable'); return id; },
 }));
@@ -31,7 +32,6 @@ beforeEach(() => {
   h.active.getEmailsByThread.mockResolvedValue([{ id: 'same-id', account: 'wrong-active-account' }]);
   h.cited.getEmailsByThread.mockResolvedValue([{ id: 'same-id', account: 'cited-account' }]);
   h.active.getEmail.mockResolvedValue(null); h.cited.getEmail.mockResolvedValue(null);
-  h.lenient.mockResolvedValue({ storage: h.active, syncEngine: null });
   h.strict.mockImplementation(async (id?: string) => ({ storage: id === undefined || h.changed ? h.active : h.cited, syncEngine: null }));
   registerEmailHandlers();
 });
@@ -43,7 +43,6 @@ describe('source thread mailbox ownership', () => {
     expect(await load('cited')).toEqual({ success: true, data: [{ id: 'same-id', account: 'cited-account' }] });
     expect(h.cited.getEmailsByThread).toHaveBeenCalledExactlyOnceWith('same-thread');
     expect(h.active.getEmailsByThread).not.toHaveBeenCalled();
-    expect(h.lenient).not.toHaveBeenCalled();
   });
 
   it('preserves the unnamed active-mailbox path', async () => {

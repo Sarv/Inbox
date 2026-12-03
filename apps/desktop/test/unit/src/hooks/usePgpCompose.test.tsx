@@ -16,8 +16,8 @@ const api = {
   resolveRecipients: vi.fn(),
 };
 
-function Probe({ from, recipients, reply = false }: { from?: string; recipients: string[]; reply?: boolean }) {
-  const { state, toggleEncrypt, toggleSign } = usePgpCompose(from, recipients, reply);
+function Probe({ from, recipients, reply = false, restored }: { from?: string; recipients: string[]; reply?: boolean; restored?: { encrypt: boolean; sign: boolean } }) {
+  const { state, toggleEncrypt, toggleSign } = usePgpCompose(from, recipients, reply, restored);
   return (
     <div data-state={JSON.stringify(state)}>
       <button aria-label="encrypt" onClick={toggleEncrypt} />
@@ -48,6 +48,17 @@ afterEach(() => {
 });
 
 describe('usePgpCompose', () => {
+  // Breaks: a composer reopened after a send refused for a locked key comes
+  // back with other toggles than the send had (signing off, so the retried
+  // send goes out unsigned; or encryption flipped by the defaults).
+  it('starts from the toggles a refused send asked for, over the defaults', async () => {
+    api.composeDefaults.mockResolvedValue({ success: true, data: { hasOwnKey: true, signByDefault: false, autoEncrypt: true } });
+    mounted = render(<Probe from="me@x.org" recipients={['a@x.org']} restored={{ encrypt: false, sign: true }} />);
+    await settle();
+    await afterDebounce();
+    expect(stateOf()).toMatchObject({ encrypt: false, sign: true, request: { encrypt: false, sign: true } });
+  });
+
   // Breaks: auto-encrypt never engages from a real composer.
   it('loads the defaults, looks the recipients up once typing pauses, and encrypts', async () => {
     mounted = render(<Probe from="me@x.org" recipients={['A@x.org', 'a@x.org ', 'b@x.org']} />);

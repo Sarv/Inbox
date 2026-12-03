@@ -21,7 +21,7 @@ import { join } from 'path';
 import { createLogger } from '@sarvinbox/core';
 import { app } from 'electron';
 
-import { getBlob, setBlob } from './core-db';
+import { readBlob, setBlob, writeBlob } from './core-db';
 import { isOsBackedEncryption } from './os-encryption';
 import { sealJson, openJson, type EnvelopeErrors } from './safe-storage-envelope';
 import { createWriteQueue } from './write-queue';
@@ -32,29 +32,60 @@ const BLOB_KEY = 'secure-credentials';
 
 /**
  * One credential kind. `host` is the server the secret was saved FOR: main only
- * ever sends the secret to that host (see vault-credentials.ts). The two
- * transport relaxations are the ones the user chose WITH the secret: main only
- * sends it over a connection that is at least that strict. Entries written
- * before either binding lack those fields and are bound on first use.
+ * ever sends the secret to that host (see vault-credentials.ts). The transport
+ * relaxation is the one the user chose WITH the secret: main only sends it over
+ * a connection that is at least that strict. Entries written before either
+ * binding lack those fields and are bound on first use.
  */
 export interface VaultCredential {
   password?: string;
   accessToken?: string;
   refreshToken?: string;
   host?: string;
-  /** Accept a certificate nobody vouches for (a self-signed server). */
+  /**
+   * RETIRED "accept any certificate" switch, still present on entries saved
+   * before certificate pinning (CASA 4.1.2). Never written, never obeyed: read
+   * only so the approval dialog can tell the user why it is asking once.
+   */
   allowInsecureTLS?: boolean;
   /** Connect without requiring encryption (security 'none'). */
   allowPlaintext?: boolean;
 }
 
 /** The relaxations a vault entry may record. */
-export type VaultTransportField = 'allowInsecureTLS' | 'allowPlaintext';
-const TRANSPORT_FIELDS: readonly VaultTransportField[] = ['allowInsecureTLS', 'allowPlaintext'];
+export type VaultTransportField = 'allowPlaintext';
+const TRANSPORT_FIELDS: readonly VaultTransportField[] = ['allowPlaintext'];
+
+/**
+ * A certificate the user approved, in main's own dialog, for one server of this
+ * account (CASA 4.1.2). Bound to the transport (the `certificates` key), host
+ * and port: it is used only for a connection to exactly that host and port, and
+ * then that connection accepts exactly this certificate. Written only by main's
+ * approval flow (certificate-trust.ts) — `setAccountSecrets`, which the window
+ * reaches, never copies it.
+ */
+export interface CertificatePinRecord {
+  host: string;
+  port: number;
+  /** SHA-256 of the leaf's DER, Node's fingerprint256 form. */
+  sha256: string;
+  /** The approved leaf certificate, PEM. */
+  pem: string;
+  /** When the user approved it (epoch ms). */
+  approvedAt: number;
+  subject: string;
+  issuer: string;
+  validFrom: string;
+  validTo: string;
+}
+
+export type CertificateKind = 'imap' | 'smtp';
 
 export interface AccountSecrets {
   imap?: VaultCredential;
   smtp?: VaultCredential;
+  /** Approved certificates, per transport. */
+  certificates?: Partial<Record<CertificateKind, CertificatePinRecord>>;
 }
 
 type Vault = Record<string, AccountSecrets>;
@@ -100,7 +131,12 @@ async function migrateLegacyFile(): Promise<Vault | null> {
 }
 
 async function readVault(): Promise<Vault> {
-  const blob = getBlob(BLOB_KEY);
+  // The LOUD read (readBlob): a core DB that cannot be read throws here rather
+  // than reading as "no vault". Writes are read-modify-write of the whole
+  // vault, so an unreadable store taken for an empty one would be overwritten
+  // with just the new entry — every other account's password and approved
+  // certificate gone. Readers already treat a throw as "not readable yet".
+  const blob = readBlob(BLOB_KEY);
   if (blob) {
     // A present-but-undecryptable vault must NOT read as empty (that would let a
     // later write clobber every other account's secret) — deserialize throws.
@@ -111,7 +147,7 @@ async function readVault(): Promise<Vault> {
   // Re-check: a concurrent call may have migrated + renamed the file between our
   // getBlob and here — don't conclude "empty vault" (which a later write would
   // then persist, clobbering the real secrets).
-  const blob2 = getBlob(BLOB_KEY);
+  const blob2 = readBlob(BLOB_KEY);
   return blob2 ? (deserialize(blob2) || {}) : {};
 }
 
@@ -119,11 +155,16 @@ async function readVault(): Promise<Vault> {
 // (read-modify-write on the whole vault).
 const writeQueue = createWriteQueue();
 
-async function writeVault(mutate: (vault: Vault) => void): Promise<void> {
+/**
+ * Read-modify-write the whole vault, serialised. `strict` writes with the
+ * throwing `writeBlob`, for a change the user is told was saved (an approved or
+ * removed certificate): `setBlob` only logs a failed write.
+ */
+async function writeVault(mutate: (vault: Vault) => void, { strict = false }: { strict?: boolean } = {}): Promise<void> {
   return writeQueue.enqueue(async () => {
     const vault = await readVault();
     mutate(vault);
-    setBlob(BLOB_KEY, serialize(vault));
+    (strict ? writeBlob : setBlob)(BLOB_KEY, serialize(vault));
   });
 }
 
@@ -145,9 +186,11 @@ export async function setAccountSecrets(accountId: string, secrets: AccountSecre
     // The host travels WITH a secret, never alone: a call carrying only a host
     // must not be able to re-point an existing password at another server.
     if (typeof o.host === 'string' && o.host.trim()) out.host = o.host.trim();
-    // So do the transport relaxations, and always as booleans: a call carrying
-    // only "allow self-signed" must not loosen how an existing password is
-    // sent, and a new secret is bound to exactly what was chosen with it.
+    // So does the transport relaxation, and always as a boolean: a call
+    // carrying only "None" must not loosen how an existing password is sent,
+    // and a new secret is bound to exactly what was chosen with it. The retired
+    // "allow self-signed" switch is never copied, and neither is a certificate
+    // pin: only main's own approval dialog writes one (setAccountCertificatePin).
     for (const k of TRANSPORT_FIELDS) out[k] = o[k] === true;
     return out;
   };
@@ -156,7 +199,8 @@ export async function setAccountSecrets(accountId: string, secrets: AccountSecre
   if (!imap && !smtp) return;
   await writeVault((v) => {
     const existing = v[accountId] ?? {};
-    // Only overwrite the kind(s) actually supplied; keep the other kind intact.
+    // Only overwrite the kind(s) actually supplied; keep the other kind intact,
+    // and the approved certificates (each is bound to its own host and port).
     v[accountId] = {
       ...existing,
       ...(imap ? { imap } : {}),
@@ -247,9 +291,50 @@ export async function deleteAccountSecrets(accountId: string): Promise<void> {
 }
 
 /** True if we have any secret on file for this account (renderer can skip a
- *  re-login prompt when secrets already live in the vault). */
+ *  re-login prompt when secrets already live in the vault). An approved
+ *  certificate alone is not a secret to sign in with. */
 export async function hasAccountSecrets(accountId: string): Promise<boolean> {
-  return (await getAccountSecrets(accountId)) !== null;
+  const secrets = await getAccountSecrets(accountId);
+  return !!(secrets?.imap || secrets?.smtp);
+}
+
+/**
+ * Store the certificate the user approved for `kind` of this account,
+ * replacing any earlier one for that transport. MAIN ONLY — called by the
+ * approval flow after the user chose "Trust this certificate" in main's own
+ * dialog. Throws when the vault cannot be read OR written (a strict write:
+ * nothing is then trusted, and the user is told it was not saved).
+ */
+export async function setAccountCertificatePin(accountId: string, kind: CertificateKind, pin: CertificatePinRecord): Promise<void> {
+  if (!accountId) throw new Error('No account to store the approved certificate for');
+  await writeVault((v) => {
+    const account = v[accountId] ?? {};
+    account.certificates = { ...account.certificates, [kind]: { ...pin } };
+    // The retired "accept any certificate" switch has done its last job (it
+    // worded the dialog); drop it so nothing reads it again.
+    if (account[kind]) delete account[kind]!.allowInsecureTLS;
+    v[accountId] = account;
+  }, { strict: true });
+}
+
+/**
+ * Forget the approved certificate for `kind` under each of `accountIds`.
+ * Answers whether one was removed. Throws when the vault cannot be read.
+ */
+export async function removeAccountCertificatePin(accountIds: readonly string[], kind: CertificateKind): Promise<boolean> {
+  let removed = false;
+  await writeVault((v) => {
+    for (const id of accountIds) {
+      const certificates = v[id]?.certificates;
+      if (!certificates?.[kind]) continue;
+      delete certificates[kind];
+      if (!Object.keys(certificates).length) delete v[id]!.certificates;
+      // An entry that held only certificates leaves no empty shell behind.
+      if (!Object.keys(v[id]!).length) delete v[id];
+      removed = true;
+    }
+  }, { strict: true });
+  return removed;
 }
 
 /** True if the legacy secure-credentials.json (or its rename) still exists —

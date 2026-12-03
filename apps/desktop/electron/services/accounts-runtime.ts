@@ -18,10 +18,10 @@ import { SHARED_CONTACTS_FILE, SQLiteStorage } from '@sarvinbox/storage-node';
 import { app } from 'electron';
 
 import type { AccountRuntime } from '../shared';
-import { claimDefaultRuntime, getAccountIdForStorage, getAccountRuntime, hasAccountRuntime, registerAccountRuntime, rekeyRuntime, sendToWindow, unregisterRuntime } from '../shared';
+import { claimDefaultRuntime, getAccountIdForStorage, getAccountRuntime, hasAccountRuntime, registerAccountRuntime, rekeyRuntime, sendToWindow, setCurrentAccount, unregisterRuntime } from '../shared';
 import { logPath } from '../utils/log-path';
 
-import { listRegistryAccounts } from './accounts-registry';
+import { isRegisteredAccountId, listRegistryAccounts } from './accounts-registry';
 import { deleteAccountAttachments, rekeyAccountAttachments } from './attachment-cache';
 import { getMeta, setMeta } from './core-db';
 import { getDbEncryptionKey } from './db-key-store';
@@ -227,8 +227,26 @@ export function releaseAccountMaintenance(accountId: string): void {
  * Returns null (never a wrong/empty DB) when the primary hasn't been
  * established yet, because the primary's file can't be resolved until then.
  * Does NOT connect IMAP — storage/engine only; safe to call for background reads.
+ *
+ * REGISTRY-CHECKED: a runtime that is not open yet is opened only for an id
+ * the account registry lists. Opening creates the file when it is missing, so
+ * without this a removed account's id arriving late (a background request
+ * queued before the delete, a stale unified-inbox id) recreated a blank,
+ * migrated mailbox under the dead id, which then joined every all-accounts
+ * loop. An unknown id answers null like the other refusals; a registry that
+ * cannot be read THROWS — "could not find out" is not "not configured".
+ *
+ * `registryChecked` is for ONE caller: `accounts:setActive`, which has already
+ * decided — from its own registry read, or, while an account is being added,
+ * from main's proof that the account just signed in (account-add-proof). The
+ * add flow points main at the new account BEFORE its first connect, and the
+ * renderer writes the registry row only once that connect succeeds, so at that
+ * moment the id is legitimately not listed yet. Nothing else may pass it.
  */
-export async function ensureAccountRuntime(accountId: string): Promise<AccountRuntime | null> {
+export async function ensureAccountRuntime(
+  accountId: string,
+  { registryChecked = false }: { registryChecked?: boolean } = {},
+): Promise<AccountRuntime | null> {
   const existing = getAccountRuntime(accountId);
   if (existing?.storage) return existing;
 
@@ -236,6 +254,11 @@ export async function ensureAccountRuntime(accountId: string): Promise<AccountRu
   // See `underMaintenance`.
   if (underMaintenance.has(accountId)) {
     logger.warn(`[Accounts] refused to open ${accountLogLabel(accountId)} — database maintenance in progress`);
+    return null;
+  }
+
+  if (!registryChecked && !isRegisteredAccountId(accountId)) {
+    logger.warn(`[Accounts] refused to open ${accountLogLabel(accountId)} — not a configured account`);
     return null;
   }
 
@@ -258,6 +281,47 @@ export async function ensureAccountRuntime(accountId: string): Promise<AccountRu
   const rt = await createAccountRuntime(dbFile, accountId);
   registerAccountRuntime(accountId, rt);
   return rt;
+}
+
+/**
+ * Startup: make the registry's persisted active account the active runtime
+ * before the window asks for anything, so the first reads hit its database.
+ * True when it was activated; false when it was left to the renderer.
+ *
+ * Refused, without moving the active pointer, for an id the registry does not
+ * list (an add that crashed before its registry row was written leaves its id
+ * as the pointer), for one whose database is not on disk (never spin up a blank
+ * mailbox at launch), and for one that cannot be opened. Checked BEFORE the
+ * legacy adopt below, so an unconfigured id can never become the owner of
+ * `sarvinbox.db`. An unreadable registry throws.
+ */
+export async function activatePersistedAccount(activeId: string): Promise<boolean> {
+  if (!isRegisteredAccountId(activeId)) {
+    logger.info('[Accounts] persisted active account is not configured — deferring to renderer:', accountLogLabel(activeId));
+    return false;
+  }
+
+  // Mirror accounts:setActive's legacy-adopt rule: the FIRST account to
+  // activate claims the existing sarvinbox.db (only when it already exists);
+  // fresh installs never create it and use per-id DBs.
+  if (!loadPrimaryAccountId() && legacyDbExists()) savePrimaryAccountId(activeId);
+
+  // Only activate when the account's DB can be resolved — the recorded primary
+  // (legacy sarvinbox.db) or an existing per-id DB.
+  const isPrimary = loadPrimaryAccountId() === activeId && legacyDbExists();
+  if (!isPrimary && !accountDbExists(activeId)) {
+    logger.info('[Accounts] persisted active account has no DB yet — deferring to renderer:', accountLogLabel(activeId));
+    return false;
+  }
+
+  // Open first, point second: a runtime that cannot be opened (held for
+  // maintenance) must not leave the active pointer on an empty slot.
+  if (!hasAccountRuntime(activeId) && !(await ensureAccountRuntime(activeId))) {
+    logger.info('[Accounts] persisted active account could not be opened — deferring to renderer:', accountLogLabel(activeId));
+    return false;
+  }
+  setCurrentAccount(activeId);
+  return true;
 }
 
 /** True once `ensureAccountRuntime` can resolve DB files (primary established). */

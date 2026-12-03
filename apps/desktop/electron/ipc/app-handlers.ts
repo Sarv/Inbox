@@ -7,10 +7,18 @@
 import { readFileSync } from 'fs';
 import { join } from 'path';
 
-import { createLogger, urlSchemeForLog } from '@sarvinbox/core';
-import { ipcMain, shell } from 'electron';
+import { createLogger, errorDiagnostic, translationUrl, valueShapeForLog } from '@sarvinbox/core';
+import { ipcMain } from 'electron';
 
 import { crashReportChoice, setCrashReportsEnabled } from '../sentry';
+import {
+  forgetRememberedLinkHosts,
+  openAppBuiltUrl,
+  openExternalUrl,
+  rememberedLinkHostCount,
+  windowOfSender,
+  type ExternalLinkOutcome,
+} from '../services/external-link-gate';
 
 const logger = createLogger('app-handlers');
 
@@ -23,17 +31,37 @@ export function getAppVersion(): string {
   return APP_VERSION;
 }
 
-// Only these schemes may be handed to shell.openExternal. Email content is
-// attacker-controlled, so an unrestricted openExternal could be coerced into
-// opening file://, smb://, or OS-registered custom-protocol handlers. This is
-// the single choke point every renderer caller funnels through.
-const SAFE_EXTERNAL_SCHEMES = new Set(['http:', 'https:', 'mailto:']);
+/** What the renderer is told about one `app:openExternal` request. */
+export interface OpenExternalResult {
+  success: boolean;
+  /** The user chose Cancel on the warning: nothing to report, nothing opened. */
+  cancelled?: boolean;
+  error?: string;
+}
 
-function isSafeExternalUrl(url: string): boolean {
+const OPEN_EXTERNAL_RESULTS: Record<ExternalLinkOutcome, OpenExternalResult> = {
+  opened: { success: true },
+  cancelled: { success: false, cancelled: true },
+  refused: { success: false, error: 'Unsupported URL scheme' },
+  busy: { success: false, error: 'Another link is waiting for an answer' },
+  failed: { success: false, error: 'The link could not be opened' },
+};
+
+/** What a renderer is told about the sites that open without asking. */
+export interface RememberedLinkSitesResult {
+  success: boolean;
+  data?: { count: number };
+  error?: string;
+}
+
+const UNREADABLE_SITES = "The list of sites couldn't be read, so every link asks before it opens.";
+
+function rememberedLinkSites(): RememberedLinkSitesResult {
   try {
-    return SAFE_EXTERNAL_SCHEMES.has(new URL(url).protocol);
-  } catch {
-    return false;
+    return { success: true, data: { count: rememberedLinkHostCount() } };
+  } catch (error) {
+    logger.warn('[App] The sites that open without asking could not be read:', errorDiagnostic(error));
+    return { success: false, error: UNREADABLE_SITES };
   }
 }
 
@@ -64,19 +92,41 @@ export function registerAppHandlers(): void {
   });
 
   /**
-   * Open URL in default browser
+   * Open a URL in the default browser (or mail handler), through the
+   * external-link gate: the scheme allow-list, then a warning naming the host
+   * unless the link is one the app wrote or a site the user chose "Don't ask
+   * again" for. The renderer cannot skip it — this is the only way it opens one.
    */
-  ipcMain.handle('app:openExternal', async (_event, url: string) => {
-    if (typeof url !== 'string' || !isSafeExternalUrl(url)) {
-      // The scheme only: the URL is typically a link clicked in a message.
-      logger.warn('[App] Blocked openExternal for unsafe URL scheme:', urlSchemeForLog(url));
-      return { success: false, error: 'Unsupported URL scheme' };
+  ipcMain.handle('app:openExternal', async (event, url: unknown): Promise<OpenExternalResult> =>
+    OPEN_EXTERNAL_RESULTS[await openExternalUrl(url, windowOfSender(event))]);
+
+  /**
+   * The Translate menu item. The renderer sends only WHAT to translate (the
+   * text, cut to TRANSLATE_MAX_CHARS, and a target language); main builds the
+   * Google Translate address itself (`translationUrl`) and opens it without
+   * the warning, because the user chose the app's own command. Anything that
+   * is not a string, is over the limit, or is not a language tag is refused,
+   * so no address of the renderer's choosing can ride through here. The text
+   * is the message's: only its type and length may be logged.
+   */
+  ipcMain.handle('app:openTranslation', async (_event, text: unknown, targetLanguage: unknown): Promise<OpenExternalResult> => {
+    const url = translationUrl(text, targetLanguage);
+    if (!url) {
+      logger.warn('[App] Refused a translation request:', valueShapeForLog(text), valueShapeForLog(targetLanguage));
+      return { success: false, error: 'This message cannot be sent for translation' };
     }
-    try {
-      await shell.openExternal(url);
-      return { success: true };
-    } catch (error) {
-      return { success: false, error: String(error) };
-    }
+    return OPEN_EXTERNAL_RESULTS[await openAppBuiltUrl(url)];
+  });
+
+  // Security → Trusted & blocked links: how many sites open without asking,
+  // and "Forget all". The hosts themselves never cross to the renderer.
+  ipcMain.handle('security:getRememberedLinkSites', (): RememberedLinkSitesResult => rememberedLinkSites());
+  ipcMain.handle('security:forgetRememberedLinkSites', (): RememberedLinkSitesResult => {
+    forgetRememberedLinkHosts();
+    // Re-read rather than answer 0: a delete that did not land must not show
+    // an empty list the next link would contradict.
+    const after = rememberedLinkSites();
+    logger.info(`[App] Forgot the sites that open without asking: cleared=${after.data?.count === 0}`);
+    return after;
   });
 }

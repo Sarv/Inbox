@@ -12,6 +12,7 @@ import { ipcMain } from 'electron';
 import { openAccountStorages, requireNamedOrActiveStorage, requireTargetAccountId } from '../services/account-target';
 import { resolveAccountIdentity } from '../services/accounts-registry';
 import { saveAgentConfig, loadAgentConfig } from '../services/agent-config-store';
+import { decisionActualAction, resolvedDecisionStatus } from '../services/agent-decision-values';
 import { forgetAiActions, recordAiActions } from '../services/ai-action-record';
 import { refreshContactClassifications } from '../services/contact-classification-service';
 import { buildThreadMessages } from '../services/thread-context';
@@ -292,10 +293,15 @@ export function registerAgentHandlers(): void {
     }
   });
 
-  ipcMain.handle('agent:resolveDecision', async (_event, decisionId: string, status: string, actualAction?: string, feedback?: string) => {
+  ipcMain.handle('agent:resolveDecision', async (_event, decisionId: string, status: unknown, actualAction?: unknown, feedback?: string) => {
     try {
+      // Only the enums' own values reach the row (see agent-decision-values).
+      const resolved = resolvedDecisionStatus(status);
+      if (!resolved) return { success: false, error: 'Unknown decision status' };
+      const action = decisionActualAction(actualAction);
+      if (!action.ok) return { success: false, error: 'Unknown action' };
       const agentRepo = getAgentRepo();
-      await agentRepo.updateDecisionStatus(decisionId, status as any, actualAction as any, feedback);
+      await agentRepo.updateDecisionStatus(decisionId, resolved, action.action ?? undefined, feedback);
       return { success: true };
     } catch (error) {
       return { success: false, error: (error as Error).message };
@@ -513,10 +519,12 @@ export function registerAgentHandlers(): void {
     } catch (error) { return { success: false, error: (error as Error).message }; }
   });
 
-  ipcMain.handle('agent:resolveProposal', async (_event, proposalId: string, approved: boolean, actualAction?: string, feedback?: string) => {
+  ipcMain.handle('agent:resolveProposal', async (_event, proposalId: string, approved: boolean, actualAction?: unknown, feedback?: string) => {
     try {
+      const action = decisionActualAction(actualAction);
+      if (!action.ok) return { success: false, error: 'Unknown action' };
       const agentRepo = getAgentRepo();
-      await agentRepo.updateDecisionStatus(proposalId, approved ? 'approved' : 'rejected', actualAction as any, feedback);
+      await agentRepo.updateDecisionStatus(proposalId, approved ? 'approved' : 'rejected', action.action ?? undefined, feedback);
       return { success: true };
     } catch (error) { return { success: false, error: (error as Error).message }; }
   });

@@ -29,7 +29,8 @@ vi.mock('imapflow', () => ({ ImapFlow: FakeFlow }));
 
 const { ImapFlowClient } = await import('../../../src/imap/imapflow-client');
 const { __resetConnectionBudgets } = await import('../../../src/imap/connection-budget');
-const { isStartTlsUnavailableError, isConnectionError, isAuthError, STARTTLS_UNAVAILABLE } = await import('../../../src/imap/imap-errors');
+const { isStartTlsUnavailableError, isSecurityRefusalError, isConnectionError, isAuthError, STARTTLS_UNAVAILABLE } = await import('../../../src/imap/imap-errors');
+const { CERTIFICATE_UNTRUSTED, certificateUntrustedMessage } = await import('../../../src/utils/tls');
 
 const cfg = (over: Record<string, unknown> = {}) => ({
   host: 'mail.example.org', port: 143, secure: false,
@@ -60,15 +61,30 @@ describe('ImapFlowClient — connection security options', () => {
 // IMAP client goes back to reading its own override (which arrived from the
 // renderer and switched verification off for a saved password or an OAuth
 // token), or drops the TLS 1.2 floor it used to lose on the way to ImapFlow.
+//
+// Changed deliberately (certificate pinning, CASA 4.1.2): 'an account that
+// opted out' used to expect verification OFF for `allowInsecureTLS: true`. The
+// opt-in is retired — nothing turns verification off — so every row now
+// verifies, and a pinned account gets the approved certificate as its only
+// anchor plus the exact-leaf check.
 describe('ImapFlowClient — certificate verification', () => {
   it.each([
-    ['a default account', {}, true],
-    ['an account that opted out', { allowInsecureTLS: true }, false],
-    ['an OAuth account whose config opts out', { allowInsecureTLS: true, authMethod: 'oauth2', oauthProvider: 'gmail', accessToken: 't' }, true],
-    ['a config carrying the old override', { tlsOptions: { rejectUnauthorized: false } }, true],
-  ])('verifies for %s exactly when it should, with the TLS 1.2 floor', async (_label, over, verifies) => {
+    ['a default account', {}],
+    ['an account carrying the retired opt-in', { allowInsecureTLS: true }],
+    ['an OAuth account whose config opts out', { allowInsecureTLS: true, authMethod: 'oauth2', oauthProvider: 'gmail', accessToken: 't' }],
+    ['a config carrying the old override', { tlsOptions: { rejectUnauthorized: false } }],
+    ['an OAuth account carrying a pin', { certificatePin: { sha256: 'AB', pem: 'PEM' }, authMethod: 'oauth2', oauthProvider: 'gmail', accessToken: 't' }],
+  ])('verifies against the system trust store for %s, with the TLS 1.2 floor', async (_label, over) => {
     await new ImapFlowClient().connect(cfg(over) as never);
-    expect(lastOptions?.tls).toEqual({ rejectUnauthorized: verifies, minVersion: 'TLSv1.2' });
+    expect(lastOptions?.tls).toEqual({ rejectUnauthorized: true, minVersion: 'TLSv1.2' });
+  });
+
+  // Breaks: a pinned password account's connection is built without its pin,
+  // so it either can't reach the approved server or trusts something else.
+  it('hands a pinned password account exactly its approved certificate', async () => {
+    await new ImapFlowClient().connect(cfg({ certificatePin: { sha256: 'AB', pem: 'PEM' } }) as never);
+    expect(lastOptions?.tls).toMatchObject({ rejectUnauthorized: true, minVersion: 'TLSv1.2', ca: ['PEM'], allowPartialTrustChain: true });
+    expect(typeof (lastOptions?.tls as { checkServerIdentity?: unknown }).checkServerIdentity).toBe('function');
   });
 });
 
@@ -98,11 +114,41 @@ describe('ImapFlowClient — a required STARTTLS the server will not do', () => 
   });
 
   // A certificate failure after an accepted upgrade is a different problem:
-  // None would not help, so it must not be told to switch.
-  it('leaves other TLS failures as connection errors', async () => {
+  // None would not help, so it must not be told to switch. Changed deliberately
+  // (certificate pinning, CASA 4.1.2): it used to stay a generic
+  // CONNECTION_ERROR, which the reconnect ladder retried forever; it is now its
+  // own settled refusal (see the next block).
+  it('does not report a certificate failure as a STARTTLS refusal', async () => {
     connectImpl = async () => { throw Object.assign(new Error('self-signed certificate'), { tlsFailed: true, code: 'DEPTH_ZERO_SELF_SIGNED_CERT' }); };
     const error = await new ImapFlowClient().connect(cfg() as never).catch((e: unknown) => e as Error & { code?: string });
-    expect(error.code).toBe('CONNECTION_ERROR');
+    expect(error.code).not.toBe(STARTTLS_UNAVAILABLE);
     expect(error.message).not.toContain('Connection security');
   });
+
+  // Breaks: any non-certificate TLS failure (a protocol alert) is mistaken for
+  // a certificate the user could approve, and an approval dialog opens for it.
+  it('leaves other TLS failures as connection errors', async () => {
+    connectImpl = async () => { throw Object.assign(new Error('wrong version number'), { code: 'ERR_SSL_WRONG_VERSION_NUMBER' }); };
+    const error = await new ImapFlowClient().connect(cfg() as never).catch((e: unknown) => e as Error & { code?: string });
+    expect(error.code).toBe('CONNECTION_ERROR');
+  });
+});
+
+// CASA 4.1.2. Breaks: a certificate refusal is retried by the reconnect ladder
+// as a network blip, forgotten as a bad password, or shown with no way forward.
+describe('ImapFlowClient — a certificate the account does not trust', () => {
+  it.each(['DEPTH_ZERO_SELF_SIGNED_CERT', 'UNABLE_TO_VERIFY_LEAF_SIGNATURE', 'SELF_SIGNED_CERT_IN_CHAIN', 'ERR_TLS_CERT_ALTNAME_INVALID', 'CERT_HAS_EXPIRED', 'ERR_CERTIFICATE_PIN_MISMATCH'])(
+    'turns %s into a CERTIFICATE_UNTRUSTED refusal that says what to do, and closes the socket',
+    async (code) => {
+      connectImpl = async () => { throw Object.assign(new Error('certificate problem'), { code }); };
+      const error = await new ImapFlowClient().connect(cfg() as never).catch((e: unknown) => e as Error & { code?: string; serverResponse?: string });
+      expect(error.code).toBe(CERTIFICATE_UNTRUSTED);
+      expect(error.serverResponse).toBe(code);
+      expect(error.message).toBe(certificateUntrustedMessage('incoming', 'mail.example.org', 143));
+      expect(isSecurityRefusalError(error)).toBe(true);
+      expect(isConnectionError(error)).toBe(false);
+      expect(isAuthError(error)).toBe(false);
+      expect(closed).toBe(1);
+    },
+  );
 });

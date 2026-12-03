@@ -1,8 +1,10 @@
 // @vitest-environment happy-dom
+import { PGP_FAILURE_MESSAGE } from '@sarvinbox/core/pgp-failure';
 import { act } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { PgpViewResult } from '../../../../../electron/services/pgp-reader';
+import { PGP_FAILURE_HINT } from '../../../../../src/components/email-detail/pgp-view-model';
 import { PgpMessageView } from '../../../../../src/components/email-detail/PgpMessageView';
 import { render, settle, typeInto, type Mounted } from '../../../../helpers/render';
 
@@ -199,12 +201,13 @@ describe('PgpMessageView', () => {
     expect(view.find('[data-pgp-badge]')?.textContent).toBe('Signed');
   });
 
-  // Breaks: the reader hangs on "Decrypting…" when the bridge rejects.
+  // Changed deliberately (CASA 4.1.4): a rejection used to show its own text ("IPC gone").
+  // Breaks: the reader hangs on "Decrypting…" when the bridge rejects, or shows the rejection's text.
   it('turns a rejected open into a retryable failure, and retries', async () => {
     api.open.mockRejectedValueOnce(new Error('IPC gone')).mockResolvedValueOnce(opened());
     const view = await mount('encrypted');
-    expect(view.container.textContent).toContain('could not be loaded');
-    expect(view.container.textContent).toContain('IPC gone');
+    expect(view.find('[role="alert"]')?.textContent).toBe(`Encrypted message${PGP_FAILURE_MESSAGE}${PGP_FAILURE_HINT}Try again`);
+    expect(view.container.textContent).not.toContain('IPC gone');
     const retry = [...view.container.querySelectorAll('button')].find((button) => button.textContent?.includes('Try again'));
     await act(async () => retry!.click());
     await settle();
@@ -212,42 +215,102 @@ describe('PgpMessageView', () => {
     expect(view.find('[data-sandboxed]')).not.toBeNull();
   });
 
-  // Breaks: no key reads as a crash, with nothing telling the user where to go.
-  it('explains a message none of the keys open', async () => {
-    api.open.mockResolvedValue({ ok: false, code: 'no-key', error: 'no key' });
+  // Changed deliberately (CASA 4.1.4): "no key" used to have its own title and guidance.
+  // Breaks: a failed open reads differently by cause — the reader must show
+  // the same title, main's one sentence and a retry for every failure, and
+  // offer no passphrase field for anything but a locked key.
+  it('shows every failure to open the same way', async () => {
+    api.open.mockResolvedValue({ ok: false, code: 'failed', error: PGP_FAILURE_MESSAGE });
     const view = await mount('encrypted');
-    expect(view.container.textContent).toContain('None of your keys can open this message');
+    // The same title, sentence, one fixed line of guidance and retry, whatever the cause.
+    expect(view.find('[role="alert"]')?.textContent).toBe(`Encrypted message${PGP_FAILURE_MESSAGE}${PGP_FAILURE_HINT}Try again`);
     expect(view.byLabel('Key passphrase')).toBeNull();
+    expect(view.find('[data-sandboxed]')).toBeNull();
   });
 
-  // Breaks: a locked key cannot be unlocked from the message, or a wrong passphrase says nothing.
+  // Changed deliberately (CASA 4.1.4): a passphrase that unlocked nothing used to read "That passphrase
+  // did not unlock any of your keys".
+  // Breaks: a locked key cannot be unlocked from the message, a wrong
+  // passphrase says nothing (or says "wrong passphrase"), or the form is gone
+  // before the user can try again.
   it('unlocks with a passphrase and reopens the message', async () => {
-    api.open.mockResolvedValueOnce({ ok: false, code: 'locked', error: 'locked' }).mockResolvedValue(opened());
+    const locked = { ok: false, code: 'locked', error: PGP_FAILURE_MESSAGE } as const;
+    // Opened, then re-checked after each passphrase: still locked after the wrong one, open after the right one.
+    api.open.mockResolvedValueOnce(locked).mockResolvedValueOnce(locked).mockResolvedValue(opened());
     api.listOwnKeys.mockResolvedValue({ success: true, data: [{ fingerprint: 'A', unlocked: false }] });
-    api.unlock.mockResolvedValueOnce({ success: false }).mockResolvedValueOnce({ success: true });
+    api.unlock.mockResolvedValueOnce({ success: false, error: PGP_FAILURE_MESSAGE }).mockResolvedValueOnce({ success: true });
     const view = await mount('encrypted');
+    expect(view.container.textContent).toContain('Your key is locked');
     const submit = () => act(async () => view.find('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })));
 
     typeInto(view.byLabel('Key passphrase'), 'wrong');
     await submit();
     await settle();
-    expect(view.container.textContent).toContain('did not unlock any of your keys');
+    expect(view.find('form')?.textContent).toContain(PGP_FAILURE_MESSAGE);
+    expect(view.container.textContent).not.toMatch(/wrong|did not unlock/i);
 
     typeInto(view.byLabel('Key passphrase'), 'right');
     await submit();
     await settle();
     expect(api.unlock).toHaveBeenLastCalledWith('A', 'right');
     expect(view.find('[data-sandboxed]')).not.toBeNull();
+    // The re-check's open is what the reader shows: no third open.
+    expect(api.open).toHaveBeenCalledTimes(3);
   });
 
-  // Breaks: a failing key list during unlock is swallowed with no feedback.
+  // Breaks: the key was unlocked elsewhere (Settings, another message) while
+  // this prompt was up, so nothing is locked any more — and the form answered
+  // that with the failure sentence and no way forward.
+  it('opens the message when nothing is locked any more', async () => {
+    api.open.mockResolvedValueOnce({ ok: false, code: 'locked', error: PGP_FAILURE_MESSAGE }).mockResolvedValue(opened());
+    api.listOwnKeys.mockResolvedValue({ success: true, data: [{ fingerprint: 'A', unlocked: true }] });
+    const view = await mount('encrypted');
+    typeInto(view.byLabel('Key passphrase'), 'anything');
+    await act(async () => view.find('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })));
+    await settle();
+    expect(api.unlock).not.toHaveBeenCalled();
+    expect(view.find('[data-sandboxed]')).not.toBeNull();
+  });
+
+  // Breaks: a passphrase that opened some OTHER key reads as success — the
+  // prompt goes away though the message's key is still locked.
+  it('keeps the prompt when the passphrase opened a key this message does not need', async () => {
+    api.open.mockResolvedValue({ ok: false, code: 'locked', error: PGP_FAILURE_MESSAGE });
+    api.listOwnKeys.mockResolvedValue({ success: true, data: [{ fingerprint: 'OTHER', unlocked: false }] });
+    api.unlock.mockResolvedValue({ success: true });
+    const view = await mount('encrypted');
+    typeInto(view.byLabel('Key passphrase'), 'other-key-pass');
+    await act(async () => view.find('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })));
+    await settle();
+    expect(api.unlock).toHaveBeenCalledWith('OTHER', 'other-key-pass');
+    expect(view.find('form')?.textContent).toContain(PGP_FAILURE_MESSAGE);
+    expect(view.byLabel('Key passphrase')).not.toBeNull();
+  });
+
+  // Breaks: once unlocked, a message that then fails to open for another reason shows nothing, or still the prompt.
+  it('shows the failure the re-check finds, like any other', async () => {
+    api.open.mockResolvedValueOnce({ ok: false, code: 'locked', error: PGP_FAILURE_MESSAGE }).mockResolvedValue({ ok: false, code: 'failed', error: PGP_FAILURE_MESSAGE });
+    api.listOwnKeys.mockResolvedValue({ success: true, data: [{ fingerprint: 'A', unlocked: false }] });
+    api.unlock.mockResolvedValue({ success: true });
+    const view = await mount('encrypted');
+    typeInto(view.byLabel('Key passphrase'), 'pass');
+    await act(async () => view.find('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })));
+    await settle();
+    expect(view.find('[role="alert"]')?.textContent).toBe(`Encrypted message${PGP_FAILURE_MESSAGE}${PGP_FAILURE_HINT}Try again`);
+  });
+
+  // Changed deliberately (CASA 4.1.4): a rejected key list used to show its own text ("bridge down").
+  // Breaks: a failing key list during unlock is swallowed with no feedback, or shows the rejection's text.
   it('shows an unlock error', async () => {
-    api.open.mockResolvedValue({ ok: false, code: 'locked', error: 'locked' });
+    api.open.mockResolvedValue({ ok: false, code: 'locked', error: PGP_FAILURE_MESSAGE });
     api.listOwnKeys.mockRejectedValue(new Error('bridge down'));
     const view = await mount('encrypted');
     typeInto(view.byLabel('Key passphrase'), 'pass');
     await act(async () => view.find('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })));
     await settle();
-    expect(view.container.textContent).toContain('bridge down');
+    expect(view.find('form')?.textContent).toContain(PGP_FAILURE_MESSAGE);
+    expect(view.container.textContent).not.toContain('bridge down');
+    // The form stays for another try.
+    expect(view.byLabel('Key passphrase')).not.toBeNull();
   });
 });

@@ -3,6 +3,8 @@ import { Loader2, Mail, X } from 'lucide-react';
 import { useState } from 'react';
 
 import { useEmailStore } from '../store/email-store';
+import { connectAccountId } from '../store/helpers';
+import { allowCertificateReview } from '../utils/certificate-review';
 
 import { VaultPasswordField } from './VaultPasswordField';
 
@@ -31,11 +33,13 @@ export function ConnectionDialog({ onClose }: { onClose?: () => void } = {}) {
       // Remove all spaces from password (Google App Passwords have spaces for readability)
       const cleanPassword = password.replace(/\s+/g, '');
 
-      // Keep the account's own connection security and self-signed choice: a
-      // re-entered password is not a reason to change them. This used to send
-      // `secure: true`, which turned a STARTTLS or None account into implicit
-      // TLS on its old port (and saved that), so it could not reconnect.
+      // Keep the account's own connection security: a re-entered password is
+      // not a reason to change it. This used to send `secure: true`, which
+      // turned a STARTTLS or None account into implicit TLS on its old port
+      // (and saved that), so it could not reconnect. The user asked to
+      // reconnect: this connect may ask (in main) about an untrusted certificate.
       const security = resolveConnectionSecurity(imapConfig ?? {});
+      allowCertificateReview(connectAccountId(accounts, username, host), 'imap');
       await connect({
         host,
         port: parseInt(port),
@@ -43,7 +47,6 @@ export function ConnectionDialog({ onClose }: { onClose?: () => void } = {}) {
         password: cleanPassword,
         security,
         secure: security === 'ssl',
-        allowInsecureTLS: (imapConfig as { allowInsecureTLS?: boolean } | null)?.allowInsecureTLS,
       });
       onClose?.(); // reconnected — close the on-demand dialog
     } catch (err) {

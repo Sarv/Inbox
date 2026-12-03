@@ -5,6 +5,7 @@ import { errorDiagnostic } from '@sarvinbox/core/error-diagnostic';
 import { stripHtmlTags } from '@sarvinbox/core/html-text';
 import { fieldSizesForLog } from '@sarvinbox/core/log-text';
 import { createLogger } from '@sarvinbox/core/logger';
+import { truncateMiddle } from '@sarvinbox/core/truncate-middle';
 
 // Canonical AI feature defaults live in settings/types (a types+consts
 // leaf module — safe to import here, no component code, no cycle).
@@ -109,16 +110,6 @@ export function htmlToPlainTextForPrompt(html: string): string {
     .replace(/ ?\n ?/g, '\n') // trim spaces hugging newlines
     .replace(/\n{3,}/g, '\n\n') // at most one blank line
     .trim();
-}
-
-/** Cap a string by cutting the middle out, keeping head and tail. */
-function truncateMiddle(text: string, maxChars: number): string {
-  if (text.length <= maxChars) return text;
-  const marker = ' […] ';
-  const keep = Math.max(maxChars - marker.length, 2);
-  const head = Math.ceil(keep / 2);
-  const tail = keep - head;
-  return text.slice(0, head).trimEnd() + marker + text.slice(text.length - tail).trimStart();
 }
 
 /**

@@ -1,6 +1,7 @@
 // SMTP client interface for Sarv Inbox
 
 import type { ConnectionSecurity } from '../utils/connection-security';
+import type { CertificatePin } from '../utils/tls';
 
 /**
  * SMTP configuration
@@ -23,16 +24,15 @@ export interface SMTPConfig {
   accessToken?: string;
   from?: string; // Default "from" address
   /**
-   * Opt-in escape hatch for servers with self-signed / untrusted certs.
-   * Default (undefined/false) keeps TLS verification ON — disabling it exposes
-   * credentials and mail to man-in-the-middle attacks, so it must be an explicit
-   * per-account choice, never the default. It relaxes CERTIFICATE checks only;
-   * it never makes encryption optional (that is `security: 'none'`).
-   * Ignored for OAuth (resolveTlsOptions). For a saved password the main
-   * process injects, it is the choice saved WITH that password, not the
-   * config's (vault-credentials.ts).
+   * The certificate the user approved for this account's server (a pin), set
+   * by the MAIN process only, from the account's saved credentials
+   * (apps/desktop/electron/services/certificate-trust.ts). With it the
+   * connection accepts exactly that certificate and rejects every other one;
+   * without it, normal verification against the system trust store. Ignored
+   * for OAuth (resolveTlsOptions). Plain data, so it reaches every pooled and
+   * reconnecting connection with the rest of the config.
    */
-  allowInsecureTLS?: boolean;
+  certificatePin?: CertificatePin;
 }
 
 /**
@@ -128,8 +128,8 @@ export interface SendResult {
    * On failure: what KIND of failure, as one token a log line may carry — a
    * fixed kind (`invalid-recipient`, `not-connected`) or `failureCause` of the
    * thrown error (`EENVELOPE`, `OutgoingMimeError`). `error` is for the user and
-   * can quote recipients' addresses (a server's 5xx reply, "no encryption key
-   * for …"), so it is never logged; this is. Undefined on success.
+   * can quote recipients' addresses (a server's 5xx reply), so it is never
+   * logged; this is. Undefined on success.
    */
   failure?: string;
   /**

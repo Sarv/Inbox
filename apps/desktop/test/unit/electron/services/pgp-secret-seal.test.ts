@@ -1,3 +1,4 @@
+import { PGP_FAILURE_MESSAGE } from '@sarvinbox/core/pgp';
 import { describe, expect, it, vi } from 'vitest';
 
 const h = vi.hoisted(() => ({
@@ -12,7 +13,6 @@ const h = vi.hoisted(() => ({
 vi.mock('electron', () => ({ safeStorage: h.safeStorage }));
 
 import {
-  KEYCHAIN_REFUSED_MESSAGE,
   SealError,
   electronKeychain,
   protectionOf,
@@ -60,11 +60,11 @@ describe('pgp secret seal', () => {
     }
   });
 
+  // Changed deliberately (CASA 4.1.4): the refusal used to carry a keychain sentence of its own.
   // Breaks: a keychain that exists but will not decrypt (macOS access denied,
   // a locked or rotated Linux keyring, a copied profile) throws safeStorage's
-  // plain Error, which the reader and the send path show as a vague OpenPGP
-  // failure ("Try again") instead of the one thing the user can fix — or the
-  // platform's message (or the key) reaches the log.
+  // plain Error, whose platform text could reach the user, or reads as "no
+  // key" — or the platform's message (or the key) reaches the log.
   it('turns a keychain that refuses to decrypt into keychain-unavailable, logging only the error class', () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     try {
@@ -82,7 +82,7 @@ describe('pgp secret seal', () => {
         thrown = error;
       }
       expect(thrown).toBeInstanceOf(SealError);
-      expect(thrown).toMatchObject({ code: 'keychain-unavailable', message: KEYCHAIN_REFUSED_MESSAGE });
+      expect(thrown).toMatchObject({ code: 'keychain-unavailable', message: PGP_FAILURE_MESSAGE });
       const logged = warn.mock.calls.map((call) => call.map(String).join(' '));
       expect(logged).toEqual([expect.stringContaining('(Error)')]);
       expect(logged.join('\n')).not.toMatch(/SECRET-KEY|safeStorage/);
@@ -101,10 +101,36 @@ describe('pgp secret seal', () => {
     });
   });
 
+  // Changed deliberately (CASA 4.1.4): this used to throw "Unknown private-key envelope".
   // Breaks: a corrupt or foreign blob was treated as one of our envelopes.
   it('rejects an unknown envelope', () => {
-    expect(() => protectionOf(Buffer.from('PLAIN:key'))).toThrow(/Unknown/);
+    expect(() => protectionOf(Buffer.from('PLAIN:key'))).toThrow(SealError);
     expect(() => unseal(fakeKeychain(), Buffer.from(''))).toThrow(SealError);
+  });
+
+  // Breaks (CASA 4.1.4): a seal failure reads differently by cause (no keychain,
+  // a refusing one, a foreign envelope), where the reader or a key operation would show it.
+  it('gives every seal failure the one sentence, its cause only as the code', () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const refusing: Keychain = { ...fakeKeychain(), decrypt: () => { throw new Error('refused'); } };
+    const sealed = sealWithKeychain(fakeKeychain(), 'K');
+    const failures: Array<[() => unknown, string]> = [
+      [() => sealWithKeychain(fakeKeychain(false), 'K'), 'keychain-unavailable'],
+      [() => unseal(fakeKeychain(false), sealed), 'keychain-unavailable'],
+      [() => unseal(refusing, sealed), 'keychain-unavailable'],
+      [() => protectionOf(Buffer.from('PLAIN:key')), 'unknown-format'],
+    ];
+    for (const [fail, code] of failures) {
+      let thrown: unknown;
+      try {
+        fail();
+      } catch (error) {
+        thrown = error;
+      }
+      expect(thrown).toBeInstanceOf(SealError);
+      expect(thrown).toMatchObject({ name: 'SealError', code, message: PGP_FAILURE_MESSAGE });
+    }
+    vi.restoreAllMocks();
   });
 
   // basic_text "encrypts" with a published key, so sealing a private key with

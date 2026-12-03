@@ -42,10 +42,15 @@ vi.mock('../../../../electron/shared', () => ({
   getAllAccountRuntimes: () => [],
 }));
 vi.mock('../../../../electron/services/accounts-runtime', () => ({ ensureAccountRuntime: h.ensureRuntime }));
-vi.mock('../../../../electron/services/accounts-registry', () => ({
-  readRegistryAccounts: () => { if (h.registryError) throw new Error('Account registry unavailable.'); return h.registered; },
-  resolveAccountIdentity: () => ({ aliases: [] }),
-}));
+vi.mock('../../../../electron/services/accounts-registry', () => {
+  const readRegistryAccounts = () => { if (h.registryError) throw new Error('Account registry unavailable.'); return h.registered; };
+  return {
+    readRegistryAccounts,
+    // The shared membership check, read through this mock's (throwing) registry.
+    isRegisteredAccountId: (id: string) => readRegistryAccounts().some((a: { id: string }) => a.id === id),
+    resolveAccountIdentity: () => ({ aliases: [] }),
+  };
+});
 vi.mock('../../../../electron/services/assistant-attachment-reader', () => ({ readAssistantAttachment: vi.fn() }));
 vi.mock('../../../../electron/services/assistant-mailbox-download', () => ({ fetchAssistantMessageBody: vi.fn() }));
 vi.mock('../../../../electron/services/inbox-assistant-history', () => ({ inboxAssistantHistory: { read: vi.fn(), write: vi.fn() } }));

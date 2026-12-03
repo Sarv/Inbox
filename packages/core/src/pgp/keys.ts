@@ -4,28 +4,28 @@
 
 import * as openpgp from 'openpgp';
 
-import { pgpFailureDetail } from './types';
+import { PGP_FAILURE_MESSAGE } from './failure';
 import type { PgpKeyInfo, PgpUserId } from './types';
 
+/**
+ * Why a key operation failed — for the caller's branch and the local log only:
+ * - `bad-key`: it will not parse (a bad checksum, an unknown packet, a truncated file).
+ * - `bad-passphrase`: the passphrase did not unlock it, or a locked key was given where an unlocked one is needed.
+ * - `not-private`: a public key where a private one is needed.
+ */
+export type PgpKeyErrorCode = 'bad-key' | 'bad-passphrase' | 'not-private';
+
+/**
+ * A key operation failed. Its message is always {@link PGP_FAILURE_MESSAGE},
+ * whatever the cause (CASA 4.1.4); the cause is the code. The library's own
+ * error is dropped here, text and all.
+ */
 export class PgpKeyError extends Error {
-  constructor(
-    /** Safe to show: our own wording, never the library's. */
-    message: string,
-    readonly code: 'bad-key' | 'bad-passphrase' | 'not-private' | 'no-usable-key',
-    /** The library's reason, when it had one — for the local log only. */
-    readonly detail?: string,
-  ) {
-    super(message);
+  constructor(readonly code: PgpKeyErrorCode) {
+    super(PGP_FAILURE_MESSAGE);
     this.name = 'PgpKeyError';
   }
 }
-
-/**
- * One sentence for every key that will not parse — a bad checksum, an unknown
- * packet, a truncated file (CASA 4.1.4: the user-facing text of a crypto
- * failure does not vary with its cause). The library's reason is `detail`.
- */
-export const PGP_UNREADABLE_KEY_MESSAGE = 'Not a readable OpenPGP key';
 
 export interface GenerateKeyInput {
   name: string;
@@ -68,8 +68,8 @@ export async function readAnyKey(source: string | Uint8Array): Promise<openpgp.K
     return typeof source === 'string'
       ? await openpgp.readKey({ armoredKey: source })
       : await openpgp.readKey({ binaryKey: source });
-  } catch (error) {
-    throw new PgpKeyError(PGP_UNREADABLE_KEY_MESSAGE, 'bad-key', pgpFailureDetail(error));
+  } catch {
+    throw new PgpKeyError('bad-key');
   }
 }
 
@@ -92,8 +92,8 @@ export async function readAllKeys(source: string | Uint8Array): Promise<openpgp.
     if (typeof source !== 'string') return await openpgp.readKeys({ binaryKeys: source });
     const perBlock = await Promise.all(armorBlocks(source).map((block) => openpgp.readKeys({ armoredKeys: block })));
     return perBlock.flat();
-  } catch (error) {
-    throw new PgpKeyError(PGP_UNREADABLE_KEY_MESSAGE, 'bad-key', pgpFailureDetail(error));
+  } catch {
+    throw new PgpKeyError('bad-key');
   }
 }
 
@@ -140,7 +140,7 @@ function describeAlgorithm(key: openpgp.Key): string {
 
 async function readPrivate(armored: string): Promise<openpgp.PrivateKey> {
   const key = await readAnyKey(armored);
-  if (!key.isPrivate()) throw new PgpKeyError('This is a public key, not a private key', 'not-private');
+  if (!key.isPrivate()) throw new PgpKeyError('not-private');
   return key as openpgp.PrivateKey;
 }
 
@@ -151,8 +151,8 @@ export async function unlockPrivateKey(armored: string, passphrase: string): Pro
   try {
     const unlocked = await openpgp.decryptKey({ privateKey: key, passphrase });
     return unlocked.armor();
-  } catch (error) {
-    throw new PgpKeyError('Wrong passphrase for this key', 'bad-passphrase', pgpFailureDetail(error));
+  } catch {
+    throw new PgpKeyError('bad-passphrase');
   }
 }
 
@@ -167,7 +167,7 @@ export async function protectPrivateKey(armored: string, passphrase: string): Pr
 /** A private key ready for signing / decryption. Throws if it is still locked. */
 export async function readUnlockedPrivateKey(armored: string): Promise<openpgp.PrivateKey> {
   const key = await readPrivate(armored);
-  if (!key.isDecrypted()) throw new PgpKeyError('This key is locked by its passphrase', 'bad-passphrase');
+  if (!key.isDecrypted()) throw new PgpKeyError('bad-passphrase');
   return key;
 }
 

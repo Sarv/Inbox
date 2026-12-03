@@ -101,6 +101,21 @@ describe('UnsubscribeButton', () => {
     view.unmount();
   });
 
+  // The reader chose Cancel on main's link warning (which names the sender's
+  // host). Breaks: that reads as a failure ("The unsubscribe request failed")
+  // or as done ("Finish unsubscribing in your browser"), when nothing happened.
+  it('says nothing and keeps the button when the reader cancels the link warning', async () => {
+    run.mockResolvedValue({ success: false, cancelled: true });
+    const view = mount({ listUnsubscribePost: null });
+    fire(button(view), 'click');
+    await settle();
+
+    expect(view.find('[role="alert"]')).toBeNull();
+    expect(view.find('[role="status"]')).toBeNull();
+    expect((button(view) as HTMLButtonElement).disabled).toBe(false);
+    view.unmount();
+  });
+
   // Mailto-only mail: the message goes through the outbox, so the wording says
   // sent-and-pending rather than done.
   it('takes the mailto route when that is all the sender offered', async () => {

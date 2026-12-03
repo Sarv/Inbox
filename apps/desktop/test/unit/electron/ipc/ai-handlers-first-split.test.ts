@@ -58,12 +58,14 @@ vi.mock('../../../../electron/services/accounts-runtime', () => ({
     return { storage, syncEngine: null };
   }),
 }));
-vi.mock('../../../../electron/services/accounts-registry', () => ({
-  readRegistryAccounts: () => {
+vi.mock('../../../../electron/services/accounts-registry', () => {
+  const readRegistryAccounts = () => {
     if (h.registryError) throw h.registryError;
     return h.registry.map((id) => ({ id, email: `${id}@x.test` }));
-  },
-}));
+  };
+  // The shared membership check, read through this mock's (throwing) registry.
+  return { readRegistryAccounts, isRegisteredAccountId: (id: string) => readRegistryAccounts().some((a) => a.id === id) };
+});
 vi.mock('../../../../electron/services/ai-backlog-cap', () => ({ getAutoBacklogCap: vi.fn(), setAutoBacklogCap: vi.fn() }));
 vi.mock('../../../../electron/services/ai-secret-store', () => ({
   listAiSecretIds: vi.fn(async () => ['p1']), setAiSecret: vi.fn(), deleteAiSecret: vi.fn(), isSecureStorageAvailable: vi.fn(() => true),
@@ -438,5 +440,73 @@ describe('AI key IPC surface', () => {
   it('registers the proxy for requests that need a saved key', () => {
     expect(h.handlers.has('ai:providerFetch')).toBe(true);
     expect(h.handlers.has('ai:providerFetchAbort')).toBe(true);
+  });
+});
+
+// The thread-summary cache shares the first-split cache's hazard: it is keyed
+// by thread id, which BOTH accounts hold. It used to take no account at all and
+// always use the active account's database.
+describe('ai:getThreadSummary / ai:saveThreadSummary — routed by the owning account (F7)', () => {
+  const summaryOf = (text: string) => ({
+    threadId: THREAD, summary: text, keyPoints: JSON.stringify(['k']), participants: JSON.stringify(['p']),
+    lastEmailDate: T0, emailCount: 2, processedAt: T0, modelUsed: 'm',
+  });
+  const getSummary = (accountId?: string) => call<{ summary: string } | null>('ai:getThreadSummary', THREAD, accountId);
+  const saveSummary = (text: string, accountId?: string) => call<void>('ai:saveThreadSummary', summaryOf(text), accountId);
+
+  // Breaks: a summary made for account B's thread in All Inboxes was cached in
+  // the ACTIVE account's database under the thread id both share — and then
+  // shown on account A's own copy of the conversation.
+  it("caches a non-active account's summary in that account only", async () => {
+    expect(await saveSummary('summary for B', 'acct-b')).toEqual({ success: true });
+    expect((await getSummary('acct-b')).data).toMatchObject({ summary: 'summary for B' });
+    expect((await getSummary('acct-a')).data).toBeNull();
+    expect(await a.getThreadSummary(THREAD)).toBeNull();
+  });
+
+  // Breaks: two accounts' summaries of the same thread id overwrite each other.
+  it("keeps each account's summary of the same thread id apart", async () => {
+    await saveSummary('A says', 'acct-a');
+    await saveSummary('B says', 'acct-b');
+    expect((await getSummary('acct-a')).data).toMatchObject({ summary: 'A says' });
+    expect((await getSummary('acct-b')).data).toMatchObject({ summary: 'B says' });
+  });
+
+  // Breaks: the single-account path (no account named) stops reaching the
+  // active account's cache.
+  it('uses the active account when no account is named', async () => {
+    await saveSummary('active summary');
+    expect((await a.getThreadSummary(THREAD))?.summary).toBe('active summary');
+    expect((await getSummary()).data).toMatchObject({ summary: 'active summary' });
+    expect(await b.getThreadSummary(THREAD)).toBeNull();
+  });
+
+  // Breaks (fail securely): a removed account's late request wrote its summary
+  // into the active account, or created a blank database for the dead id.
+  it('refuses a removed account without touching the active account or creating a database', async () => {
+    h.registry = ['acct-a'];
+    h.byId.delete('acct-b');
+    expect(await saveSummary('late', 'acct-b')).toMatchObject({ success: false, error: expect.stringMatching(/acct-b is not available/) });
+    expect(await getSummary('acct-b')).toMatchObject({ success: false });
+    expect(await a.getThreadSummary(THREAD)).toBeNull();
+    expect(h.created).toEqual([]);
+  });
+
+  // Breaks: a configured account that cannot be opened right now (held for a
+  // compaction) falls back to the active account's cache instead of failing.
+  it('refuses a configured account that cannot be opened, leaving the active cache alone', async () => {
+    h.byId.delete('acct-b');
+    vi.mocked(ensureAccountRuntime).mockResolvedValueOnce(null);
+    expect(await saveSummary('held', 'acct-b')).toMatchObject({ success: false });
+    expect(await a.getThreadSummary(THREAD)).toBeNull();
+  });
+
+  // Breaks: an unreadable registry read as "not configured" or "configured".
+  it('surfaces an unreadable registry as an error, writing nothing', async () => {
+    h.byId.delete('acct-b');
+    h.registryError = new Error('core DB unreadable');
+    expect(await saveSummary('x', 'acct-b')).toMatchObject({ success: false, error: 'core DB unreadable' });
+    expect(await a.getThreadSummary(THREAD)).toBeNull();
+    expect(h.created).toEqual([]);
   });
 });

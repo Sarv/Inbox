@@ -2,6 +2,7 @@ import { existsSync, readFileSync } from 'fs';
 import { dirname, join, resolve } from 'path';
 import { fileURLToPath } from 'url';
 
+import { SARV_HOME_URL } from '@sarvinbox/core/app-links';
 import { describe, it, expect } from 'vitest';
 
 import { resolveAppIconPath } from '../../../../electron/utils/app-icon';
@@ -147,12 +148,16 @@ describe('branded icon assets', () => {
   // The link is the bare origin on purpose: /sarvinbox does not exist yet, and a
   // deep link that 404s is worse than the home page. Point it at the product
   // page once that ships.
+  // Changed deliberately: the address moved from a literal in AppSidebar to the
+  // shared SARV_HOME_URL (core app-links), the list main's external-link gate
+  // opens without a warning; the destination is the same bare origin.
   it('keeps the Sarv mark and the sarv.com link together in the app rail', () => {
     const source = readFileSync(join(DESKTOP_ROOT, 'src/components/AppSidebar.tsx'), 'utf8');
 
     expect(source).toContain("'./sarv.png'");
     expect(source).not.toContain("'./icon.svg'");
-    expect(source).toContain("openExternal('https://sarv.com')");
+    expect(source).toContain('openExternal(SARV_HOME_URL)');
+    expect(SARV_HOME_URL).toBe('https://sarv.com');
   });
 
   // Breaks: the sidebar header loses the lockup — the medallion disappears, or

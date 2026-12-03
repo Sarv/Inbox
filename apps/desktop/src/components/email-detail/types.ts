@@ -1,5 +1,5 @@
 import type { ChatMessage } from '@sarv-in/email-chat-view';
-import type { EmailRecord } from '@sarvinbox/core';
+import type { EmailRecord, SendPgpRequest } from '@sarvinbox/core';
 
 import type { SignatureDetectionResult } from '../../services/ai-service';
 
@@ -65,6 +65,8 @@ export interface EmailDetailContext {
     isAIDraft?: boolean;
     aiReasoning?: string;
     agentDecisionId?: string;
+    /** Reopened because main refused its send for a locked signing key (RestoreDraft.pgpUnlock). */
+    pgpUnlock?: SendPgpRequest;
   };
   showInlineForward: boolean;
   forwardingEmail: any | null;
@@ -76,6 +78,7 @@ export interface EmailDetailContext {
     attachments: any[];
     draftMessageId?: string;
     unsaved?: boolean;
+    pgpUnlock?: SendPgpRequest;
   };
   /** The reader's chat-view setting for this email (auto setting, or the toggle). */
   chatViewEnabled: boolean;

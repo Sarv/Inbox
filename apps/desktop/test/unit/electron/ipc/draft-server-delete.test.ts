@@ -45,10 +45,10 @@ vi.mock('../../../../electron/services/outbox-service', () => ({
   notifyOutboxChanged: vi.fn(),
 }));
 vi.mock('../../../../electron/services/accounts-runtime', () => ({ ensureAccountRuntime: vi.fn() }));
-vi.mock('../../../../electron/services/account-target', () => ({ resolveAccountTarget: vi.fn() }));
+vi.mock('../../../../electron/services/account-target', () => ({ resolveNamedOrActiveAccountTarget: vi.fn() }));
 
 import { registerDraftHandlers, serverDeletableUids } from '../../../../electron/ipc/draft-handlers';
-import { resolveAccountTarget } from '../../../../electron/services/account-target';
+import { resolveNamedOrActiveAccountTarget } from '../../../../electron/services/account-target';
 
 describe('serverDeletableUids', () => {
   // Breaks: rows whose draft really is on the server are skipped, so nothing is
@@ -107,7 +107,7 @@ describe('drafts:delete — durability of the server removal', () => {
   // fresh draft the moment connectivity returned.
   it('queues a durable server delete when IMAP is offline', async () => {
     const deleteEmail = vi.fn(async () => ({ success: true }));
-    vi.mocked(resolveAccountTarget).mockResolvedValue({
+    vi.mocked(resolveNamedOrActiveAccountTarget).mockResolvedValue({
       storage: makeStorage(),
       syncEngine: { isConnected: () => false, deleteEmail },
     } as any);
@@ -123,7 +123,7 @@ describe('drafts:delete — durability of the server removal', () => {
   // server copy survives with nothing scheduled to remove it.
   it('queues a durable server delete when the in-line IMAP delete throws', async () => {
     const deleteEmail = vi.fn(async () => ({ success: true }));
-    vi.mocked(resolveAccountTarget).mockResolvedValue({
+    vi.mocked(resolveNamedOrActiveAccountTarget).mockResolvedValue({
       storage: makeStorage(),
       syncEngine: {
         isConnected: () => true,
@@ -146,7 +146,7 @@ describe('drafts:delete — durability of the server removal', () => {
   it('does not queue anything when the in-line delete removes the message', async () => {
     const deleteEmail = vi.fn(async () => ({ success: true }));
     const deleteAndExpunge = vi.fn(async () => {});
-    vi.mocked(resolveAccountTarget).mockResolvedValue({
+    vi.mocked(resolveNamedOrActiveAccountTarget).mockResolvedValue({
       storage: makeStorage(),
       syncEngine: {
         isConnected: () => true,
@@ -167,7 +167,7 @@ describe('drafts:delete — durability of the server removal', () => {
   // Message-ID→UID, so nobody can tell a real removal from a no-op.
   it('reports that a UID-less row could not be resolved on the server', async () => {
     rows[0] = { message_id: '<d1@x>', uid: 0 };
-    vi.mocked(resolveAccountTarget).mockResolvedValue({
+    vi.mocked(resolveNamedOrActiveAccountTarget).mockResolvedValue({
       storage: makeStorage(),
       syncEngine: {
         isConnected: () => true,
@@ -188,7 +188,7 @@ describe('drafts:delete — durability of the server removal', () => {
   it('deletes a UID-less row located by the Message-ID scan', async () => {
     rows[0] = { message_id: '<d1@x>', uid: 0 };
     const deleteAndExpunge = vi.fn(async () => {});
-    vi.mocked(resolveAccountTarget).mockResolvedValue({
+    vi.mocked(resolveNamedOrActiveAccountTarget).mockResolvedValue({
       storage: makeStorage(),
       syncEngine: {
         isConnected: () => true,
@@ -211,7 +211,7 @@ describe('drafts:delete — durability of the server removal', () => {
   // Breaks: an account with no engine at all (still initialising, removed
   // mid-flight) throws out of the handler and the local cleanup is lost too.
   it('still succeeds locally when there is no sync engine to queue against', async () => {
-    vi.mocked(resolveAccountTarget).mockResolvedValue({
+    vi.mocked(resolveNamedOrActiveAccountTarget).mockResolvedValue({
       storage: makeStorage(),
       syncEngine: null,
     } as any);

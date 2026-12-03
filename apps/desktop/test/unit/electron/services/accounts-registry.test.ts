@@ -71,6 +71,10 @@ import { resetFakeCoreDb, state as dbState } from '../../../../electron/services
 import {
   accountRegistryExists,
   cleanupMigratedLegacyFiles,
+  clearAccountRemoved,
+  isAccountRemoved,
+  isRegisteredAccountId,
+  markAccountRemoved,
   getRegistryActiveAccountId,
   listRegistryAccounts,
   readRegistryAccounts,
@@ -234,6 +238,109 @@ describe('listRegistryAccounts', () => {
     expect(() => readRegistryAccounts()).toThrow();
     dbState.fail.delete('select');
     expect(readRegistryAccounts().map((a) => a.id)).toEqual(['live']);
+  });
+});
+
+// The ONE membership check every path that opens a mailbox database or
+// resolves a named account relies on (ensureAccountRuntime, the strict
+// resolvers, accounts:setActive). Every other suite replaces it with a mock, so
+// this is the only place its real behaviour is pinned.
+describe('isRegisteredAccountId — the real check', () => {
+  // Breaks: a configured account is refused (its mailbox can no longer be
+  // opened), or an unknown one is admitted (a blank database is created for it).
+  it('is true for exactly the listed ids', () => {
+    upsertRegistryAccount(account({ id: 'acct-a', email: 'a@x.com' }));
+    upsertRegistryAccount(account({ id: 'acct-b', email: 'b@x.com' }));
+    expect(isRegisteredAccountId('acct-a')).toBe(true);
+    expect(isRegisteredAccountId('acct-b')).toBe(true);
+    expect(isRegisteredAccountId('acct-c')).toBe(false);
+    expect(isRegisteredAccountId('acct-')).toBe(false); // a prefix is not a member
+  });
+
+  // Breaks: the empty-registry case (fresh install) admits something.
+  it('is false for anything when the registry is empty, and for an empty or non-string id', () => {
+    expect(isRegisteredAccountId('acct-a')).toBe(false);
+    upsertRegistryAccount(account({ id: 'acct-a', email: 'a@x.com' }));
+    expect(isRegisteredAccountId('')).toBe(false);
+    expect(isRegisteredAccountId(undefined as unknown as string)).toBe(false);
+    expect(isRegisteredAccountId(7 as unknown as string)).toBe(false);
+  });
+
+  // Breaks (fail securely): an unreadable registry answered "not configured"
+  // (a quiet refusal the caller cannot tell from a removed account) or, worse,
+  // "configured". "Could not find out" must THROW.
+  it('THROWS when the registry cannot be read — never false', () => {
+    upsertRegistryAccount(account({ id: 'acct-a', email: 'a@x.com' }));
+    dbState.fail.add('select');
+    expect(() => isRegisteredAccountId('acct-a')).toThrow();
+    expect(() => isRegisteredAccountId('acct-unknown')).toThrow();
+    dbState.fail.delete('select');
+    expect(isRegisteredAccountId('acct-a')).toBe(true);
+  });
+});
+
+// accounts:remove drops the registry row, but the window keeps the account in
+// its list until the removal returns (it waits for the OAuth sign-out), and any
+// snapshot it mirrors meanwhile used to write the row straight back — on the
+// next launch the removed account was "configured" again. A token left on disk
+// did the same through seeding.
+describe('removed-account tombstones', () => {
+  // Breaks: THE resurrection — a snapshot mirrored during the removal (or any
+  // time after) re-adds the removed account.
+  it('keeps a removed account out of every snapshot, without dropping the others', () => {
+    upsertRegistryAccount(account({ id: 'acct-a', email: 'a@x.com' }));
+    markAccountRemoved('acct-gone');
+    upsertRegistryAccounts([
+      account({ id: 'acct-gone', email: 'gone@x.com' }),
+      account({ id: 'acct-a', email: 'a2@x.com' }),
+    ]);
+    expect(listRegistryAccounts().map((a) => [a.id, a.email])).toEqual([['acct-a', 'a2@x.com']]);
+    expect(isRegisteredAccountId('acct-gone')).toBe(false);
+  });
+
+  // Breaks: a single-row write (seeding from a token left on disk) re-adds it.
+  it('keeps a removed account out of single upserts and of seeding', async () => {
+    markAccountRemoved(accountIdFor('gone@example.com', 'imap.example.com'));
+    upsertRegistryAccount(account({ id: accountIdFor('gone@example.com', 'imap.example.com'), email: 'gone@example.com' }));
+    h.imapAccount = { host: 'imap.example.com', port: 993, username: 'gone@example.com' };
+    await seedAccountRegistryFromDurableStores();
+    expect(listRegistryAccounts()).toEqual([]);
+  });
+
+  // Breaks: adding the account again (the add flow clears its tombstone) still
+  // cannot write its row — the re-added account vanishes on the next launch.
+  it('lets the account back once its tombstone is cleared, and only that one', () => {
+    markAccountRemoved('acct-gone');
+    markAccountRemoved('acct-other');
+    clearAccountRemoved('acct-gone');
+    expect(isAccountRemoved('acct-gone')).toBe(false);
+    expect(isAccountRemoved('acct-other')).toBe(true);
+    upsertRegistryAccounts([account({ id: 'acct-gone', email: 'gone@x.com' }), account({ id: 'acct-other', email: 'o@x.com' })]);
+    expect(listRegistryAccounts().map((a) => a.id)).toEqual(['acct-gone']);
+  });
+
+  // Breaks: tombstones lost across a restart (memory only) — the next
+  // launch's mirror re-adds the account the user removed.
+  it('is durable (kept in the core DB), idempotent and bounded', () => {
+    markAccountRemoved('acct-gone');
+    markAccountRemoved('acct-gone');
+    expect(JSON.parse(dbState.meta.get('removed_account_ids')!)).toEqual(['acct-gone']);
+    for (let i = 0; i < 205; i++) markAccountRemoved(`acct-${i}`);
+    const kept = JSON.parse(dbState.meta.get('removed_account_ids')!) as string[];
+    expect(kept).toHaveLength(200);
+    expect(kept.at(-1)).toBe('acct-204');
+    expect(isAccountRemoved('acct-gone')).toBe(false); // the oldest went first
+  });
+
+  // Breaks: a corrupt tombstone record blocks every write, or throws at the IPC boundary.
+  it('reads a corrupt tombstone record as none', () => {
+    dbState.meta.set('removed_account_ids', '{not json');
+    expect(isAccountRemoved('acct-a')).toBe(false);
+    upsertRegistryAccounts([account({ id: 'acct-a', email: 'a@x.com' })]);
+    expect(listRegistryAccounts().map((a) => a.id)).toEqual(['acct-a']);
+    clearAccountRemoved('acct-a'); // nothing to clear: no throw
+    markAccountRemoved('');
+    expect(isAccountRemoved('')).toBe(false);
   });
 });
 

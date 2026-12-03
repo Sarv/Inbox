@@ -225,15 +225,25 @@ export function getBlob(key: string): Buffer | null {
   }
 }
 
+/**
+ * Store a blob. THROWS when the store cannot be written, which `setBlob` only
+ * logs. A writer that tells the user something was saved (an approved
+ * certificate) writes with this, so a failed write is reported, not believed.
+ */
+export function writeBlob(key: string, data: Buffer): void {
+  if (!key) throw new Error('A blob needs a key');
+  getCoreDb()
+    .prepare(
+      `INSERT INTO core_blobs (key, data, updated_at) VALUES (?, ?, ?)
+       ON CONFLICT(key) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at`,
+    )
+    .run(key, data, Date.now());
+}
+
 export function setBlob(key: string, data: Buffer): void {
   if (!key) return;
   try {
-    getCoreDb()
-      .prepare(
-        `INSERT INTO core_blobs (key, data, updated_at) VALUES (?, ?, ?)
-         ON CONFLICT(key) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at`,
-      )
-      .run(key, data, Date.now());
+    writeBlob(key, data);
   } catch (e) {
     logger.error('[CoreDB] setBlob failed:', key, e);
   }

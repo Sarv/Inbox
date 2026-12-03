@@ -226,3 +226,58 @@ describe('refusals follow the active account', () => {
     expect(state.smtpSecurityIssue ?? null).toBeNull();
   });
 });
+
+// CASA 4.1.2: a connect refused over the server's certificate (main has
+// already asked about it, and the user said no — or it could not be approved)
+// is shown in the same banner, tagged so the banner says "certificate not
+// trusted" rather than "would not use encryption". What breaks if these fail:
+// the account sits on "Disconnected" with no reason, or the banner sends the
+// user to the wrong setting.
+describe('an untrusted certificate', () => {
+  const CERT = 'Sarv Inbox did not connect to mail.x.com:993 because the certificate it presents has not been approved. To review the certificate again, open Settings → Accounts and reconnect the account.';
+
+  it('keeps the message and its kind for the banner on connect, and clears both on success', async () => {
+    let refuse = true;
+    const { state } = await loadConnectionSlice(stubs(), api(async () => (refuse
+      ? { success: false, error: CERT, code: 'CERTIFICATE_UNTRUSTED' }
+      : { success: true })));
+    const error = await state.connect(config).catch((e: unknown) => e as Error & { code?: string });
+    expect(error).toMatchObject({ message: CERT, code: 'CERTIFICATE_UNTRUSTED' });
+    expect(state.connectionSecurityIssue).toBe(CERT);
+    expect(state.connectionSecurityCode).toBe('CERTIFICATE_UNTRUSTED');
+    expect(state.needsReauth).toBe(false);
+    refuse = false;
+    await state.connect(config);
+    expect(state.connectionSecurityIssue).toBeNull();
+  });
+
+  it('keeps a sending refusal and its kind for the banner', async () => {
+    const { state } = await loadConnectionSlice({ activeAccountId: 'acct-a' }, {
+      smtp: { connect: vi.fn(async () => ({ success: false, error: CERT, code: 'CERTIFICATE_UNTRUSTED' })) },
+      secureCreds: { set: vi.fn(async () => undefined) },
+    });
+    await expect(state.connectSmtp({ host: 'smtp.x.com', port: 465, username: 'me@x.com', password: 'pw', security: 'ssl', secure: true })).rejects.toThrow(CERT);
+    expect(state.smtpSecurityIssue).toBe(CERT);
+    expect(state.smtpSecurityCode).toBe('CERTIFICATE_UNTRUSTED');
+  });
+
+  // Breaks: switching accounts leaves the old account's kind behind, so a
+  // later STARTTLS refusal on the new account is headlined as a certificate one.
+  it('drops the kind with the issue when the active account changes', async () => {
+    const { account } = await import('./connection-slice-harness');
+    const { state } = await loadConnectionSlice({
+      accounts: [account('acct-a'), account('acct-b')],
+      activeAccountId: 'acct-a',
+      connectionSecurityIssue: CERT, connectionSecurityCode: 'CERTIFICATE_UNTRUSTED',
+      smtpSecurityIssue: CERT, smtpSecurityCode: 'CERTIFICATE_UNTRUSTED',
+      loadFolders: vi.fn(async () => {}), loadLabels: vi.fn(async () => {}), loadQuota: vi.fn(),
+      startIdle: vi.fn(async () => {}), syncSingleFolder: vi.fn(async () => {}),
+    }, {
+      accounts: { setActive: vi.fn(async () => undefined) },
+      imap: { isConnected: vi.fn(async () => ({ success: true, data: true })) },
+    });
+    await state.selectAccount('acct-b');
+    expect(state.connectionSecurityCode ?? null).toBeNull();
+    expect(state.smtpSecurityCode ?? null).toBeNull();
+  });
+});

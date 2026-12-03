@@ -9,38 +9,24 @@
 import { failureCause, labelLogLabel, createLogger, type LabelInput } from '@sarvinbox/core';
 import { ipcMain } from 'electron';
 
-import { ensureAccountRuntime } from '../services/accounts-runtime';
+import { resolveNamedOrActiveAccountTarget } from '../services/account-target';
 import { setEmailLabel } from '../services/email-labels';
-import { requireStorage, getCurrentAccountId, getSyncEngine } from '../shared';
+import { requireStorage } from '../shared';
 
 const logger = createLogger('label-handlers');
 
-// Labels live in each account's own DB. Resolve the target account's storage so
-// the unified "All Inboxes" view can list/create labels for the account a
-// message actually belongs to, not just the active one.
-async function labelStorageFor(accountId?: string) {
-  if (accountId && accountId !== getCurrentAccountId()) {
-    const rt = await ensureAccountRuntime(accountId);
-    if (rt?.storage) return rt.storage;
-  }
-  return requireStorage();
-}
-
-// The sync engine for the label's account — used to mirror an opt-in label to
-// the server. Active account uses the live engine; a foreign account uses its
-// runtime's engine (which may not be connected — caller handles that).
-async function labelEngineFor(accountId?: string) {
-  if (accountId && accountId !== getCurrentAccountId()) {
-    const rt = await ensureAccountRuntime(accountId);
-    return rt?.syncEngine ?? null;
-  }
-  return getSyncEngine();
-}
+// Labels live in each account's own DB. Resolve the target account's storage
+// (and engine, to mirror an opt-in label to the server) so the unified "All
+// Inboxes" view can list/create labels for the account a message actually
+// belongs to, not just the active one. STRICT: a label is keyed by its name,
+// which can exist in every account, so a named account that cannot be resolved
+// is an error the renderer sees — never a label listed from, created in, or
+// tagged onto the ACTIVE mailbox instead. No id means the active account.
 
 export function registerLabelHandlers(): void {
   ipcMain.handle('labels:list', async (_event, accountId?: string) => {
     try {
-      const storage = await labelStorageFor(accountId);
+      const { storage } = await resolveNamedOrActiveAccountTarget(accountId);
       return { success: true, data: await storage.getLabels() };
     } catch (error) {
       return { success: false, error: (error as Error).message };
@@ -49,7 +35,9 @@ export function registerLabelHandlers(): void {
 
   ipcMain.handle('labels:create', async (_event, input: LabelInput, accountId?: string) => {
     try {
-      const storage = await labelStorageFor(accountId);
+      // The engine belongs to the same account; it may not be connected —
+      // handled below.
+      const { storage, syncEngine: engine } = await resolveNamedOrActiveAccountTarget(accountId);
       const name = (input?.name || '').trim();
       if (!name) return { success: false, error: 'Label name is required' };
       // Opt-in: also CREATE the label as a folder on the mail server so it shows
@@ -58,7 +46,6 @@ export function registerLabelHandlers(): void {
       let syncedToServer = false;
       if (input?.syncToServer) {
         try {
-          const engine = await labelEngineFor(accountId);
           if (engine?.isConnected?.()) {
             syncedToServer = await engine.createServerLabel(name);
           } else {
@@ -102,10 +89,9 @@ export function registerLabelHandlers(): void {
   ipcMain.handle('emails:setLabel', async (_event, emailId: string, label: string, on: boolean, accountId?: string) => {
     try {
       // Route to the email's own account (unified "All Inboxes" rows can belong
-      // to a non-active account) so the tag is written to the right DB.
-      const storage = accountId && accountId !== getCurrentAccountId()
-        ? ((await ensureAccountRuntime(accountId))?.storage ?? requireStorage())
-        : requireStorage();
+      // to a non-active account) so the tag is written to the right DB — and
+      // only there: an unavailable named account is an error, not the active DB.
+      const { storage } = await resolveNamedOrActiveAccountTarget(accountId);
       if (!(label || '').trim()) return { success: false, error: 'Label is required' };
       if (await setEmailLabel(storage, emailId, label, on) === 'missing') return { success: false, error: 'Email not found' };
       return { success: true };

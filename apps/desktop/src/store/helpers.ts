@@ -595,10 +595,10 @@ export const extractSecrets = (config: Record<string, any> | null | undefined): 
 /**
  * The vault entry for a config: its secret fields plus the host they're for
  * (main only ever sends a saved secret to that host) and the transport
- * relaxations chosen with them — "allow self-signed" and security 'none' (main
- * never sends a saved secret more loosely than that). Undefined when the
- * config carries no secret: neither a host nor a relaxation is ever written
- * without one.
+ * relaxation chosen with them — security 'none' (main never sends a saved
+ * secret more loosely than that). Undefined when the config carries no secret:
+ * neither a host nor a relaxation is ever written without one. No certificate
+ * setting is written: an approved certificate is stored by main's own dialog.
  */
 export const vaultEntryFor = (
   config: Record<string, any> | null | undefined,
@@ -924,6 +924,21 @@ const withoutSecrets = (a: StoredAccount): StoredAccount => ({
   smtpConfig: stripSecrets(a.smtpConfig as any),
 });
 
+/**
+ * Accounts being removed right now. Their registry row is already gone in main
+ * while the removal waits (up to the OAuth revocation bound), but the row stays
+ * in the list here until it returns — and a snapshot mirrored in that window
+ * would write the row straight back. Main tombstones removed ids as well; this
+ * keeps them out of the snapshot in the first place.
+ */
+const notMirrored = new Set<string>();
+
+/** Keep `accountId` out of (or let it back into) the registry mirror. */
+export const setAccountMirrored = (accountId: string, mirrored: boolean): void => {
+  if (mirrored) notMirrored.delete(accountId);
+  else notMirrored.add(accountId);
+};
+
 export const saveAccounts = (accounts: StoredAccount[]) => {
   try {
     // Persist only non-secret metadata — each account's IMAP/SMTP secrets are
@@ -934,7 +949,9 @@ export const saveAccounts = (accounts: StoredAccount[]) => {
     // of truth that survives a localStorage wipe. Fire-and-forget: the DB does
     // an UPSERT-only merge (never wipes on an empty/partial snapshot), so this
     // can only ever ADD durability. Phase 1 keeps localStorage as the fallback.
-    try { (window as any)?.electronAPI?.accounts?.save?.(safe); } catch { /* ignore */ }
+    // Never an account being removed (see notMirrored).
+    const mirror = notMirrored.size ? safe.filter((a) => !notMirrored.has(a.id)) : safe;
+    try { (window as any)?.electronAPI?.accounts?.save?.(mirror); } catch { /* ignore */ }
   } catch { /* ignore */ }
 };
 
@@ -1060,6 +1077,15 @@ export const findAccountByEmailHost = (
       (a.email || '').toLowerCase() === (email || '').toLowerCase() &&
       ((a.imapConfig?.host as string) || '').toLowerCase() === (host || '').toLowerCase(),
   );
+
+/**
+ * The account id a connect for these settings runs as: the existing account
+ * with this email + IMAP host, else the id it will be created under. The ONE
+ * rule — connect(), addAccount() and the forms that arm main's certificate
+ * question for that connect (certificates:review) must agree on it.
+ */
+export const connectAccountId = (accounts: StoredAccount[], email: string, host: string): string =>
+  findAccountByEmailHost(accounts, email, host)?.id ?? accountIdFor(email, host);
 
 /**
  * Return the accounts registry, migrating the legacy single account into it on

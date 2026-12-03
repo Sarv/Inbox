@@ -79,8 +79,12 @@ describe('first-run email connection', () => {
       // The choice itself (CASA M-5): `secure` alone stored STARTTLS and None alike.
       security: 'ssl',
       secure: true,
-      allowInsecureTLS: undefined,
     });
+    // Changed deliberately (certificate pinning, CASA 4.1.2): the form used to
+    // send `allowInsecureTLS` from an "allow self-signed" box. The box is gone;
+    // main shows a server's own certificate to approve during the connect.
+    expect((addAccount.mock.calls[0] as unknown[])[0]).not.toHaveProperty('allowInsecureTLS');
+    expect(view.find('input[type="checkbox"]')).toBeNull();
     expect(connect).not.toHaveBeenCalled();
     expect(onNext).toHaveBeenCalledOnce();
   });

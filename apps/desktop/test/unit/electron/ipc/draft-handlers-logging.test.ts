@@ -47,11 +47,11 @@ vi.mock('../../../../electron/services/outbox-service', () => ({
   notifyOutboxChanged: vi.fn(),
 }));
 vi.mock('../../../../electron/services/accounts-runtime', () => ({ ensureAccountRuntime: vi.fn() }));
-vi.mock('../../../../electron/services/account-target', () => ({ resolveAccountTarget: vi.fn() }));
+vi.mock('../../../../electron/services/account-target', () => ({ resolveNamedOrActiveAccountTarget: vi.fn() }));
 
 import { captureLogs, type CapturedLogs } from '../../../../../../packages/core/src/test-support/log-capture';
 import { deleteDraftsForThread, registerDraftHandlers, rendererDraftDebugFields } from '../../../../electron/ipc/draft-handlers';
-import { resolveAccountTarget } from '../../../../electron/services/account-target';
+import { resolveNamedOrActiveAccountTarget } from '../../../../electron/services/account-target';
 
 /** Text the user typed, an OS user name and an account id: none may reach a log line. */
 const SUBJECT = 'SENTINEL-subject Payslip for Jane';
@@ -111,7 +111,7 @@ describe('drafts:delete — what reaches the log', () => {
   it('logs the subject-only cleanup as booleans and counts, and still deletes', async () => {
     const search = vi.fn(async () => [5]);
     const deleteAndExpunge = vi.fn(async () => {});
-    vi.mocked(resolveAccountTarget).mockResolvedValue({
+    vi.mocked(resolveNamedOrActiveAccountTarget).mockResolvedValue({
       storage: makeStorage(dbPath('sarvinbox-1a2b.db')),
       syncEngine: { isConnected: () => true, deleteEmail: vi.fn(), getClient: () => ({ selectFolder: async () => {}, search, deleteAndExpunge }) },
       accountId: ACCOUNT,
@@ -134,7 +134,7 @@ describe('drafts:delete — what reaches the log', () => {
   // Breaks (IMAP error): the subject search fails and the error line logs the
   // ImapFlow error whole, whose executedCommand names the subject.
   it('logs a failed subject search by error class and code, and queues nothing it cannot', async () => {
-    vi.mocked(resolveAccountTarget).mockResolvedValue({
+    vi.mocked(resolveNamedOrActiveAccountTarget).mockResolvedValue({
       storage: makeStorage(dbPath('sarvinbox-1a2b.db')),
       syncEngine: {
         isConnected: () => true,
@@ -157,7 +157,7 @@ describe('drafts:delete — what reaches the log', () => {
   // the UIDs or the options while it hands the removal to the durable queue.
   it('logs an offline delete as counts while it queues the server removal', async () => {
     const deleteEmail = vi.fn(async () => ({ success: true }));
-    vi.mocked(resolveAccountTarget).mockResolvedValue({
+    vi.mocked(resolveNamedOrActiveAccountTarget).mockResolvedValue({
       storage: makeStorage(dbPath('sarvinbox-1a2b.db'), [{ message_id: '<d1@example.com>', uid: 41 }]),
       syncEngine: { isConnected: () => false, deleteEmail },
       accountId: ACCOUNT,
@@ -174,7 +174,7 @@ describe('drafts:delete — what reaches the log', () => {
   // Breaks (multi-account): a delete for a draft of ANOTHER account writes
   // either account's id; what it may say is whether it named the active one.
   it('says whether the named account is the active one, without naming either', async () => {
-    vi.mocked(resolveAccountTarget).mockResolvedValue({
+    vi.mocked(resolveNamedOrActiveAccountTarget).mockResolvedValue({
       storage: makeStorage(dbPath('sarvinbox-9f9f.db'), [{ message_id: '<d2@example.org>', uid: 0 }]),
       syncEngine: { isConnected: () => false, deleteEmail: vi.fn() },
       accountId: OTHER_ACCOUNT,
@@ -190,7 +190,7 @@ describe('drafts:delete — what reaches the log', () => {
   // Breaks (idempotent re-run): the second discard of the same draft (nothing
   // left to delete) logs something the first did not — e.g. the options.
   it('logs nothing new and nothing secret when the same delete runs twice', async () => {
-    vi.mocked(resolveAccountTarget).mockResolvedValue({
+    vi.mocked(resolveNamedOrActiveAccountTarget).mockResolvedValue({
       storage: makeStorage(dbPath('sarvinbox-1a2b.db')),
       syncEngine: { isConnected: () => false, deleteEmail: vi.fn() },
       accountId: ACCOUNT,
@@ -210,7 +210,7 @@ describe('drafts:delete — what reaches the log', () => {
   it('writes no draft diagnostic line at the release log level', async () => {
     logs.stop();
     logs = captureLogs({ setLogSink, setLogLevel, getLogLevel }, { level: 'info' });
-    vi.mocked(resolveAccountTarget).mockResolvedValue({
+    vi.mocked(resolveNamedOrActiveAccountTarget).mockResolvedValue({
       storage: makeStorage(dbPath('sarvinbox-1a2b.db'), [{ message_id: '<d1@example.com>', uid: 41 }]),
       syncEngine: { isConnected: () => false, deleteEmail: vi.fn(async () => ({ success: true })) },
       accountId: ACCOUNT,
@@ -235,7 +235,7 @@ describe('drafts:save — what reaches the log', () => {
       if (sql.startsWith('UPDATE emails SET uid')) throw Object.assign(new Error('database is locked'), { code: 'SQLITE_BUSY' });
       return prepare(sql);
     };
-    vi.mocked(resolveAccountTarget).mockResolvedValue({
+    vi.mocked(resolveNamedOrActiveAccountTarget).mockResolvedValue({
       storage,
       syncEngine: { isConnected: () => true, getClient: () => ({ appendMessage }) },
       accountId: ACCOUNT,
@@ -265,14 +265,14 @@ describe('draft error paths — what reaches the log', () => {
   // diagnostics log an error's message (exact lines: class and code only), or
   // the request's subject and recipient on the way.
   it('logs every failed step by error class and code, and still answers', async () => {
-    vi.mocked(resolveAccountTarget).mockResolvedValue({
+    vi.mocked(resolveNamedOrActiveAccountTarget).mockResolvedValue({
       storage: failingStorage(),
       syncEngine: { isConnected: () => false, deleteEmail: vi.fn() },
       accountId: ACCOUNT,
     } as any);
     const failedCollect = await call('drafts:delete', { threadId: 't-1', subject: SUBJECT, to: TO });
 
-    vi.mocked(resolveAccountTarget).mockResolvedValue({
+    vi.mocked(resolveNamedOrActiveAccountTarget).mockResolvedValue({
       storage: makeStorage(dbPath('sarvinbox-1a2b.db'), [{ message_id: '<d1@example.com>', uid: 41 }]),
       syncEngine: { isConnected: () => false, deleteEmail: vi.fn(async () => { throw new Error('pending_operations write failed'); }) },
       accountId: ACCOUNT,
@@ -289,13 +289,13 @@ describe('draft error paths — what reaches the log', () => {
   // Breaks: the send-time cleanup of a thread's drafts logs the thread id, or
   // its failure logs the error's message.
   it('logs the send-time cleanup as a count, and its failure by class', async () => {
-    vi.mocked(resolveAccountTarget).mockResolvedValueOnce({
+    vi.mocked(resolveNamedOrActiveAccountTarget).mockResolvedValueOnce({
       storage: makeStorage(dbPath('sarvinbox-1a2b.db'), [{ message_id: '<d1@example.com>', uid: 41 }]),
       syncEngine: null,
       accountId: ACCOUNT,
     } as any);
     await deleteDraftsForThread(ACCOUNT, 'SENTINEL-thread');
-    vi.mocked(resolveAccountTarget).mockResolvedValueOnce({ storage: failingStorage(), syncEngine: null, accountId: ACCOUNT } as any);
+    vi.mocked(resolveNamedOrActiveAccountTarget).mockResolvedValueOnce({ storage: failingStorage(), syncEngine: null, accountId: ACCOUNT } as any);
     await deleteDraftsForThread(ACCOUNT, 'SENTINEL-thread');
 
     expectNoSecrets(logs);
@@ -308,7 +308,7 @@ describe('drafts:cleanup — what reaches the log', () => {
   // Breaks (multi-account): the per-account sweep line names each account id
   // and its database's full path; the result handed back keeps the id.
   it('logs each account by its database file name only', async () => {
-    vi.mocked(resolveAccountTarget).mockImplementation(async (accountId?: string) => ({
+    vi.mocked(resolveNamedOrActiveAccountTarget).mockImplementation(async (accountId?: string | null) => ({
       storage: makeStorage(dbPath(accountId === ACCOUNT ? 'sarvinbox-aaaa.db' : 'sarvinbox-bbbb.db'), [{ message_id: '<x@y>', uid: 0 }]),
       syncEngine: null,
       accountId,
@@ -329,7 +329,7 @@ describe('drafts:cleanup — what reaches the log', () => {
     const search = vi.fn(async () => { throw Object.assign(new Error(`Command timed out for ${ACCOUNT}`), { code: 'ETIMEDOUT' }); });
     const deleteAndExpunge = vi.fn(async () => {});
     const conn = { selectFolder: vi.fn(async () => {}), search, deleteAndExpunge };
-    vi.mocked(resolveAccountTarget).mockResolvedValue({
+    vi.mocked(resolveNamedOrActiveAccountTarget).mockResolvedValue({
       storage: makeStorage(dbPath('sarvinbox-1a2b.db')),
       syncEngine: { isConnected: () => true, connectionPool: { withConnection: (fn: (c: unknown) => unknown) => fn(conn) } },
       accountId: ACCOUNT,
@@ -351,7 +351,7 @@ describe('drafts:cleanup — what reaches the log', () => {
     const unnamed = makeStorage('');
     const throwing = makeStorage(dbPath('sarvinbox-1a2b.db'));
     Object.defineProperty(throwing.db, 'name', { get: () => { throw new Error(`closed: ${dbPath('sarvinbox-1a2b.db')}`); } });
-    vi.mocked(resolveAccountTarget).mockImplementation(async (accountId?: string) => ({
+    vi.mocked(resolveNamedOrActiveAccountTarget).mockImplementation(async (accountId?: string | null) => ({
       storage: accountId === ACCOUNT ? unnamed : throwing,
       syncEngine: null,
       accountId,
@@ -367,7 +367,7 @@ describe('drafts:cleanup — what reaches the log', () => {
 
   // Breaks: a failed sweep logs the error's message (or the account id).
   it('logs a failed sweep by error class', async () => {
-    vi.mocked(resolveAccountTarget).mockRejectedValue(Object.assign(new Error(`no storage for ${ACCOUNT}`), { code: 'ENOENT' }));
+    vi.mocked(resolveNamedOrActiveAccountTarget).mockRejectedValue(Object.assign(new Error(`no storage for ${ACCOUNT}`), { code: 'ENOENT' }));
 
     const res = await call('drafts:cleanup', { accountId: ACCOUNT });
 

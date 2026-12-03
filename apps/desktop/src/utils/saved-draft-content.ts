@@ -1,7 +1,11 @@
+import { createLogger } from '@sarvinbox/core/logger';
+
 import type { AttachmentFile } from '../components/useCompose';
 import type { LocalCalendarAvailability } from '../types/local-calendar';
 
 import { loadEmailAttachments, type AttachmentSource } from './compose-attachments';
+
+const logger = createLogger('Draft');
 
 /** Plain text as editor paragraphs, one per line — an empty line keeps its height. */
 export const textToParagraphsHtml = (text: string): string =>
@@ -34,7 +38,8 @@ export interface SavedDraftContent {
 async function openEncryptedDraft(draft: SavedDraftRow): Promise<SavedDraftContent | null> {
   const opened = await window.electronAPI.pgp.openDraft(draft.id, draft.accountId);
   if (!opened.ok) {
-    console.warn('[Draft] Encrypted draft could not be opened:', opened.code, opened.error);
+    // The code only ('locked' or 'failed'): main already logged the cause.
+    logger.warn('Encrypted draft could not be opened', { code: opened.code });
     return null;
   }
   return {

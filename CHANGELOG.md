@@ -7,6 +7,99 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+- **OpenPGP failures no longer say what went wrong inside.** When an
+  encrypted message cannot be opened, a key cannot be imported, created,
+  unlocked or backed up, or a message or draft cannot be encrypted or signed,
+  the app now always says "The OpenPGP operation could not be completed."
+  Before, the wording changed with the cause (a wrong passphrase, a missing
+  key, a damaged or altered message, the system keychain), which could tell
+  whoever sent a crafted message how far decryption got, and the encryption
+  library's own explanation was written to the app's log file. The log now
+  records only the kind of failure. A locked key still offers its passphrase
+  prompt, and Settings → Encryption still asks for a passphrase when a key
+  needs one and offers to unlock a key before backing it up. A message that
+  cannot be opened now offers **Try again** and the same tip whatever the
+  reason: if it was encrypted to a key you haven't added, import that key in
+  Settings → Encryption. Recipients without a key are still named in the
+  composer before you send.
+- **Sending a signed message with a locked key asks for its passphrase.**
+  When a message you sign needs a key that is still locked this session, the
+  composer now comes back with your message and asks for the key's
+  passphrase; once it is unlocked, press **Send** again. It comes back with
+  the address you chose to send from, so the message is still encrypted and
+  signed as that address. A message already waiting in the Outbox that needs
+  a locked key (a scheduled send after you restarted the app) now says
+  "Unlock your key in Settings → Encryption, then retry."; **Retry** sends it
+  once the key is unlocked. Before, such a message failed with no way to tell
+  what to do.
+- **A link asks before it opens a site the app does not know.** Clicking a
+  link in a message, a sender's unsubscribe page, a scanner provider's privacy
+  policy or an extension's homepage now shows a warning first. It names the
+  site on its own line (a look-alike name written in other alphabets shows in
+  its `xn--` form), shows the address, and says when the link is not secure
+  (`http`). Nothing opens unless you choose **Open link**; **Cancel** is the
+  default. Tick **Don't ask again** for a site you trust and its links open
+  without asking from then on; that site only, not other names under it.
+  Security → Trusted & blocked links shows how many sites you allowed, and
+  **Forget all** takes them back. Links that pass through a link-checking,
+  redirect or tracking service (Microsoft Safe Links, Google redirects and
+  Translate, t.co, lnkd.in, Proofpoint, Mailchimp, SendGrid, Mandrill) always
+  ask and cannot be set to **Don't ask again**, because one such site forwards
+  to any other; when the link says where it goes, the warning names that site
+  too. The pages the app itself links to (sarv.com, the privacy policy, the
+  account pages it points you to), the message menu's **Translate** command
+  and email addresses open as before; other pages on Sarv's sites ask like any
+  other link.
+- **A mail server with its own certificate is trusted only for that exact
+  certificate.** The "Allow self-signed / invalid certificates" box is gone: it
+  made Sarv Inbox accept any certificate at all for that account. Now, when you
+  add a password account, test it, or reconnect it or verify sending in
+  Settings → Accounts, and its server presents a certificate your system does
+  not trust (a self-signed certificate, or one from your company's own
+  authority), Sarv Inbox shows it to you before sending anything: the server,
+  who issued it, its dates and its SHA-256 fingerprint. Choose **Trust this
+  certificate** only if it matches what your administrator gave you. From then
+  on that account accepts exactly that certificate from that server and port,
+  and refuses every other one, including a renewed certificate. An expired
+  certificate cannot be approved. The account's settings show the trusted
+  certificate's fingerprint and when you approved it, with **Remove**.
+- **Sarv Inbox never asks about a certificate on its own.** A reconnect after
+  waking, a change of network or background syncing that meets a certificate it
+  does not trust stops before sending your password and shows a banner instead;
+  you review the certificate by reconnecting the account in Settings →
+  Accounts. So someone on a public network cannot make a trust question pop up
+  for you to click. Accounts that signed in with Google, Microsoft or Sarv are
+  not affected: their certificates are always checked as before.
+- **Accounts set up with "allow self-signed" need one review.** After this
+  update they stop connecting until you open Settings → Accounts and reconnect
+  them; you then see the certificate their server presents, once. Approve it and
+  they carry on as before.
+
+### Fixed
+- **A change you make for one mailbox never lands in another.** With more than
+  one account, trusting a sender, removing a trusted sender, saving or
+  discarding a draft, reopening a reply draft, creating or applying a label,
+  and caching a conversation summary could, if that account was briefly
+  unavailable (for example while it was being compacted), be applied to the
+  mailbox you had open instead. A trusted sender's mail skips the spam filter,
+  so that one could let a sender's mail through in the wrong account. These now
+  stop with an error, and nothing changes in the other mailbox. Thread
+  summaries are also kept per account now, so a summary made in All Inboxes is
+  shown only on that account's copy of the conversation.
+- **A removed account no longer comes back.** A late request for an account
+  you had removed (a background check, a switch, a sending connection) could
+  recreate a blank database for it, and a change saved while the removal was
+  still finishing could put the account back in the list at the next start. The
+  app now opens a mailbox only for an account that is set up on this computer,
+  and a removed account stays removed until you add it again.
+- **Switching accounts that cannot be opened keeps you where you were.** If the
+  account you pick (or, after you remove the open account, the next one) cannot
+  be opened right now, the app stays on a working mailbox, or shows no account,
+  instead of showing one account's name over another account's mail.
+- **Compressing the database of the account you have open** no longer leaves
+  the app without a mailbox until you restart it.
+
 ## [1.5.0] - 2026-11-25
 
 ### Added

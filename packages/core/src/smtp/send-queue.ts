@@ -225,9 +225,9 @@ export class SendQueue {
    * retry cap) or dead-letter (permanent, or cap reached).
    *
    * `error` is stored on the row for the Outbox UI and returned to the caller,
-   * never logged: it is the server's reply or our own refusal, and either can
-   * quote the recipients ("550 <bob@…>: no such user", "No encryption key for
-   * …"). The log lines carry `failure`, the kind of failure, instead.
+   * never logged: it can be the server's reply, which can quote the
+   * recipients ("550 <bob@…>: no such user"). The log lines carry `failure`,
+   * the kind of failure, instead.
    */
   private async handleFailure(id: number, attemptsMade: number, error: string, transient: boolean, failure = 'unknown'): Promise<SendQueueResult> {
     if (!transient) {

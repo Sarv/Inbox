@@ -92,6 +92,7 @@ type Restore = {
   htmlContent: string;
   attachments: unknown[];
   draftMessageId: string;
+  pgpUnlock?: { encrypt: boolean; sign: boolean };
 };
 
 const baseState = () => ({
@@ -365,6 +366,25 @@ describe('useEmailDetail — the forward composer\'s seed', () => {
     await mount();
     expect(ctx().forwardingEmail?.id).toBe('a');
     expect(ctx().inlineForwardDraft?.to).toBe('carol@acme.example');
+  });
+
+  // Breaks: a reply or forward whose send was refused for a locked signing key
+  // reopens without the unlock prompt (and with other encrypt/sign toggles);
+  // an ordinary Undo restore must not gain one.
+  it('hands a reply or forward refused for a locked key its unlock request, and an Undo restore none', async () => {
+    state.restoreDraft = { ...restored('forward', A), pgpUnlock: { encrypt: true, sign: true } };
+    await mount();
+    expect(ctx().inlineForwardDraft?.pgpUnlock).toEqual({ encrypt: true, sign: true });
+    mounted!.unmount();
+
+    state = { ...baseState(), restoreDraft: { ...restored('reply', A), pgpUnlock: { encrypt: false, sign: true } } };
+    await mount();
+    expect(ctx().inlineReplyDraft?.pgpUnlock).toEqual({ encrypt: false, sign: true });
+    mounted!.unmount();
+
+    state = { ...baseState(), restoreDraft: restored('reply', A) };
+    await mount();
+    expect(ctx().inlineReplyDraft).not.toHaveProperty('pgpUnlock');
   });
 
   // THE regression: closing the forward left its draft behind, and the next

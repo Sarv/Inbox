@@ -48,6 +48,14 @@ const h = vi.hoisted(() => ({
   released: [] as string[],
   reopened: [] as string[],
   reopenThrows: false,
+  /** How many reopen attempts throw before one succeeds (0: none). */
+  reopenFailures: 0,
+  /** What a reopen that does not throw answers (null: refused — removed or held). */
+  reopenResult: null as unknown,
+  /** The active-account pointer (null: the pre-account slot). */
+  current: 'other-account' as string | null,
+  pointedAt: [] as Array<string | null>,
+  rebinds: 0,
 }));
 
 vi.mock('electron', () => ({
@@ -96,6 +104,9 @@ vi.mock('../../../../electron/services/accounts-runtime', () => ({
   quiesceAccountRuntime: async (accountId: string, reason: string, options: { hold?: boolean } = {}) => {
     h.quiesced.push({ accountId, reason, hold: options.hold === true });
     h.order.push('quiesce');
+    // As production: unregistering the ACTIVE account's runtime drops the
+    // active pointer back to the pre-account slot.
+    if (h.current === accountId) h.current = null;
   },
   releaseAccountMaintenance: (accountId: string) => {
     h.released.push(accountId);
@@ -104,8 +115,9 @@ vi.mock('../../../../electron/services/accounts-runtime', () => ({
   ensureAccountRuntime: async (accountId: string) => {
     h.order.push('reopen');
     if (h.reopenThrows) throw new Error('reopen exploded');
+    if (h.reopenFailures > 0) { h.reopenFailures -= 1; throw new Error('core DB is busy'); }
     h.reopened.push(accountId);
-    return null;
+    return h.reopenResult;
   },
 }));
 
@@ -113,7 +125,13 @@ vi.mock('../../../../electron/services/db-key-store', () => ({
   getDbEncryptionKey: () => KEY,
 }));
 
+vi.mock('../../../../electron/services/outbox-service', () => ({
+  rebindOutboxStorage: () => { h.rebinds += 1; },
+}));
+
 vi.mock('../../../../electron/shared', () => ({
+  getCurrentAccountId: () => h.current,
+  setCurrentAccount: (accountId: string | null) => { h.current = accountId; h.pointedAt.push(accountId); },
   getAccountRuntime: () =>
     h.storageOpen
       ? { storage: { getPageStats: () => h.pageStats }, syncEngine: { isSyncing: () => h.syncing } }
@@ -152,6 +170,11 @@ beforeEach(() => {
   h.released = [];
   h.reopened = [];
   h.reopenThrows = false;
+  h.reopenFailures = 0;
+  h.reopenResult = null;
+  h.current = 'other-account';
+  h.pointedAt = [];
+  h.rebinds = 0;
 });
 
 afterEach(() => {
@@ -358,6 +381,32 @@ describe('compactAccountDatabase', () => {
     expect(compactionInProgress()).toBeNull();
   });
 
+  // Breaks (item 6): the reopen reads the account registry now, and one core-DB
+  // read error right after a minutes-long VACUUM left the mailbox closed until
+  // restart. The account was configured when the compaction began, so a THROW
+  // is retried.
+  it('retries a reopen that throws, until it succeeds', async () => {
+    h.reopenFailures = 2;
+    await compactAccountDatabase('acct-a');
+    expect(h.order.filter((step) => step === 'reopen')).toHaveLength(3);
+    expect(h.reopened).toEqual(['acct-a']);
+  });
+
+  // Breaks: a reopen that keeps failing retries forever (Compress hangs).
+  it('gives up after a bounded number of attempts', async () => {
+    h.reopenThrows = true;
+    await compactAccountDatabase('acct-a');
+    expect(h.order.filter((step) => step === 'reopen')).toHaveLength(3);
+    expect(h.reopened).toEqual([]);
+  });
+
+  // Breaks: a reopen that ANSWERED null (the account was removed meanwhile, or
+  // is held again) is hammered as if it were a transient failure.
+  it('does not retry a reopen that answered (null)', async () => {
+    await compactAccountDatabase('acct-a');
+    expect(h.order.filter((step) => step === 'reopen')).toHaveLength(1);
+  });
+
   // Breaks: a worker started before the app's own handle is closed cannot get
   // the exclusive lock and the rebuild fails outright.
   it('quiesces the account BEFORE starting the worker', async () => {
@@ -479,5 +528,66 @@ describe('compactAccountDatabase database targeting', () => {
 
     expect((error as Error).message).toBe('SQL logic error');
     expect(JSON.stringify(error, Object.getOwnPropertyNames(error))).not.toContain(KEY);
+  });
+});
+
+// Compacting the ACTIVE account: the quiesce unregisters its runtime, which
+// drops main's active pointer to the pre-account slot, and nothing pointed it
+// back — every later call failed "Storage not initialized" while the window
+// still showed the mailbox, and a legacy primary (sarvinbox.db) never
+// recovered (imap:connect only re-adopts a per-id database).
+describe('compactAccountDatabase — the active account stays active', () => {
+  // Breaks: THE pre-existing bug above.
+  it('points main back at the compacted account once it is reopened, and rebinds its outbox', async () => {
+    h.current = 'acct-a';
+    h.reopenResult = { storage: {} };
+    await compactAccountDatabase('acct-a');
+    expect(h.current).toBe('acct-a');
+    expect(h.pointedAt).toEqual(['acct-a']);
+    expect(h.rebinds).toBe(1);
+  });
+
+  // Breaks: the same, when the reopen needed a retry.
+  it('restores the pointer after a retried reopen', async () => {
+    h.current = 'acct-a';
+    h.reopenFailures = 1;
+    h.reopenResult = { storage: {} };
+    await compactAccountDatabase('acct-a');
+    expect(h.current).toBe('acct-a');
+  });
+
+  // Breaks: a background account's compaction yanks the active account away.
+  it('leaves the active pointer alone when a background account was compacted', async () => {
+    h.current = 'other-account';
+    h.reopenResult = { storage: {} };
+    await compactAccountDatabase('acct-a');
+    expect(h.current).toBe('other-account');
+    expect(h.pointedAt).toEqual([]);
+  });
+
+  // Breaks: the user switched to another account during a long rebuild, and the
+  // reopen switched them back.
+  it('does not override a switch the user made meanwhile', async () => {
+    h.current = 'acct-a';
+    h.reopenResult = { storage: {} };
+    let release!: () => void;
+    h.gate = new Promise<void>((resolve) => { release = resolve; });
+    const running = compactAccountDatabase('acct-a');
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    h.current = 'acct-b'; // accounts:setActive('acct-b') while the worker runs
+    release();
+    await running;
+    expect(h.current).toBe('acct-b');
+    expect(h.pointedAt).toEqual([]);
+  });
+
+  // Breaks: an account that could not be reopened (removed meanwhile) becomes
+  // the active pointer — an active slot with no database behind it.
+  it('does not point at an account that could not be reopened', async () => {
+    h.current = 'acct-a';
+    h.reopenResult = null;
+    await compactAccountDatabase('acct-a');
+    expect(h.current).toBeNull();
+    expect(h.pointedAt).toEqual([]);
   });
 });

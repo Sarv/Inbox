@@ -58,7 +58,12 @@ vi.mock('../../../../electron/services/outbox-service', () => ({
   drainOutboxForAccount: vi.fn(async () => {}),
   notifyOutboxChanged: vi.fn(),
 }));
-vi.mock('../../../../electron/services/accounts-runtime', () => ({ ensureAccountRuntime: vi.fn(async () => {}) }));
+// Changed deliberately: smtp:connectFor now refuses when the account's runtime
+// cannot be opened (an account the registry does not list), so the stand-in
+// answers with an open runtime the way a configured account's would.
+vi.mock('../../../../electron/services/accounts-runtime', () => ({
+  ensureAccountRuntime: vi.fn(async () => ({ storage: {}, syncEngine: null, smtpClient: null })),
+}));
 vi.mock('../../../../electron/services/pgp-service', () => ({ sendTransformFor: vi.fn() }));
 vi.mock('../../../../electron/ipc/follow-up-handlers', () => ({ recordFollowUpForSend: vi.fn() }));
 

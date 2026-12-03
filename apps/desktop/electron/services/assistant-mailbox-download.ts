@@ -8,6 +8,7 @@ import { getIsQuitting, getSystemSuspended } from '../shared';
 
 import { requireAccountStorage, requireTargetAccountId, resolveNamedOrActiveAccountTarget } from './account-target';
 import { readRegistryAccounts } from './accounts-registry';
+import { applyCertificatePin } from './certificate-trust';
 import { attachImapBearer, getAccessTokenForMailHost } from './oauth-service';
 import {
   narrowSavedTransport, resolveVaultPassword, vaultIdCandidates, vaultRefusalMessage,
@@ -53,8 +54,12 @@ async function credentials(accountId: string, signal: AbortSignal): Promise<{ co
     config = applied.config;
     saved = vaulted;
   }
-  // Core owns certificate/encryption checks. OAuth's refresh closure retains
-  // the same host binding for subsequent reconnects and pool connections.
+  // Core owns certificate/encryption checks; the certificate this account
+  // approved for its server (or none) is main's, never the registry's. OAuth's
+  // refresh closure retains the same host binding for subsequent reconnects and
+  // pool connections. No approval question from here: an agent's download is not
+  // the user reconnecting, so an untrusted certificate just fails it.
+  config = await waitForAbortableOperation(applyCertificatePin(config, 'imap', vaultIdCandidates(accountId, config.username, config.host)), signal);
   return { config: attachImapBearer(config), saved };
 }
 

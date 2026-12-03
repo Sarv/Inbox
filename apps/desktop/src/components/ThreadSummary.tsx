@@ -13,9 +13,17 @@ const CAPABILITY_THREAD_SUMMARIZE = 'thread.summarize';
 interface ThreadSummaryProps {
   threadId: string;
   emails: EmailRecord[];
+  /**
+   * The account that owns the thread (All Inboxes shows other accounts'
+   * threads). The cache is keyed by thread id, which repeats across accounts,
+   * so it is read from and written to this account only. Omitted: the active
+   * account.
+   */
+  accountId?: string | null;
 }
 
-export function ThreadSummary({ threadId, emails }: ThreadSummaryProps) {
+export function ThreadSummary({ threadId, emails, accountId }: ThreadSummaryProps) {
+  const ownerAccountId = accountId ?? undefined;
   const [summary, setSummary] = useState<ThreadSummaryType | null>(null);
   const [loading, setLoading] = useState(false);
   const [expanded, setExpanded] = useState(false);
@@ -30,7 +38,7 @@ export function ThreadSummary({ threadId, emails }: ThreadSummaryProps) {
 
     const loadCachedSummary = async () => {
       try {
-        const result = await window.electronAPI.ai.getThreadSummary(threadId);
+        const result = await window.electronAPI.ai.getThreadSummary(threadId, ownerAccountId);
         if (result.success && result.data) {
           // Check if summary is still valid (email count matches)
           if (result.data.emailCount === emails.length) {
@@ -56,7 +64,7 @@ export function ThreadSummary({ threadId, emails }: ThreadSummaryProps) {
     };
 
     loadCachedSummary();
-  }, [threadId, emails.length]);
+  }, [threadId, emails.length, ownerAccountId]);
 
   const generateSummary = async () => {
     if (loading || emails.length < 2) return;
@@ -146,7 +154,7 @@ export function ThreadSummary({ threadId, emails }: ThreadSummaryProps) {
           emailCount: emails.length,
           processedAt: Math.floor(Date.now() / 1000),
           modelUsed: getDefaultProvider()?.model || 'unknown',
-        });
+        }, ownerAccountId);
       } else {
         setError('Failed to generate summary');
       }

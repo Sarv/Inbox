@@ -243,7 +243,34 @@ Established shared helpers (extend this list as you add more):
   (renderer: `@sarvinbox/core/connection-security`). The one rule for how an
   IMAP/SMTP connection is secured: 'ssl' | 'starttls' (upgrade REQUIRED) | 'none'
   (explicit opt-out); legacy configs resolve from `secure`, OAuth never to 'none'.
-  Use it in clients and account forms instead of reading `secure`.
+  Use it in clients and account forms instead of reading `secure`. Its
+  `TransportOptIns` is encryption only (`allowPlaintext`): the old
+  `allowInsecureTLS` ("allow self-signed") is retired and ignored everywhere.
+- `resolveTlsOptions(config)` — `packages/core/src/utils/tls.ts`. The ONLY place
+  a mail connection's TLS options are built: always `rejectUnauthorized: true`
+  with a TLS 1.2 floor; with a `certificatePin` (password accounts only) the
+  approved leaf is the sole trust anchor (`ca` + `allowPartialTrustChain`, which
+  Electron's BoringSSL needs) and `checkServerIdentity` accepts only that exact
+  SHA-256. Never set `rejectUnauthorized` anywhere else —
+  `test/unit/utils/tls-guard.test.ts` fails if you do; the one exception is
+  `inspectServerCertificate` (`certificate-inspection.ts`), which fetches a
+  certificate to SHOW and carries no credential. `isCertificateUntrustedError` /
+  `CERTIFICATE_UNTRUSTED` classify a refused handshake.
+- `applyCertificatePin(config, kind, ids)` / `withCertificateApproval(attempt, request, { sameTarget })` —
+  `apps/desktop/electron/services/certificate-trust.ts`. Every main connect path
+  puts the account's approved certificate (or none) on the config right before
+  dialling — replacing any pin the window sent. The trust question is NEVER
+  asked automatically: only a connect the user started from a form, which the
+  form arms first with `certificates:review` (`allowCertificateReview(id, kind)`
+  in the renderer; one account+kind, used by the next connect, 60 s, rate-
+  limited), may ask in main's own dialog and retry once — for the same
+  `sameTarget` (the account on screen) or not at all. Reconnect ladders,
+  background sync, the pool and the Inbox Agent get the refusal at once. Use
+  `applyCertificatePin` for any new IMAP/SMTP connect path, and the wrapper only
+  for a user-started one; OAuth never gets a pin. Pins live in the vault
+  (`AccountSecrets.certificates`), written only by `setAccountCertificatePin`
+  with the throwing `writeBlob`. The renderer's `connectAccountId(accounts,
+  email, host)` (store/helpers.ts) is the id a connect runs as — arm with it.
 - `createLogBudget()` / `writeExtensionLog(logger, budget, line)` /
   `extensionDebugEnabled()` — `packages/core/src/extensions/runtime/log-budget.ts`.
   How many lines a stranger's code may have the main process write, and the one
@@ -260,6 +287,27 @@ Established shared helpers (extend this list as you add more):
   conversation-level star writes to: the LATEST message when starring, every
   row when unstarring (Outlook / Sarv Mail behaviour). Use it for any new
   thread-wide star control instead of passing the whole thread's ids.
+- `resolveNamedOrActiveAccountTarget(accountId?)` / `requireNamedOrActiveStorage(accountId?)` /
+  `requireAccountStorage(accountId)` — `apps/desktop/electron/services/account-target.ts`.
+  The ONLY way a handler resolves a renderer-named account: no id is the active
+  account; a named one is exactly that account's runtime (opened only if the
+  registry lists it) or a throw — never a fall back to the active mailbox
+  (thread ids, Message-IDs, addresses and label names exist in every account).
+  There is no lenient resolver; do not add one.
+- `isRegisteredAccountId(id)` — `apps/desktop/electron/services/accounts-registry.ts`.
+  Whether an id is a configured account, read through the THROWING
+  `readRegistryAccounts`. `ensureAccountRuntime` gates on it, so no path opens
+  (or creates) a mailbox DB for an unlisted id; only `accounts:setActive` passes
+  `registryChecked` — after its own registry read, or for an ADD backed by
+  main's sign-in proof (`noteVerifiedAccount` / `takeVerifiedAccount`,
+  `apps/desktop/electron/services/account-add-proof.ts`: recorded by a
+  successful `imap:probeCredentials`, one use, ten minutes). A removed id is
+  tombstoned (`markAccountRemoved`) so no snapshot or seed writes its row back;
+  only a verified re-add clears it.
+- `accounts:setActive` is TRANSACTIONAL: `success: false` means main did not
+  move (open first, point second; a failure after the pointer moved puts it,
+  the persisted pointer and the outbox back). Renderer code may rely on that —
+  `selectAccount` resolves `false` on a refusal and leaves the view alone.
 - `applyDbKey(db, key)` / `encryptPlaintextDb(db, key, schema?)` —
   `packages/storage-node/src/db-encryption.ts` (import
   `@sarvinbox/storage-node/db-encryption` from the desktop app; it has its own
@@ -312,10 +360,56 @@ Established shared helpers (extend this list as you add more):
   throws, bounded wait, logs no file name. `writeProtectedAttachment` already
   calls it before its commit; call it for any other path that writes or hands
   an attachment to another app — never for the user's own files (key exports).
+- `PGP_FAILURE_MESSAGE` / `PgpFlowCode` — `packages/core/src/pgp/failure.ts`
+  (renderer: `@sarvinbox/core/pgp-failure`), with `logPgpFailure(log, context, error)` /
+  `pgpFlowCode(error)` in `apps/desktop/electron/services/pgp-failure.ts`. The ONE
+  sentence every OpenPGP failure shows the user, whatever the cause (CASA 4.1.4:
+  no decryption oracle); the log line for it (context, then the error's class and
+  code, never its message); and the only causes the renderer may act on
+  (`locked`, `passphrase-required`). Our OpenPGP error classes carry the
+  sentence as their message and the cause as `code`. Never show or log a caught
+  OpenPGP error's message, and never add a cause-specific sentence.
+- `PgpUnlockPrompt` / `PgpUnlockForm` / `PgpSendUnlockPrompt` —
+  `apps/desktop/src/components/PgpUnlockPrompt.tsx`, with
+  `lockedSigningKeyFor(request, fromHeader, keyring)` in
+  `apps/desktop/electron/services/pgp-failure.ts`. The one unlock prompt (fixed
+  guidance, passphrase form, PGP_FAILURE_MESSAGE on failure) the reader and every
+  composer show; its `recheck` asks whether the key THIS screen needs is open now
+  (never a count of keys unlocked). `lockedSigningKeyFor` is the pre-queue check
+  that refuses a send signed with a locked key with the `locked` code, so the
+  composer can be reopened with the prompt (`RestoreDraft.pgpUnlock`, with the
+  alias it sent as in `RestoreDraft.from`), and the prompt's re-check
+  (`pgp:signingKeyLocked`). A send already queued that meets a locked key fails
+  with `PGP_UNLOCK_THEN_RETRY_MESSAGE` (code `locked`) for the Outbox.
+  `PgpComposeState.downgrade`: encryption asked for but not deliverable — a
+  composer never sends then.
 - `errorClassName(error)` — `packages/core/src/utils/error-class-name.ts`. The
   class of a thrown value and nothing else, for a log line or error about a
   failure whose message may quote secret data (a decrypted payload, a
   keychain's refusal). Use it instead of `error.message` there.
+
+- `openExternalUrl(url, parentWindow)` — `apps/desktop/electron/services/external-link-gate.ts`.
+  The ONE way main hands a URL to the OS: http/https/mailto only, then a warning
+  naming the host unless the link is one of the exact pages the app wrote
+  (`isAppLink` / `APP_LINK_PAGES` in `packages/core/src/utils/app-links.ts`,
+  renderer `@sarvinbox/core/app-links`) or a host the user chose "Don't ask again"
+  for. Use it for any path that opens a URL the app did not write (mail, a header,
+  an extension, a provider, configuration); never `shell.openExternal` directly —
+  `test/unit/electron/external-link-paths.test.ts` lists the only exceptions.
+  A new button to a fixed page imports its URL from app-links. An address main
+  builds ITSELF from fixed parts (the Translate menu item: `translationUrl` in
+  app-links, IPC `app:openTranslation`) opens through `openAppBuiltUrl(url)`
+  without the warning; the renderer sends only the values, never a URL, and the
+  paths test pins its one caller.
+- `isLinkWrapper(url)` / `unwrappedDestination(url)` / `LINK_WRAPPERS` —
+  `packages/core/src/utils/link-wrappers.ts`. The known forwarders (Safe Links,
+  google.com/url, Translate, shorteners, bulk-mail click trackers) whose first hop
+  must never be trusted, and the destination a wrapper carries in a parameter,
+  for DISPLAY only. The link gate offers no "Don't ask again" for them.
+  Keep the list short; extend it rather than matching hosts by hand.
+- `truncateMiddle(text, maxChars, marker?)` — `packages/core/src/utils/truncate-middle.ts`
+  (renderer: `@sarvinbox/core/truncate-middle`). A long text with its middle cut
+  out, head and tail kept.
 
 - `checkAIEndpoint(url)` — `packages/core/src/utils/ai-provider-auth.ts`. The one
   transport rule for an AI provider address: https to any host, plain http only to
@@ -332,7 +426,9 @@ Established shared helpers (extend this list as you add more):
 - `readBlob(key)` — `apps/desktop/electron/services/core-db.ts`. A core-DB blob, or
   null when there is none; THROWS when the store cannot be read, where `getBlob`
   answers null. Use it for any store whose readers decide what is gone or what to
-  overwrite (the OAuth token store does).
+  overwrite (the OAuth token store and the credential vault do). Its twin
+  `writeBlob(key, data)` THROWS on a failed write, where `setBlob` only logs:
+  use it for any write the user is told succeeded (an approved certificate).
 - `trimChars` / `trimCharsStart` / `trimCharsEnd(value, set)` —
   `packages/core/src/utils/trim-chars.ts` (and `trimTrailingSlashes(value)` in
   `trailing-slash.ts`, built on it). Trim a set of characters (a string, or a

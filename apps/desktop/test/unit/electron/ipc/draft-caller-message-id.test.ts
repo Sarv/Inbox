@@ -45,12 +45,12 @@ vi.mock('../../../../electron/services/outbox-service', () => ({
   notifyOutboxChanged: vi.fn(),
 }));
 vi.mock('../../../../electron/services/accounts-runtime', () => ({ ensureAccountRuntime: vi.fn() }));
-vi.mock('../../../../electron/services/account-target', () => ({ resolveAccountTarget: vi.fn() }));
+vi.mock('../../../../electron/services/account-target', () => ({ resolveNamedOrActiveAccountTarget: vi.fn() }));
 
 // eslint-disable-next-line import/order -- see local-mirror-content-hash.test.ts
 import { newMigratedDb } from '../../../../../../packages/storage-node/src/test-support/test-db';
 import { newDraftMessageId, registerDraftHandlers, saveDraftToIMAP } from '../../../../electron/ipc/draft-handlers';
-import { resolveAccountTarget } from '../../../../electron/services/account-target';
+import { resolveNamedOrActiveAccountTarget } from '../../../../electron/services/account-target';
 
 const DRAFTS = 'Drafts';
 
@@ -92,7 +92,7 @@ describe("saveDraftToIMAP — the caller's own Message-ID", () => {
   // the draft row carries — its own draft then reads as the user's.
   it('stamps the id a main-process caller passes in options, on the row and in the result', async () => {
     const db = draftsDb();
-    vi.mocked(resolveAccountTarget).mockResolvedValue({
+    vi.mocked(resolveNamedOrActiveAccountTarget).mockResolvedValue({
       storage: storageOver(db),
       syncEngine: { isConnected: () => false },
     } as any);
@@ -109,7 +109,7 @@ describe("saveDraftToIMAP — the caller's own Message-ID", () => {
   // Breaks: without a caller id every save still gets a fresh one.
   it('mints one when the caller passes none', async () => {
     const db = draftsDb();
-    vi.mocked(resolveAccountTarget).mockResolvedValue({
+    vi.mocked(resolveNamedOrActiveAccountTarget).mockResolvedValue({
       storage: storageOver(db),
       syncEngine: { isConnected: () => false },
     } as any);
@@ -124,7 +124,7 @@ describe("saveDraftToIMAP — the caller's own Message-ID", () => {
   // — naming an existing message's id would have the mirror write replace it.
   it('ignores a messageId smuggled into the drafts:save IPC payload', async () => {
     const db = draftsDb();
-    vi.mocked(resolveAccountTarget).mockResolvedValue({
+    vi.mocked(resolveNamedOrActiveAccountTarget).mockResolvedValue({
       storage: storageOver(db),
       syncEngine: { isConnected: () => false },
     } as any);

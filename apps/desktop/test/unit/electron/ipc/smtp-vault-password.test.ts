@@ -57,12 +57,18 @@ vi.mock('../../../../electron/services/outbox-service', () => ({
   drainOutboxForAccount: vi.fn(async () => {}),
   notifyOutboxChanged: vi.fn(),
 }));
-vi.mock('../../../../electron/services/accounts-runtime', () => ({ ensureAccountRuntime: vi.fn(async () => {}) }));
+// Changed deliberately: smtp:connectFor now refuses when the account's runtime
+// cannot be opened (an account the registry does not list), so the stand-in
+// answers with an open runtime the way a configured account's would.
+vi.mock('../../../../electron/services/accounts-runtime', () => ({
+  ensureAccountRuntime: vi.fn(async () => ({ storage: {}, syncEngine: null, smtpClient: null })),
+}));
 vi.mock('../../../../electron/services/pgp-service', () => ({ sendTransformFor: vi.fn() }));
 vi.mock('../../../../electron/ipc/follow-up-handlers', () => ({ recordFollowUpForSend: vi.fn() }));
 
 import { registerSmtpHandlers } from '../../../../electron/ipc/smtp-handlers';
 import { resetFakeCoreDb, state as dbState } from '../../../../electron/services/__testing__/fake-core-db';
+import { ensureAccountRuntime } from '../../../../electron/services/accounts-runtime';
 import { getAccountSecrets, setAccountSecrets } from '../../../../electron/services/secure-credential-store';
 import { captureRegistryForLegacyBinding } from '../../../../electron/services/vault-credentials';
 
@@ -149,29 +155,56 @@ describe('smtp:connectFor (multi-account send-as)', () => {
     expect(res.success).toBe(false);
     expect(h.connect).not.toHaveBeenCalled();
   });
+
+  // Breaks (CASA 3.1.4): send-as for an account the registry does not list
+  // (a removed account the renderer still names) went ahead — the runtime
+  // slot was "ensured" without looking at the answer, the vault was read and
+  // the server dialled for an account that no longer exists here.
+  it('refuses an account whose runtime cannot be opened, before reading the vault or dialling', async () => {
+    vi.mocked(ensureAccountRuntime).mockResolvedValueOnce(null);
+    const res = await h.handlers.get('smtp:connectFor')!({}, 'acct-gone', SAVED);
+    expect(res).toEqual({ success: false, error: 'Account acct-gone is not available' });
+    expect(ensureAccountRuntime).toHaveBeenCalledWith('acct-gone');
+    expect(h.connect).not.toHaveBeenCalled();
+  });
 });
 
 // How the saved password is sent is the user's choice saved WITH it, not the
 // config's: the config comes from the window, which also renders untrusted
-// email. What breaks if these fail: a compromised window ticks "allow
-// self-signed" (or picks 'none') for a saved account and main sends the real
-// password to a man-in-the-middle; or a legitimately self-signed account stops
-// sending; or unticking "allow self-signed" never sticks.
-describe('smtp:connect — the transport saved with the password', () => {
-  /** Whether the client was asked to check the certificate. */
-  const verifies = () => resolveTlsOptions(h.connect.mock.calls[0][0] as never).rejectUnauthorized;
+// email. What breaks if these fail: a compromised window picks 'none' for a
+// saved account and main sends the real password in cleartext; or a
+// legitimately unencrypted account stops sending; or switching back to
+// encryption never sticks.
+//
+// Changed deliberately (certificate pinning, CASA 4.1.2): these used to
+// exercise the binding through "allow self-signed" (`allowInsecureTLS`), and
+// pinned that a password saved with it was sent WITHOUT certificate checks.
+// The switch is retired: nothing is ever sent unverified. The binding is now
+// exercised through security 'none', and the retired switch is checked to
+// relax nothing.
+const UNENCRYPTED = { ...SAVED, port: 587, secure: false, security: 'none' };
 
-  it('refuses to send it without certificate checks it was not saved with, and never dials', async () => {
-    const res = await h.handlers.get('smtp:connect')!({}, { ...SAVED, allowInsecureTLS: true }, 'acct-a');
-    expect(res).toEqual({
-      success: false,
-      error: "Your saved sending password was saved for a connection that checks smtp.x.com's certificate. Re-enter your password to connect without checking it.",
-    });
-    expect(h.connect).not.toHaveBeenCalled();
+describe('smtp:connect — the transport saved with the password', () => {
+  /** What the client was asked to check the certificate with. */
+  const tls = () => resolveTlsOptions(h.connect.mock.calls[0][0] as never);
+
+  // Breaks: an old config's switch refuses the saved password or relaxes checks.
+  it('ignores the retired allowInsecureTLS switch: sends it verified', async () => {
+    expect(await h.handlers.get('smtp:connect')!({}, { ...SAVED, allowInsecureTLS: true }, 'acct-a')).toEqual({ success: true });
+    expect(h.connect).toHaveBeenCalledWith(expect.objectContaining({ password: 'smtp-pw' }));
+    expect(tls()).toEqual({ rejectUnauthorized: true, minVersion: 'TLSv1.2' });
+  });
+
+  // Breaks: a password saved with the retired switch, by an older build, is
+  // still sent without certificate checks.
+  it('sends a password saved with the retired switch verified', async () => {
+    dbState.blobs.set('secure-credentials', Buffer.from(`PLAIN1:${JSON.stringify({ 'acct-a': { smtp: { password: 'smtp-pw', host: 'smtp.x.com', allowInsecureTLS: true, allowPlaintext: false } } })}`));
+    expect(await h.handlers.get('smtp:connect')!({}, { ...SAVED, allowInsecureTLS: true }, 'acct-a')).toEqual({ success: true });
+    expect(tls().rejectUnauthorized).toBe(true);
   });
 
   it('refuses to send it unencrypted when it was not saved for that, and never dials', async () => {
-    const res = await h.handlers.get('smtp:connect')!({}, { ...SAVED, port: 587, secure: false, security: 'none' }, 'acct-a');
+    const res = await h.handlers.get('smtp:connect')!({}, UNENCRYPTED, 'acct-a');
     expect(res.error).toBe('Your saved sending password was saved for an encrypted connection to smtp.x.com. Re-enter your password to connect without encryption.');
     expect(h.connect).not.toHaveBeenCalled();
   });
@@ -179,14 +212,13 @@ describe('smtp:connect — the transport saved with the password', () => {
   // The old override is not a way round it either.
   it('checks the certificate whatever tlsOptions the config carries', async () => {
     await h.handlers.get('smtp:connect')!({}, { ...SAVED, tlsOptions: { rejectUnauthorized: false } }, 'acct-a');
-    expect(verifies()).toBe(true);
+    expect(tls().rejectUnauthorized).toBe(true);
   });
 
-  it('sends it without certificate checks when it was saved that way', async () => {
-    await setAccountSecrets('acct-a', { smtp: { password: 'smtp-pw', host: 'smtp.x.com', allowInsecureTLS: true } });
-    expect(await h.handlers.get('smtp:connect')!({}, { ...SAVED, allowInsecureTLS: true }, 'acct-a')).toEqual({ success: true });
-    expect(h.connect).toHaveBeenCalledWith(expect.objectContaining({ password: 'smtp-pw' }));
-    expect(verifies()).toBe(false);
+  it('sends it unencrypted when it was saved that way', async () => {
+    await setAccountSecrets('acct-a', { smtp: { password: 'smtp-pw', host: 'smtp.x.com', allowPlaintext: true } });
+    expect(await h.handlers.get('smtp:connect')!({}, UNENCRYPTED, 'acct-a')).toEqual({ success: true });
+    expect(h.connect).toHaveBeenCalledWith(expect.objectContaining({ password: 'smtp-pw', security: 'none' }));
   });
 
   // A password saved by an older build records no transport. With no record
@@ -197,46 +229,47 @@ describe('smtp:connect — the transport saved with the password', () => {
   it('binds a legacy entry with no registry record strict, refusing a looser connect', async () => {
     captureRegistryForLegacyBinding();
     dbState.blobs.set('secure-credentials', Buffer.from(`PLAIN1:${JSON.stringify({ 'acct-a': { smtp: { password: 'smtp-pw', host: 'smtp.x.com' } } })}`));
-    const res = await h.handlers.get('smtp:connect')!({}, { ...SAVED, allowInsecureTLS: true }, 'acct-a');
+    const res = await h.handlers.get('smtp:connect')!({}, UNENCRYPTED, 'acct-a');
     expect(res).toMatchObject({ success: false, error: expect.stringContaining('Re-enter your password') });
     expect(h.connect).not.toHaveBeenCalled();
-    expect((await getAccountSecrets('acct-a'))?.smtp).toEqual({ password: 'smtp-pw', host: 'smtp.x.com', allowInsecureTLS: false, allowPlaintext: false });
+    expect((await getAccountSecrets('acct-a'))?.smtp).toEqual({ password: 'smtp-pw', host: 'smtp.x.com', allowPlaintext: false });
   });
 
-  // Typing the password IS the choice: the window already holds that secret.
-  it('lets a typed password be sent however the config asks', async () => {
-    await h.handlers.get('smtp:connect')!({}, { ...SAVED, password: 'typed', allowInsecureTLS: true }, 'acct-a');
-    expect(verifies()).toBe(false);
+  // Typing the password IS the choice: the window already holds that secret —
+  // but it still never turns certificate checks off.
+  it('lets a typed password be sent however the config asks, always verified', async () => {
+    await h.handlers.get('smtp:connect')!({}, { ...UNENCRYPTED, password: 'typed', allowInsecureTLS: true }, 'acct-a');
+    expect(h.connect).toHaveBeenCalledWith(expect.objectContaining({ password: 'typed', security: 'none' }));
+    expect(tls().rejectUnauthorized).toBe(true);
   });
 
-  it('switches the relaxation off for good once a verified connection works', async () => {
-    await setAccountSecrets('acct-a', { smtp: { password: 'smtp-pw', host: 'smtp.x.com', allowInsecureTLS: true } });
+  it('switches the relaxation off for good once a stricter connection works', async () => {
+    await setAccountSecrets('acct-a', { smtp: { password: 'smtp-pw', host: 'smtp.x.com', allowPlaintext: true } });
     expect(await h.handlers.get('smtp:connect')!({}, SAVED, 'acct-a')).toEqual({ success: true });
-    expect(verifies()).toBe(true);
-    expect((await getAccountSecrets('acct-a'))?.smtp?.allowInsecureTLS).toBe(false);
+    expect((await getAccountSecrets('acct-a'))?.smtp?.allowPlaintext).toBe(false);
   });
 
   // A failed strict connect proves nothing. Breaks: one connect from a config
-  // that forgot the opt-in costs a self-signed account its saved choice.
+  // that forgot the choice costs an unencrypted account its saved choice.
   it('keeps the relaxation when the stricter connection fails', async () => {
-    await setAccountSecrets('acct-a', { smtp: { password: 'smtp-pw', host: 'smtp.x.com', allowInsecureTLS: true } });
-    h.connect.mockRejectedValue(new Error('self-signed certificate'));
+    await setAccountSecrets('acct-a', { smtp: { password: 'smtp-pw', host: 'smtp.x.com', allowPlaintext: true } });
+    h.connect.mockRejectedValue(new Error('read ECONNRESET'));
     expect((await h.handlers.get('smtp:connect')!({}, SAVED, 'acct-a')).success).toBe(false);
-    expect((await getAccountSecrets('acct-a'))?.smtp?.allowInsecureTLS).toBe(true);
+    expect((await getAccountSecrets('acct-a'))?.smtp?.allowPlaintext).toBe(true);
   });
 });
 
 describe('smtp:connectFor — the transport saved with the password', () => {
   // Breaks: send-as becomes the unguarded route to a loosened connection.
   it('refuses a relaxation the password was not saved with, and never dials', async () => {
-    const res = await h.handlers.get('smtp:connectFor')!({}, 'acct-a', { ...SAVED, allowInsecureTLS: true });
+    const res = await h.handlers.get('smtp:connectFor')!({}, 'acct-a', UNENCRYPTED);
     expect(res).toMatchObject({ success: false, error: expect.stringContaining('Re-enter your password') });
     expect(h.connect).not.toHaveBeenCalled();
   });
 
   it('switches an unused relaxation off once the connection works', async () => {
-    await setAccountSecrets('acct-a', { smtp: { password: 'smtp-pw', host: 'smtp.x.com', allowInsecureTLS: true } });
+    await setAccountSecrets('acct-a', { smtp: { password: 'smtp-pw', host: 'smtp.x.com', allowPlaintext: true } });
     expect(await h.handlers.get('smtp:connectFor')!({}, 'acct-a', SAVED)).toEqual({ success: true });
-    expect((await getAccountSecrets('acct-a'))?.smtp?.allowInsecureTLS).toBe(false);
+    expect((await getAccountSecrets('acct-a'))?.smtp?.allowPlaintext).toBe(false);
   });
 });
