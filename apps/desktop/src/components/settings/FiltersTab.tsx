@@ -5,6 +5,7 @@ import { useState, useEffect } from 'react';
 import { useEmailStore } from '../../store/email-store';
 import { consumePendingFilterDraft } from '../../utils/filter-draft-bridge';
 import { useConfirm } from '../ConfirmDialog';
+import { NewLabelDialog } from '../NewLabelDialog';
 import { Tooltip } from '../Tooltip';
 
 import { BlockedSendersPanel } from './BlockedSendersPanel';
@@ -21,6 +22,9 @@ const ACTION_LABELS: Record<FilterActionType, string> = {
   skipAI: 'Skip AI checks',
 };
 /** The actions offered in the "Then" rows. "Skip AI checks" is its own tickbox. */
+/** The "Apply label" dropdown's entry that opens the New label dialog; never saved. */
+const NEW_LABEL_OPTION = '__new_label__';
+
 const ROW_ACTION_TYPES = (Object.keys(ACTION_LABELS) as FilterActionType[]).filter(t => t !== 'skipAI');
 
 const emptyCondition = (): FilterCondition => ({ field: 'from', operator: 'contains', value: '' });
@@ -67,6 +71,8 @@ export function FiltersTab() {
   const [rules, setRules] = useState<FilterRule[]>([]);
   const [loading, setLoading] = useState(false);
   const [draft, setDraft] = useState<DraftRule | null>(null);
+  /** The action row whose "Apply label" is creating a label, or null. */
+  const [newLabelFor, setNewLabelFor] = useState<number | null>(null);
   const [saving, setSaving] = useState(false);
   const [dragIndex, setDragIndex] = useState<number | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -218,6 +224,12 @@ export function FiltersTab() {
   return (
     <div className="w-full min-w-0">
       {confirmDialog}
+      {newLabelFor !== null && (
+        // The new label is picked for the row that asked for it, so the user
+        // does not have to leave the filter to make one and come back.
+        <NewLabelDialog labels={labels} onClose={() => setNewLabelFor(null)}
+          onCreated={(name) => patchAction(newLabelFor, { value: name })} />
+      )}
       {/* Sub-tabs: Filters | Blocked (nested inside the one Settings tab) */}
       <div className="flex gap-1 border-b border-border mb-6">
         {([['filters', 'Filters'], ['blocked', 'Blocked']] as const).map(([id, label]) => (
@@ -351,13 +363,18 @@ export function FiltersTab() {
                   )}
                   {a.type === 'applyLabel' && (
                     labels.length > 0 ? (
-                      <select value={a.value ?? ''} onChange={(e) => patchAction(i, { value: e.target.value })}
+                      <select value={a.value ?? ''}
+                        onChange={(e) => (e.target.value === NEW_LABEL_OPTION ? setNewLabelFor(i) : patchAction(i, { value: e.target.value }))}
                         className="flex-1 px-2 py-1.5 border border-border rounded-md bg-background text-sm">
                         <option value="">Select label…</option>
                         {labels.map(l => <option key={l.id} value={l.name}>{l.name}</option>)}
+                        <option value={NEW_LABEL_OPTION}>+ Create new label…</option>
                       </select>
                     ) : (
-                      <span className="flex-1 text-xs text-muted-foreground px-1">No labels yet — create one in Settings → Labels.</span>
+                      <button type="button" onClick={() => setNewLabelFor(i)}
+                        className="flex-1 flex items-center gap-1 px-1 text-xs text-primary hover:underline">
+                        <Plus className="h-3 w-3" /> Create new label
+                      </button>
                     )
                   )}
                   <Tooltip content="Remove action" delayMs={40}>
