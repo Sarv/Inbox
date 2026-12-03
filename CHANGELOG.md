@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.5.2] - 2026-12-03
+
 ### Added
 - **"Filter messages like this" works.** On an email's menu it used to say the
   feature was coming; it now opens Settings → Filters with a new filter for
@@ -1827,7 +1829,8 @@ built. Its changes ship in 1.3.7.
   `allowInsecureTLS`.
 - `openExternal` restricted to an allowlist of URL schemes.
 
-[Unreleased]: https://github.com/Sarv/Inbox/compare/v1.5.0...HEAD
+[Unreleased]: https://github.com/Sarv/Inbox/compare/v1.5.2...HEAD
+[1.5.2]: https://github.com/Sarv/Inbox/releases/tag/v1.5.2
 [1.5.0]: https://github.com/Sarv/Inbox/releases/tag/v1.5.0
 [1.4.12]: https://github.com/Sarv/Inbox/releases/tag/v1.4.12
 [1.4.11]: https://github.com/Sarv/Inbox/releases/tag/v1.4.11
