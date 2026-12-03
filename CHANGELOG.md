@@ -39,6 +39,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Needs Response. It now shows in all of them, on every page of a tab, as does the star of a
   conversation starred on another copy. A draft kept in your provider's own
   Drafts folder (for example `INBOX.Drafts`) now counts too.
+- **Inbox Agent's "reviewed" count includes the emails it sorted.** After
+  sorting every email that matched a request, such as all your unread mail,
+  the coverage line under the answer still said "0 of 389 matching messages
+  reviewed", because it counted only the emails the agent opened in full. Each
+  email the agent sorted now counts, once. An email it could not sort, because
+  the AI provider did not answer for its batch, still does not.
 
 ## [1.5.0] - 2026-11-25
 

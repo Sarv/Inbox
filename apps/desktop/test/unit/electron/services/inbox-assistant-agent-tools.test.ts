@@ -433,6 +433,62 @@ describe('sorting emails', () => {
     expect(ctx.progress).toHaveBeenCalledWith(expect.objectContaining({ message: 'Sorting 1 email' }));
   });
 
+  /** A classifier that labels every email in the prompt "no". */
+  const labelAll = vi.fn(async (prompt: string) => JSON.stringify({ results: [...prompt.matchAll(/"id":"(S\d+)"/g)].map(match => ({ id: match[1], label: 'no' })) }));
+
+  // Breaks: the answer's footer says "0 of 389 matching messages reviewed"
+  // after the agent sorted every one of them (it counted only emails opened
+  // with read_message). Sorting, re-sorting and then reading an email counts
+  // it once.
+  it('counts each sorted email as reviewed, once', async () => {
+    const { ctx, list } = await ids(3);
+    ctx.classify = labelAll;
+    await tool('classify_messages').run({ ids: list, question: 'Business?', labels: ['yes', 'no'] }, ctx);
+    expect(ctx.coverage.get('primary')).toMatchObject({ matchedMessages: 3, reviewedMessages: 3 });
+    await tool('classify_messages').run({ ids: list, question: 'Newsletter?', labels: ['yes', 'no'] }, ctx);
+    await tool('read_message').run({ id: list[1] }, ctx);
+    expect(ctx.coverage.get('primary')).toMatchObject({ reviewedMessages: 3, missingBodies: 0 });
+    expect(ctx.registry.bodiesRead).toEqual(new Set([list[1]]));
+  });
+
+  // Breaks: emails in a batch the AI could not sort (a timeout, a rate limit)
+  // are reported as reviewed, so the footer hides that they were not.
+  it('does not count emails in a batch that failed', async () => {
+    const { ctx, list } = await ids(12);
+    ctx.classify = vi.fn(async (prompt: string) => {
+      // The batch holding the first email (the prompt's format example also says "S1").
+      if (prompt.includes(`"id":"${list[0]}","text"`)) throw new Error('timeout');
+      return labelAll(prompt);
+    });
+    const output = await tool('classify_messages').run({ ids: list, question: 'Business?', labels: ['yes', 'no'] }, ctx);
+    expect(output).toContain('1 of 2 batches could not be sorted');
+    expect(ctx.coverage.get('primary')?.reviewedMessages).toBe(2);
+  });
+
+  // Breaks: one account's sorted mail is added to another account's footer line.
+  it('counts sorted emails under their own account (multi-account)', async () => {
+    await mail('p1');
+    await mail('s1', {}, 'secondary');
+    await mail('s2', {}, 'secondary');
+    const ctx = context({ classify: labelAll });
+    const output = await tool('search_mail').run({ limit: 50 }, ctx);
+    const list = [...output.matchAll(/^(S\d+) \|/gm)].map(match => match[1]!);
+    await tool('classify_messages').run({ ids: list, question: 'Business?', labels: ['yes', 'no'] }, ctx);
+    expect([ctx.coverage.get('primary')?.reviewedMessages, ctx.coverage.get('secondary')?.reviewedMessages]).toEqual([1, 2]);
+  });
+
+  // Breaks: an email deep search already reviewed (and counted) is counted
+  // again when it is sorted, so "reviewed" can exceed what was looked at.
+  it('does not count again an email deep search reviewed', async () => {
+    const ctx = context({ classify: labelAll, deepSearch: vi.fn(async () => ({
+      evidence: [evidence({ emailId: 'm1', text: 'Quote' })],
+      coverage: [{ accountId: 'primary', email: 'rc@sarv.example', status: 'searched' as const, matchedMessages: 1, reviewedMessages: 1, missingBodies: 0, attachmentsRead: 0, attachmentsSkipped: 0, truncated: false, warnings: [] }],
+    })) });
+    await tool('deep_search').run({ question: 'q' }, ctx);
+    await tool('classify_messages').run({ ids: ['S1'], question: 'Business?', labels: ['yes', 'no'] }, ctx);
+    expect(ctx.coverage.get('primary')?.reviewedMessages).toBe(1);
+  });
+
   // Breaks: Stop during sorting is swallowed as a failed batch and the run keeps going.
   it('stops when the run is stopped', async () => {
     const { list } = await ids(1);
