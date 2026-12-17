@@ -22,7 +22,7 @@ import { createLogger } from '@sarvinbox/core';
 import { app } from 'electron';
 
 import { readBlob, setBlob } from './core-db';
-import { sealJson, openJson, type EnvelopeErrors } from './safe-storage-envelope';
+import { noteFirstUnseal, sealJson, openJson, type EnvelopeErrors } from './safe-storage-envelope';
 import { createWriteQueue } from './write-queue';
 const logger = createLogger('oauth-token-store');
 
@@ -46,7 +46,10 @@ const ENVELOPE_ERRORS: EnvelopeErrors = {
 };
 
 function deserialize(buf: Buffer): OAuthAccount[] {
-  return openJson<OAuthAccount[]>(buf, ENVELOPE_ERRORS);
+  const accounts = openJson<OAuthAccount[]>(buf, ENVELOPE_ERRORS);
+  // Once per run (CASA 6.7.1): which store, and how it was protected.
+  noteFirstUnseal(logger, 'OAuth token store', buf);
+  return accounts;
 }
 
 /**

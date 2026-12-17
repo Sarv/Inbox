@@ -4,7 +4,9 @@ import { beforeEach, describe, expect, it } from 'vitest';
 import {
   ADD_PROOF_TTL_MS,
   clearVerifiedAccounts,
+  hasVerifiedAccount,
   noteVerifiedAccount,
+  settleVerifiedAccount,
   takeVerifiedAccount,
 } from '../../../../electron/services/account-add-proof';
 
@@ -73,5 +75,87 @@ describe('account add proofs', () => {
     for (let i = 0; i < 20; i++) noteVerifiedAccount(`u${i}@example.com`, 'imap.example.com', T0);
     expect(takeVerifiedAccount(accountIdFor('u0@example.com', 'imap.example.com'), T0)).toBe(false);
     expect(takeVerifiedAccount(accountIdFor('u19@example.com', 'imap.example.com'), T0)).toBe(true);
+  });
+});
+
+// What breaks if this block fails: a NEW account's registry row (accounts:save)
+// is admitted only on the same proof. The add flow writes that row AFTER its
+// activation used the proof, so a used proof must still admit the row — once,
+// within the same window — and nothing else may.
+describe('admitting a new registry row (hasVerifiedAccount / settleVerifiedAccount)', () => {
+  // Breaks: adding an account — the row the add writes after its activation is
+  // refused, and the new account is gone on the next launch.
+  it('admits the row of an add whose activation used the proof', () => {
+    noteVerifiedAccount('new@example.com', 'imap.example.com', T0);
+    expect(takeVerifiedAccount(ID, T0 + 1)).toBe(true);
+    expect(hasVerifiedAccount(ID, T0 + 2)).toBe(true);
+    // The activation stays one-shot.
+    expect(takeVerifiedAccount(ID, T0 + 3)).toBe(false);
+  });
+
+  // Breaks: a connect that changed an account's server (no activation in
+  // between) cannot register the id it is saved under.
+  it('admits the row on a proof no activation used, without using it up', () => {
+    noteVerifiedAccount('new@example.com', 'imap.example.com', T0);
+    expect(hasVerifiedAccount(ID, T0)).toBe(true);
+    expect(hasVerifiedAccount(ID, T0)).toBe(true);
+    expect(takeVerifiedAccount(ID, T0)).toBe(true);
+  });
+
+  // Breaks (THE gap): the window registers an id main never saw sign in.
+  it('admits nothing without a proof, for another account, or for another server', () => {
+    expect(hasVerifiedAccount(ID, T0)).toBe(false);
+    noteVerifiedAccount('new@example.com', 'imap.example.com', T0);
+    expect(hasVerifiedAccount(accountIdFor('new@example.com', 'imap.other.example'), T0)).toBe(false);
+    expect(hasVerifiedAccount(accountIdFor('other@example.com', 'imap.example.com'), T0)).toBe(false);
+  });
+
+  // Breaks: a sign-in from long ago (or dated in the future) registers an account today.
+  it('expires with the proof, used or not', () => {
+    noteVerifiedAccount('new@example.com', 'imap.example.com', T0);
+    expect(hasVerifiedAccount(ID, T0 + ADD_PROOF_TTL_MS + 1)).toBe(false);
+    expect(hasVerifiedAccount(ID, T0 - 1)).toBe(false);
+    expect(takeVerifiedAccount(ID, T0 + 1)).toBe(true);
+    expect(hasVerifiedAccount(ID, T0 + ADD_PROOF_TTL_MS)).toBe(true);
+    expect(hasVerifiedAccount(ID, T0 + ADD_PROOF_TTL_MS + 1)).toBe(false);
+  });
+
+  // Breaks: an expired proof that an activation tried to use still admits the row.
+  it('admits no row for an activation that came too late', () => {
+    noteVerifiedAccount('new@example.com', 'imap.example.com', T0);
+    expect(takeVerifiedAccount(ID, T0 + ADD_PROOF_TTL_MS + 1)).toBe(false);
+    expect(hasVerifiedAccount(ID, T0)).toBe(false);
+  });
+
+  // Breaks (idempotent re-run): writing the row leaves the proof live, so the
+  // account can be removed and its row (or a fresh database) brought back
+  // without a new sign-in.
+  it('is spent once the row is written: used or not', () => {
+    noteVerifiedAccount('new@example.com', 'imap.example.com', T0);
+    takeVerifiedAccount(ID, T0);
+    settleVerifiedAccount(ID);
+    expect(hasVerifiedAccount(ID, T0)).toBe(false);
+    noteVerifiedAccount('new@example.com', 'imap.example.com', T0);
+    settleVerifiedAccount(ID);
+    expect(hasVerifiedAccount(ID, T0)).toBe(false);
+    expect(takeVerifiedAccount(ID, T0)).toBe(false);
+  });
+
+  // Breaks: the admissions grow without bound across many adds.
+  it('keeps a bounded number of used proofs, dropping the oldest', () => {
+    for (let i = 0; i < 20; i++) {
+      noteVerifiedAccount(`u${i}@example.com`, 'imap.example.com', T0);
+      takeVerifiedAccount(accountIdFor(`u${i}@example.com`, 'imap.example.com'), T0);
+    }
+    expect(hasVerifiedAccount(accountIdFor('u0@example.com', 'imap.example.com'), T0)).toBe(false);
+    expect(hasVerifiedAccount(accountIdFor('u19@example.com', 'imap.example.com'), T0)).toBe(true);
+  });
+
+  // Breaks: tests leak admissions into each other.
+  it('clearVerifiedAccounts forgets used proofs too', () => {
+    noteVerifiedAccount('new@example.com', 'imap.example.com', T0);
+    takeVerifiedAccount(ID, T0);
+    clearVerifiedAccounts();
+    expect(hasVerifiedAccount(ID, T0)).toBe(false);
   });
 });

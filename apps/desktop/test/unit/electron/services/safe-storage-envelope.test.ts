@@ -25,6 +25,7 @@ vi.mock('electron', () => ({
 }));
 
 import {
+  envelopeProtection,
   isEncryptedEnvelope,
   isPlaintextEnvelope,
   openJson,
@@ -147,5 +148,59 @@ describe('envelope kind', () => {
     expect([isEncryptedEnvelope(enc), isPlaintextEnvelope(enc)]).toEqual([true, false]);
     expect([isEncryptedEnvelope(plain), isPlaintextEnvelope(plain)]).toEqual([false, true]);
     expect([isEncryptedEnvelope(Buffer.from('?')), isPlaintextEnvelope(Buffer.from('?'))]).toEqual([false, false]);
+  });
+});
+
+/**
+ * CASA 6.7.1 (independent review, 2026-12): opening a secret store left no
+ * trace in app.log. What breaks if this block fails: the line that records
+ * the first opening of the credential vault or the database key in a run is
+ * missing, repeats on every read, names the wrong protection (says "OS key
+ * store" for the marked plaintext fallback or Linux basic_text), or carries
+ * what was opened.
+ */
+describe('envelopeProtection', () => {
+  it.each([
+    ['darwin', 'ENC1:enc(x)', 'os-key-store'],
+    ['win32', 'ENC1:enc(x)', 'os-key-store'],
+    ['linux', 'ENC1:v11enc(x)', 'os-key-store'],
+    ['linux', 'ENC1:v10enc(x)', 'os-key-store-basic-text'],
+    ['linux', 'ENC1:v99enc(x)', 'os-key-store-unverified'],
+    ['darwin', 'PLAIN1:x', 'marked-plaintext'],
+    ['linux', 'PLAIN1:x', 'marked-plaintext'],
+    ['darwin', '{"legacy":true}', 'unknown'],
+  ] as const)('on %s reads %s as %s', (platform, bytes, expected) => {
+    expect(asPlatform(platform, () => envelopeProtection(Buffer.from(bytes, 'utf8')))).toBe(expected);
+  });
+});
+
+describe('noteFirstUnseal', () => {
+  // A fresh module each time: the once-per-run memory is module state.
+  const fresh = async () => {
+    vi.resetModules();
+    return import('../../../../electron/services/safe-storage-envelope');
+  };
+
+  it('writes one line per store per run, naming only the store and its protection', async () => {
+    const { noteFirstUnseal: note } = await fresh();
+    const lines: string[] = [];
+    const log = { info: (message: string) => { lines.push(message); } };
+    const vault = Buffer.from(`ENC1:${process.platform === 'linux' ? 'v11' : ''}enc({"acct-SENTINEL":{"imap":{"password":"SENTINEL-PW"}}})`, 'utf8');
+    for (let i = 0; i < 5; i++) note(log, 'credential vault', vault);
+    note(log, 'database key', Buffer.from(`PLAIN1:${'SENTINEL'.repeat(8)}`, 'utf8'));
+    note(log, 'database key', Buffer.from(`PLAIN1:${'SENTINEL'.repeat(8)}`, 'utf8'));
+    expect(lines).toEqual([
+      '[SecretAccess] Opened the credential vault (first time this run): protection=os-key-store',
+      '[SecretAccess] Opened the database key (first time this run): protection=marked-plaintext',
+    ]);
+  });
+
+  // The next process (a restart) records its own first opening again.
+  it('writes again in a new run', async () => {
+    const lines: string[] = [];
+    const log = { info: (message: string) => { lines.push(message); } };
+    (await fresh()).noteFirstUnseal(log, 'credential vault', Buffer.from('PLAIN1:{}'));
+    (await fresh()).noteFirstUnseal(log, 'credential vault', Buffer.from('PLAIN1:{}'));
+    expect(lines).toHaveLength(2);
   });
 });

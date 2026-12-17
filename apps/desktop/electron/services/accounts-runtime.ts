@@ -21,14 +21,14 @@ import type { AccountRuntime } from '../shared';
 import { claimDefaultRuntime, getAccountIdForStorage, getAccountRuntime, hasAccountRuntime, registerAccountRuntime, rekeyRuntime, sendToWindow, setCurrentAccount, unregisterRuntime } from '../shared';
 import { logPath } from '../utils/log-path';
 
-import { isRegisteredAccountId, listRegistryAccounts } from './accounts-registry';
+import { derivedAccountId, isRegisteredAccountId, listRegistryAccounts, registerRekeyedAccount, rekeySourceAccount, removeRegistryAccount } from './accounts-registry';
 import { deleteAccountAttachments, rekeyAccountAttachments } from './attachment-cache';
-import { getMeta, setMeta } from './core-db';
+import { getMeta, readMeta, setMeta, writeMeta } from './core-db';
 import { getDbEncryptionKey } from './db-key-store';
 import { wireFolderCountBroadcast } from './folder-count-broadcast';
 import { attachAutocrypt } from './pgp-service';
 import { attachReputation } from './reputation-service';
-import { deleteAccountSecrets, rekeyAccountSecrets } from './secure-credential-store';
+import { copyAccountSecrets, deleteAccountSecrets } from './secure-credential-store';
 const logger = createLogger('accounts-runtime');
 
 /** The legacy single-account database — owned by the primary account. */
@@ -290,14 +290,24 @@ export async function ensureAccountRuntime(
  *
  * Refused, without moving the active pointer, for an id the registry does not
  * list (an add that crashed before its registry row was written leaves its id
- * as the pointer), for one whose database is not on disk (never spin up a blank
- * mailbox at launch), and for one that cannot be opened. Checked BEFORE the
+ * as the pointer), for a legacy id the window will canonicalize (its id is not
+ * the one main derives from its row; rekeyAccount cannot rename an open file),
+ * for one whose database is not on disk (never spin up a blank mailbox at
+ * launch), and for one that cannot be opened. Checked BEFORE the
  * legacy adopt below, so an unconfigured id can never become the owner of
  * `sarvinbox.db`. An unreadable registry throws.
  */
 export async function activatePersistedAccount(activeId: string): Promise<boolean> {
   if (!isRegisteredAccountId(activeId)) {
     logger.info('[Accounts] persisted active account is not configured — deferring to renderer:', accountLogLabel(activeId));
+    return false;
+  }
+  // A legacy id the window is about to canonicalize (rekeyAccount) stays
+  // closed: an open database file cannot be renamed, so opening it here would
+  // refuse that change at every start.
+  const canonical = derivedAccountId(listRegistryAccounts().find((account) => account.id === activeId));
+  if (canonical && canonical !== activeId) {
+    logger.info('[Accounts] persisted active account awaits its id change — deferring to renderer:', accountLogLabel(activeId));
     return false;
   }
 
@@ -361,27 +371,88 @@ export function renameAccountDbFiles(oldId: string, newId: string): boolean {
   return true;
 }
 
+/** Where an account's mail database is: the legacy `sarvinbox.db`, its own per-id file, or nowhere yet. */
+type MailLocation = 'legacy' | 'file' | 'none';
+
+/** Exactly ensureAccountRuntime's choice of file, given the recorded primary. */
+function mailLocation(accountId: string, primary: string | null): MailLocation {
+  if (primary === accountId && legacyDbExists()) return 'legacy';
+  return accountDbExists(accountId) ? 'file' : 'none';
+}
+
+/**
+ * `loadPrimaryAccountId`, but THROWING when the core DB cannot be read (where
+ * that answers null). An id change decides from it where the account's mail
+ * is; a guess would move nothing and point the account at an empty database.
+ */
+function readPrimaryAccountId(): string | null {
+  return readMeta(PRIMARY_META_KEY) ?? loadPrimaryAccountId();
+}
+
 /**
  * Canonicalize ONE account from a legacy id (`acct-<email>`) to the current
  * `acct-<email>--<host>` scheme, moving every main-process store keyed by the
- * id: the per-account DB file (non-primary only), the credential vault, the
- * primary-account pointer, and any in-memory runtime. Fully idempotent and
- * guarded — every step no-ops when there's nothing to move. Renderer-driven
- * (the registry lives in renderer localStorage); this handles the main side.
+ * id: the registry row, the credential vault, the mail database (its per-id
+ * file, or the primary pointer for the legacy `sarvinbox.db`), the cached
+ * attachments and any in-memory runtime. Renderer-driven (the window's list is
+ * canonicalized there); this handles the main side. Resolves only once the mail
+ * is under `newId` — the window then switches to it — and THROWS otherwise,
+ * with the old id still whole: the window keeps it and retries at the next start.
+ *
+ * Only a REAL canonicalization is carried out: `oldId` a configured account and
+ * `newId` exactly the id main derives from its saved address and server, not
+ * another account's (rekeySourceAccount). Refused too, before anything moves:
+ * both ids already having a mail database (one is never put over the other),
+ * and an account whose own database file is open (it cannot be renamed under
+ * an open handle; at startup main leaves a legacy id closed for this, see
+ * activatePersistedAccount).
+ *
+ * The order makes every step recoverable. Before the mail moves, nothing is
+ * taken from the old id: the new id's registry row is written first, the saved
+ * secrets are COPIED, and a failure in either (or in the move itself) undoes the
+ * row and the copy this call added. The move is ONE step: renaming the per-id
+ * file, or rewriting the primary pointer — each throws on failure and leaves the
+ * mail where it was. After it, the rest (the old secrets forgotten, attachments,
+ * runtime) is best-effort: the mail is under the new id, so the window must take
+ * it, and a leftover only waits there. A re-run finds the work done — the mail
+ * already under `newId`, the row already there — and completes, so a window that
+ * never saw the answer still moves on.
  */
 export async function rekeyAccount(oldId: string, newId: string): Promise<void> {
   if (!oldId || !newId || oldId === newId) return;
-  // DB file: only when the account has its own (non-primary) file AND it isn't
-  // currently open. The primary uses the fixed sarvinbox.db (no rename).
-  if (!hasAccountRuntime(oldId)) {
-    renameAccountDbFiles(oldId, newId);
+  const { source, target } = rekeySourceAccount(oldId, newId);
+  const primary = readPrimaryAccountId();
+  const from = mailLocation(oldId, primary);
+  const to = mailLocation(newId, primary);
+  if (from !== 'none' && to !== 'none') {
+    throw new Error('Both ids already have a mail database, so neither was moved.');
   }
+  if (from === 'file' && getAccountRuntime(oldId)?.storage) {
+    throw new Error('The account is open; its id changes at the next start.');
+  }
+
+  registerRekeyedAccount(source, newId);
+  let copiedSecrets = false;
+  try {
+    copiedSecrets = await copyAccountSecrets(oldId, newId);
+    // The one step that moves the mail.
+    if (from === 'file') renameAccountDbFiles(oldId, newId);
+    else if (from === 'legacy') writeMeta(PRIMARY_META_KEY, newId);
+  } catch (error) {
+    if (!target) removeRegistryAccount(newId);
+    if (copiedSecrets) {
+      try { await deleteAccountSecrets(newId); } catch (e) { logger.warn('[AccountMigration] could not forget the copied secrets after a failed id change', failureCause(e)); }
+    }
+    throw error;
+  }
+
+  // The mail is under newId now: from here nothing may fail the change.
+  if (from !== 'legacy' && primary === oldId) savePrimaryAccountId(newId);
+  try { await deleteAccountSecrets(oldId); } catch (e) { logger.warn('[AccountMigration] the old id\'s secrets stay until its removal', failureCause(e)); }
   // Its cached attachments follow (an unsynced draft's files live only there).
-  try { await rekeyAccountAttachments(oldId, newId); } catch (e) { logger.warn('[AccountMigration] attachment cache rekey failed', e); }
-  await rekeyAccountSecrets(oldId, newId);
-  if (loadPrimaryAccountId() === oldId) savePrimaryAccountId(newId);
+  try { await rekeyAccountAttachments(oldId, newId); } catch (e) { logger.warn('[AccountMigration] attachment cache rekey failed', failureCause(e)); }
   rekeyRuntime(oldId, newId);
-  logger.info('[AccountMigration] rekeyed account', accountLogLabel(oldId), '->', accountLogLabel(newId));
+  logger.info('[AccountMigration] rekeyed account', accountLogLabel(oldId), '->', accountLogLabel(newId), `(mail: ${from === 'none' ? (to === 'none' ? 'none yet' : 'already moved') : from})`);
 }
 
 // ===== Account removal (wipe local data) ===================================

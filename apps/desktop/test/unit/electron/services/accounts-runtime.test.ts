@@ -19,7 +19,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 
 const h = vi.hoisted(() => ({
   userData: '',
-  registry: [] as Array<{ id: string; imapConfig: { host: string } | null }>,
+  registry: [] as Array<{ id: string; imapConfig: { host: string } | null; canonicalId?: string }>,
   dbKey: 'deadbeef',
   storages: [] as Array<{
     opts: Record<string, unknown>; initialized: boolean; closed: boolean; closeThrows: boolean;
@@ -36,14 +36,26 @@ const h = vi.hoisted(() => ({
   rekeyedRuntimes: [] as Array<[string, string]>,
   unregistered: [] as string[],
   secretsDeleted: [] as string[],
-  secretsRekeyed: [] as Array<[string, string]>,
+  secretsCopied: [] as Array<[string, string]>,
   secretsDeleteThrows: false,
+  /** The vault copy throws (a locked keychain). */
+  secretsCopyThrows: false,
+  /** What the vault copy answers: whether the new id had no entry before. */
+  secretsCopyCreates: true,
+  /** The new id's registry row write throws (disk full, locked core DB). */
+  registerThrows: false,
+  /** The new id's row as the registry already holds it (the same mailbox), or null. */
+  rekeyTarget: null as Record<string, unknown> | null,
   /** The registry read fails (the throwing reader's "could not find out"). */
   registryThrows: false,
   /** Every account id `isRegisteredAccountId` was asked about. */
   registryAsked: [] as string[],
   /** The active-account pointer, as `setCurrentAccount` left it. */
   current: null as string | null,
+  /** Why the registry refuses the next id change (null: it allows it). */
+  rekeyRefusal: null as string | null,
+  /** Every step of an id change, in order (the registry's check and write included). */
+  rekeySteps: [] as string[],
 }));
 
 vi.mock('../../../../electron/services/accounts-registry', () => ({
@@ -54,6 +66,26 @@ vi.mock('../../../../electron/services/accounts-registry', () => ({
     if (h.registryThrows) throw new Error('core DB unreadable');
     return h.registry.some((account) => account.id === id);
   },
+  // Which id changes are allowed is the registry's rule (accounts-registry.test.ts,
+  // and end to end in accounts-registry-gates.test.ts); here: that rekeyAccount
+  // asks first, stops on a refusal, registers the new id FIRST and undoes that
+  // row (only if it added it) when the change stops before the mail moved.
+  rekeySourceAccount: (oldId: string, newId: string) => {
+    h.rekeySteps.push(`check:${oldId}->${newId}`);
+    if (h.rekeyRefusal) throw new Error(h.rekeyRefusal);
+    return {
+      source: { id: oldId, email: 'me@x.com', imapConfig: { host: 'imap.x.com' }, smtpConfig: null, smtpConfigured: false },
+      target: h.rekeyTarget,
+    };
+  },
+  registerRekeyedAccount: (source: { id: string }, newId: string) => {
+    if (h.registerThrows) throw new Error('core DB locked');
+    h.rekeySteps.push(`register:${source.id}->${newId}`);
+  },
+  removeRegistryAccount: (id: string) => { h.rekeySteps.push(`unregister:${id}`); },
+  // The id main derives from a row (its rule: accounts-registry.test.ts); a
+  // row here says it outright.
+  derivedAccountId: (row: { canonicalId?: string } | undefined) => row?.canonicalId ?? null,
 }));
 
 vi.mock('electron', () => ({
@@ -140,9 +172,13 @@ vi.mock('../../../../electron/services/secure-credential-store', () => ({
   deleteAccountSecrets: async (id: string) => {
     if (h.secretsDeleteThrows) throw new Error('vault locked');
     h.secretsDeleted.push(id);
+    h.rekeySteps.push(`secrets-delete:${id}`);
   },
-  rekeyAccountSecrets: async (oldId: string, newId: string) => {
-    h.secretsRekeyed.push([oldId, newId]);
+  copyAccountSecrets: async (oldId: string, newId: string) => {
+    if (h.secretsCopyThrows) throw new Error('vault locked');
+    h.secretsCopied.push([oldId, newId]);
+    h.rekeySteps.push(`secrets-copy:${oldId}->${newId}`);
+    return h.secretsCopyCreates;
   },
 }));
 
@@ -158,7 +194,7 @@ vi.mock('../../../../electron/shared', () => ({
   registerAccountRuntime: (accountId: string, rt: { storage: unknown; syncEngine: unknown; smtpClient: unknown }) => {
     h.runtimes.set(accountId, rt);
   },
-  rekeyRuntime: (oldId: string, newId: string) => { h.rekeyedRuntimes.push([oldId, newId]); },
+  rekeyRuntime: (oldId: string, newId: string) => { h.rekeyedRuntimes.push([oldId, newId]); h.rekeySteps.push(`runtime:${oldId}->${newId}`); },
   getAccountIdForStorage: (storage: unknown) => {
     for (const [accountId, runtime] of h.runtimes) if (runtime.storage === storage) return accountId;
     return null;
@@ -231,8 +267,14 @@ beforeEach(() => {
   h.rekeyedRuntimes.length = 0;
   h.unregistered.length = 0;
   h.secretsDeleted.length = 0;
-  h.secretsRekeyed.length = 0;
+  h.secretsCopied.length = 0;
   h.secretsDeleteThrows = false;
+  h.secretsCopyThrows = false;
+  h.secretsCopyCreates = true;
+  h.registerThrows = false;
+  h.rekeyTarget = null;
+  h.rekeyRefusal = null;
+  h.rekeySteps.length = 0;
   h.dbKey = 'deadbeef';
   rmSync(h.userData, { recursive: true, force: true });
   mkdirSync(h.userData, { recursive: true });
@@ -588,6 +630,24 @@ describe('activatePersistedAccount', () => {
     expect(h.storages).toHaveLength(0);
   });
 
+  // Breaks: a legacy id the window is about to canonicalize is opened at
+  // startup, and its id change is refused (its database file is open) at
+  // every start.
+  it('defers a legacy id that awaits its id change, opening nothing', async () => {
+    h.registry = [{ id: 'acct-a', imapConfig: { host: 'imap.x.com' }, canonicalId: 'acct-a--imap-x-com' }];
+    touch(dbFileForAccount('acct-a'));
+    await expect(activatePersistedAccount('acct-a')).resolves.toBe(false);
+    expect(h.current).toBeNull();
+    expect(h.storages).toHaveLength(0);
+  });
+
+  // Breaks: the defer above catches an account already under its own id.
+  it('opens an account whose id is the one main derives', async () => {
+    h.registry = [{ id: 'acct-a--imap-x-com', imapConfig: { host: 'imap.x.com' }, canonicalId: 'acct-a--imap-x-com' }];
+    touch(dbFileForAccount('acct-a--imap-x-com'));
+    await expect(activatePersistedAccount('acct-a--imap-x-com')).resolves.toBe(true);
+  });
+
   // Breaks: a launch spins up a blank mailbox for an id whose data is not on disk.
   it('defers when the account has no DB on disk yet', async () => {
     configure('acct-a');
@@ -777,24 +837,46 @@ describe('renameAccountDbFiles', () => {
 });
 
 describe('rekeyAccount', () => {
+  const file = (id: string) => join(h.userData, dbFileForAccount(id));
+
   it('moves the DB, the vault, the primary pointer and the in-memory runtime', async () => {
     touch(dbFileForAccount('old'), 'db');
     savePrimaryAccountId('old');
     await rekeyAccount('old', 'new');
-    expect(existsSync(join(h.userData, dbFileForAccount('new')))).toBe(true);
-    expect(h.secretsRekeyed).toEqual([['old', 'new']]);
+    expect(readFileSync(file('new'), 'utf8')).toBe('db');
+    expect(existsSync(file('old'))).toBe(false);
+    expect(h.secretsCopied).toEqual([['old', 'new']]);
+    expect(h.secretsDeleted).toEqual(['old']);
     expect(loadPrimaryAccountId()).toBe('new');
     expect(h.rekeyedRuntimes).toEqual([['old', 'new']]);
   });
 
-  it('does NOT rename the DB file while the account is open', async () => {
+  // Changed deliberately (1.5.3 review): the rename used to be SKIPPED for an
+  // open account while everything else moved — its mail stayed under the old
+  // id's file name, which the new id never opens, so the next start showed an
+  // empty mailbox. Breaks: an open database file is renamed (unsafe on
+  // Windows), or the change goes ahead without its mail.
+  it('refuses, moving nothing, while the account\'s own database file is open', async () => {
     touch(dbFileForAccount('old'), 'db');
     h.runtimes.set('old', { storage: {}, syncEngine: {}, smtpClient: null });
+    await expect(rekeyAccount('old', 'new')).rejects.toThrow(/open/);
+    expect(readFileSync(file('old'), 'utf8')).toBe('db');
+    expect(existsSync(file('new'))).toBe(false);
+    expect(h.rekeySteps).toEqual(['check:old->new']);
+    expect(h.rekeyedRuntimes).toEqual([]);
+  });
+
+  // Breaks: the primary on the legacy sarvinbox.db cannot change its id while
+  // open (main opens it at startup) — its "move" is the pointer, not a rename.
+  it('moves an open primary on sarvinbox.db by its pointer, renaming nothing', async () => {
+    touch(PRIMARY_DB_FILE, 'primary');
+    savePrimaryAccountId('old');
+    h.runtimes.set('old', { storage: {}, syncEngine: {}, smtpClient: null });
     await rekeyAccount('old', 'new');
-    expect(existsSync(join(h.userData, dbFileForAccount('old')))).toBe(true);
-    expect(existsSync(join(h.userData, dbFileForAccount('new')))).toBe(false);
-    // The vault + runtime still move.
-    expect(h.secretsRekeyed).toEqual([['old', 'new']]);
+    expect(loadPrimaryAccountId()).toBe('new');
+    expect(readFileSync(join(h.userData, PRIMARY_DB_FILE), 'utf8')).toBe('primary');
+    expect(existsSync(file('new'))).toBe(false);
+    expect(h.rekeyedRuntimes).toEqual([['old', 'new']]);
   });
 
   it('leaves a primary pointer for a DIFFERENT account alone', async () => {
@@ -807,8 +889,164 @@ describe('rekeyAccount', () => {
     await rekeyAccount('', 'new');
     await rekeyAccount('old', '');
     await rekeyAccount('same', 'same');
-    expect(h.secretsRekeyed).toEqual([]);
+    expect(h.secretsCopied).toEqual([]);
     expect(h.rekeyedRuntimes).toEqual([]);
+    expect(h.rekeySteps).toEqual([]);
+  });
+
+  // CASA 3.1.4. Breaks: a refused id change (newId another configured account,
+  // or not this account's canonical id) still moves the DB file, the saved
+  // password, the primary pointer or the open runtime.
+  it('THROWS on a refused id change before touching any store', async () => {
+    touch(dbFileForAccount('old'), 'db');
+    savePrimaryAccountId('old');
+    h.runtimes.set('old', { storage: {}, syncEngine: {}, smtpClient: null });
+    h.rekeyRefusal = 'That id already belongs to another account.';
+
+    await expect(rekeyAccount('old', 'new')).rejects.toThrow(/already belongs/);
+
+    expect(readFileSync(file('old'), 'utf8')).toBe('db');
+    expect(existsSync(file('new'))).toBe(false);
+    expect(h.secretsCopied).toEqual([]);
+    expect(loadPrimaryAccountId()).toBe('old');
+    expect(h.rekeyedRuntimes).toEqual([]);
+    expect(h.rekeySteps).toEqual(['check:old->new']);
+  });
+
+  // Changed deliberately (1.5.3 review, finding 1): this pinned the new id
+  // registered LAST. Then a failed registry write came after the mail had
+  // moved: main answered false, the window kept the old id and opened a new
+  // empty database for it. Breaks: anything is taken from the old id before
+  // the new one is registered and the secrets copied.
+  it('registers the new id first, copies the secrets, and forgets the old ones only after the mail moved', async () => {
+    touch(dbFileForAccount('old'), 'db');
+    await rekeyAccount('old', 'new');
+    expect(h.rekeySteps).toEqual(['check:old->new', 'register:old->new', 'secrets-copy:old->new', 'secrets-delete:old', 'runtime:old->new']);
+  });
+
+  /** Nothing of the old id moved: its mail, its pointer and (in the vault stand-in) its secrets are where they were. */
+  const expectOldIdWhole = () => {
+    expect(readFileSync(file('old'), 'utf8')).toBe('db');
+    expect(existsSync(file('new'))).toBe(false);
+    expect(loadPrimaryAccountId()).toBe('old');
+    expect(h.secretsDeleted).not.toContain('old');
+    expect(h.rekeyedRuntimes).toEqual([]);
+  };
+
+  // Breaks (transient failure): a failed registry write leaves the mail moved
+  // and the window on the old id (an empty database is opened for it).
+  it('moves nothing when the new id\'s registry row cannot be written', async () => {
+    touch(dbFileForAccount('old'), 'db');
+    savePrimaryAccountId('old');
+    h.registerThrows = true;
+    await expect(rekeyAccount('old', 'new')).rejects.toThrow(/locked/);
+    expectOldIdWhole();
+    expect(h.secretsCopied).toEqual([]);
+  });
+
+  // Breaks (transient failure): a locked vault after the mail moved — the old
+  // id, which the window keeps, has no mail; the new one has no password.
+  it('moves nothing, and takes its registry row back, when the secrets cannot be copied', async () => {
+    touch(dbFileForAccount('old'), 'db');
+    savePrimaryAccountId('old');
+    h.secretsCopyThrows = true;
+    await expect(rekeyAccount('old', 'new')).rejects.toThrow(/vault locked/);
+    expectOldIdWhole();
+    expect(h.rekeySteps).toEqual(['check:old->new', 'register:old->new', 'unregister:new']);
+  });
+
+  // Breaks: a row the new id ALREADY had (seeded for the same mailbox) is
+  // deleted by the undo of a change that did not add it.
+  it('keeps a row the new id already had when it undoes a failed change', async () => {
+    touch(dbFileForAccount('old'), 'db');
+    h.rekeyTarget = { id: 'new', email: 'me@x.com' };
+    h.secretsCopyThrows = true;
+    await expect(rekeyAccount('old', 'new')).rejects.toThrow(/vault locked/);
+    expect(h.rekeySteps).toEqual(['check:old->new', 'register:old->new']);
+  });
+
+  // Breaks (transient failure): the database file cannot be renamed (in use,
+  // permissions) and the copied password stays under an id nothing uses.
+  it.skipIf(process.platform === 'win32')('undoes the row and the copied secrets when the database cannot be moved', async () => {
+    touch(dbFileForAccount('old'), 'db');
+    savePrimaryAccountId('old');
+    chmodSync(h.userData, 0o500);
+    try {
+      await expect(rekeyAccount('old', 'new')).rejects.toThrow();
+    } finally {
+      chmodSync(h.userData, 0o700);
+    }
+    expectOldIdWhole();
+    expect(h.rekeySteps).toEqual(['check:old->new', 'register:old->new', 'secrets-copy:old->new', 'unregister:new', 'secrets-delete:new']);
+  });
+
+  // Breaks: the undo forgets secrets the new id held BEFORE the change (it
+  // only overwrote them with the old id's).
+  it.skipIf(process.platform === 'win32')('keeps secrets the new id already had when it undoes a failed move', async () => {
+    touch(dbFileForAccount('old'), 'db');
+    h.secretsCopyCreates = false;
+    chmodSync(h.userData, 0o500);
+    try {
+      await expect(rekeyAccount('old', 'new')).rejects.toThrow();
+    } finally {
+      chmodSync(h.userData, 0o700);
+    }
+    expect(h.secretsDeleted).toEqual([]);
+  });
+
+  // Breaks: the legacy primary's move — a pointer write that fails — is
+  // logged and swallowed, the change reported done, and the new id opens an
+  // empty per-id database while the mail stays on sarvinbox.db under the old id.
+  it('moves nothing when the primary pointer of a sarvinbox.db account cannot be written', async () => {
+    touch(PRIMARY_DB_FILE, 'primary');
+    savePrimaryAccountId('old');
+    dbState.fail.add('meta-write');
+    await expect(rekeyAccount('old', 'new')).rejects.toThrow(/meta-write/);
+    dbState.fail.delete('meta-write');
+    expect(loadPrimaryAccountId()).toBe('old');
+    expect(h.rekeySteps).toEqual(['check:old->new', 'register:old->new', 'secrets-copy:old->new', 'unregister:new', 'secrets-delete:new']);
+  });
+
+  // Breaks: an unreadable primary pointer is taken for "no primary", and the
+  // change moves nothing while reporting success.
+  it('moves nothing when the primary pointer cannot be read', async () => {
+    touch(PRIMARY_DB_FILE, 'primary');
+    savePrimaryAccountId('old');
+    dbState.fail.add('meta-read');
+    await expect(rekeyAccount('old', 'new')).rejects.toThrow(/meta-read/);
+    dbState.fail.delete('meta-read');
+    expect(h.rekeySteps).toEqual(['check:old->new']);
+  });
+
+  // Breaks: two databases for one mailbox are merged by overwriting one.
+  it('refuses, before anything, when both ids already have a mail database', async () => {
+    touch(dbFileForAccount('old'), 'old-db');
+    touch(dbFileForAccount('new'), 'new-db');
+    await expect(rekeyAccount('old', 'new')).rejects.toThrow(/Both ids/);
+    expect(readFileSync(file('old'), 'utf8')).toBe('old-db');
+    expect(readFileSync(file('new'), 'utf8')).toBe('new-db');
+    expect(h.rekeySteps).toEqual(['check:old->new']);
+  });
+
+  // Breaks (idempotent re-run): the window closed before it saved the new id,
+  // asks again, and is refused — it then opens an empty database for the old id.
+  it('completes a change whose mail already moved, renaming nothing', async () => {
+    touch(dbFileForAccount('new'), 'db');
+    h.rekeyTarget = { id: 'new', email: 'me@x.com' };
+    await expect(rekeyAccount('old', 'new')).resolves.toBeUndefined();
+    expect(readFileSync(file('new'), 'utf8')).toBe('db');
+    expect(existsSync(file('old'))).toBe(false);
+    expect(h.rekeyedRuntimes).toEqual([['old', 'new']]);
+  });
+
+  // Breaks: once the mail moved, a failure to forget the old secrets fails the
+  // change — the window keeps the old id and opens an empty database for it.
+  it('finishes once the mail moved, even when the old secrets cannot be forgotten', async () => {
+    touch(dbFileForAccount('old'), 'db');
+    h.secretsDeleteThrows = true;
+    await expect(rekeyAccount('old', 'new')).resolves.toBeUndefined();
+    expect(readFileSync(file('new'), 'utf8')).toBe('db');
+    expect(h.rekeyedRuntimes).toEqual([['old', 'new']]);
   });
 });
 

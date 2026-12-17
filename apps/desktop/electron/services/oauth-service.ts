@@ -24,6 +24,7 @@ import {
   generatePkcePair,
   generateState,
   getOAuthProvider,
+  hostForLog,
   isOAuthMailHostAllowed,
   isOAuthProviderConfigured,
   isSarvAIEndpointAllowed,
@@ -49,7 +50,9 @@ import {
   type RevokeOutcome,
   type IMAPConfig,
   createLogger,
+  errorDiagnostic,
   escapeHtml,
+  failureCause,
 } from '@sarvinbox/core';
 import { shell } from 'electron';
 
@@ -60,6 +63,7 @@ import { closeLoopbackServer, trackLoopbackResponse, type AnsweringResponses } f
 
 import { waitForNetworkReady } from './network-readiness';
 import { OAUTH_CALLBACK_PORTS } from './oauth-callback-ports';
+import { oauthSignInLogLabel } from './oauth-log-label';
 import { getAccount, removeAccount, saveAccount, listAccounts } from './oauth-token-store';
 import { getReauthRequirement } from './reauth-registry';
 const logger = createLogger('oauth-service');
@@ -249,10 +253,10 @@ export async function startOAuthFlow(providerId: OAuthProviderId): Promise<OAuth
   // evidence the token can do everything the app asked for — losing `llm:view`
   // this way leaves mail working and the whole AI catalog answering 403.
   const missing = scopesNotGranted(provider.scopes, account.scopes);
-  logger.info(`[OAuth] ${provider.id}:${account.email} granted scopes: ${account.scopes.join(' ')}`);
+  logger.info(`[OAuth] ${oauthSignInLogLabel(provider.id, account.email)} granted scopes: ${account.scopes.join(' ')}`);
   if (missing.length > 0) {
     logger.warn(
-      `[OAuth] ${provider.id}:${account.email} did NOT grant: ${missing.join(' ')} — features needing them will fail with 403`,
+      `[OAuth] ${oauthSignInLogLabel(provider.id, account.email)} did NOT grant: ${missing.join(' ')} — features needing them will fail with 403`,
     );
   }
 
@@ -300,8 +304,8 @@ const oauthAccountKey = (providerId: OAuthProviderId, email: string): string =>
 
 const signOutCountOf = (key: string): number => signOutCounts.get(key) ?? 0;
 
-const accountGoneError = (providerId: OAuthProviderId, email: string): OAuthError =>
-  new OAuthError(`No OAuth account for ${providerId}:${email}`, 'ACCOUNT_NOT_FOUND');
+const accountGoneError = (providerId: OAuthProviderId): OAuthError =>
+  new OAuthError(`No OAuth account for this ${providerId} sign-in`, 'ACCOUNT_NOT_FOUND');
 
 /**
  * Cancels every token refresh currently in flight. Replaced after each abort so
@@ -384,7 +388,7 @@ export function attachImapBearer(config: IMAPConfig): IMAPConfig {
  */
 function assertOAuthMailHost(providerId: string, protocol: OAuthMailProtocol, host: string | undefined): void {
   if (isOAuthMailHostAllowed(providerId, protocol, host)) return;
-  logger.warn(`[OAuth] Refused a ${providerId} token for ${protocol.toUpperCase()} host "${host ?? ''}" — not one of that provider's mail servers`);
+  logger.warn(`[OAuth] Refused a ${providerId} token for ${protocol.toUpperCase()} host "${hostForLog(host)}" — not one of that provider's mail servers`);
   throw new OAuthError(
     `A ${providerId} sign-in can only be used with ${providerId}'s own mail servers, not ${host || 'an unspecified host'}.`,
     'TOKEN_DESTINATION_REFUSED',
@@ -415,7 +419,7 @@ export async function getValidAccessToken(
   const key = oauthAccountKey(providerId, email);
   const signOutCount = signOutCountOf(key);
   const account = await getAccount(providerId, email);
-  if (!account || signOutCountOf(key) !== signOutCount) throw accountGoneError(providerId, email);
+  if (!account || signOutCountOf(key) !== signOutCount) throw accountGoneError(providerId);
   // `forceRefresh` bypasses the proactive expiry gate — used to recover from a
   // 401 where the resource server rejected a token our local clock still
   // thought was valid (clock skew, server-side revocation-then-reissue, or a
@@ -428,7 +432,7 @@ export async function getValidAccessToken(
       // sign-in. Forcing the caller to re-authorize beats sending an
       // empty Bearer header to the LLM gateway.
       throw new OAuthError(
-        `Stored OAuth accessToken for ${providerId}:${email} is empty. Re-authenticate.`,
+        `Stored OAuth accessToken for this ${providerId} sign-in is empty. Re-authenticate.`,
         'EMPTY_STORED_TOKEN',
       );
     }
@@ -467,14 +471,14 @@ export async function getValidAccessToken(
   const pendingReauth = getReauthRequirement(providerId, email);
   if (pendingReauth) {
     throw new OAuthError(
-      `OAuth session for ${providerId}:${email} needs an interactive sign-in — ${pendingReauth.reason}`,
+      `OAuth session for this ${providerId} sign-in needs an interactive sign-in — ${pendingReauth.reason}`,
       'REAUTH_REQUIRED',
     );
   }
 
   if (getSystemSuspended()) {
     throw new OAuthError(
-      `Token refresh for ${providerId}:${email} deferred — the system is suspended; it will refresh on the next real wake`,
+      `Token refresh for this ${providerId} sign-in deferred — the system is suspended; it will refresh on the next real wake`,
       'REFRESH_DEFERRED_SUSPENDED',
     );
   }
@@ -491,7 +495,7 @@ export async function getValidAccessToken(
       await removeAccount(providerId, email);
     }
     if (next.refreshToken !== account.refreshToken) rotatedAfterSignOut.set(key, next.refreshToken);
-    throw accountGoneError(providerId, email);
+    throw accountGoneError(providerId);
   };
 
   const refreshPromise = (async () => {
@@ -505,7 +509,7 @@ export async function getValidAccessToken(
     await waitForNetworkReady();
     // Signed out during that wait: the token is being revoked. Presenting it now
     // is exactly what a reuse detector counts against the session.
-    if (signedOutSinceStart()) throw accountGoneError(providerId, email);
+    if (signedOutSinceStart()) throw accountGoneError(providerId);
     const tokens = await refreshAccessToken({
       provider,
       refreshToken: account.refreshToken,
@@ -520,7 +524,7 @@ export async function getValidAccessToken(
     // policy change. Low-frequency (once per ~10-min token cycle).
     const rotated = !!tokens.refresh_token && tokens.refresh_token !== account.refreshToken;
     logger.info(
-      `[OAuth] ${providerId}:${email} refreshed — refresh_token ${
+      `[OAuth] ${oauthSignInLogLabel(providerId, email)} refreshed — refresh_token ${
         !tokens.refresh_token
           ? 'NOT returned (static, reused)'
           : rotated
@@ -551,7 +555,7 @@ export async function getValidAccessToken(
     // throw here now — a rotated refresh token is already durably saved above.
     if (!tokens.access_token || tokens.access_token.trim() === '') {
       throw new OAuthError(
-        `Refresh for ${providerId}:${email} returned an empty access token.`,
+        `Refresh for this ${providerId} sign-in returned an empty access token.`,
         'EMPTY_REFRESH_TOKEN',
       );
     }
@@ -573,7 +577,7 @@ export async function getValidAccessToken(
     const lost = scopesLost(account.scopes, updated.scopes);
     if (lost.length > 0) {
       logger.warn(
-        `[OAuth] ${providerId}:${email} refresh returned a NARROWER grant — lost: ${lost.join(' ')}`,
+        `[OAuth] ${oauthSignInLogLabel(providerId, email)} refresh returned a NARROWER grant — lost: ${lost.join(' ')}`,
       );
     }
     await saveUnlessSignedOut(updated);
@@ -585,7 +589,7 @@ export async function getValidAccessToken(
     // sign-out still needs to know is whether the server answered at all.
     const code = (err as { code?: unknown } | null)?.code;
     if (code !== 'ACCOUNT_NOT_FOUND' && code !== 'TOKEN_REFRESH_FAILED') refreshUnansweredAtSignOut.add(key);
-    throw accountGoneError(providerId, email);
+    throw accountGoneError(providerId);
   });
 
   const inflight = { promise: refreshPromise, signOutCount };
@@ -716,7 +720,7 @@ export async function signOut(
     await removeAccount(providerId, email);
   } catch (error) {
     if (!account) throw error;
-    logger.error(`[OAuth] ${providerId}:${email} could not be deleted from this device: ${(error as Error)?.message}`);
+    logger.error(`[OAuth] ${oauthSignInLogLabel(providerId, email)} could not be deleted from this device: ${failureCause(error)}`);
   } finally {
     // Again, now the account is gone: a caller that read it just before its
     // removal, after the first count, must still see that it was signed out.
@@ -749,7 +753,7 @@ async function revokeAfterRefreshSettles(
   // back from, it can mean that refresh spent this token, and then the grant lives
   // on under a newer one. Nothing is confirmed, so it must not read as done.
   const outcome = answer === 'already-invalid' && refreshUnanswered ? 'failed' : answer;
-  const line = `[OAuth] ${providerId}:${email} signed out — revocation ${outcome}`;
+  const line = `[OAuth] ${oauthSignInLogLabel(providerId, email)} signed out — revocation ${outcome}`;
   if (outcome === 'failed') logger.warn(line);
   else logger.info(line);
   return outcome;
@@ -1009,7 +1013,7 @@ const ensureCallbackServer = (): Promise<CallbackListener> => {
       try {
         handleCallbackRequest(req, res);
       } catch (err) {
-        logger.warn('[OAuth] Loopback callback failed:', err);
+        logger.warn('[OAuth] Loopback callback failed:', errorDiagnostic(err));
         if (!res.headersSent) respondHtml(res, 'error', 'callback_failed');
       }
     });

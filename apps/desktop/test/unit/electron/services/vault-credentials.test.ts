@@ -1,4 +1,4 @@
-import { accountIdFor } from '@sarvinbox/core';
+import { accountIdFor, accountLogLabel } from '@sarvinbox/core';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 /**
@@ -46,6 +46,7 @@ import {
   captureRegistryForLegacyBinding,
   hostMismatchMessage,
   narrowSavedTransport,
+  ownerVaultIds,
   resolveVaultPassword,
   transportMismatchMessage,
   unknownServerMessage,
@@ -185,6 +186,23 @@ describe('resolveVaultPassword — legacy (unbound) entries', () => {
     atStartup([]);
     for (let attempt = 0; attempt < 5; attempt++) await resolveVaultPassword(['acct-a'], 'imap', 'imap.x.com');
     expect(h.warn.mock.calls.filter(([message]) => String(message).includes('not using the saved'))).toHaveLength(1);
+  });
+
+  // Breaks: the refusal lines wrote the vault id as is — an account id spells
+  // out its owner's address (`acct-<local part>-<domain>--<host>`), and a
+  // release app.log keeps warn lines (CLAUDE.md, Logging: accountLogLabel).
+  it('names the entry by its account label, never by the id that spells out the address', async () => {
+    const id = 'acct-jane-sentinel-example-org--imap-x-com';
+    await setAccountSecrets(id, { imap: { password: 'pw' } });
+    atStartup([]);
+    await resolveVaultPassword([id], 'imap', 'imap.x.com');
+    h.registryThrows = true;
+    captureRegistryForLegacyBinding();
+    await resolveVaultPassword([id], 'imap', 'imap.x.com');
+    const lines = h.warn.mock.calls.map((args) => args.map(String).join(' '));
+    expect(lines.filter((line) => line.includes('not using the saved'))).toHaveLength(2);
+    expect(lines.filter((line) => line.includes('sentinel'))).toEqual([]);
+    expect(lines.filter((line) => line.includes(accountLogLabel(id)))).toHaveLength(2);
   });
 
   // The other reason for a refused entry repeats on every poll too.
@@ -639,6 +657,51 @@ describe('vaultIdCandidates', () => {
     expect(vaultIdCandidates(undefined, 'a@x.com', 'imap.x.com')).toEqual(['acct-a-x-com--imap-x-com', 'acct-a-x-com']);
     h.registryThrows = true;
     expect(vaultIdCandidates('acct-a', 'a@x.com', 'imap.x.com')).toEqual(['acct-a', 'acct-a-x-com--imap-x-com', 'acct-a-x-com']);
+  });
+});
+
+// CASA 3.1.4: whose saved password a connect may take (connect-owner.ts). The
+// ids come from the account the connect fills, never from the connect config,
+// which the window writes.
+describe('ownerVaultIds', () => {
+  const LEGACY = { id: 'acct-a-x-com', email: 'a@x.com', imapConfig: { host: 'imap.x.com', username: 'a@x.com' }, smtpConfig: { host: 'smtp.x.com', username: 'a@x.com' } };
+  const OTHER = { id: 'acct-b-y-com--imap-y-com', email: 'b@y.com', imapConfig: { host: 'imap.y.com', username: 'b@y.com' }, smtpConfig: null };
+
+  // Breaks: a legacy account (id from before host-keying, password saved under
+  // a host-derived id by an older build or a half-finished rekey) can no
+  // longer connect.
+  it('lists an account\'s own id, then the ids older versions derived from its startup record', () => {
+    atStartup([LEGACY]);
+    expect(ownerVaultIds({ id: LEGACY.id, account: LEGACY })).toEqual([
+      'acct-a-x-com', 'acct-a-x-com--imap-x-com', 'acct-a-x-com--smtp-x-com',
+    ]);
+  });
+
+  // Breaks: an account added (or rekeyed) during this run reaches for ids
+  // derived from a registry row the window wrote after startup.
+  it('is only the account\'s own id when it was not configured at startup, or is being added', () => {
+    atStartup([]);
+    h.registry = [LEGACY];
+    expect(ownerVaultIds({ id: LEGACY.id, account: LEGACY })).toEqual([LEGACY.id]);
+    expect(ownerVaultIds({ id: 'acct-new--imap-new-com', account: null })).toEqual(['acct-new--imap-new-com']);
+  });
+
+  // THE defence in depth. Breaks: a registry row rewritten to another
+  // configured account's address and server (the window writes the registry)
+  // makes the owner's lookup derive — and use — that account's own id.
+  it('never lists another configured account\'s own id', () => {
+    const poisoned = { ...LEGACY, email: 'b@y.com', imapConfig: OTHER.imapConfig };
+    atStartup([poisoned, OTHER]);
+    const ids = ownerVaultIds({ id: LEGACY.id, account: poisoned });
+    expect(ids[0]).toBe(LEGACY.id);
+    expect(ids).not.toContain(OTHER.id);
+  });
+
+  // Breaks: "could not read the registry" passes as "no other account".
+  it('throws when the registry cannot be read for an account with older ids', () => {
+    atStartup([LEGACY]);
+    h.registryThrows = true;
+    expect(() => ownerVaultIds({ id: LEGACY.id, account: LEGACY })).toThrow('registry unreadable');
   });
 });
 

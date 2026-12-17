@@ -12,6 +12,10 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 const h = vi.hoisted(() => ({
   handlers: new Map<string, (...a: any[]) => any>(),
   vaultLocked: false,
+  /** The account whose engine imap:connect fills (main's active account). */
+  current: 'acct-a',
+  /** Main's account registry. */
+  registry: [] as Array<Record<string, unknown>>,
   engine: {
     isConnected: vi.fn(() => false),
     connect: vi.fn(async (_cfg: Record<string, unknown>) => {}),
@@ -51,6 +55,8 @@ vi.mock('@sarvinbox/core', async () => ({
   ImapFlowClient: class {},
   isAuthError: () => false,
   isQuotaError: () => false,
+  // The real rule (pure): which failures were refused before any credential was sent.
+  isSecurityRefusalError: (await import('../../../../../../packages/core/src/imap/imap-errors')).isSecurityRefusalError,
   isStartTlsUnavailableError: (e: { code?: string } | undefined) => e?.code === 'STARTTLS_UNAVAILABLE',
   STARTTLS_UNAVAILABLE: 'STARTTLS_UNAVAILABLE',
   isTerminalOAuthError: () => false,
@@ -60,7 +66,7 @@ vi.mock('@sarvinbox/core', async () => ({
   applyFolderDrift: async () => ({}),
 }));
 vi.mock('../../../../electron/services/core-db', async () => await import('../../../../electron/services/__testing__/fake-core-db'));
-vi.mock('../../../../electron/services/accounts-registry', () => ({ readRegistryAccounts: () => [] }));
+vi.mock('../../../../electron/services/accounts-registry', () => ({ readRegistryAccounts: () => h.registry }));
 vi.mock('../../../../electron/services/quota-backoff', () => ({
   createQuotaBackoff: () => ({ remainingMs: () => 0, park: vi.fn(), clear: vi.fn(), parkOnError: () => ({ reason: null }) }),
 }));
@@ -73,7 +79,7 @@ vi.mock('../../../../electron/shared', () => ({
   requireSyncEngine: () => h.engine,
   getMainWindow: () => null,
   sendToWindow: vi.fn(),
-  getCurrentAccountId: () => 'acct-active',
+  getCurrentAccountId: () => h.current,
   setCurrentAccount: vi.fn(),
   getIsQuitting: () => false,
   getSystemSuspended: () => false,
@@ -103,13 +109,25 @@ vi.mock('../../../../electron/services/unified-pipeline-service', () => ({
 
 import { registerSyncHandlers } from '../../../../electron/ipc/sync-handlers';
 import { resetFakeCoreDb, state as dbState } from '../../../../electron/services/__testing__/fake-core-db';
+import { OTHER_INCOMING_SERVER } from '../../../../electron/services/connect-owner';
 import { getAccountSecrets, setAccountSecrets } from '../../../../electron/services/secure-credential-store';
 import { captureRegistryForLegacyBinding } from '../../../../electron/services/vault-credentials';
 
 const SAVED = { host: 'imap.x.com', port: 993, secure: true, username: 'a@x.com', authMethod: 'password' };
+/** The registry row of the account each connect below is for. */
+const rowOf = (id: string) => ({ id, email: 'a@x.com', imapConfig: SAVED, smtpConfig: null, smtpConfigured: false });
 
+// Changed deliberately (CASA 3.1.4, connect-owner.ts): these connects used to
+// name 'acct-a' while main's active account was another one ('acct-active')
+// with nothing in the registry, and main took acct-a's password because the
+// window named it. That IS the gap: a saved password now goes only to the
+// account whose engine the connect fills (the active one, or the one
+// backgroundSync names), for its own user name and server as the registry
+// records them. So the account connected here is active and registered.
 beforeEach(async () => {
   resetFakeCoreDb();
+  h.current = 'acct-a';
+  h.registry = [rowOf('acct-a')];
   h.vaultLocked = false;
   h.handlers.clear();
   h.engine.connect.mockReset().mockResolvedValue(undefined);
@@ -126,9 +144,14 @@ beforeEach(async () => {
 describe('a saved password nothing says the server of', () => {
   const NO_RECORD = 'Sarv Inbox has no record of which server your saved mailbox password is for, so it was not sent to imap.x.com. Re-enter your password to connect.';
 
+  // An account configured after this run started (no startup record says
+  // which server its old password is for).
   beforeEach(() => {
     dbState.blobs.set('secure-credentials', Buffer.from(`PLAIN1:${JSON.stringify({ 'acct-orphan': { imap: { password: 'old-pw' } } })}`));
+    h.registry = [];
     captureRegistryForLegacyBinding();
+    h.registry = [rowOf('acct-orphan')];
+    h.current = 'acct-orphan';
   });
 
   it('asks for the password on imap:connect at once, non-retryably, and never dials', async () => {
@@ -138,6 +161,7 @@ describe('a saved password nothing says the server of', () => {
   });
 
   it('asks for it on the background path too', async () => {
+    h.current = 'acct-active'; // background sync never runs for the active account
     const res = await h.handlers.get('accounts:backgroundSync')!({}, { accountId: 'acct-orphan', config: SAVED });
     expect(res).toEqual({ success: false, error: NO_RECORD, retryable: false });
     expect(h.engine.connect).not.toHaveBeenCalled();
@@ -152,20 +176,28 @@ describe('imap:connect', () => {
   });
 
   // THE leak, and the reconnect storm it would cause if called retryable.
-  it('refuses another host with a non-retryable re-enter message, and never dials', async () => {
+  // Changed deliberately (1.5.3): the message used to ask to re-enter the
+  // password for the other host; a typed password for another incoming server
+  // is refused now too, so it says what to do instead.
+  it('refuses another host with a non-retryable message, and never dials', async () => {
     const res = await h.handlers.get('imap:connect')!({}, { ...SAVED, host: 'imap.evil.example' }, 'acct-a');
-    expect(res).toEqual({
-      success: false,
-      error: 'Your saved mailbox password is for imap.x.com. Re-enter your password to connect to imap.evil.example.',
-      retryable: false,
-    });
+    expect(res).toEqual({ success: false, error: OTHER_INCOMING_SERVER, retryable: false });
     expect(h.engine.connect).not.toHaveBeenCalled();
   });
 
-  // Breaks: changing the server in Settings and typing the new password fails.
-  it('uses a password supplied with the config as-is, for any host', async () => {
-    await h.handlers.get('imap:connect')!({}, { ...SAVED, host: 'imap.new.com', password: 'typed' }, 'acct-a');
-    expect(h.engine.connect).toHaveBeenCalledWith(expect.objectContaining({ host: 'imap.new.com', password: 'typed' }));
+  // Changed deliberately (1.5.3): this used to pin that a typed password was
+  // used "as-is, for any host" — how Settings changed an account's server. That
+  // filled the account's database with another server's mailbox, while the
+  // window saved it again as a second account. Breaks now: re-entering the
+  // password for the account's own server fails, or one for another server is
+  // dialled.
+  it('uses a typed password for the account\'s own server, and refuses one for another server', async () => {
+    await h.handlers.get('imap:connect')!({}, { ...SAVED, password: 'typed' }, 'acct-a');
+    expect(h.engine.connect).toHaveBeenCalledWith(expect.objectContaining({ host: 'imap.x.com', password: 'typed' }));
+    h.engine.connect.mockClear();
+    const res = await h.handlers.get('imap:connect')!({}, { ...SAVED, host: 'imap.new.com', password: 'typed' }, 'acct-a');
+    expect(res).toEqual({ success: false, error: OTHER_INCOMING_SERVER, retryable: false });
+    expect(h.engine.connect).not.toHaveBeenCalled();
   });
 
   // Cold start: the keychain isn't readable yet, so the vault read THROWS.
@@ -179,6 +211,9 @@ describe('imap:connect', () => {
 });
 
 describe('accounts:backgroundSync (multi-account)', () => {
+  // Background sync is for the accounts that are NOT on screen.
+  beforeEach(() => { h.current = 'acct-active'; });
+
   // Breaks: non-active saved accounts stop syncing in the background.
   it('injects the saved password for that account\'s own host', async () => {
     await h.handlers.get('accounts:backgroundSync')!({}, { accountId: 'acct-a', config: SAVED });
@@ -253,7 +288,9 @@ describe('imap:connect — the transport saved with the password', () => {
     expect(h.engine.connect).toHaveBeenCalled();
     expect((await getAccountSecrets('acct-a'))?.imap?.allowPlaintext).toBe(true);
 
+    h.current = 'acct-active';
     await h.handlers.get('accounts:backgroundSync')!({}, { accountId: 'acct-a', config: SAVED });
+    expect(h.engine.connect).toHaveBeenCalledTimes(2);
     expect((await getAccountSecrets('acct-a'))?.imap?.allowPlaintext).toBe(true);
   });
 
@@ -272,7 +309,9 @@ describe('imap:connect — the transport saved with the password', () => {
   // such a password (possibly a compromised window's, for an account the app
   // had not used yet) decides how it is sent.
   it('binds a legacy entry with no registry record strict, refusing a looser connect', async () => {
+    h.registry = [];
     captureRegistryForLegacyBinding();
+    h.registry = [rowOf('acct-a')];
     dbState.blobs.set('secure-credentials', Buffer.from(`PLAIN1:${JSON.stringify({ 'acct-a': { imap: { password: 'imap-pw', host: 'imap.x.com' } } })}`));
     const res = await h.handlers.get('imap:connect')!({}, UNENCRYPTED, 'acct-a');
     expect(res).toMatchObject({ success: false, error: expect.stringContaining('Re-enter your password') });
@@ -289,6 +328,8 @@ describe('imap:connect — the transport saved with the password', () => {
 });
 
 describe('accounts:backgroundSync — the transport saved with the password', () => {
+  beforeEach(() => { h.current = 'acct-active'; });
+
   // Breaks: the background path becomes the unguarded route to a loosened connection.
   it('refuses a relaxation the password was not saved with, non-retryably, and never dials', async () => {
     const res = await h.handlers.get('accounts:backgroundSync')!({}, { accountId: 'acct-a', config: UNENCRYPTED });

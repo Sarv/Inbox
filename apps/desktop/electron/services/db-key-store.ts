@@ -23,7 +23,15 @@ import { createLogger } from '@sarvinbox/core';
 import { app } from 'electron';
 
 import { isOsBackedEncryption, storedEncryptionProtection } from './os-encryption';
-import { isEncryptedEnvelope, isPlaintextEnvelope, openString, sealString, type EnvelopeErrors } from './safe-storage-envelope';
+import {
+  envelopeProtection,
+  isEncryptedEnvelope,
+  isPlaintextEnvelope,
+  noteFirstUnseal,
+  openString,
+  sealString,
+  type EnvelopeErrors,
+} from './safe-storage-envelope';
 const logger = createLogger('db-key-store');
 
 const FILE_NAME = 'db-key.bin';
@@ -103,6 +111,7 @@ export function getDbEncryptionKey(): string {
   if (existsSync(path)) {
     const sealed = readFileSync(path);
     cachedKey = deserialize(sealed);
+    noteFirstUnseal(logger, 'database key', sealed);
     cachedKeyNeedsProtection = needsProtection(sealed);
     if (cachedKeyNeedsProtection && protectExistingKey(path, cachedKey)) cachedKeyNeedsProtection = false;
     return cachedKey;
@@ -112,7 +121,7 @@ export function getDbEncryptionKey(): string {
   writeKeyAtomically(path, sealed);
   cachedKey = hex;
   cachedKeyNeedsProtection = isPlaintextEnvelope(sealed);
-  logger.info('[DbKeyStore] Generated new database encryption key');
+  logger.info(`[DbKeyStore] Generated new database encryption key: protection=${envelopeProtection(sealed)}`);
   return hex;
 }
 

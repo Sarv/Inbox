@@ -16,6 +16,10 @@
 // so its data folder and keychain item) before any other module's top level
 // can read them. See app-identity.ts.
 import './app-identity';
+// Second, and bare for the same reason: a release build refuses a debugging
+// switch, clears the debug variables and caps the log level before any other
+// module's top level runs (CASA 6.2.1). See release-debug-boot.ts.
+import './release-debug-boot';
 
 import { existsSync, readFileSync } from 'fs';
 import netModule from 'net';
@@ -27,7 +31,7 @@ import { SQLiteStorage } from '@sarvinbox/storage-node';
 import { app, BrowserWindow, Menu, dialog, ipcMain, powerMonitor, protocol, session } from 'electron';
 
 import { registerAllHandlers } from './ipc';
-import { sendEmailFromMain, appendSentCopy } from './ipc/smtp-handlers';
+import { sendEmailFromMain, appendSentCopy, connectSavedSendingAccount } from './ipc/smtp-handlers';
 import { buildViewMenu } from './menu/view-menu';
 import { initSentryMain, captureFatal } from './sentry';
 import {
@@ -164,6 +168,7 @@ import { logPath } from './utils/log-path';
 import { mainWindowWebPreferences } from './utils/main-window-preferences';
 import { installNavigationGuards, installWindowOpenGuard } from './utils/navigation-guards';
 import { installPermissionPolicy } from './utils/permission-policy';
+import { logLevelHint } from './utils/release-debug-guard';
 import { restoreAndFocusWindow } from './utils/window-focus';
 import { appJsFlags } from './v8-flags';
 
@@ -229,10 +234,12 @@ app.setAppUserModelId(isDev ? 'com.sarv.sarvinbox.dev' : 'com.sarv.sarvinbox');
 // only be someone else's — re-pointing the Sarv sign-in server, say (CASA L-3).
 if (!isReleaseBundle()) loadDotEnv(defaultDotEnvPaths());
 
-// Release builds default to INFO — the logger's built-in default is 'debug' (so
+// Non-dev runs default to INFO — the logger's built-in default is 'debug' (so
 // the IMAP command + pool trace is visible in dev without any config), but that
 // floods a shipped app's app.log (tens of thousands of "Pool: acquired…" lines).
-// Dev stays at debug; an explicit SARV_LOG_LEVEL (env, or .env in dev) always wins.
+// Dev stays at debug; an explicit SARV_LOG_LEVEL (env, or .env in dev) wins. A
+// release bundle never gets here with it unset: release-debug-boot.ts already
+// set it, capped at info (SARV_LOG_LEVEL=debug or trace no longer raises it).
 if (!isDev && !process.env['SARV_LOG_LEVEL']) {
   setLogLevel('info');
 }
@@ -471,7 +478,7 @@ ipcMain.on('log:forward', (_e, rec: { level?: unknown; name?: unknown; text?: un
 });
 // Announce the active log level up front so it's obvious in app.log what will
 // (and won't) be captured — e.g. the IMAP command trace only shows at 'debug'.
-logger.info(`Log level: ${getLogLevel()} (override with SARV_LOG_LEVEL=trace|debug|info|warn|error)`);
+logger.info(`Log level: ${getLogLevel()} (${logLevelHint(isReleaseBundle())})`);
 if (connectWindow.changed) {
   logger.info(`[Net] per-address connect window ${connectWindow.from}ms -> ${connectWindow.to}ms (Node's default abandons a slow first address and fails as ETIMEDOUT)`);
 }
@@ -1190,7 +1197,10 @@ app.whenReady().then(async () => {
     // and appendSentCopy are injected so the service never imports the SMTP
     // handlers back. appendSentCopy uploads the durable Sent-folder copy after
     // SMTP accepts a message (generic servers like sarv.com don't auto-file it).
-    initOutbox({ sendFn: sendEmailFromMain, appendSentFn: appendSentCopy });
+    // connectSavedSendingAccount opens ANOTHER open account's sending, with
+    // that account's own saved settings and sign-in, when its outbox has mail
+    // due — a send scheduled from it while a different account is active.
+    initOutbox({ sendFn: sendEmailFromMain, appendSentFn: appendSentCopy, connectSendingFn: connectSavedSendingAccount });
 
     // Create main window
     createWindow();

@@ -19,6 +19,11 @@
  * off for good. OAuth needs none of this: core always verifies an OAuth
  * connection and never sends a token unencrypted.
  *
+ * WHOSE password is the connect's owner's (CASA 3.1.4, connect-owner.ts): the
+ * account whose runtime the connection fills. A connect looks only under that
+ * account's own vault ids (`ownerVaultIds`), never under ids derived from the
+ * config, so the window cannot pick another configured mailbox's password.
+ *
  * Certificates are not a relaxation any more (CASA 4.1.2): every connection
  * verifies, and a server with its own certificate is trusted only for the
  * certificate the user approved in main, stored with these credentials and
@@ -39,6 +44,8 @@ import {
   accountLogLabel,
   accountIdFor,
   createLogger,
+  failureCause,
+  hostForLog,
   limitTransport,
   STRICT_TRANSPORT,
   transportOptInBeyond,
@@ -123,7 +130,7 @@ export function captureRegistryForLegacyBinding(): void {
     registryAtStartup = new Map(readRegistryAccounts().map((a) => [a.id, a]));
   } catch (error) {
     registryAtStartup = undefined;
-    logger.warn(`[Vault] account registry unreadable at startup; saved passwords from older versions stay unused until the next start: ${(error as Error).message}`);
+    logger.warn(`[Vault] account registry unreadable at startup; saved passwords from older versions stay unused until the next start: ${failureCause(error)}`);
   }
 }
 
@@ -141,9 +148,13 @@ function warnOnce(message: string): void {
 }
 
 /**
- * Every vault id an account's secret may live under. Legacy accounts were
- * vaulted under the registry id, the host-derived id or the email-only id, so
- * all are tried — safe, because a hit is only used for its bound host.
+ * Every vault id an account's approved CERTIFICATES may live under (pins are
+ * stored under the id the connect named, which an older account kept under its
+ * host-derived or email-only id). A pin names a server certificate, never a
+ * sign-in, and is used only for its own host and port.
+ *
+ * Not for passwords: ids derived from the connect config let the window choose
+ * WHOSE saved password a connect got. A password comes from `ownerVaultIds`.
  */
 export function vaultIdCandidates(accountId: string | undefined | null, username: string, host?: string): string[] {
   const ids: (string | undefined | null)[] = [accountId];
@@ -152,7 +163,7 @@ export function vaultIdCandidates(accountId: string | undefined | null, username
       const acct = registryAccount(accountId);
       if (acct) ids.push(accountIdFor(acct.email, acct.imapConfig?.host));
     } catch (error) {
-      logger.warn(`[Vault] account registry unreadable while resolving ids for ${accountLogLabel(accountId)}: ${(error as Error).message}`);
+      logger.warn(`[Vault] account registry unreadable while resolving ids for ${accountLogLabel(accountId)}: ${failureCause(error)}`);
     }
   }
   ids.push(accountIdFor(username, host), accountIdFor(username));
@@ -175,6 +186,25 @@ function legacyVaultIdsOf(acct: RegistryAccount): Set<string> {
     if (smtpConfig?.host) ids.add(accountIdFor(username, smtpConfig.host));
   }
   return ids;
+}
+
+/**
+ * The vault ids a connection that fills `owner`'s runtime may take a saved
+ * password from (CASA 3.1.4; see connect-owner.ts): the owner's own id and, for
+ * an account the registry listed when this process started, the ids older
+ * versions vaulted it under, derived from THAT record (`legacyVaultIdsOf`) —
+ * written before any window existed. Never an id derived from the connect
+ * config, never one derived from a registry row written since, and never
+ * another configured account's own id. An account being added (no registry
+ * row) has only its own id. Reads the registry loudly: throws when it cannot
+ * be read.
+ */
+export function ownerVaultIds(owner: { id: string; account: unknown }): string[] {
+  const atStartup = owner.account ? registryAtStartup?.get(owner.id) : undefined;
+  if (!atStartup) return [owner.id];
+  const others = new Set(readRegistryAccounts().map((a) => a.id));
+  others.delete(owner.id);
+  return [owner.id, ...[...legacyVaultIdsOf(atStartup)].filter((id) => id !== owner.id && !others.has(id))];
 }
 
 /** The startup registry's accounts a password under `id` may belong to; undefined = no snapshot. */
@@ -252,7 +282,7 @@ const TRANSPORT_FIELDS: readonly VaultTransportField[] = ['allowPlaintext'];
 function legacyTransportFor(id: string, kind: VaultCredentialKind, host: string): TransportOptIns | undefined {
   const owners = startupOwners(id);
   if (!owners) {
-    warnOnce(`[Vault] no startup snapshot of the account registry; not using the saved ${kind} password for ${id}`);
+    warnOnce(`[Vault] no startup snapshot of the account registry; not using the saved ${kind} password for ${accountLogLabel(id)}`);
     return undefined;
   }
   const config = owners.map((a) => configOf(a, kind)).find((c) => normalizeHost(c?.host) === host);
@@ -305,23 +335,23 @@ export async function resolveVaultPassword(
         continue;
       }
       if (decision.outcome === 'no-snapshot') {
-        warnOnce(`[Vault] not using the saved ${kind} password under ${id}: the account registry could not be read at startup`);
+        warnOnce(`[Vault] not using the saved ${kind} password under ${accountLogLabel(id)}: the account registry could not be read at startup`);
         continue;
       }
       if (decision.outcome === 'unknown-server') {
         unknownServer = true;
-        warnOnce(`[Vault] not using the saved ${kind} password under ${id} for "${wanted}": the account registry does not say which server it is for`);
+        warnOnce(`[Vault] not using the saved ${kind} password under ${accountLogLabel(id)} for "${hostForLog(wanted)}": the account registry does not say which server it is for`);
         continue;
       }
       await bindAccountSecretHost(id, kind, wanted);
-      logger.info(`[Vault] bound the saved ${kind} password for ${accountLogLabel(id)} to ${wanted} (${decision.because})`);
+      logger.info(`[Vault] bound the saved ${kind} password for ${accountLogLabel(id)} to ${hostForLog(wanted)} (${decision.because})`);
     }
     const transport = await savedTransport(id, kind, entry, wanted);
     if (!transport) continue;
     return { status: 'found', password: entry.password, transport, id, ...(entry.allowInsecureTLS === true ? { legacyInsecureTLS: true } : {}) };
   }
   if (mismatch) {
-    logger.warn(`[Vault] refused the saved ${kind} password for host "${wanted}" — it was saved for "${mismatch}"`);
+    logger.warn(`[Vault] refused the saved ${kind} password for host "${hostForLog(wanted)}" — it was saved for "${hostForLog(mismatch)}"`);
     return { status: 'host-mismatch', boundHost: mismatch };
   }
   return unknownServer ? { status: 'unknown-server' } : { status: 'none' };
@@ -388,8 +418,8 @@ export async function narrowSavedTransport(
   if (!unused.length) return;
   try {
     await narrowAccountSecretTransport(saved.id, kind, saved.password, unused);
-    logger.info(`[Vault] the saved ${kind} password for ${saved.id} connected without ${unused.join(' and ')}; switched it off`);
+    logger.info(`[Vault] the saved ${kind} password for ${accountLogLabel(saved.id)} connected without ${unused.join(' and ')}; switched it off`);
   } catch (error) {
-    logger.warn(`[Vault] could not switch off ${unused.join(' and ')} for ${saved.id}: ${(error as Error).message}`);
+    logger.warn(`[Vault] could not switch off ${unused.join(' and ')} for ${accountLogLabel(saved.id)}: ${failureCause(error)}`);
   }
 }

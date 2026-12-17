@@ -23,7 +23,7 @@ import { app } from 'electron';
 
 import { readBlob, setBlob, writeBlob } from './core-db';
 import { isOsBackedEncryption } from './os-encryption';
-import { sealJson, openJson, type EnvelopeErrors } from './safe-storage-envelope';
+import { noteFirstUnseal, sealJson, openJson, type EnvelopeErrors } from './safe-storage-envelope';
 import { createWriteQueue } from './write-queue';
 const logger = createLogger('secure-credential-store');
 
@@ -110,7 +110,10 @@ const ENVELOPE_ERRORS: EnvelopeErrors = {
 };
 
 function deserialize(buf: Buffer): Vault {
-  return openJson<Vault>(buf, ENVELOPE_ERRORS);
+  const vault = openJson<Vault>(buf, ENVELOPE_ERRORS);
+  // Once per run: the vault is opened on every connect.
+  noteFirstUnseal(logger, 'credential vault', buf);
+  return vault;
 }
 
 /** One-time migration of the legacy secure-credentials.json into the core DB. */
@@ -269,19 +272,39 @@ export async function narrowAccountSecretTransport(
 }
 
 /**
- * Move an account's vaulted secrets from `oldId` to `newId` (account-id
- * canonicalization). No-op if there's nothing under `oldId`. If `newId` already
- * has secrets they win (the old entry is just dropped) — the canonical id is
- * authoritative. Idempotent.
+ * Copy an account's vaulted secrets from `oldId` to `newId` for an account-id
+ * change (`rekeyAccount`), KEEPING the old entry: until the account's mail has
+ * moved, the old id is still the one in use, and a change that stops halfway
+ * must leave it able to sign in. The caller forgets the old entry once the
+ * change is done.
+ *
+ * The old entry wins, kind by kind (and certificate by certificate): an id change
+ * only ever joins two ids of the SAME mailbox (rekeySourceAccount), and the old
+ * id is the one the window has been saving under — whatever `newId` holds is a
+ * copy left by an earlier attempt, or a seeded row's. A kind only `newId` holds
+ * is kept. No-op when `oldId` has nothing.
+ *
+ * THROWS when the vault cannot be read or written (a strict write): a copy that
+ * did not happen must stop the id change before the mail moves. Answers whether
+ * `newId` had no entry before, so a caller undoing the change knows it may
+ * forget the copy.
  */
-export async function rekeyAccountSecrets(oldId: string, newId: string): Promise<void> {
-  if (!oldId || !newId || oldId === newId) return;
+export async function copyAccountSecrets(oldId: string, newId: string): Promise<boolean> {
+  if (!oldId || !newId || oldId === newId) return false;
+  let created = false;
   await writeVault((v) => {
     const old = v[oldId];
     if (!old) return;
-    if (!v[newId]) v[newId] = old;
-    delete v[oldId];
-  });
+    const existing = v[newId];
+    created = !existing;
+    const certificates = { ...existing?.certificates, ...old.certificates };
+    v[newId] = {
+      ...existing,
+      ...old,
+      ...(Object.keys(certificates).length ? { certificates } : {}),
+    };
+  }, { strict: true });
+  return created;
 }
 
 /** Forget one account's secrets (on account removal). */

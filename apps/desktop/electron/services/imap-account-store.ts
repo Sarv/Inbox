@@ -15,11 +15,11 @@ import { existsSync, renameSync } from 'fs';
 import { promises as fs } from 'fs';
 import { join } from 'path';
 
-import { createLogger } from '@sarvinbox/core';
+import { createLogger, errorDiagnostic } from '@sarvinbox/core';
 import { app } from 'electron';
 
 import { getBlob, setBlob, deleteBlob } from './core-db';
-import { sealJson, openJson, type EnvelopeErrors } from './safe-storage-envelope';
+import { noteFirstUnseal, sealJson, openJson, type EnvelopeErrors } from './safe-storage-envelope';
 import { createWriteQueue } from './write-queue';
 const logger = createLogger('imap-account-store');
 
@@ -41,7 +41,10 @@ const ENVELOPE_ERRORS: EnvelopeErrors = {
 };
 
 function deserialize(buf: Buffer): any {
-  return openJson<any>(buf, ENVELOPE_ERRORS);
+  const config = openJson<any>(buf, ENVELOPE_ERRORS);
+  // Once per run (CASA 6.7.1): which store, and how it was protected.
+  noteFirstUnseal(logger, 'saved IMAP sign-in', buf);
+  return config;
 }
 
 // Serialize writes so overlapping connects can't interleave.
@@ -61,7 +64,7 @@ export async function loadImapAccount(): Promise<any | null> {
   const blob = getBlob(BLOB_KEY);
   if (blob) {
     try { return deserialize(blob); }
-    catch (e) { logger.error('[ImapAccountStore] blob decode failed:', e); return null; }
+    catch (e) { logger.error('[ImapAccountStore] blob decode failed:', errorDiagnostic(e)); return null; }
   }
   // No blob yet → migrate a legacy file if present (best-effort).
   const path = legacyFilePath();
@@ -73,7 +76,7 @@ export async function loadImapAccount(): Promise<any | null> {
     logger.info('[ImapAccountStore] migrated imap-account.json into core DB');
     return config;
   } catch (err: any) {
-    if (err?.code !== 'ENOENT') logger.error('[ImapAccountStore] load failed:', err);
+    if (err?.code !== 'ENOENT') logger.error('[ImapAccountStore] load failed:', errorDiagnostic(err));
     return null; // best-effort recovery; renderer falls back to the sign-in dialog
   }
 }
