@@ -16,6 +16,7 @@ import { EmailCard } from './EmailCard';
 import { EmailToolbar } from './EmailToolbar';
 import { FollowUpBanner } from './FollowUpBanner';
 import { useEmailDetail } from './hooks/useEmailDetail';
+import { useMountedOnceShown } from './hooks/useMountedOnceShown';
 import type { EmailReaderOptions } from './reader-options';
 import { ShowOriginalModal } from './ShowOriginalModal';
 import { SignatureDetectionModal } from './SignatureDetectionModal';
@@ -55,6 +56,16 @@ export function EmailDetail(options: EmailReaderOptions = {}) {
     currentUserEmail: ctx?.currentUserEmail ?? '',
     enabled: !!ctx && ctx.chatRules.offerChat && !ctx.chatViewActive,
   });
+
+  // The message card is hidden while the chat is the reading surface. It is
+  // not built until the reader has it on screen in the List (with the thread
+  // loaded), and is then kept, hidden, so Chat ↔ List keeps what it holds —
+  // see useMountedOnceShown.
+  const cardMounted = useMountedOnceShown(
+    ctx?.displayEmail?.id,
+    !!ctx && !ctx.chatViewActive,
+    !!ctx && !ctx.loadingThread,
+  );
 
   if (!ctx) {
     return (
@@ -184,10 +195,11 @@ export function EmailDetail(options: EmailReaderOptions = {}) {
             </div>
           )}
 
-          {/* Email Card — hidden when conversation chat view is active, and for a
-              standalone draft (no surrounding conversation) where the draft IS
-              the compose box below, not a read-only message. */}
-          {!isStandaloneDraft && <EmailCard ctx={ctx} />}
+          {/* Email Card — hidden when conversation chat view is active (and
+              not built at all until the reader has shown it: cardMounted), and
+              absent for a standalone draft (no surrounding conversation) where
+              the draft IS the compose box below, not a read-only message. */}
+          {!isStandaloneDraft && cardMounted && <EmailCard ctx={ctx} />}
 
           {/* Inline Reply for main email — hidden in conversation mode. The
               chat view mounts every box this one does not (chatMountsComposer

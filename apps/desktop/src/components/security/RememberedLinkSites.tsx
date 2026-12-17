@@ -16,7 +16,7 @@ function describe(state: SitesState): string {
   if (state.kind === 'loading') return 'Checking…';
   if (state.kind === 'unreadable') return "The list of sites couldn't be read, so every link asks before it opens.";
   if (state.count === 0) return 'None. Every link to another site asks before it opens in your browser.';
-  return `${state.count.toLocaleString()} site${state.count === 1 ? '' : 's'} you chose “Don't ask again” for. Their links open in your browser without asking.`;
+  return `${state.count.toLocaleString()} site${state.count === 1 ? '' : 's'} you chose “Don't ask again” for. Their secure (https) links open in your browser without asking.`;
 }
 
 /**
@@ -70,8 +70,9 @@ export function RememberedLinkSites() {
           <p role="status">{describe(state)}</p>
           <p className="text-xs text-muted-foreground">
             Any other web link shows a warning that names the site before it opens, except the app&apos;s own
-            links (such as sarv.com). Links through a redirect or link-checking service, such as Safe Links,
-            always ask. Links to email addresses open without asking.
+            links (such as sarv.com). Links through a redirect, link-checking or link-shortening service, such
+            as Safe Links or bit.ly, always ask, and so do links that are not secure (http) or go to an unusual
+            port. Links to email addresses open without asking.
           </p>
         </div>
         <button

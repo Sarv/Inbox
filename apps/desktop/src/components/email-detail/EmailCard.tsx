@@ -27,7 +27,7 @@ import { SecurityIndicator } from './SecurityIndicator';
 import { SenderAvatar } from './SenderAvatar';
 import type { EmailDetailContext } from './types';
 import { UnsubscribeButton } from './UnsubscribeButton';
-import { stripSignatureFromHtml, formatRelativeDate, hasLoadedBody } from './utils';
+import { stripSignatureFromHtmlOf, formatRelativeDate, hasLoadedBody } from './utils';
 import { VerifiedBadge } from './VerifiedBadge';
 
 
@@ -66,6 +66,7 @@ export function EmailCard({ ctx }: EmailCardProps) {
   // unsubscribe click only tells a phisher this address is read, so it goes.
   const security = useEmailSecurity({
     accountId,
+    emailId: displayEmail.id,
     fromName: displayEmail.fromName,
     fromAddress: displayEmail.fromAddress,
     authStatus: displayEmail.authStatus,
@@ -112,6 +113,7 @@ export function EmailCard({ ctx }: EmailCardProps) {
                   <span className="truncate">{displayEmail.fromName || displayEmail.fromAddress}</span>
                   <VerifiedBadge email={displayEmail.fromAddress} authStatus={displayEmail.authStatus} />
                   <SecurityIndicator
+                    emailId={displayEmail.id}
                     accountId={accountId}
                     fromName={displayEmail.fromName}
                     fromAddress={displayEmail.fromAddress}
@@ -272,7 +274,7 @@ export function EmailCard({ ctx }: EmailCardProps) {
 
               const signatureEnabled = isSignatureDetectionEnabled();
               const { newContent, hasSignature } = (signatureEnabled && isHtml)
-                ? stripSignatureFromHtml(fullBody)
+                ? stripSignatureFromHtmlOf(displayEmail.id, fullBody)
                 : { newContent: fullBody, hasSignature: false };
 
               const bodyToShow = (hasSignature && !showingSig) ? newContent : fullBody;

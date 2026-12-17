@@ -1,10 +1,13 @@
 // @vitest-environment happy-dom
+import { assessEmailSecurity as libraryAssess } from '@sarv-in/mailguard/security';
 import type { EmailRecord } from '@sarvinbox/core';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { render } from '../../../../helpers/render';
+import { clearSecurityAssessments } from '../../../../../src/utils/email-security';
+import { cleanup, render } from '../../../../helpers/render';
 
 import { ELEVEN_AM, email, TEN_AM } from './email-fixture';
+import { replyChain, withBodyLanded } from './reply-chain-fixture';
 
 /**
  * The thread's replies, in the standard (list) view.
@@ -45,6 +48,13 @@ vi.mock('../../../../../src/utils/sender-identity', () => ({
 vi.mock('../../../../../src/store/email-store', () => ({
   useEmailStore: Object.assign(() => undefined, { getState: () => ({ clearSelectedEmail: vi.fn() }) }),
 }));
+// The security decision itself is real; it is only watched, for the long
+// reply chain below.
+vi.mock('@sarv-in/mailguard/security', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@sarv-in/mailguard/security')>();
+  return { ...actual, assessEmailSecurity: vi.fn(actual.assessEmailSecurity) };
+});
+const decisions = vi.mocked(libraryAssess);
 
 const { ThreadList } = await import('../../../../../src/components/email-detail/ThreadList');
 
@@ -275,6 +285,79 @@ describe('ThreadList — the rows it renders', () => {
     const tieA = email({ id: 'tie-a', date: ELEVEN_AM, rawBody: '<p>a</p>' });
     const view = render(<ThreadList ctx={context([ANCHOR, undated, tieB, tieA], [])} />);
     expect(rowIds(view)).toEqual(['tie-a', 'tie-b', 'aaa-undated']);
+    view.unmount();
+  });
+});
+
+describe('ThreadList — a long reply chain', () => {
+  /** Every reply expanded, as an unread thread opens; a fresh id prefix per test. */
+  const expandedChain = (prefix: string, count = 30) => {
+    const thread = replyChain(count, { idPrefix: prefix });
+    return { thread, ids: thread.map((row) => row.id) };
+  };
+
+  let parses: ReturnType<typeof vi.spyOn> | null = null;
+  // A failed assertion must leave neither a mounted list nor the parse spy behind.
+  afterEach(() => {
+    cleanup();
+    parses?.mockRestore();
+    parses = null;
+  });
+
+  /** Count what rendering costs: security decisions and HTML parses (the quote strip). */
+  const watch = () => {
+    clearSecurityAssessments();
+    decisions.mockClear();
+    const spy = vi.spyOn(DOMParser.prototype, 'parseFromString');
+    parses = spy;
+    return {
+      get decided() { return decisions.mock.calls.length; },
+      get parsed() { return spy.mock.calls.length; },
+    };
+  };
+
+  // Breaks: the list redoes every expanded reply's work whenever it renders —
+  // and it renders on every body that lands and every spinner that starts or
+  // stops. In a long reply chain each of those bodies is the whole
+  // conversation, so an unread thread (every reply expanded) froze for
+  // seconds per render.
+  it('assesses and strips each reply once, however often the list renders', () => {
+    const { thread, ids } = expandedChain('list-rerender');
+    const cost = watch();
+    const view = render(<ThreadList ctx={context(thread, ids)} />);
+    const decided = cost.decided;
+    const parsed = cost.parsed;
+    expect(parsed).toBe(thread.length);
+
+    // A store update: a new array (and new row objects) with the same content.
+    for (let i = 0; i < 4; i += 1) {
+      view.rerender(<ThreadList ctx={context(thread.map((row) => ({ ...row })), ids)} />);
+    }
+
+    expect(cost.decided).toBe(decided);
+    expect(cost.parsed).toBe(parsed);
+    view.unmount();
+  });
+
+  // Breaks: a body landing re-does the whole thread's work (quadratic over the
+  // open), or — worse — does none, leaving that reply with the verdict and the
+  // body it had before its content arrived.
+  it('redoes the work for the reply whose body landed, and only that one', () => {
+    const { thread: full, ids } = expandedChain('list-landing');
+    const waiting = full.map((row, index) => (index === 7 ? { ...row, rawBody: '', cleanBody: '' } : row));
+    const cost = watch();
+    const view = render(<ThreadList ctx={context(waiting, ids)} />);
+    const decided = cost.decided;
+    const parsed = cost.parsed;
+    expect(view.find('#thread-list-landing-7 [data-security-pending]')).not.toBeNull();
+
+    view.rerender(<ThreadList ctx={context(withBodyLanded(waiting, full, 7), ids)} />);
+
+    // Its shield and the thread's banner decision: one each, for that reply.
+    expect(cost.decided - decided).toBe(2);
+    expect(decisions.mock.calls.slice(decided).every(([input]) => input.html === full[7].rawBody)).toBe(true);
+    expect(cost.parsed - parsed).toBe(1);
+    expect(view.find('#thread-list-landing-7 [data-security-level]')).not.toBeNull();
     view.unmount();
   });
 });

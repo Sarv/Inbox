@@ -1,6 +1,6 @@
 // @vitest-environment happy-dom
 // Warming means really splitting bodies, which the library does with the DOM.
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { describe, expect, it } from 'vitest';
 
 import {
   isThreadSegmentWarm,
@@ -11,16 +11,9 @@ import {
   walkChunks,
   warmChatChunk,
 } from '../../../../../src/components/email-detail/chat-prewarm';
-import { populateCacheFromHtml } from '../../../../../src/services/image-cache';
+import { _cacheSize } from '../../../../../src/services/image-cache';
 
 import { email, ME } from './email-fixture';
-
-// Real behaviour, observable: the prewarm has to fill the inline-image cache
-// too, and the only way to see that from outside is to watch the call.
-vi.mock('../../../../../src/services/image-cache', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('../../../../../src/services/image-cache')>();
-  return { ...actual, populateCacheFromHtml: vi.fn(actual.populateCacheFromHtml) };
-});
 
 /** A fresh id per mail — the segment cache is module-level and long-lived. */
 let serial = 0;
@@ -28,10 +21,6 @@ const mail = (body: string) =>
   email({ id: `prewarm-${(serial += 1)}`, rawBody: body });
 
 const BODY = '<p>Some content worth splitting.</p>';
-
-beforeEach(() => {
-  vi.mocked(populateCacheFromHtml).mockClear();
-});
 
 describe('prewarmChunks', () => {
   // Regression: the walk restarts from the top every time a body lands (a new
@@ -90,12 +79,16 @@ describe('warmChatChunk', () => {
   // effect that is itself gated on the chat view being open — so it is the
   // other half of what the click pays for. Warming only the split leaves the
   // click doing a regex sweep of every raw body in the thread.
+  // Observed in the cache itself rather than by watching a call: the walk now
+  // goes through the per-message memo (populateCacheFromBody), and what has to
+  // be true is that the image is there for the view to resolve.
   it('registers the chunk’s inline images too', () => {
-    const each = mail('<img src="data:image/png;base64,AAAA">');
+    const each = mail('<img src="data:image/png;base64,QUJDREVGR0g=">');
+    const before = _cacheSize();
 
     warmChatChunk([each], ME);
 
-    expect(populateCacheFromHtml).toHaveBeenCalledWith(each.rawBody);
+    expect(_cacheSize()).toBe(before + 1);
   });
 });
 

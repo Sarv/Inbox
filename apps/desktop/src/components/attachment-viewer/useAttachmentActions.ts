@@ -1,3 +1,4 @@
+import { ATTACHMENT_CONTENT_MISMATCH_MESSAGE } from '@sarvinbox/core/attachment-kind';
 import { createLogger } from '@sarvinbox/core/logger';
 import { useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 
@@ -83,6 +84,8 @@ const SAFE_ATTACHMENT_ERRORS = new Set([
   'Too many attachment previews. Try again shortly.',
   'Antivirus setup changed. Try again.',
   'Attachment is too large to open or save without scanning.',
+  // The bytes are not the type the name says: download-only (CASA 5.2.1).
+  ATTACHMENT_CONTENT_MISMATCH_MESSAGE,
 ]);
 
 const attachmentError = (error: unknown, action: 'save' | 'open' | 'preview') =>

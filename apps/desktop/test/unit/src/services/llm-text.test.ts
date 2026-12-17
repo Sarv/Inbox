@@ -116,6 +116,29 @@ describe('compressHtmlToPlainTextForLLM — structure and chrome', () => {
   });
 });
 
+// What breaks if these fail: the thread summary keeps a Mailgun open pixel,
+// or a sender's image src of `mailgun` repeated holds the window — the regex
+// this used rescanned the src from every `mailgun` (about 23 s on an
+// M-series Mac at this size, 2026-12-05, past the test timeout).
+describe('compressHtmlToPlainTextForLLM — tracker pixels by the shared test', () => {
+  it('drops a Mailgun open pixel, in any case, and keeps an ordinary image', () => {
+    const out = compressHtmlToPlainTextForLLM([
+      '<p>Hello</p>',
+      '<img src="https://email.mailgun.example.org/o/eJwAbc">',
+      '<img src="https://EMAIL.MAILGUN.EXAMPLE.ORG/O/eJwAbc">',
+      '<img src="https://mailgun.example.org/assets/logo.png">',
+    ].join(''));
+    expect(out).toContain('Hello');
+    expect(out).not.toMatch(/\/o\/eJwAbc/i);
+    expect(out).toContain('![](https://mailgun.example.org/assets/logo.png)');
+  });
+
+  it('reads a src of `mailgun` repeated in one pass', () => {
+    const src = `https://example.com/${'mailgun'.repeat(100_000)}`;
+    expect(compressHtmlToPlainTextForLLM(`<p>Hi</p><img src="${src}">`)).toContain(`![](${src})`);
+  });
+});
+
 describe('compressHtmlToPlainTextForLLM — edge shapes', () => {
   it('drops a pixel declared by its height alone', () => {
     expect(compressHtmlToPlainTextForLLM('<p>Hi</p><img src="https://x.example/p.gif" height="1">')).not.toContain('p.gif');
