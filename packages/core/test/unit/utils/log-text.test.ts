@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { fieldSizesForLog, setFieldNamesForLog, toOneLine, urlSchemeForLog, valueShapeForLog } from '../../../src/utils/log-text';
+import { fieldSizesForLog, hostForLog, setFieldNamesForLog, toOneLine, urlSchemeForLog, valueShapeForLog } from '../../../src/utils/log-text';
 
 // Shared by app.log's renderer-forwarded records and main's Sarv catalog
 // failure lines (server text). Breaks: a crafted or hostile string forges a
@@ -143,5 +143,28 @@ describe('fieldSizesForLog', () => {
     expect(fieldSizesForLog('SENTINEL')).toEqual({});
     expect(fieldSizesForLog(['SENTINEL'])).toEqual({});
     expect(fieldSizesForLog({})).toEqual({});
+  });
+});
+
+// Breaks: a server name the window sent (a compromised window, or a saved
+// setting) starts a fake line in app.log — e.g. a host ending in
+// "\n[ERROR] [main] …" — or floods it with a megabyte "host".
+describe('hostForLog', () => {
+  it('keeps a real server name as it is', () => {
+    expect(hostForLog('imap.example.org')).toBe('imap.example.org');
+  });
+  it('escapes line breaks and control characters', () => {
+    expect(hostForLog('evil.example\n[ERROR] [main] forged')).toBe('evil.example\\n[ERROR] [main] forged');
+    expect(hostForLog('a\u001b[31mb')).toBe('a\\u001b[31mb');
+  });
+  it('cuts anything longer than a DNS name can be', () => {
+    const out = hostForLog('a'.repeat(10_000));
+    expect(out.length).toBe(254);
+    expect(out.endsWith('…')).toBe(true);
+  });
+  it('names the type of a value that is not text, and is empty for none', () => {
+    expect(hostForLog(undefined)).toBe('');
+    expect(hostForLog(null)).toBe('');
+    expect(hostForLog(42)).toBe('(number)');
   });
 });

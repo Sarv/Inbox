@@ -1,10 +1,10 @@
 // MIME parser - parses email structure and content
 
-import { simpleParser, ParsedMail, Attachment, AddressObject, Headers } from 'mailparser';
+import type { ParsedMail, Attachment, AddressObject, Headers } from 'mailparser';
 
 import type { EmailAddress } from '../types/imap';
 import { logger } from '../utils/logger';
-import { SIMPLE_PARSER_OPTIONS } from '../utils/mail-parse';
+import { parseMail } from '../utils/parse-mail';
 
 /**
  * Parsed email content
@@ -105,7 +105,7 @@ export class MimeParser {
    */
   async parse(rawMessage: string | Buffer): Promise<ParsedEmail> {
     try {
-      const parsed = await simpleParser(rawMessage, SIMPLE_PARSER_OPTIONS);
+      const parsed = await parseMail(rawMessage);
       return this.convertParsedMail(parsed);
     } catch (error) {
       logger.error('Error parsing MIME message:', error);

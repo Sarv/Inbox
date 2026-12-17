@@ -1,0 +1,297 @@
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+
+import { MailParser, simpleParser } from 'mailparser';
+import { describe, expect, it, vi } from 'vitest';
+
+import {
+  HTML_MAIL_CORPUS,
+  NON_HTML_MESSAGES,
+  htmlOnlyMessage,
+  multipartMessages,
+  randomHtmlBodies,
+  replyChainHtml,
+} from '../../../src/test-support/html-mail-corpus';
+import { measureParserStackWork } from '../../../src/test-support/parser-stack-work';
+import { OVERLOADED_CONVERSION_DEPTH } from '../../../src/utils/html-text';
+import { MAX_HTML_PARSE_BYTES, SIMPLE_PARSER_OPTIONS } from '../../../src/utils/mail-parse';
+import { parseMail } from '../../../src/utils/parse-mail';
+
+// parseMail is every parse of a message's source in the app: ingest's body
+// parse and its charset repair, the attachment download fallback, the MIME
+// parser and the PGP reader. Two promises, both pinned here:
+//   1. For every message, it returns exactly what simpleParser returned, field
+//      by field. There is no backfill: clean_body, the snippet and search text
+//      are derived from `text` once, at ingest, and a changed `text` would
+//      split old mail from new for good.
+//   2. A body built to make htmlparser2's stack quadratic (elements never
+//      closed, end tags that close nothing) is read in linear work, and its
+//      words still reach `text`.
+
+/** simpleParser as every call site used to call it: the reference. */
+const reference = (source: Buffer | string) => simpleParser(source, SIMPLE_PARSER_OPTIONS);
+
+const PGP_FIXTURES = ['gpg-signed.eml', 'gpg-encrypted-signed.eml'].map((name) =>
+  readFileSync(join(__dirname, '../pgp/fixtures', name)));
+
+/** Every message of the identity corpus, named for the failure message. */
+function identityCorpus(): Array<[string, Buffer]> {
+  const messages: Array<[string, Buffer]> = [...NON_HTML_MESSAGES];
+  PGP_FIXTURES.forEach((source, index) => messages.push([`pgp fixture ${index}`, source]));
+  HTML_MAIL_CORPUS.forEach((html, index) => {
+    messages.push([`html-only #${index}`, htmlOnlyMessage(html)]);
+    for (const [shape, source] of multipartMessages(html)) messages.push([`${shape} #${index}`, source]);
+  });
+  // The encodings a body arrives in: the HTML is decoded before it is read.
+  messages.push(['html-only, base64', htmlOnlyMessage(HTML_MAIL_CORPUS[HTML_MAIL_CORPUS.length - 1] as string, 'base64')]);
+  messages.push(['html-only, quoted-printable', htmlOnlyMessage(HTML_MAIL_CORPUS[8] as string, 'quoted-printable')]);
+  return messages;
+}
+
+describe('parseMail — ordinary mail parses exactly as simpleParser parsed it', () => {
+  // THE identity: every field (text, html, textAsHtml, attachments with their
+  // bytes and checksums, headers, addresses) equal to simpleParser's, keys
+  // present or absent alike. Breaks if the linear conversion changes one
+  // character of anyone's text, if the HTML or an attachment is taken from
+  // the normalised copy, or if a mailparser upgrade changes simpleParser in a
+  // way parseMail does not follow.
+  it.each(identityCorpus())('%s', async (_name, source) => {
+    const ours = await parseMail(source);
+    const theirs = await reference(source);
+    expect(ours).toStrictEqual(theirs);
+  });
+
+  // The shapes nobody wrote down: random markup with tags closed, closed
+  // twice and closed when never opened, as an HTML-only message and beside a
+  // text part. Breaks if normalising changes how html-to-text reads any of it.
+  it('parses 300 random bodies exactly as simpleParser did', async () => {
+    const mismatches: string[] = [];
+    for (const html of randomHtmlBodies(300)) {
+      for (const source of [htmlOnlyMessage(html), (multipartMessages(html)[1] as [string, Buffer])[1]]) {
+        const ours = await parseMail(source);
+        const theirs = await reference(source);
+        if (ours.text !== theirs.text || ours.html !== theirs.html || ours.textAsHtml !== theirs.textAsHtml) mismatches.push(html);
+      }
+    }
+    expect(mismatches).toEqual([]);
+  });
+
+  // Breaks if the corpus stops exercising the conversion it exists to pin:
+  // the HTML-only and text-beside-HTML shapes must really put the HTML's
+  // words into `text` (simpleParser's own behaviour, which parseMail repeats).
+  it('really converts HTML in the shapes mailparser converts', async () => {
+    const html = '<p>converted <b>words</b></p>';
+    expect((await parseMail(htmlOnlyMessage(html))).text).toBe('converted words');
+    const [, mixed] = multipartMessages(html)[1] as [string, Buffer];
+    expect((await parseMail(mixed)).text).toContain('converted words');
+    const [, bounce] = multipartMessages(html)[3] as [string, Buffer];
+    expect((await parseMail(bounce)).text).toContain('converted words');
+    const [, alternative] = multipartMessages(html)[0] as [string, Buffer];
+    expect((await parseMail(alternative)).text).not.toContain('converted');
+  });
+
+  // Breaks if the guard against multiplying nesting (htmlForTextConversion)
+  // starts flattening ordinary mail: a long, large thread, a blockquote per
+  // reply, still parses exactly as simpleParser parsed it.
+  it('parses a 2.6 MB, 56-reply thread exactly as simpleParser did', async () => {
+    const source = htmlOnlyMessage(replyChainHtml(56, 24_000));
+    expect(await parseMail(source)).toStrictEqual(await reference(source));
+  });
+
+  // Breaks if a string source (the MIME parser takes one) parses differently
+  // from the same bytes as a Buffer.
+  it('parses a string source as simpleParser does', async () => {
+    const source = htmlOnlyMessage('<p>from a string</p>').toString('utf8');
+    expect(await parseMail(source)).toStrictEqual(await reference(source));
+  });
+
+  // Idempotent re-run: the parse restores what it swaps in, so the same
+  // source parses the same way twice, and parses running at once (the sync
+  // pool parses several messages together) do not share any state.
+  it('parses the same source the same way again, and in parallel', async () => {
+    const sources = HTML_MAIL_CORPUS.slice(0, 12).map((html) => htmlOnlyMessage(`${html}</b></span>`));
+    const first = await Promise.all(sources.map((source) => parseMail(source)));
+    const second = await Promise.all(sources.map((source) => parseMail(source)));
+    expect(second).toStrictEqual(first);
+    for (const [index, source] of sources.entries()) {
+      expect(first[index]).toStrictEqual(await reference(source));
+    }
+  });
+});
+
+describe('parseMail — failures are the ones simpleParser had', () => {
+  // Breaks if a missing source (a caller bug) stops failing loudly: the MIME
+  // parser relies on the throw to report it.
+  it('throws for a missing source, as simpleParser does', () => {
+    expect(() => reference(null as unknown as string)).toThrow('Input cannot be null or undefined.');
+    expect(() => parseMail(null as unknown as string)).toThrow('Input cannot be null or undefined.');
+    expect(() => parseMail(undefined as unknown as string)).toThrow(TypeError);
+  });
+
+  // Breaks if the 5 MB cap on converted HTML is lost (the original DoS guard)
+  // or if parseMail starts accepting what simpleParser refused: an HTML part
+  // over the cap that mailparser would convert still rejects the parse.
+  it('rejects an HTML-only message over the HTML cap, as simpleParser does', async () => {
+    const source = htmlOnlyMessage(`<p>${'a'.repeat(MAX_HTML_PARSE_BYTES)}</p>`);
+    await expect(reference(source)).rejects.toThrow('HTML too long for parsing');
+    await expect(parseMail(source)).rejects.toThrow('HTML too long for parsing');
+  });
+
+  // Breaks if a failure while inlining cid: images (mailparser's last step)
+  // stops failing the parse and resolves a half-built message instead.
+  it('rejects when inlining images fails, as simpleParser does', async () => {
+    const failure = new Error('inline failed');
+    const spy = vi.spyOn(MailParser.prototype as unknown as { updateImageLinks: (...args: unknown[]) => void }, 'updateImageLinks')
+      .mockImplementation((_replace: unknown, done: unknown) => (done as (error: unknown) => void)(failure));
+    try {
+      const source = htmlOnlyMessage('<p>x</p>');
+      await expect(reference(source)).rejects.toBe(failure);
+      await expect(parseMail(source)).rejects.toBe(failure);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  // Breaks if an oversized HTML part that is never converted (it has a text
+  // alternative) starts failing the parse: simpleParser accepted it.
+  it('accepts an oversized HTML part that has a text alternative, as simpleParser does', async () => {
+    const [, source] = multipartMessages(`<p>${'a'.repeat(MAX_HTML_PARSE_BYTES)}</p>`)[0] as [string, Buffer];
+    const ours = await parseMail(source);
+    expect(ours).toStrictEqual(await reference(source));
+    expect(ours.text).toContain('The plain version');
+  });
+});
+
+/**
+ * The most a parser's stack may hold: the 512 levels normalising keeps, plus
+ * the empty paragraph a `</p>` with nothing to close opens for a moment.
+ */
+const MAX_STACK = 512 + 1;
+
+/** Each hostile shape, as the unit it repeats. */
+const HOSTILE_BODIES: Array<[string, (n: number) => string]> = [
+  ['elements never closed', (n) => '<span>word '.repeat(n)],
+  ['elements followed by end tags that close nothing', (n) => '<span>word </b>'.repeat(n)],
+  ['links never closed', (n) => '<a href="https://example.com/">word '.repeat(n)],
+  // Each `</p>` with no paragraph open searches the whole stack, then opens
+  // and closes one: 1.5 MB of this held the parse for 48 s before the fix.
+  ['paragraph ends that close nothing, deep inside elements', (n) => `${'<div>word '.repeat(n)}${'</p>'.repeat(n)}`],
+];
+
+describe('parseMail — a hostile body is read in linear work', () => {
+  // THE regression (CASA re-validation, ingest DoS): any sender could make
+  // ingest's HTML-to-text conversion quadratic. Measured before the fix with
+  // the app's own libraries: 1.5 MB of these held the main process for
+  // seconds, then html-to-text overflowed its stack, the parse failed and the
+  // raw MIME source was stored as the body. Now doubling the body may at most
+  // double the parser's stack work, the stack never holds more than 512
+  // elements, and every word of the body reaches `text`.
+  it.each(HOSTILE_BODIES)('%s', async (_shape, body) => {
+    const n = 4000;
+    let once: Awaited<ReturnType<typeof parseMail>> | undefined;
+    let twice: Awaited<ReturnType<typeof parseMail>> | undefined;
+    const workOnce = await measureParserStackWork(async () => {
+      once = await parseMail(htmlOnlyMessage(body(n)));
+    });
+    const workTwice = await measureParserStackWork(async () => {
+      twice = await parseMail(htmlOnlyMessage(body(2 * n)));
+    });
+    expect(workOnce.parsers).toBeGreaterThan(0);
+    expect(workTwice.entries).toBeLessThanOrEqual(2.2 * workOnce.entries);
+    expect(workTwice.deepest).toBeLessThanOrEqual(MAX_STACK);
+    expect(once?.text?.match(/word/g)).toHaveLength(n);
+    expect(twice?.text?.match(/word/g)).toHaveLength(2 * n);
+    // The HTML itself is kept as written: only the text is read normalised.
+    expect(twice?.html).toBe(`${body(2 * n)}\n`);
+  });
+
+  // The same regression for an HTML part beside a text part, which mailparser
+  // converts too (a bounce quoting a hostile message, for one).
+  it('keeps a hostile HTML part beside a text part linear too', async () => {
+    const body = (n: number): string => '<span>word </b>'.repeat(n);
+    const [, small] = multipartMessages(body(4000))[3] as [string, Buffer];
+    const [, large] = multipartMessages(body(8000))[3] as [string, Buffer];
+    let parsed: Awaited<ReturnType<typeof parseMail>> | undefined;
+    const once = await measureParserStackWork(() => parseMail(small));
+    const twice = await measureParserStackWork(async () => {
+      parsed = await parseMail(large);
+    });
+    expect(twice.entries).toBeLessThanOrEqual(2.2 * once.entries);
+    expect(twice.deepest).toBeLessThanOrEqual(MAX_STACK);
+    expect(parsed?.text).toContain('Your message could not be delivered.');
+    expect(parsed?.text?.match(/word/g)).toHaveLength(8000);
+  });
+
+  // Breaks if the counter stops seeing mailparser's parser (a moved module, a
+  // second copy), which would let every linear-work assertion above pass on
+  // nothing: simpleParser on a body as written must register its quadratic
+  // work. Kept small, it is the cost the fix removes.
+  it('sees the quadratic work simpleParser does on the same body', async () => {
+    const body = (n: number): string => '<span>word </b>'.repeat(n);
+    const once = await measureParserStackWork(() => reference(htmlOnlyMessage(body(600))));
+    const twice = await measureParserStackWork(() => reference(htmlOnlyMessage(body(1200))));
+    expect(once.parsers).toBeGreaterThan(0);
+    expect(twice.entries).toBeGreaterThan(3.5 * once.entries);
+    expect(twice.deepest).toBe(1200);
+  });
+});
+
+describe('parseMail — nesting that makes the converter multiply a body is bounded', () => {
+  // THE regression (CASA re-validation, ingest DoS): nesting under 512 deep
+  // needs no normalising, yet mailparser's converter (html-to-text, wrapping
+  // at 80) multiplies the body by its depth. Measured before the fix with 1.5
+  // MB of words: 500 nested links took the app's whole 2 GB heap (the process
+  // ends), 500 nested blockquotes made 76 MB of text in 7 s, 56 blockquotes
+  // around a line break per word ended the process too; and normalising a
+  // deeper body leaves it 512 deep, so the hostile bodies above would have
+  // gone from "rejected" to that. Now every word still reaches `text`, and
+  // the text stays within a small multiple of the words.
+  it.each([
+    ['nested links', `${'<a href="https://example.com/">'.repeat(500)}${'word '.repeat(60_000)}`],
+    ['nested blockquotes', `${'<blockquote>'.repeat(500)}${'word '.repeat(60_000)}`],
+    ['nested lists', `${'<ol><li>'.repeat(500)}${'word '.repeat(120_000)}`],
+    ['blockquotes around a line break per word', `${'<blockquote>'.repeat(56)}${'word<br>'.repeat(120_000)}`],
+  ])('%s', async (_shape, html) => {
+    const words = (html.match(/word/g) ?? []).length;
+    const parsed = await parseMail(htmlOnlyMessage(html));
+    expect(parsed.text?.match(/word/g)).toHaveLength(words);
+    expect(parsed.text?.length).toBeLessThanOrEqual(5 * words * 'word '.length);
+    // The converter writes a link's href after its text, once per link it
+    // was given: at most the flattened depth of them, not 500.
+    expect((parsed.text ?? '').split('[https://example.com/]').length - 1).toBeLessThanOrEqual(OVERLOADED_CONVERSION_DEPTH);
+    expect(parsed.html).toBe(`${html}\n`);
+  });
+
+  // THE regression (CASA re-validation review), on the ingest path: a body
+  // over the load was flattened with its block tags removed and nothing in
+  // their place, so the `text` mailparser builds (clean_body, snippets,
+  // search, AI input) read "Row 17.50" for a table's "Row 1 | 7.50", ran
+  // paragraphs together, and showed a <style> inside <body> as text. A reply
+  // chain of about 130 replies (2.6 MB) is over the load.
+  it('keeps the words of an overloaded reply chain apart, and its style sheets out', async () => {
+    const html = `<html><body><style>.leak{color:red}</style>${replyChainHtml(130, 10_000)}</body></html>`;
+    const text = (await parseMail(htmlOnlyMessage(html))).text ?? '';
+    for (let r = 0; r < 3; r += 1) expect(text).not.toContain(`Row ${r}${r * 7}.50`);
+    expect(text).not.toContain('Friday.Thanks');
+    expect(text).not.toContain('.leak');
+    expect(text).toContain('Reply 130: thanks');
+  });
+
+  // Breaks if flattening lengthens a body under mailparser's HTML cap past
+  // it (a `<br>` for each bare `<p>`): mailparser then emits "HTML too long
+  // for parsing" and the whole message fails to parse, where it parsed before.
+  it('parses an overloaded body just under the HTML cap, whose flattening is longer', async () => {
+    const html = `${'<blockquote>'.repeat(500)}${'<p>x'.repeat(1_250_000)}`;
+    expect(html.length).toBeLessThan(MAX_HTML_PARSE_BYTES);
+    const parsed = await parseMail(htmlOnlyMessage(html));
+    expect((parsed.text ?? '').match(/x/g)!.length).toBeGreaterThan(1_000_000);
+  }, 120_000); // a 5 MB message: room for a slow machine, not a limit on the work
+
+  // Breaks if the shape stops showing what the guard is for: simpleParser
+  // multiplied the same kind of body by its depth.
+  it('multiplied such a body before', async () => {
+    const source = htmlOnlyMessage(`${'<blockquote>'.repeat(200)}${'word '.repeat(150_000)}`);
+    expect((await reference(source)).text?.length).toBeGreaterThan(15 * 150_000 * 'word '.length);
+    expect((await parseMail(source)).text?.length).toBeLessThan(2 * 150_000 * 'word '.length);
+  });
+});
