@@ -40,7 +40,7 @@ vi.mock('../../../../electron/shared', () => ({
   setSmtpClient: vi.fn(),
   setSmtpClientFor: vi.fn(),
   getMainWindow: vi.fn(),
-  getCurrentAccountId: vi.fn(() => 'acct-1'),
+  getCurrentAccountId: vi.fn(() => 'acct-me-gmail-com--imap-gmail-com'),
   getSystemSuspended: () => false,
 }));
 vi.mock('../../../../electron/services/oauth-token-store', () => ({
@@ -48,6 +48,17 @@ vi.mock('../../../../electron/services/oauth-token-store', () => ({
   saveAccount: async () => {},
   removeAccount: async () => false,
   listAccounts: async () => [],
+}));
+// The accounts the connects below are for: Gmail accounts signed in with
+// OAuth, ids made from their address. A token goes only to the account whose
+// sending slot the connect fills, for its own address (CASA 3.1.4,
+// connect-owner-binding.test.ts).
+vi.mock('../../../../electron/services/accounts-registry', () => ({
+  readRegistryAccounts: () => ['me@gmail.com', 'you@gmail.com'].map((email) => ({
+    id: `acct-${email.replace(/[^a-z0-9]+/g, '-')}--imap-gmail-com`, email, smtpConfig: null, smtpConfigured: false,
+    imapConfig: { host: 'imap.gmail.com', port: 993, username: email, authMethod: 'oauth2', oauthProvider: 'gmail' },
+  })),
+  registryAccountEmail: () => '',
 }));
 vi.mock('../../../../electron/services/network-readiness', () => ({ waitForNetworkReady: async () => true }));
 vi.mock('../../../../electron/services/unified-pipeline-service', () => ({ getPipelineUserName: vi.fn(() => 'Me') }));
@@ -72,6 +83,8 @@ import { registerSmtpHandlers, sendEmailFromMain } from '../../../../electron/ip
 const NOW_SEC = Math.floor(Date.now() / 1000);
 const GMAIL = { host: 'smtp.gmail.com', port: 465, secure: true, username: 'me@gmail.com', authMethod: 'oauth2', oauthProvider: 'gmail' };
 const EVIL = { ...GMAIL, host: 'smtp.evil.example' };
+/** A second Gmail account, for send-as (smtp:connectFor). */
+const SECOND = { id: 'acct-you-gmail-com--imap-gmail-com', config: { ...GMAIL, username: 'you@gmail.com' } };
 
 beforeEach(() => {
   h.handlers.clear();
@@ -105,14 +118,14 @@ describe('smtp:connect', () => {
 describe('smtp:connectFor (multi-account send-as)', () => {
   // Breaks: the second account's sending stops working.
   it('connects another account with the token for its provider\'s host', async () => {
-    const res = await h.handlers.get('smtp:connectFor')!({}, 'acct-2', GMAIL);
+    const res = await h.handlers.get('smtp:connectFor')!({}, SECOND.id, SECOND.config);
     expect(res).toEqual({ success: true });
     expect(h.connect).toHaveBeenCalledWith(expect.objectContaining({ accessToken: 'gmail-token' }));
   });
 
   // Breaks: the send-as path becomes the unguarded way round smtp:connect.
   it('refuses a foreign host without reading the token store or dialling', async () => {
-    const res = await h.handlers.get('smtp:connectFor')!({}, 'acct-2', EVIL);
+    const res = await h.handlers.get('smtp:connectFor')!({}, SECOND.id, { ...SECOND.config, host: 'smtp.evil.example' });
     expect(res.success).toBe(false);
     expect(h.getAccount).not.toHaveBeenCalled();
     expect(h.connect).not.toHaveBeenCalled();

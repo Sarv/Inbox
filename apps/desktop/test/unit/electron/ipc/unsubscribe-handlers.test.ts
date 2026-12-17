@@ -24,6 +24,7 @@ const h = vi.hoisted(() => ({
   handlers: new Map<string, (...a: any[]) => any>(),
   emails: new Map<string, Record<string, unknown>>(),
   otherEmails: new Map<string, Record<string, unknown>>(),
+  thirdEmails: new Map<string, Record<string, unknown>>(),
   // The external-link gate. Its own rules are tested in external-link-gate.test.ts.
   openExternal: vi.fn(async (_url: string, _parent: unknown): Promise<string> => 'opened'),
   window: { id: 'main-window' },
@@ -50,7 +51,21 @@ vi.mock('../../../../electron/shared', () => ({
   requireStorage: () => ({ getEmail: async (id: string) => h.emails.get(id) ?? null }),
   getStorageFor: (id: string) =>
     id === 'acct-2' ? { getEmail: async (emailId: string) => h.otherEmails.get(emailId) ?? null } : null,
+  getSyncEngine: () => null,
+  getSyncEngineFor: () => null,
+  getAllAccountRuntimes: () => new Map(),
   getCurrentAccountId: () => 'acct-1',
+}));
+// The REAL account-target resolution (strict: a named account is that account
+// or an error) over a registry that lists acct-1, acct-2, acct-3 and acct-held:
+// acct-3 configured but with no runtime open until asked for, acct-held
+// configured but not openable (held for maintenance).
+vi.mock('../../../../electron/services/accounts-registry', () => ({
+  isRegisteredAccountId: (id: string) => ['acct-1', 'acct-2', 'acct-3', 'acct-held'].includes(id),
+}));
+vi.mock('../../../../electron/services/accounts-runtime', () => ({
+  ensureAccountRuntime: vi.fn(async (id: string) =>
+    id === 'acct-3' ? { storage: { getEmail: async (emailId: string) => h.thirdEmails.get(emailId) ?? null }, syncEngine: null } : null),
 }));
 vi.mock('../../../../electron/services/outbox-service', () => ({
   getOutboxQueue: () => ({ enqueueAndSend: h.enqueueAndSend }),
@@ -62,6 +77,7 @@ vi.mock('../../../../electron/services/unsubscribe-service', () => ({
 }));
 
 import { registerUnsubscribeHandlers } from '../../../../electron/ipc/unsubscribe-handlers';
+import { ACCOUNT_UNAVAILABLE_MESSAGE } from '../../../../electron/services/account-target';
 
 registerUnsubscribeHandlers();
 const run = (emailId: string, route: string, accountId?: string) =>
@@ -70,6 +86,7 @@ const run = (emailId: string, route: string, accountId?: string) =>
 beforeEach(() => {
   h.emails.clear();
   h.otherEmails.clear();
+  h.thirdEmails.clear();
   h.notified = 0;
   vi.clearAllMocks();
   h.openExternal.mockResolvedValue('opened');
@@ -151,6 +168,46 @@ describe('unsubscribe:run', () => {
       expect.objectContaining({ to: ['leave@other.example'], accountId: 'acct-2' }),
     );
     expect(h.enqueueAndSend).not.toHaveBeenCalled();
+  });
+
+  // Breaks: THE regression (CASA 3.1.4) — a named account that is not
+  // configured fell back to the ACTIVE account's database, so an active
+  // message's id paired with a wrong account id ran its one-click POST (or
+  // opened its page) under another account's name. A named account is that
+  // account or an error; nothing is read, posted, opened or sent.
+  // Changed deliberately (1.5.3): the refusal is fixed words
+  // (ACCOUNT_UNAVAILABLE_MESSAGE, an AccountUnavailableError). It used to be
+  // "Account <id> is not available", and an id spells its owner's address —
+  // shown in the window and written to app.log by every caller that logged it.
+  it.each([
+    ['not configured', 'acct-ghost'],
+    ['configured but not openable', 'acct-held'],
+  ])('refuses an account that is %s without falling back', async (_label, accountId) => {
+    h.emails.set('list-1', { id: 'list-1', listUnsubscribe: '<mailto:leave@brand.example>' });
+
+    for (const [emailId, route] of [['bulk-1', 'one-click'], ['bulk-1', 'page'], ['list-1', 'mailto']]) {
+      expect(await run(emailId, route, accountId)).toEqual({ success: false, error: ACCOUNT_UNAVAILABLE_MESSAGE });
+    }
+    expect(h.postOneClick).not.toHaveBeenCalled();
+    expect(h.openExternal).not.toHaveBeenCalled();
+    expect(h.enqueueAndSend).not.toHaveBeenCalled();
+    expect(h.otherEnqueueAndSend).not.toHaveBeenCalled();
+  });
+
+  // Multi-account: a configured account with no runtime open yet is opened and
+  // read — its own message, never the active account's of the same id.
+  it('reads a configured account whose runtime was not open yet from its own database', async () => {
+    h.thirdEmails.set('bulk-3', { id: 'bulk-3', listUnsubscribe: ONE_CLICK_HEADER, listUnsubscribePost: ONE_CLICK_BODY });
+
+    expect(await run('bulk-3', 'one-click', 'acct-3')).toEqual({ success: true, route: 'one-click' });
+    // The active account's message of that id is not this account's: not found.
+    expect(await run('bulk-1', 'one-click', 'acct-3')).toEqual({ success: false, error: 'Email not found' });
+    expect(h.postOneClick).toHaveBeenCalledTimes(1);
+  });
+
+  // Naming the active account is the same as naming none.
+  it('reads the active account when it is named', async () => {
+    expect(await run('bulk-1', 'one-click', 'acct-1')).toEqual({ success: true, route: 'one-click' });
   });
 
   it('refuses a route the message does not offer at all', async () => {

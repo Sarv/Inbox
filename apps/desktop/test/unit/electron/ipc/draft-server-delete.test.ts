@@ -47,7 +47,7 @@ vi.mock('../../../../electron/services/outbox-service', () => ({
 vi.mock('../../../../electron/services/accounts-runtime', () => ({ ensureAccountRuntime: vi.fn() }));
 vi.mock('../../../../electron/services/account-target', () => ({ resolveNamedOrActiveAccountTarget: vi.fn() }));
 
-import { registerDraftHandlers, serverDeletableUids } from '../../../../electron/ipc/draft-handlers';
+import { deleteDraftUids, registerDraftHandlers, serverDeletableUids } from '../../../../electron/ipc/draft-handlers';
 import { resolveNamedOrActiveAccountTarget } from '../../../../electron/services/account-target';
 
 describe('serverDeletableUids', () => {
@@ -114,7 +114,7 @@ describe('drafts:delete — durability of the server removal', () => {
 
     const res = await callDelete({ threadId: 't-1', accountId: 'acct-1' });
 
-    expect(deleteEmail).toHaveBeenCalledWith('Drafts', 41);
+    expect(deleteEmail).toHaveBeenCalledWith('Drafts', 41, '<d1@x>'); // CHANGED: + the draft's Message-ID, so the queue can find it again after a UIDVALIDITY reset
     expect(res).toMatchObject({ success: true, imap: false, queued: 1 });
   });
 
@@ -136,7 +136,7 @@ describe('drafts:delete — durability of the server removal', () => {
 
     const res = await callDelete({ threadId: 't-1', accountId: 'acct-1' });
 
-    expect(deleteEmail).toHaveBeenCalledWith('Drafts', 41);
+    expect(deleteEmail).toHaveBeenCalledWith('Drafts', 41, '<d1@x>'); // CHANGED: + the draft's Message-ID, so the queue can find it again after a UIDVALIDITY reset
     expect(res).toMatchObject({ success: true, imap: false, queued: 1 });
   });
 
@@ -219,5 +219,60 @@ describe('drafts:delete — durability of the server removal', () => {
     const res = await callDelete({ threadId: 't-1', accountId: 'acct-1' });
 
     expect(res).toMatchObject({ success: true, imap: false, queued: 0 });
+  });
+});
+
+
+// What breaks if this fails: discarding a draft permanently removes OTHER
+// messages in Drafts. The fallback for a connection without its own exact
+// delete was STORE \\Deleted + a plain EXPUNGE, and a plain EXPUNGE removes
+// every message marked \\Deleted in the folder — including ones another email
+// app marked for deletion and kept.
+describe('draft server delete never expunges other \\Deleted mail', () => {
+  /** A Drafts folder on a server without UIDPLUS: 41 is ours, 50 another app marked deleted, 60 a live draft. */
+  const draftsServer = () => {
+    const flags = new Map<number, Set<string>>([[41, new Set()], [50, new Set(['\\Deleted'])], [60, new Set()]]);
+    const conn = {
+      selectFolder: vi.fn(async () => ({})),
+      deleteMessages: vi.fn(async (uids: number[]) => { for (const u of uids) flags.get(u)?.add('\\Deleted'); }),
+      addFlags: vi.fn(async (uids: number[], f: string[]) => { for (const u of uids) for (const x of f) flags.get(u)?.add(x); }),
+      removeFlags: vi.fn(async (uids: number[], f: string[]) => { for (const u of uids) for (const x of f) flags.get(u)?.delete(x); }),
+      search: vi.fn(async (c: { deleted?: boolean }) => (c.deleted ? [...flags].filter(([, f]) => f.has('\\Deleted')).map(([u]) => u) : [])),
+      expunge: vi.fn(async () => { for (const [u, f] of [...flags]) if (f.has('\\Deleted')) flags.delete(u); }),
+      hasCapability: () => false,
+    };
+    return { conn, flags };
+  };
+
+  it('deleteDraftUids removes exactly the draft, and leaves the other marked message marked', async () => {
+    const { conn, flags } = draftsServer();
+    await deleteDraftUids(conn, [41], 'Drafts');
+    expect([...flags.keys()].sort()).toEqual([50, 60]);
+    expect([...flags.get(50)!]).toEqual(['\\Deleted']);
+  });
+
+  it('uses the connection\'s own exact delete when it has one', async () => {
+    const deleteAndExpunge = vi.fn(async () => {});
+    await deleteDraftUids({ deleteAndExpunge }, [41], 'Drafts');
+    expect(deleteAndExpunge).toHaveBeenCalledWith([41]);
+  });
+
+  it('drafts:delete through a connection without its own delete removes only the draft', async () => {
+    h.handlers.clear();
+    registerDraftHandlers();
+    const { conn, flags } = draftsServer();
+    const rows = [{ message_id: '<d1@x>', uid: 41 }];
+    vi.mocked(resolveNamedOrActiveAccountTarget).mockResolvedValue({
+      storage: {
+        db: { prepare: (sql: string) => ({ all: () => (/SELECT message_id/.test(sql) ? rows : []), get: () => rows[0], run: () => ({ changes: 1 }) }) },
+        getFolders: async () => [{ id: 'f1', name: 'Drafts', path: 'Drafts', type: 'drafts' }],
+      },
+      syncEngine: { isConnected: () => true, deleteEmail: vi.fn(), getClient: () => conn },
+    } as any);
+
+    const res = await (h.handlers.get('drafts:delete')!({}, { threadId: 't-1', accountId: 'acct-1' }) as Promise<any>);
+
+    expect(res).toMatchObject({ success: true, imap: true, deleted: 1 });
+    expect([...flags.keys()].sort()).toEqual([50, 60]);
   });
 });

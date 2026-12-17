@@ -72,12 +72,13 @@ function mailbox(): Db {
   return db;
 }
 
-function addRow(db: Db, row: { id: string; tags: string; uid: number; subject?: string; to?: string; inReplyTo?: string }) {
+/** A row filed in `folder` (default INBOX) — the folder its `uid` is a UID in. */
+function addRow(db: Db, row: { id: string; tags: string; uid: number; folder?: string; subject?: string; to?: string; inReplyTo?: string }) {
   db.prepare(`
     INSERT INTO emails (id, message_id, thread_id, folder_id, tags, from_address, to_address, subject, date,
                         clean_body, raw_body, content_type, content_hash, uid, in_reply_to)
-    VALUES (?, ?, 't-1', 'f-inbox', ?, 'me@x.com', ?, ?, ?, 'body', 'body', 'text', ?, ?, ?)
-  `).run(row.id, `<${row.id}@x>`, row.tags, row.to ?? 'them@y.com', row.subject ?? 'Re: Plan',
+    VALUES (?, ?, 't-1', ?, ?, 'me@x.com', ?, ?, ?, 'body', 'body', 'text', ?, ?, ?)
+  `).run(row.id, `<${row.id}@x>`, row.folder ?? 'f-inbox', row.tags, row.to ?? 'them@y.com', row.subject ?? 'Re: Plan',
     1_700_000_000, `hash-${row.id}`, row.uid, row.inReplyTo ?? '<orig@y>');
 }
 
@@ -97,13 +98,21 @@ const removedIds = () =>
     .filter(([channel]) => channel === 'drafts:removed')
     .flatMap(([, payload]) => (payload as { messageIds: string[] }).messageIds);
 
-/** A thread holding a local draft, a provider-path draft and two stale-tagged Sent copies. */
+/**
+ * A thread holding a local draft, a provider-path draft and two stale-tagged Sent copies.
+ *
+ * Changed deliberately (CASA 3.1.4 draft-delete hardening): every row was filed
+ * in INBOX, the provider-path draft too, and its INBOX uid 41 was expected in
+ * the Drafts-folder expunge. A row's uid is a UID in the folder it is FILED in,
+ * so a delete now uses it only for a row filed in Drafts — as a draft synced
+ * from INBOX.Drafts is — and the rows are filed where their tags say.
+ */
 function threadWithSentCopies(): Db {
   const db = mailbox();
-  addRow(db, { id: 'draft', tags: '|draft|', uid: 0 });
-  addRow(db, { id: 'pdraft', tags: `|${DRAFTS}|`, uid: 41 });
-  addRow(db, { id: 'sent', tags: `|${SENT}|draft|`, uid: 900 });
-  addRow(db, { id: 'stdsent', tags: '|Sent|draft|', uid: 901 });
+  addRow(db, { id: 'draft', tags: '|draft|', uid: 0, folder: 'f-drafts' });
+  addRow(db, { id: 'pdraft', tags: `|${DRAFTS}|`, uid: 41, folder: 'f-drafts' });
+  addRow(db, { id: 'sent', tags: `|${SENT}|draft|`, uid: 900, folder: 'f-sent' });
+  addRow(db, { id: 'stdsent', tags: '|Sent|draft|', uid: 901, folder: 'f-sent' });
   return db;
 }
 
@@ -130,8 +139,14 @@ describe('draft deletes keep the reader\'s Sent copies', () => {
 
     expect(idsLeft(db)).toEqual(['sent', 'stdsent']);
     expect(removedIds().sort()).toEqual(['<draft@x>', '<pdraft@x>']);
-    expect(deleteEmail.mock.calls).toEqual([[DRAFTS, 41]]);
-    expect(res).toMatchObject({ success: true, queued: 1 });
+    // CHANGED: the local draft with no Drafts UID is queued too, by its
+    // Message-ID alone (the queue finds its server copy, if any, when it runs).
+    // The Sent copies are still never queued.
+    expect(deleteEmail.mock.calls).toEqual([
+      [DRAFTS, 41, '<pdraft@x>'], // CHANGED: + the draft's Message-ID, so the queue can find it again after a UIDVALIDITY reset
+      [DRAFTS, 0, '<draft@x>'],
+    ]);
+    expect(res).toMatchObject({ success: true, queued: 2 });
   });
 
   // Breaks: sending a reply ran the post-send cleanup over the same bare
