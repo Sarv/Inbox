@@ -91,6 +91,28 @@ describe('selectAccount — refusals belong to the account they happened on', ()
     expect(state.connectionSecurityIssue).toBeNull();
     expect(state.smtpSecurityIssue).toBeNull();
   });
+
+  // 1.5.3 review. Breaks: an account marked by background sync as unable to
+  // connect securely keeps its mark once on screen (marked AND bannered), and
+  // the mark comes back stale — after the user fixed its settings — the moment
+  // they switch away, until the next background cycle. Others keep theirs.
+  it('drops the background mark of the account brought on screen, and only that one', async () => {
+    const { account } = await import('./connection-slice-harness');
+    const { state } = await loadConnectionSlice({
+      accounts: [account('acct-a'), account('acct-b'), account('acct-c')],
+      activeAccountId: 'acct-a',
+      backgroundSecurityRefusals: { 'acct-b': 'PLAINTEXT_NOT_ALLOWED', 'acct-c': 'CERTIFICATE_UNTRUSTED' },
+      loadFolders: vi.fn(async () => {}), loadLabels: vi.fn(async () => {}), loadQuota: vi.fn(),
+      startIdle: vi.fn(async () => {}), syncSingleFolder: vi.fn(async () => {}),
+    }, {
+      accounts: { setActive: vi.fn(async () => undefined) },
+      imap: { isConnected: vi.fn(async () => ({ success: true, data: true })) },
+    });
+
+    await state.selectAccount('acct-b');
+
+    expect(state.backgroundSecurityRefusals).toEqual({ 'acct-c': 'CERTIFICATE_UNTRUSTED' });
+  });
 });
 
 describe('connectSmtp() — a refused STARTTLS on the sending server', () => {
@@ -279,5 +301,34 @@ describe('an untrusted certificate', () => {
     await state.selectAccount('acct-b');
     expect(state.connectionSecurityCode ?? null).toBeNull();
     expect(state.smtpSecurityCode ?? null).toBeNull();
+  });
+});
+
+/**
+ * CASA 4.1.2 (1.5.3): main refuses None for a remote server with code
+ * PLAINTEXT_NOT_ALLOWED. Breaks: the account just reads "Disconnected" (or
+ * mail waits in the Outbox) with no reason, or the refusal is taken for a
+ * rejected password and the user is asked to sign in again.
+ */
+describe('a refused None for a remote server', () => {
+  const PLAIN = "Sarv Inbox connects to remote mail servers only over SSL/TLS or STARTTLS. Choose one of those in the account's server settings.";
+
+  it('keeps the message and its code for the banner on connect', async () => {
+    const { state } = await loadConnectionSlice(stubs(), api(async () => ({ success: false, error: PLAIN, code: 'PLAINTEXT_NOT_ALLOWED' })));
+    const error = await state.connect({ ...config, security: 'none' }).catch((e: unknown) => e as Error & { code?: string });
+    expect(error).toMatchObject({ message: PLAIN, code: 'PLAINTEXT_NOT_ALLOWED' });
+    expect(state.connectionSecurityIssue).toBe(PLAIN);
+    expect(state.connectionSecurityCode).toBe('PLAINTEXT_NOT_ALLOWED');
+    expect(state.needsReauth).toBe(false);
+  });
+
+  it('keeps the message and its code for the banner when sending is refused', async () => {
+    const { state } = await loadConnectionSlice({ activeAccountId: 'acct-a' }, {
+      smtp: { connect: vi.fn(async () => ({ success: false, error: PLAIN, code: 'PLAINTEXT_NOT_ALLOWED' })) },
+      secureCreds: { set: vi.fn(async () => undefined) },
+    });
+    await expect(state.connectSmtp({ host: 'smtp.x.com', port: 25, username: 'me@x.com', password: 'pw', security: 'none', secure: false })).rejects.toThrow(PLAIN);
+    expect(state.smtpSecurityIssue).toBe(PLAIN);
+    expect(state.smtpSecurityCode).toBe('PLAINTEXT_NOT_ALLOWED');
   });
 });

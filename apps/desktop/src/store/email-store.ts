@@ -3,6 +3,8 @@
 
 import { create } from 'zustand';
 
+import { trackOpenThread } from '../utils/open-messages';
+
 import { loadSavedViewMode, loadInboxSettings, saveViewMode, setupAICategorizationListeners, setupAiActionsListener, setupPersistedTagListener } from './helpers';
 import { createComposeSlice } from './slices/compose-slice';
 import { createConnectionSlice } from './slices/connection-slice';
@@ -79,6 +81,9 @@ setupAICategorizationListeners(useEmailStore);
 // Adopt tag changes main made on its own (extensions acting on a card click).
 setupPersistedTagListener(useEmailStore);
 setupAiActionsListener(useEmailStore);
+
+// Pin the open thread's messages in the per-message memos (open-messages.ts).
+trackOpenThread(useEmailStore);
 
 // Re-export types for backward compatibility
 export type { ComposeMode, ComposeState, ConnectionStatus, ViewMode, AIProcessingProgress } from './types';

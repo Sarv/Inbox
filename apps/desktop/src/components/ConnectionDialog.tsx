@@ -1,9 +1,9 @@
-import { resolveConnectionSecurity } from '@sarvinbox/core/connection-security';
+import { resolveConnectionSecurity, type SecurityResolvable } from '@sarvinbox/core/connection-security';
 import { Loader2, Mail, X } from 'lucide-react';
 import { useState } from 'react';
 
 import { useEmailStore } from '../store/email-store';
-import { connectAccountId } from '../store/helpers';
+import { accountMailboxChangeRefusal, connectAccountId, SERVER_FIXED_HINT } from '../store/helpers';
 import { allowCertificateReview } from '../utils/certificate-review';
 
 import { VaultPasswordField } from './VaultPasswordField';
@@ -13,13 +13,20 @@ import { VaultPasswordField } from './VaultPasswordField';
 // behaves as before (no close affordance).
 export function ConnectionDialog({ onClose }: { onClose?: () => void } = {}) {
   const { connect, imapConfig, accounts, activeAccountId } = useEmailStore();
-  const activeEmail = accounts.find((a) => a.id === activeAccountId)?.email;
+  // Re-authenticating an existing account: it keeps its mailbox (user and
+  // incoming server), and the connect runs as its id — an edited server used
+  // to mint a second account while the open mailbox stayed on the first.
+  const activeAccount = accounts.find((a) => a.id === activeAccountId);
+  const activeEmail = activeAccount?.email;
 
   // Prefill from the failing account so the user only re-enters the password —
   // not the host/username (and never Gmail defaults for a Sarv account).
-  const [host, setHost] = useState((imapConfig as any)?.host || 'imap.gmail.com');
-  const [port, setPort] = useState(String((imapConfig as any)?.port || 993));
-  const [username, setUsername] = useState((imapConfig as any)?.username || activeEmail || '');
+  // The account's own record when the live config is not loaded yet.
+  const savedConfig = (imapConfig ?? activeAccount?.imapConfig ?? null) as
+    (SecurityResolvable & { host?: string; port?: number; username?: string }) | null;
+  const [host, setHost] = useState(savedConfig?.host || 'imap.gmail.com');
+  const [port, setPort] = useState(String(savedConfig?.port || 993));
+  const [username, setUsername] = useState(savedConfig?.username || activeEmail || '');
   const [password, setPassword] = useState('');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
@@ -38,16 +45,20 @@ export function ConnectionDialog({ onClose }: { onClose?: () => void } = {}) {
       // turned a STARTTLS or None account into implicit TLS on its old port
       // (and saved that), so it could not reconnect. The user asked to
       // reconnect: this connect may ask (in main) about an untrusted certificate.
-      const security = resolveConnectionSecurity(imapConfig ?? {});
-      allowCertificateReview(connectAccountId(accounts, username, host), 'imap');
-      await connect({
+      const security = resolveConnectionSecurity(savedConfig ?? {});
+      const config = {
         host,
         port: parseInt(port),
         username,
         password: cleanPassword,
         security,
         secure: security === 'ssl',
-      });
+      };
+      const refusal = accountMailboxChangeRefusal(activeAccount, config);
+      if (refusal) throw new Error(refusal);
+      allowCertificateReview(activeAccount?.id ?? connectAccountId(accounts, username, host), 'imap');
+      if (activeAccount) await connect(config, { accountId: activeAccount.id });
+      else await connect(config);
       onClose?.(); // reconnected — close the on-demand dialog
     } catch (err) {
       setError((err as Error).message || 'Failed to connect');
@@ -91,9 +102,11 @@ export function ConnectionDialog({ onClose }: { onClose?: () => void } = {}) {
               type="text"
               value={username}
               onChange={(e) => setUsername(e.target.value)}
+              readOnly={!!activeAccount}
+              aria-label="Email / Username"
               placeholder="user@example.com"
               required
-              className="w-full px-3 py-2 bg-background border border-input rounded-md focus:outline-none focus:ring-2 focus:ring-ring"
+              className={`w-full px-3 py-2 border border-input rounded-md focus:outline-none ${activeAccount ? 'bg-muted/40 text-muted-foreground cursor-not-allowed' : 'bg-background focus:ring-2 focus:ring-ring'}`}
             />
           </div>
 
@@ -116,10 +129,13 @@ export function ConnectionDialog({ onClose }: { onClose?: () => void } = {}) {
                 type="text"
                 value={host}
                 onChange={(e) => setHost(e.target.value)}
+                readOnly={!!activeAccount}
+                aria-label="IMAP Server"
                 placeholder="imap.gmail.com"
                 required
-                className="w-full px-3 py-2 bg-background border border-input rounded-md focus:outline-none focus:ring-2 focus:ring-ring"
+                className={`w-full px-3 py-2 border border-input rounded-md focus:outline-none ${activeAccount ? 'bg-muted/40 text-muted-foreground cursor-not-allowed' : 'bg-background focus:ring-2 focus:ring-ring'}`}
               />
+              {activeAccount && <p className="mt-1 text-xs text-muted-foreground">{SERVER_FIXED_HINT}</p>}
             </div>
             <div>
               <label className="block text-sm font-medium mb-1">

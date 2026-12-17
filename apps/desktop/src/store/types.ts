@@ -9,7 +9,7 @@ import type { EmailThread } from '../utils/thread-utils';
 
 // Compose email types
 /** Why a connect was refused before any credential was sent. */
-export type SecurityRefusalCode = 'STARTTLS_UNAVAILABLE' | 'CERTIFICATE_UNTRUSTED';
+export type SecurityRefusalCode = 'STARTTLS_UNAVAILABLE' | 'CERTIFICATE_UNTRUSTED' | 'PLAINTEXT_NOT_ALLOWED';
 
 export type ComposeMode = 'new' | 'reply' | 'replyAll' | 'forward';
 
@@ -148,7 +148,14 @@ export interface ConnectionSlice {
   smtpConfigured: boolean;
 
   checkConnection: () => Promise<boolean>;
-  connect: (config: any) => Promise<void>;
+  /**
+   * Connect the active account with `config`. `accountId` names the existing
+   * account the settings belong to (a form editing that account): the connect
+   * runs as exactly that id, never one minted from the settings, so an edit can
+   * never turn into a second account. Without it, the id is the account with
+   * this address and server, else the one an add mints (connectAccountId).
+   */
+  connect: (config: any, options?: { accountId?: string }) => Promise<void>;
   disconnect: () => Promise<void>;
   reconnect: () => Promise<void>;
   needsReauth: boolean;
@@ -355,6 +362,16 @@ export interface EmailsSlice {
   selectUnifiedInbox: () => void;
   /** Per-account INBOX unread counts for the sidebar badges (accountId -> count). */
   accountUnread: Record<string, number>;
+  /**
+   * Background accounts (not the one on screen) whose last background sync was
+   * refused before any credential was sent — an untrusted certificate, a
+   * STARTTLS server that would not encrypt, or None for a remote server (CASA
+   * M-5 / 4.1.2) — by account id. Set and cleared by runBackgroundSyncCycle,
+   * dropped for an account when it comes on screen (followActiveAccount),
+   * whose own banner then speaks for it. Shown by the account switcher and
+   * BackgroundSecurityBanner.
+   */
+  backgroundSecurityRefusals: Record<string, SecurityRefusalCode>;
   refreshUnreadSummary: () => Promise<void>;
   /** Tier B: sync every opted-in INACTIVE account's INBOX once (serially),
    *  refreshing badges + the merged view. Overlap-guarded; safe to call on an
@@ -545,7 +562,9 @@ export interface PendingSend {
   optimisticEmailId: string;
   /** Outbox rowid of the HELD send (persisted, awaiting commit-or-cancel). */
   sendId: number | null;
-  /** Owning account (send-as), for routing commit/cancel to the right outbox. */
+  /** The account whose outbox holds `sendId`, as main reported it when it
+   *  persisted the send. Commit and Undo name it: a row id is a number in ONE
+   *  account's outbox, and the active account can change within the window. */
   accountId?: string;
   /** The undo window this send was held for, in ms (Settings -> General). The
    *  toast counts down against THIS, not a constant of its own — a progress bar

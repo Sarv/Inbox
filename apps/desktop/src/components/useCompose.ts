@@ -134,6 +134,8 @@ export function useCompose({ initialDraft }: UseComposeProps) {
 
     const handleAttach = async () => {
         const result = await window.electronAPI.dialog.pickFiles();
+        // A program, or a file whose contents don't match its type, arrives
+        // only if the user said yes to main's question about it.
         if (result.success && result.data?.length) {
             setAttachments(prev => [...prev, ...result.data as any]);
         }

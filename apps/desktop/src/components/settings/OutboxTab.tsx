@@ -15,8 +15,22 @@ import { Tooltip } from '../Tooltip';
 // scannable: 25 rows per page, prev/next replaces the visible page.
 const PAGE_SIZE = 25;
 
+/**
+ * A row of an account's outbox. Its id is a number in THAT account's database
+ * only, so every action on it names `accountId` (handed out by main with the
+ * list) — never "whichever account is active when the button is pressed".
+ *
+ * The list holds every open account's sends (a reply sent as another account
+ * and scheduled, held or retrying is in THAT account's outbox), so two rows can
+ * share an id: a row is told apart by {@link rowKey}, never by its id alone.
+ */
 interface OutboxSend {
   id: number;
+  accountId: string | null;
+  /** A send of an account other than the active one. */
+  otherAccount?: boolean;
+  /** That account's address, for the reader (display only). */
+  accountEmail?: string;
   to: string;
   subject: string;
   status: string;
@@ -54,6 +68,8 @@ interface OutboxPreview {
 
 interface FailedOperation {
   id: number;
+  /** Whose operation row this is; named on every action on it, as for a send. */
+  accountId: string | null;
   type: string;
   folderPath: string;
   uid: number;
@@ -69,6 +85,14 @@ interface FailedOperation {
 }
 
 const fmtDate = (secs: number) => new Date(secs * 1000).toLocaleString();
+
+/** One row of one account's outbox (or failed actions): its id alone is not unique across accounts. */
+const rowKey = (kind: 'send' | 'op', row: { id: number; accountId: string | null }): string =>
+  `${kind}:${row.accountId ?? ''}:${row.id}`;
+
+/** The line that says a send is another account's, or nothing for the active account's. */
+const fromAccountNote = (send: OutboxSend): string | null =>
+  send.otherAccount ? `From ${send.accountEmail || 'another account'}` : null;
 
 /** Human, product-language summary of what the action was trying to do. */
 const describeOp = (op: FailedOperation): string => {
@@ -94,7 +118,8 @@ export function OutboxTab() {
   const [sends, setSends] = useState<OutboxSend[]>([]);
   const [failedOps, setFailedOps] = useState<FailedOperation[]>([]);
   const [loading, setLoading] = useState(false);
-  const [busyId, setBusyId] = useState<number | null>(null);
+  // The row an action is running on (rowKey): ids repeat across accounts.
+  const [busyId, setBusyId] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   // Transient, non-error outcome of the last retry ("Sent.", "SMTP offline —
   // re-queued…"), so the retry button always visibly reports what happened.
@@ -103,11 +128,11 @@ export function OutboxTab() {
   const [failedPage, setFailedPage] = useState(0);
   // Outbox message preview (what content is queued). previewId drives the modal;
   // preview holds the fetched content (null while loading).
-  const [previewId, setPreviewId] = useState<number | null>(null);
+  const [previewId, setPreviewId] = useState<string | null>(null);
   const [preview, setPreview] = useState<OutboxPreview | null>(null);
   const [previewError, setPreviewError] = useState<string | null>(null);
-  /** Which scheduled row has its "pick a new time" menu open. */
-  const [reschedulingId, setReschedulingId] = useState<number | null>(null);
+  /** Which scheduled row (rowKey) has its "pick a new time" menu open. */
+  const [reschedulingId, setReschedulingId] = useState<string | null>(null);
   // Only the open row carries this ref, so a click anywhere else — including on
   // another row's clock — closes the menu that is showing.
   const rescheduleRef = useRef<HTMLDivElement | null>(null);
@@ -210,12 +235,13 @@ export function OutboxTab() {
       : 'Sending (SMTP) is offline — message re-queued and will send automatically when the connection returns.';
   };
 
-  const retrySend = async (id: number) => {
-    setBusyId(id);
+  const retrySend = async (send: OutboxSend) => {
+    const { id, accountId } = send;
+    setBusyId(rowKey('send', send));
     setActionError(null);
     setActionInfo(null);
     try {
-      const res = await window.electronAPI.outbox.retry(id);
+      const res = await window.electronAPI.outbox.retry(id, accountId);
       if (res.success && res.data) {
         const { outcome, connected, lastError } = res.data;
         setActionInfo(describeRetry(outcome, connected, lastError));
@@ -252,12 +278,13 @@ export function OutboxTab() {
   };
 
   // Load the full stored content for a send and open the preview modal.
-  const openPreview = async (id: number) => {
-    setPreviewId(id);
+  const openPreview = async (send: OutboxSend) => {
+    const { id, accountId } = send;
+    setPreviewId(rowKey('send', send));
     setPreview(null);
     setPreviewError(null);
     try {
-      const res = await window.electronAPI.outbox.get(id);
+      const res = await window.electronAPI.outbox.get(id, accountId);
       if (res.success && res.data) setPreview(res.data);
       else setPreviewError(res.error || 'Could not load message');
     } catch (err) {
@@ -284,17 +311,21 @@ export function OutboxTab() {
     }
   };
 
-  const deleteSend = async (id: number) => {
+  const deleteSend = async (send: OutboxSend) => {
+    const { id, accountId } = send;
     const ok = await confirm({
       title: 'Discard message',
       message: "Discard this queued message? It won't be sent and can't be recovered.",
       confirmLabel: 'Discard',
     });
     if (!ok) return;
-    setBusyId(id);
+    setBusyId(rowKey('send', send));
     try {
-      await window.electronAPI.outbox.delete(id);
-      setSends(prev => prev.filter(s => s.id !== id));
+      // Only drop the row from the list when main really discarded it — that
+      // row: another account's send with the same id stays.
+      if (await runAction(() => window.electronAPI.outbox.delete(id, accountId))) {
+        setSends(prev => prev.filter(s => rowKey('send', s) !== rowKey('send', send)));
+      }
     } finally {
       setBusyId(null);
     }
@@ -310,10 +341,11 @@ export function OutboxTab() {
     }
   };
 
-  const retryOp = async (id: number) => {
-    setBusyId(id);
+  const retryOp = async (op: FailedOperation) => {
+    const { id, accountId } = op;
+    setBusyId(rowKey('op', op));
     try {
-      await window.electronAPI.opQueue.retryOne(id);
+      await runAction(() => window.electronAPI.opQueue.retryOne(id, accountId));
       await load();
     } finally {
       setBusyId(null);
@@ -336,30 +368,40 @@ export function OutboxTab() {
     }
   };
 
-  const deleteOp = async (id: number) => {
+  const deleteOp = async (op: FailedOperation) => {
+    const { id, accountId } = op;
     const ok = await confirm({
       title: 'Discard failed action',
       message: "Discard this failed action? It won't be retried.",
       confirmLabel: 'Discard',
     });
     if (!ok) return;
-    setBusyId(id);
+    setBusyId(rowKey('op', op));
     try {
-      await window.electronAPI.opQueue.delete(id);
-      setFailedOps(prev => prev.filter(o => o.id !== id));
+      if (await runAction(() => window.electronAPI.opQueue.delete(id, accountId))) {
+        setFailedOps(prev => prev.filter(o => rowKey('op', o) !== rowKey('op', op)));
+      }
     } finally {
       setBusyId(null);
     }
   };
 
   /** Send a scheduled message now: release the wait and drain it immediately. */
-  const sendScheduledNow = async (id: number) => {
-    setBusyId(id);
+  const sendScheduledNow = async (send: OutboxSend) => {
+    const { id, accountId } = send;
+    setBusyId(rowKey('send', send));
     setActionError(null);
     try {
-      const res = await window.electronAPI.smtp.commitSend(id);
-      // A deferred commit still means persisted-and-will-drain, never lost.
-      setActionInfo(res?.deferred ? 'Sending — it will go out as soon as the server answers.' : 'Message sent.');
+      const res = await window.electronAPI.smtp.commitSend(id, accountId);
+      if (res?.success) {
+        // Queued (offline, retrying) or deferred still means persisted-and-will-
+        // drain, never lost — but not sent yet, so it is not called sent.
+        setActionInfo(res.outcome === 'sent' ? 'Message sent.' : 'Sending — it will go out as soon as the server answers.');
+      } else {
+        // Refused for good, no longer here, or its account is not open: say
+        // so, instead of "Message sent." for a message that was not.
+        setActionError(res?.error || 'The message could not be sent.');
+      }
       await load();
     } catch (error) {
       setActionError((error as Error).message);
@@ -369,14 +411,17 @@ export function OutboxTab() {
   };
 
   /** Move a scheduled message to a new delivery time. */
-  const moveScheduled = async (id: number, sendAt: number) => {
-    setBusyId(id);
+  const moveScheduled = async (send: OutboxSend, sendAt: number) => {
+    const { id, accountId } = send;
+    setBusyId(rowKey('send', send));
     setActionError(null);
     try {
-      const res = await window.electronAPI.smtp.rescheduleSend(id, sendAt);
+      const res = await window.electronAPI.smtp.rescheduleSend(id, sendAt, accountId);
       // moved === false means the drain already has it: say so rather than
-      // showing a new time for a message that is already going out.
-      if (!res?.moved) setActionInfo('Too late to move this one — it is already on its way.');
+      // showing a new time for a message that is already going out. A refusal
+      // (its account is not available) says why instead.
+      if (res?.success === false) setActionError(res.error || 'The message could not be moved.');
+      else if (!res?.moved) setActionInfo('Too late to move this one — it is already on its way.');
       await load();
     } catch (error) {
       setActionError((error as Error).message);
@@ -387,18 +432,20 @@ export function OutboxTab() {
   };
 
   /** Cancel a scheduled message outright (it is never sent). */
-  const cancelScheduled = async (id: number) => {
+  const cancelScheduled = async (send: OutboxSend) => {
+    const { id, accountId } = send;
     const ok = await confirm({
       title: 'Cancel scheduled message',
       message: "Cancel this scheduled message? It won't be sent, and the text can't be recovered.",
       confirmLabel: 'Cancel message',
     });
     if (!ok) return;
-    setBusyId(id);
+    setBusyId(rowKey('send', send));
     setActionError(null);
     try {
-      const res = await window.electronAPI.smtp.cancelSend(id);
-      if (!res?.cancelled) setActionInfo('Too late to cancel — it is already on its way.');
+      const res = await window.electronAPI.smtp.cancelSend(id, accountId);
+      if (res?.success === false) setActionError(res.error || 'The message could not be cancelled.');
+      else if (!res?.cancelled) setActionInfo('Too late to cancel — it is already on its way.');
       await load();
     } catch (error) {
       setActionError((error as Error).message);
@@ -505,9 +552,12 @@ export function OutboxTab() {
               it however high its z-index. The rows round their own outer
               corners instead. */}
           <div className="border border-border rounded-lg divide-y divide-border">
-            {scheduledSends.map((send) => (
+            {scheduledSends.map((send) => {
+              const key = rowKey('send', send);
+              const from = fromAccountNote(send);
+              return (
               <div
-                key={send.id}
+                key={key}
                 className="flex items-start justify-between px-4 py-3 hover:bg-muted/30 first:rounded-t-lg last:rounded-b-lg"
               >
                 <div className="flex-1 min-w-0">
@@ -519,13 +569,13 @@ export function OutboxTab() {
                     </span>
                   </div>
                   <div className="text-xs text-muted-foreground mt-1 truncate">
-                    To: {send.to || '(unknown)'}
+                    To: {send.to || '(unknown)'}{from ? ` · ${from}` : ''}
                   </div>
                 </div>
                 <div className="flex items-center gap-1 ml-4">
                   <Tooltip content="Preview message" delayMs={40}>
                     <button
-                      onClick={() => openPreview(send.id)}
+                      onClick={() => openPreview(send)}
                       className="p-2 text-muted-foreground hover:text-primary hover:bg-primary/10 rounded-md transition-colors"
                       aria-label="Preview message"
                     >
@@ -534,46 +584,46 @@ export function OutboxTab() {
                   </Tooltip>
                   <Tooltip content="Send now" delayMs={40}>
                     <button
-                      onClick={() => sendScheduledNow(send.id)}
-                      disabled={busyId === send.id}
+                      onClick={() => sendScheduledNow(send)}
+                      disabled={busyId === key}
                       className="p-2 text-muted-foreground hover:text-primary hover:bg-primary/10 rounded-md transition-colors disabled:opacity-50"
                       aria-label="Send now"
                     >
-                      {busyId === send.id ? <Loader2 className="h-4 w-4 animate-spin" /> : <SendHorizontal className="h-4 w-4" />}
+                      {busyId === key ? <Loader2 className="h-4 w-4 animate-spin" /> : <SendHorizontal className="h-4 w-4" />}
                     </button>
                   </Tooltip>
                   <div
                     className="relative flex items-center"
-                    ref={reschedulingId === send.id ? rescheduleRef : undefined}
+                    ref={reschedulingId === key ? rescheduleRef : undefined}
                   >
-                    <Tooltip content="Change delivery time" delayMs={40} hidden={reschedulingId === send.id}>
+                    <Tooltip content="Change delivery time" delayMs={40} hidden={reschedulingId === key}>
                       <button
-                        onClick={() => setReschedulingId((open) => (open === send.id ? null : send.id))}
-                        disabled={busyId === send.id}
+                        onClick={() => setReschedulingId((open) => (open === key ? null : key))}
+                        disabled={busyId === key}
                         aria-label="Change delivery time"
-                        aria-expanded={reschedulingId === send.id}
+                        aria-expanded={reschedulingId === key}
                         className="p-2 text-muted-foreground hover:text-primary hover:bg-primary/10 rounded-md transition-colors disabled:opacity-50"
                       >
                         <Clock className="h-4 w-4" />
                       </button>
                     </Tooltip>
-                    {reschedulingId === send.id && (
+                    {reschedulingId === key && (
                       <SendLaterDropdown
                         direction="down"
                         align="right"
-                        onPick={(sendAt) => void moveScheduled(send.id, sendAt)}
+                        onPick={(sendAt) => void moveScheduled(send, sendAt)}
                         onClose={() => setReschedulingId(null)}
                         // Keyed by row: a time typed against one scheduled
                         // message stays with it, and never leaks into another.
-                        draft={draftFor(String(send.id))}
-                        onDraftChange={(patch) => updateDraft(String(send.id), patch)}
+                        draft={draftFor(key)}
+                        onDraftChange={(patch) => updateDraft(key, patch)}
                       />
                     )}
                   </div>
                   <Tooltip content="Cancel" delayMs={40}>
                     <button
-                      onClick={() => cancelScheduled(send.id)}
-                      disabled={busyId === send.id}
+                      onClick={() => cancelScheduled(send)}
+                      disabled={busyId === key}
                       className="p-2 text-muted-foreground hover:text-destructive hover:bg-destructive/10 rounded-md transition-colors disabled:opacity-50"
                       aria-label="Cancel scheduled message"
                     >
@@ -582,7 +632,8 @@ export function OutboxTab() {
                   </Tooltip>
                 </div>
               </div>
-            ))}
+              );
+            })}
           </div>
         </div>
       )}
@@ -621,8 +672,11 @@ export function OutboxTab() {
             </div>
           ) : (
             <div className="divide-y divide-border">
-              {pagedSends.map((send) => (
-                <div key={send.id} className="flex items-start justify-between px-4 py-3 hover:bg-muted/30">
+              {pagedSends.map((send) => {
+                const key = rowKey('send', send);
+                const from = fromAccountNote(send);
+                return (
+                <div key={key} className="flex items-start justify-between px-4 py-3 hover:bg-muted/30">
                   <div className="flex-1 min-w-0">
                     <div className="flex items-center gap-2">
                       <span className="font-medium text-sm truncate">
@@ -631,7 +685,7 @@ export function OutboxTab() {
                       {statusBadge(send)}
                     </div>
                     <div className="text-xs text-muted-foreground mt-1 truncate">
-                      To: {send.to || '(unknown)'} · {fmtDate(send.createdAt)}
+                      To: {send.to || '(unknown)'} · {fmtDate(send.createdAt)}{from ? ` · ${from}` : ''}
                     </div>
                     {send.lastError && (
                       <p className="text-xs text-destructive mt-1 truncate" title={send.lastError}>
@@ -642,7 +696,7 @@ export function OutboxTab() {
                   <div className="flex items-center gap-1 ml-4">
                     <Tooltip content="Preview message" delayMs={40}>
                       <button
-                        onClick={() => openPreview(send.id)}
+                        onClick={() => openPreview(send)}
                         className="p-2 text-muted-foreground hover:text-primary hover:bg-primary/10 rounded-md transition-colors"
                         aria-label="Preview message"
                       >
@@ -652,19 +706,19 @@ export function OutboxTab() {
                     {send.status === 'failed' && (
                       <Tooltip content="Retry now" delayMs={40}>
                         <button
-                          onClick={() => retrySend(send.id)}
-                          disabled={busyId === send.id}
+                          onClick={() => retrySend(send)}
+                          disabled={busyId === key}
                           className="p-2 text-muted-foreground hover:text-primary hover:bg-primary/10 rounded-md transition-colors disabled:opacity-50"
                           aria-label="Retry send"
                         >
-                          {busyId === send.id ? <Loader2 className="h-4 w-4 animate-spin" /> : <RefreshCw className="h-4 w-4" />}
+                          {busyId === key ? <Loader2 className="h-4 w-4 animate-spin" /> : <RefreshCw className="h-4 w-4" />}
                         </button>
                       </Tooltip>
                     )}
                     <Tooltip content="Discard" delayMs={40}>
                       <button
-                        onClick={() => deleteSend(send.id)}
-                        disabled={busyId === send.id}
+                        onClick={() => deleteSend(send)}
+                        disabled={busyId === key}
                         className="p-2 text-muted-foreground hover:text-destructive hover:bg-destructive/10 rounded-md transition-colors disabled:opacity-50"
                         aria-label="Discard send"
                       >
@@ -673,7 +727,8 @@ export function OutboxTab() {
                     </Tooltip>
                   </div>
                 </div>
-              ))}
+                );
+              })}
               {queuedSends.length > PAGE_SIZE && (
                 <Paginator
                   page={sendsPage}
@@ -741,13 +796,14 @@ export function OutboxTab() {
           ) : (
             <div className="divide-y divide-border">
               {pagedFailed.map((op) => (
-                <div key={op.id} className="flex items-start justify-between px-4 py-3 hover:bg-muted/30">
+                <div key={rowKey('op', op)} className="flex items-start justify-between px-4 py-3 hover:bg-muted/30">
                   <div className="flex-1 min-w-0">
                     <div className="text-sm font-medium">
                       {describeOp(op)} <span className="text-xs text-muted-foreground">in {op.folderPath}</span>
                     </div>
                     <div className="text-xs text-muted-foreground mt-1">
-                      {op.type} · UID {op.uid} · {op.retryCount} retries · {fmtDate(op.createdAt)}
+                      {/* A delete queued by Message-ID alone carries no UID (its key is negative). */}
+                      {op.type} · {op.uid > 0 ? `UID ${op.uid}` : 'by Message-ID'} · {op.retryCount} retries · {fmtDate(op.createdAt)}
                     </div>
                     {/* What we sent → what the server said. For a pure connection
                         failure there's no command/response, so the message
@@ -771,18 +827,18 @@ export function OutboxTab() {
                   <div className="flex items-center gap-1 ml-4">
                     <Tooltip content="Retry now" delayMs={40}>
                       <button
-                        onClick={() => retryOp(op.id)}
-                        disabled={busyId === op.id}
+                        onClick={() => retryOp(op)}
+                        disabled={busyId === rowKey('op', op)}
                         className="p-2 text-muted-foreground hover:text-primary hover:bg-primary/10 rounded-md transition-colors disabled:opacity-50"
                         aria-label="Retry failed action"
                       >
-                        {busyId === op.id ? <Loader2 className="h-4 w-4 animate-spin" /> : <RefreshCw className="h-4 w-4" />}
+                        {busyId === rowKey('op', op) ? <Loader2 className="h-4 w-4 animate-spin" /> : <RefreshCw className="h-4 w-4" />}
                       </button>
                     </Tooltip>
                     <Tooltip content="Discard" delayMs={40}>
                       <button
-                        onClick={() => deleteOp(op.id)}
-                        disabled={busyId === op.id}
+                        onClick={() => deleteOp(op)}
+                        disabled={busyId === rowKey('op', op)}
                         className="p-2 text-muted-foreground hover:text-destructive hover:bg-destructive/10 rounded-md transition-colors disabled:opacity-50"
                         aria-label="Discard failed action"
                       >

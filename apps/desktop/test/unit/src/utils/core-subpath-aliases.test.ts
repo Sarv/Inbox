@@ -199,6 +199,14 @@ describe('renderer core-subpath aliases', () => {
   // Breaks: the renderer's log lines cannot use the log-text reducers (field
   // names and sizes instead of values), so they fall back to hand-rolled copies
   // that print what a model or the user chose.
+  // Breaks: the thread summary cannot import the tracker-pixel test main's
+  // LLM cleaner uses, and falls back to a copy of the quadratic regex.
+  it('resolves the tracker-image alias', async () => {
+    const trackerImage = await import('@sarvinbox/core/tracker-image');
+    expect(trackerImage.isTrackerImageSrc('https://email.mailgun.example.org/o/eJw')).toBe(true);
+    expect(trackerImage.isTrackerImageSrc('https://cdn.example/logo.png')).toBe(false);
+  });
+
   it('resolves the log-text alias with the reducers the renderer logs through', async () => {
     const logText = await import('@sarvinbox/core/log-text');
     expect(logText.setFieldNamesForLog({ textQuery: 'SENTINEL', from: '' })).toBe('textQuery');

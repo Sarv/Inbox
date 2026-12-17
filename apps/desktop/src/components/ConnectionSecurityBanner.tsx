@@ -7,8 +7,9 @@ import { BannerBar } from './BannerBar';
 
 /**
  * Non-blocking banner shown when the ACTIVE account's mail server would not
- * encrypt a STARTTLS session (CASA M-5), or presents a certificate the account
- * has not approved (CASA 4.1.2) — the incoming (IMAP) server, the sending
+ * encrypt a STARTTLS session (CASA M-5), presents a certificate the account
+ * has not approved (CASA 4.1.2), or is a remote server the account is set to
+ * reach without encryption (None, CASA 4.1.2) — the incoming (IMAP) server, the sending
  * (SMTP) server, or both. Sarv Inbox stopped before sending the password, so
  * this is not a sign-in problem: the remedy is the account's Connection
  * security, or reviewing the certificate by reconnecting from the account
@@ -26,6 +27,11 @@ const HEADLINES = {
   CERTIFICATE_UNTRUSTED: {
     incoming: "Not connected: the mail server's certificate is not trusted.",
     outgoing: "Can't send: the outgoing mail server's certificate is not trusted.",
+  },
+  // Connection security None for a server that is not this computer (CASA 4.1.2).
+  PLAINTEXT_NOT_ALLOWED: {
+    incoming: 'Not connected: this account is set to connect without encryption.',
+    outgoing: "Can't send: the outgoing mail server is set to connect without encryption.",
   },
 } as const;
 

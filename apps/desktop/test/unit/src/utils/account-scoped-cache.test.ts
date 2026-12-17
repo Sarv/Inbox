@@ -321,7 +321,7 @@ describe('forget (a removed account)', () => {
     vi.useFakeTimers();
     try {
       const load = vi.fn(async (accountId?: string) => {
-        if (accountId === 'gone') throw new Error('Account gone is not available');
+        if (accountId === 'gone') throw new Error('This account is not available right now.');
         return ['boss@a.test'];
       });
       const cache = createAccountScopedCache<string>({ name: 'test', load, keyOf: (k) => k });

@@ -3,7 +3,9 @@ import type { SMTPConfig } from '@sarvinbox/core';
 import { readBlocklistPrefs, type BlocklistPrefs } from '@sarvinbox/core/blocklist-prefs';
 import { transportOptInsOf, type TransportOptIns } from '@sarvinbox/core/connection-security';
 import { conversationFoldersOf, isDraftRow } from '@sarvinbox/core/conversation-membership';
-import { hostIsOrUnder } from '@sarvinbox/core/host-match';
+import { accountLogLabel } from '@sarvinbox/core/log-labels';
+import { createLogger } from '@sarvinbox/core/logger';
+import { deriveSmtpFromImap, effectiveSmtpConfig } from '@sarvinbox/core/smtp-config';
 
 import { clearCategoryBadgeCache, applyEmailCategories } from '../components/email-list/CategoryBadges';
 import type { ClassifiableFolder, StandardFolderType } from '../config/folder-mapping';
@@ -12,9 +14,12 @@ import type { InboxType, InboxSection } from '../config/inbox-types';
 import { DEFAULT_SECTIONS, SETTINGS_KEY } from '../config/inbox-types';
 import { isAIAssistEnabled } from '../services/agent-settings';
 import { reportAIHealthy, reportAIUnhealthy, getDefaultProvider, syncAIProviderToMain } from '../services/ai-service';
+import { warnIfNotStored } from '../utils/durable-mirror';
 
 import { normalizeIdentities } from './identities';
-import type { StoredAccount , ViewMode } from './types';
+import type { SecurityRefusalCode, StoredAccount , ViewMode } from './types';
+
+const accountsLogger = createLogger('accounts-store');
 
 // Static import — `require()` is undefined in the Vite/ESM renderer, so the
 // previous lazy require threw (and was swallowed) on every categorization
@@ -23,6 +28,16 @@ import type { StoredAccount , ViewMode } from './types';
 // Gmail-style full-page section view (clicking a section's count) always
 // paginates at this fixed size, independent of the section's "Show up to"
 // (maxItems) — that setting only governs the home-screen preview count.
+/**
+ * Whether a connect result's code is a refusal made before any credential was
+ * sent (CASA M-5 / 4.1.2): an untrusted certificate, a STARTTLS server that
+ * would not encrypt, or None for a remote server. Shown, never retried as a
+ * blip: the active account's in its security banner, a background account's
+ * as a mark on that account (runBackgroundSyncCycle).
+ */
+export const isSecurityRefusal = (code: unknown): code is SecurityRefusalCode =>
+  code === 'STARTTLS_UNAVAILABLE' || code === 'CERTIFICATE_UNTRUSTED' || code === 'PLAINTEXT_NOT_ALLOWED';
+
 export const SECTION_FULL_PAGE_SIZE = 50;
 
 // Helper to get emailsPerPage from settings
@@ -820,72 +835,10 @@ export const forgetLegacySecretsFor = (removed: StoredAccount | undefined, remai
   }
 };
 
-/**
- * The SMTP host each known provider's IMAP domains send through. A host
- * matches a domain only when it IS that domain or lies under it
- * (`hostIsOrUnder`): `imap.acme.com` is not iCloud because it contains
- * `me.com`, and `imap.gmail.com.example.net` is not Gmail.
- */
-const PROVIDER_SMTP_HOSTS: ReadonlyArray<readonly [smtpHost: string, imapDomains: readonly string[]]> = [
-  ['smtp.gmail.com', ['gmail.com', 'googlemail.com']],
-  ['smtp.office365.com', ['outlook.com', 'office365.com']],
-  ['smtp.mail.yahoo.com', ['yahoo.com']],
-  ['smtp.mail.me.com', ['icloud.com', 'me.com']],
-];
-
-/**
- * Best-effort SMTP defaults derived from the IMAP config — used to PREFILL the
- * SMTP setup form (the user reviews/edits + verifies before it's used), and to
- * derive an OAuth account's sending host (`effectiveSmtpConfig`). Known
- * providers map to their SMTP host; otherwise `imap.` → `smtp.`. Defaults to
- * implicit-TLS 465 (a sane secure default; the user can switch to 587/STARTTLS).
- * NOTE: the password is deliberately NOT carried over — an SMTP password can
- * differ from the IMAP one, so it must be entered explicitly.
- *
- * The provider match is by domain, never substring: a self-hosted server whose
- * name merely contained a provider's domain used to be prefilled with that
- * provider's SMTP host, and the password typed into that form went there.
- */
-export const deriveSmtpFromImap = (imap: {
-  host: string; username: string;
-  authMethod?: 'password' | 'oauth2'; oauthProvider?: 'gmail' | 'microsoft' | 'yahoo';
-}): SMTPConfig => {
-  const h = imap.host || '';
-  const provider = PROVIDER_SMTP_HOSTS.find(([, domains]) => domains.some((d) => hostIsOrUnder(h, d)));
-  const host = provider ? provider[0] : h.replace(/^imap\./i, 'smtp.');
-  return {
-    host,
-    port: 465,
-    secure: true,
-    username: imap.username,
-    password: '',
-    from: imap.username,
-    authMethod: imap.authMethod,
-    oauthProvider: imap.oauthProvider,
-  };
-};
-
-/**
- * The SMTP config to actually USE (and display) for an account.
- *
- * OAuth accounts ALWAYS send via their provider's SMTP with OAuth, DERIVED from
- * IMAP — never a stored password config. This is the single source of the fix
- * for the "Gmail account shows smtp.sarv.com" cross-contamination: two accounts
- * that share an email address (e.g. the same address via Sarv IMAP and via Gmail
- * IMAP) could get each other's stored SMTP written onto them. An OAuth account's
- * SMTP is fully determined by its IMAP provider + the OAuth token (injected in
- * the main process), so deriving it is both correct and immune to the crossing.
- *
- * Password accounts keep using their stored, verified SMTP config.
- */
-export const effectiveSmtpConfig = (account: StoredAccount | null | undefined): SMTPConfig | null => {
-  const imap = account?.imapConfig as { host?: string; username?: string; authMethod?: 'password' | 'oauth2'; oauthProvider?: 'gmail' | 'microsoft' | 'yahoo' } | undefined;
-  if (!imap?.host || !imap.username) return null;
-  if (imap.authMethod === 'oauth2') {
-    return deriveSmtpFromImap({ host: imap.host, username: imap.username, authMethod: 'oauth2', oauthProvider: imap.oauthProvider });
-  }
-  return account?.smtpConfigured ? (account.smtpConfig ?? null) : null;
-};
+// Which sending settings an account uses — derived for OAuth, stored for a
+// password account — is ONE rule shared with the main process, which connects
+// another account's sending on its own when that account has mail due.
+export { deriveSmtpFromImap, effectiveSmtpConfig };
 
 const SMTP_CONFIGURED_KEY = 'sarvinbox-smtp-configured';
 
@@ -950,8 +903,10 @@ export const saveAccounts = (accounts: StoredAccount[]) => {
     // an UPSERT-only merge (never wipes on an empty/partial snapshot), so this
     // can only ever ADD durability. Phase 1 keeps localStorage as the fallback.
     // Never an account being removed (see notMirrored).
+    // Main answers `success: false` for a write that failed, or for an account
+    // it never saw sign in (see warnIfNotStored): logged, and sent again next time.
     const mirror = notMirrored.size ? safe.filter((a) => !notMirrored.has(a.id)) : safe;
-    try { (window as any)?.electronAPI?.accounts?.save?.(mirror); } catch { /* ignore */ }
+    try { warnIfNotStored('The account list', (window as any)?.electronAPI?.accounts?.save?.(mirror)); } catch { /* ignore */ }
   } catch { /* ignore */ }
 };
 
@@ -1012,8 +967,9 @@ export const saveActiveAccountId = (id: string | null) => {
     if (id) localStorage.setItem(ACTIVE_ACCOUNT_KEY, id);
     else localStorage.removeItem(ACTIVE_ACCOUNT_KEY);
     // Mirror the active pointer into the durable registry (lightweight — no
-    // runtime side effects, unlike accounts.setActive). Fire-and-forget.
-    try { (window as any)?.electronAPI?.accounts?.setActivePointer?.(id); } catch { /* ignore */ }
+    // runtime side effects, unlike accounts.setActive). Fire-and-forget; a
+    // pointer main could not store is logged (warnIfNotStored).
+    try { warnIfNotStored('The active account', (window as any)?.electronAPI?.accounts?.setActivePointer?.(id)); } catch { /* ignore */ }
   } catch { /* ignore */ }
 };
 
@@ -1087,6 +1043,42 @@ export const findAccountByEmailHost = (
 export const connectAccountId = (accounts: StoredAccount[], email: string, host: string): string =>
   findAccountByEmailHost(accounts, email, host)?.id ?? accountIdFor(email, host);
 
+/** Shown under an existing account's (read-only) incoming server. */
+export const SERVER_FIXED_HINT = 'To use a different server, add the account again with the new server.';
+
+/** Why an existing account's settings cannot name another incoming server. */
+export const SERVER_CHANGE_REFUSAL =
+  'An account keeps its incoming mail server. To use a different server, add the account again with the new server (Settings → Accounts → Add account); you can then remove this one.';
+
+/** Why an existing account's settings cannot sign in as another user. */
+export const USER_CHANGE_REFUSAL = 'An account keeps the user it signs in as. To use another mailbox, add it as a new account.';
+
+const mailboxPart = (value: unknown): string =>
+  typeof value === 'string' ? value.trim().toLowerCase().replace(/\.$/, '') : '';
+
+/**
+ * Why `settings` cannot be saved for the existing `account`, or null when they
+ * can. An account keeps its mailbox: the user it signs in as and its incoming
+ * server. The port, the connection security and the password may change.
+ * Another server or user is another account (Add account): the account's
+ * database holds its server's messages, UIDs and queued changes, which another
+ * mailbox would be matched against — and saving it used to mint a second
+ * account id while the open mailbox stayed on the first. Main refuses the same
+ * connect (connect-owner.ts); this says so in the form before anything is sent.
+ */
+export const accountMailboxChangeRefusal = (
+  account: StoredAccount | null | undefined,
+  settings: { username?: unknown; host?: unknown },
+): string | null => {
+  const recorded = account?.imapConfig as { host?: unknown; username?: unknown } | null | undefined;
+  if (!account || !recorded) return null;
+  const host = mailboxPart(recorded.host);
+  if (host && mailboxPart(settings.host) !== host) return SERVER_CHANGE_REFUSAL;
+  const ownUsers = [recorded.username, account.email].map(mailboxPart).filter(Boolean);
+  if (ownUsers.length > 0 && !ownUsers.includes(mailboxPart(settings.username))) return USER_CHANGE_REFUSAL;
+  return null;
+};
+
 /**
  * Return the accounts registry, migrating the legacy single account into it on
  * first run. Persists the migrated list so subsequent loads are stable.
@@ -1157,11 +1149,12 @@ export const canonicalizeAccountIds = async (): Promise<{ accounts: StoredAccoun
         if (active === a.id) active = canonical;
         next.push({ ...a, id: canonical });
         changed = true;
-        console.log('[AccountMigration] canonicalized', a.id, '->', canonical);
-      } catch (e) {
+        accountsLogger.info('[AccountMigration] canonicalized', accountLogLabel(a.id), '->', accountLogLabel(canonical));
+      } catch {
         // Keep the legacy id as-is; the read-time fallback still resolves it,
-        // and the next startup retries the rekey.
-        console.warn('[AccountMigration] rekey failed for', a.id, (e as Error)?.message);
+        // and the next startup retries the rekey. (Main also refuses one that
+        // is not this account's own canonical id, or is already another's.)
+        accountsLogger.warn('[AccountMigration] rekey refused or failed for', accountLogLabel(a.id));
         next.push(a);
       }
     } else {
