@@ -4380,6 +4380,49 @@ export const emailAiActions: Migration = {
   },
 };
 
+/**
+ * v107: which message each queued IMAP operation is for, beyond its UID.
+ *
+ * A pending operation names its message by UID, and a UID names a message only
+ * under the folder's UIDVALIDITY. The queue replays right after connect, before
+ * the folder sync has noticed a reset, so a row from the old UID space used to
+ * flag, move or expunge whatever message the NEW space had given that number.
+ * Each row now also carries:
+ *  - `uid_validity`: the folder's UIDVALIDITY when it was queued (0 = the
+ *    folder had none yet; a valid one is never 0);
+ *  - `message_id`: the message's Message-ID, read from its local row when it
+ *    was queued, so the queue can find it again after a reset even when the
+ *    local row has since been re-filed, deleted or re-keyed.
+ * When the live mailbox reports another UIDVALIDITY, the queue finds the
+ * message by its Message-ID instead of trusting the number (OperationQueue).
+ *
+ * Existing rows are left NULL on purpose: nothing on disk says which UID space
+ * they were queued in, so the queue checks them at replay instead of guessing
+ * from the folder's current value here.
+ *
+ * And each folder: `rekeyed_at`, when it last took a UID space (the sync's
+ * re-key after a UIDVALIDITY change, or the first UIDVALIDITY it stored). That
+ * is what an operation with no recorded space is checked against: its UIDs
+ * still mean what they meant only if the folder took no new space at or after
+ * it was queued. NULL (every folder on upgrade) = none since this version.
+ */
+export const pendingOperationIdentity: Migration = {
+  version: 107,
+  name: 'pending_operation_identity',
+  up: (db) => {
+    addColumnIfMissing(db, 'pending_operations', 'uid_validity', 'INTEGER DEFAULT NULL');
+    addColumnIfMissing(db, 'pending_operations', 'message_id', 'TEXT DEFAULT NULL');
+    addColumnIfMissing(db, 'folders', 'rekeyed_at', 'INTEGER DEFAULT NULL');
+  },
+  // As v106: clear rather than DROP COLUMN. NULL is exactly what an older build
+  // writes, and what the queue treats as "identity not recorded" / "no re-key
+  // recorded".
+  down: (db) => {
+    db.exec('UPDATE pending_operations SET uid_validity = NULL, message_id = NULL WHERE uid_validity IS NOT NULL OR message_id IS NOT NULL;');
+    db.exec('UPDATE folders SET rekeyed_at = NULL WHERE rekeyed_at IS NOT NULL;');
+  },
+};
+
 export function createMigrationManager(
   db: Database.Database,
   context: MigrationContext = {},
@@ -4468,5 +4511,6 @@ export function createMigrationManager(
   manager.register(businessConversationCategories);
   manager.register(durableSenderBehavior);
   manager.register(emailAiActions);
+  manager.register(pendingOperationIdentity);
   return manager;
 }

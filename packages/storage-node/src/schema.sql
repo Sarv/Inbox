@@ -115,6 +115,11 @@ CREATE TABLE IF NOT EXISTS folders (
   last_sync_uid INTEGER,
   last_sync_time INTEGER,
   highest_modseq INTEGER,
+  -- When this folder last took a UID space (v107, unix seconds): the sync's
+  -- re-key after a UIDVALIDITY change, or the first UIDVALIDITY it stored.
+  -- NULL = none since v107. A queued action that recorded no UID space is
+  -- trusted by UID only if nothing was taken at or after it was queued.
+  rekeyed_at INTEGER,
 
   -- Counts
   total_count INTEGER NOT NULL DEFAULT 0,
@@ -442,7 +447,13 @@ CREATE TABLE IF NOT EXISTS pending_operations (
   attempted_command TEXT,
   server_response TEXT,
   next_retry_at INTEGER,
-  created_at INTEGER DEFAULT (unixepoch())
+  created_at INTEGER DEFAULT (unixepoch()),
+  -- Which message this is for, beyond its UID (v107): `uid` names a message
+  -- only inside the folder's UIDVALIDITY when it was queued (0 = the folder had
+  -- none yet), and `message_id` lets the queue find it again after a reset.
+  -- NULL = written before v107 (or by an older build).
+  uid_validity INTEGER,
+  message_id TEXT
 );
 
 -- Pending SMTP sends (outbox / retry queue)

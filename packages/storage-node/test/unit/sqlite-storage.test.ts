@@ -19,7 +19,7 @@ import Module from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import type { EmailRecord, FolderRecord, ThreadRecord } from '@sarvinbox/core';
+import { SendQueue, type EmailRecord, type FolderRecord, type ThreadRecord } from '@sarvinbox/core';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import * as emailRepoModule from '../../src/repositories/email-repository';
@@ -519,7 +519,8 @@ describe('SQLiteStorage folder operations', () => {
     await expect(storage.unlinkEmailFromFolder('nope', 'f-inbox')).resolves.toBeUndefined();
     await expect(storage.updateEmailFolderFlags('nope', 'f-inbox', ['\\Seen'])).resolves.toBeUndefined();
     expect(await storage.unlinkOrDeleteEmailsFromFolder([], 'f-inbox')).toEqual({ unlinked: 0, deleted: 0 });
-    expect(await storage.invalidateFolderMembership('nope')).toEqual({ unlinked: 0, deleted: 0 });
+    // CHANGED: the re-key also reports the local-only rows it left alone.
+    expect(await storage.invalidateFolderMembership('nope')).toEqual({ unlinked: 0, deleted: 0, kept: 0 });
   });
 
   it('updateFolder persists sync state and delete removes the row', async () => {
@@ -601,7 +602,7 @@ describe('SQLiteStorage folder operations', () => {
     await storage.insertEmail(makeEmail({ id: 'iv1', folderId: 'f-trash', tags: '|Trash|Archive|' }));
     await storage.insertEmail(makeEmail({ id: 'iv2', folderId: 'f-trash', tags: '|Trash|' }));
 
-    expect(await storage.invalidateFolderMembership('f-trash')).toEqual({ unlinked: 1, deleted: 1 });
+    expect(await storage.invalidateFolderMembership('f-trash')).toEqual({ unlinked: 1, deleted: 1, kept: 0 });
     expect((await storage.getEmail('iv1'))!.folderId).toBe('f-arch');
     expect(await storage.getEmail('iv2')).toBeNull();
   });
@@ -1454,6 +1455,72 @@ describe('SQLiteStorage pending operations queue', () => {
     expect(ops[0].retryCount).toBe(3);
   });
 
+  // Regression (UIDVALIDITY reset): a queued operation's UID means something only
+  // in the UID space it was read in. The row must carry that space through a
+  // restart, a dead-letter and a retry, and a row an older build wrote (no
+  // space) must read back as null — "unknown", never as some current value.
+  it('records the UID space and the Message-ID with each queued operation and reads them back', async () => {
+    const storage = ctx.get();
+    const one = await storage.savePendingOperation({ type: 'markRead', folderPath: 'INBOX', uid: 1, retryCount: 0, uidValidity: 7, messageId: '<one@x>' });
+    await storage.savePendingOperationsBatch([
+      { type: 'archive', folderPath: 'INBOX', uid: 2, retryCount: 0, uidValidity: 0, messageId: '<two@x>' },
+      { type: 'archive', folderPath: 'INBOX', uid: 3, retryCount: 0 },
+    ]);
+
+    const byUid = new Map((await storage.getPendingOperations()).map((o) => [o.uid, o]));
+    expect(byUid.get(1)).toMatchObject({ uidValidity: 7, messageId: '<one@x>' });
+    expect(byUid.get(2)).toMatchObject({ uidValidity: 0, messageId: '<two@x>' });
+    expect(byUid.get(3)).toMatchObject({ uidValidity: null, messageId: null });
+    expect(typeof byUid.get(1)!.createdAt).toBe('number');
+
+    await storage.markPendingOperationFailed(one, 'NO');
+    expect((await storage.getFailedOperations()).find((f) => f.id === one)).toMatchObject({ uidValidity: 7, messageId: '<one@x>' });
+  });
+
+  // Regression: a queued command must not run for a row that was discarded from
+  // the Outbox, dead-lettered, or replaced by a newer identical action after the
+  // queue read it — the claim is one compare-and-set, like claimPendingSend.
+  it('claims only rows still pending, once', async () => {
+    const storage = ctx.get();
+    const [waiting, discarded, deadLettered] = await storage.savePendingOperationsBatch([
+      { type: 'markRead', folderPath: 'INBOX', uid: 31, retryCount: 0, uidValidity: 1 },
+      { type: 'markRead', folderPath: 'INBOX', uid: 32, retryCount: 0, uidValidity: 1 },
+      { type: 'markRead', folderPath: 'INBOX', uid: 33, retryCount: 0, uidValidity: 1 },
+    ]);
+    await storage.deletePendingOperation(discarded);
+    await storage.markPendingOperationFailed(deadLettered, 'NO');
+    // Replaced: the same action again gets a fresh row; the old id is gone.
+    const replaced = await storage.savePendingOperation({ type: 'markRead', folderPath: 'INBOX', uid: 34, retryCount: 0, uidValidity: 1 });
+    const replacement = await storage.savePendingOperation({ type: 'markRead', folderPath: 'INBOX', uid: 34, retryCount: 0, uidValidity: 1 });
+
+    expect(await storage.claimPendingOperations([waiting, discarded, deadLettered, replaced, replacement]))
+      .toEqual([waiting, replacement]);
+    expect((await storage.getPendingOperations()).filter((o) => o.status === 'executing').map((o) => o.id).sort())
+      .toEqual([waiting, replacement].sort());
+    // A second claimant (an overlapping drain) gets nothing.
+    expect(await storage.claimPendingOperations([waiting, replacement])).toEqual([]);
+    expect(await storage.claimPendingOperations([])).toEqual([]);
+  });
+
+  // Regression: after a UIDVALIDITY re-key, an operation from the old UID space
+  // must stop protecting its number, which now belongs to a different message
+  // whose server flags the sync would otherwise hold back.
+  it('only operations from the folder\'s current UID space protect a UID from flag reconcile', async () => {
+    const storage = ctx.get();
+    await storage.syncFolders([makeFolder('f-inbox', 'INBOX', { uidValidity: 9 })]);
+    await storage.savePendingOperationsBatch([
+      { type: 'markRead', folderPath: 'INBOX', uid: 41, retryCount: 0, uidValidity: 9 },  // current space
+      { type: 'markRead', folderPath: 'INBOX', uid: 42, retryCount: 0, uidValidity: 8 },  // old space
+      { type: 'markRead', folderPath: 'INBOX', uid: 43, retryCount: 0, uidValidity: 0 },  // folder had none
+      { type: 'markRead', folderPath: 'INBOX', uid: 44, retryCount: 0 },                   // not recorded
+    ]);
+    expect((await storage.getPendingOperationUidsByFolder('INBOX')).sort()).toEqual([41, 43, 44]);
+
+    // A folder with no stored UIDVALIDITY has no current space to compare with.
+    await storage.updateFolder('f-inbox', { uidValidity: null });
+    expect((await storage.getPendingOperationUidsByFolder('INBOX')).sort()).toEqual([41, 42, 43, 44]);
+  });
+
   it('deleteFailedOperations clears only the dead-letter rows', async () => {
     const storage = ctx.get();
     const keep = await storage.savePendingOperation({ type: 'markRead', folderPath: 'INBOX', uid: 20, retryCount: 0 });
@@ -1661,6 +1728,66 @@ describe('SQLiteStorage pending sends (outbox)', () => {
     await storage.markSendAppendPending(id, 'raw-mime', '<mid-1@example.test>');
     expect(await storage.getPendingSendCounts()).toEqual({ pending: 0, failed: 0 });
   });
+
+  // Breaks: one message transmitted twice. Two drains (two queues on this one
+  // database, or an immediate send racing the drain timer) both read the row
+  // as due; the claim is the compare-and-set that lets exactly ONE of them
+  // move it to 'executing'.
+  it('claims a due send exactly once', async () => {
+    const storage = ctx.get();
+    const id = await storage.savePendingSend({ to: 'a@example.test' });
+
+    expect(await storage.claimPendingSend(id, T0)).toBe(true);
+    expect(await storage.claimPendingSend(id, T0)).toBe(false);
+    expect((await storage.getAllSends())[0]).toMatchObject({ id, status: 'executing' });
+    expect(await storage.getDueSends(T0)).toEqual([]);
+  });
+
+  // A send still held (undo window, a time the user picked, a retry backoff),
+  // cancelled, failed, already delivered or unknown is not claimed.
+  it('claims nothing that is not waiting and due', async () => {
+    const storage = ctx.get();
+    const held = await storage.savePendingSend({ to: 'a@example.test' }, T0 + 30);
+    const scheduled = await storage.scheduleSend({ to: 'b@example.test' }, T0 + 3600);
+    const failed = await storage.savePendingSend({ to: 'c@example.test' });
+    await storage.markPendingSendFailed(failed, '550');
+    const delivered = await storage.savePendingSend({ to: 'd@example.test' });
+    await storage.markSendAppendPending(delivered, 'raw', '<d@example.test>');
+    const cancelled = await storage.savePendingSend({ to: 'e@example.test' }, T0 + 30);
+    await storage.cancelHeldSend(cancelled);
+
+    for (const id of [held, scheduled, failed, delivered, cancelled, 999_999]) {
+      expect(await storage.claimPendingSend(id, T0)).toBe(false);
+    }
+    // Once the hold has run out, the held send is claimable.
+    expect(await storage.claimPendingSend(held, T0 + 30)).toBe(true);
+  });
+
+  // End to end over this real database: two SendQueues draining it at once
+  // (what two queue instances for one account used to do) send every row once.
+  it('lets two queues draining one database send each row exactly once', async () => {
+    const storage = ctx.get();
+    vi.useRealTimers();
+    for (const subject of ['one', 'two', 'three']) await storage.savePendingSend({ to: ['a@example.test'], subject, body: 'x' });
+    const transmitted: string[] = [];
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const sendFn = async (payload: { subject: string }) => {
+      transmitted.push(payload.subject);
+      await gate;
+      return { success: true, messageId: `<${payload.subject}@x>`, needsSentAppend: false };
+    };
+    const queues = [new SendQueue(), new SendQueue()];
+    for (const q of queues) q.initialize({ storage, sendFn: sendFn as any, isConnected: () => true });
+
+    const drains = Promise.all(queues.map((q) => q.processQueue()));
+    await new Promise((resolve) => setImmediate(resolve));
+    release();
+    await drains;
+
+    expect(transmitted.sort()).toEqual(['one', 'three', 'two']);
+    expect(await storage.getAllSends()).toEqual([]);
+  });
 });
 
 // ===========================================================================
@@ -1765,5 +1892,48 @@ describe('SQLiteStorage badge refresh from the read-model drain', () => {
     await vi.waitFor(async () => {
       expect(await unreadBadge(storage)).toBe(1);
     }, { timeout: 4000, interval: 10 });
+  });
+});
+
+
+// The operation queue records which message an action is for (its Message-ID)
+// from these light lookups, and trusts an action queued by 1.5.2 by UID only
+// when the folder was not re-keyed since (its recorded `rekeyedAt`). Wrong
+// answers here mean a move found again on the wrong message, or an old action
+// trusted after a reset.
+describe('SQLiteStorage row identities for the operation queue', () => {
+  const ctx = withStorage(async (storage) => {
+    await storage.syncFolders([makeFolder('f-inbox', 'INBOX'), makeFolder('f-arch', 'Archive')]);
+    await storage.insertEmail(makeEmail({ id: 'r1', uid: 5 }));
+    await storage.insertEmail(makeEmail({ id: 'r2', uid: 6 }));
+    await storage.insertEmail(makeEmail({ id: 'r3', folderId: 'f-arch', uid: null as unknown as number, tags: '|Archive|' }));
+  });
+
+  it('reads id, folder, uid and Message-ID by row id, by Message-ID and by (folder, uid)', async () => {
+    const storage = ctx.get();
+    const byId = await storage.getRowIdentities({ ids: ['r1', 'r3', 'missing'] });
+    expect(byId.sort((a, b) => a.id.localeCompare(b.id))).toEqual([
+      { id: 'r1', folderId: 'f-inbox', uid: 5, messageId: '<r1@example.test>' },
+      { id: 'r3', folderId: 'f-arch', uid: null, messageId: '<r3@example.test>' },
+    ]);
+    expect((await storage.getRowIdentities({ messageIds: ['<r2@example.test>'] })).map((r) => r.id)).toEqual(['r2']);
+    // By (folder, uid): only rows FILED there with that uid — never another folder's.
+    expect((await storage.getRowIdentities({ folderId: 'f-inbox', uids: [6, 99] })).map((r) => r.id)).toEqual(['r2']);
+    expect(await storage.getRowIdentities({ folderId: 'f-arch', uids: [5] })).toEqual([]);
+    expect(await storage.getRowIdentities({ ids: [] })).toEqual([]);
+  });
+
+  // The queue trusts an action queued by 1.5.2 by UID only while the folder
+  // has taken no new UID space since. Breaks if the re-key time is not written
+  // or not read back: every such action is then either dropped (the user's
+  // offline archive undone) or trusted after a reset.
+  it('writes and reads back when a folder last took a UID space', async () => {
+    const storage = ctx.get();
+    expect((await storage.getFolderByPath('INBOX'))!.rekeyedAt).toBeNull(); // none recorded
+    await storage.updateFolder('f-inbox', { uidValidity: 9, rekeyedAt: 1_700_000_000 });
+    expect(await storage.getFolderByPath('INBOX')).toMatchObject({ uidValidity: 9, rekeyedAt: 1_700_000_000 });
+    // The folder-list sync (which passes no such field) must not clear it.
+    await storage.syncFolders([makeFolder('f-inbox', 'INBOX'), makeFolder('f-arch', 'Archive')]);
+    expect((await storage.getFolderByPath('INBOX'))!.rekeyedAt).toBe(1_700_000_000);
   });
 });
