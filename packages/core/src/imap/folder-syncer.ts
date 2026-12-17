@@ -486,9 +486,11 @@ export class FolderSyncer {
       // semantics instead: drop only THIS folder's tag (repoint the primary + clear
       // uid) on rows that survive elsewhere, and hard-delete only rows in no other
       // folder. The folder then re-syncs from scratch and re-links with fresh uids.
+      // Rows with no server UID (local drafts, sent copies not yet on the server,
+      // moves in flight) are left alone: they exist only on this disk.
       if (typeof storage.invalidateFolderMembership === 'function') {
         const r = await storage.invalidateFolderMembership(folder.id);
-        logger.info(`UIDVALIDITY re-key for ${folderLogLabel(folder.path)}: ${r.unlinked} unlinked (kept in other folders), ${r.deleted} deleted`);
+        logger.info(`UIDVALIDITY re-key for ${folderLogLabel(folder.path)}: ${r.unlinked} unlinked (kept in other folders), ${r.deleted} deleted, ${r.kept ?? 0} local-only kept`);
       } else {
         await storage.deleteEmailsByFolder(folder.id);
       }
@@ -496,10 +498,21 @@ export class FolderSyncer {
       // Reset sync state. Null highest_modseq too: the stored modseq is only
       // meaningful under the OLD uidValidity, so the next flag sync must take
       // the full path (which then re-stores a fresh modseq under the new one).
+      // The history backfill starts over as well: its floor is a UID from the
+      // old space, and `backfillComplete` says the OLD numbering was paged to
+      // the bottom. Left as they were, the folder's older mail — deleted by the
+      // re-key above — would never be downloaded again (a complete folder is
+      // never paged) or would be paged from a floor that means nothing now.
+      // `rekeyedAt` records when: an action queued before it that recorded no
+      // UID space (one queued by 1.5.2) must not be trusted by UID afterwards,
+      // even though the stored UIDVALIDITY now matches the server's again.
       await storage.updateFolder(folder.id, {
         uidValidity: serverV,
+        rekeyedAt: Math.floor(Date.now() / 1000),
         lastSyncUid: null,
         highestModseq: null,
+        backfillOldestUid: null,
+        backfillComplete: false,
       });
 
       return true;
@@ -507,8 +520,12 @@ export class FolderSyncer {
 
     if (folder.uidValidity === null && serverValidityUsable) {
       // First time - store UIDVALIDITY (only when the server gave a usable value).
+      // The folder takes a UID space now, so this counts as a re-key for an
+      // action queued before it with no recorded space (a folder deleted and
+      // created again on the server comes back without one).
       await storage.updateFolder(folder.id, {
         uidValidity: serverV,
+        rekeyedAt: Math.floor(Date.now() / 1000),
       });
     }
 

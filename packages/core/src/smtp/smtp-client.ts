@@ -2,10 +2,15 @@
 
 import nodemailer from 'nodemailer';
 import type { Transporter } from 'nodemailer';
-import MailComposer from 'nodemailer/lib/mail-composer';
 
 import type { OutgoingMimeTransform, SMTPConfig, SendEmailOptions, SendResult } from '../types/smtp';
-import { resolveConnectionSecurity, starttlsUnavailableMessage } from '../utils/connection-security';
+import {
+  PLAINTEXT_NOT_ALLOWED,
+  PLAINTEXT_NOT_ALLOWED_MESSAGE,
+  refusesPlaintext,
+  resolveConnectionSecurity,
+  starttlsUnavailableMessage,
+} from '../utils/connection-security';
 import { failureCause } from '../utils/error-diagnostic';
 import { createLogger } from '../utils/logger';
 import { CERTIFICATE_UNTRUSTED, certificateUntrustedMessage, resolveTlsOptions, untrustedCertificateCode } from '../utils/tls';
@@ -13,6 +18,7 @@ import { isValidEmail, extractEmailAddress } from '../utils/validators';
 
 const logger = createLogger('SMTPClient');
 
+import { NO_EXTERNAL_CONTENT, UNSENDABLE_PART_MESSAGE, composeMime, outgoingPartProblem } from './outgoing-mime';
 import { isStarttlsRefusedError, isTransientSendError } from './smtp-errors';
 
 /**
@@ -103,6 +109,17 @@ export class SMTPClient {
       this.transporter = null;
     }
 
+    // Connection security None is for a server on this computer only (CASA
+    // 4.1.2). Refused before a transport exists, so no send — the outbox, the
+    // agent, a retry — gets an unencrypted session with a remote server; the
+    // previous transport is already closed, so nothing sends with an older
+    // account's settings either. Permanent, never a blip (isTransientSendError).
+    if (refusesPlaintext(config)) {
+      this.config = null;
+      logger.warn('[SMTPClient] Refused before connecting: connection security None is allowed only for a mail server on this computer');
+      throw Object.assign(new Error(PLAINTEXT_NOT_ALLOWED_MESSAGE), { code: PLAINTEXT_NOT_ALLOWED });
+    }
+
     this.config = config;
 
     const auth = config.authMethod === 'oauth2'
@@ -137,6 +154,10 @@ export class SMTPClient {
       // accepts exactly its approved certificate (see resolveTlsOptions).
       // nodemailer opens a fresh session per send, each with these options.
       tls: tlsOptions,
+      // Never read a file or fetch a URL for a message part (CASA 3.1.4). We
+      // only ever hand it prebuilt bytes, so this is the backstop: nodemailer
+      // forces these onto every message this transport sends.
+      ...NO_EXTERNAL_CONTENT,
     });
 
     // Verify connection
@@ -234,6 +255,17 @@ export class SMTPClient {
       };
     }
 
+    // Every part must be plain content: a part that names a file or a URL is
+    // an instruction to read it (outgoing-mime.ts). Permanent — the same
+    // message is refused on every retry. The window's sends are checked when
+    // they arrive; this catches the rest, a send queued before that check
+    // existed included.
+    const unsendable = outgoingPartProblem(options, { bytes: true });
+    if (unsendable) {
+      logger.warn(`[SMTPClient] Refused a send: its ${unsendable} is not text or a file's bytes`);
+      return { success: false, error: UNSENDABLE_PART_MESSAGE, transient: false, failure: 'unsendable-part' };
+    }
+
     try {
       // Counts only: a recipient's display name survives the release log's
       // address redaction, and names the people the user writes to.
@@ -280,12 +312,7 @@ export class SMTPClient {
         }));
       }
 
-      const builtMessage = await new Promise<Buffer>((resolve, reject) => {
-        new MailComposer(composerOptions as any).compile().build((err: Error | null, message: Buffer) => {
-          if (err) reject(err);
-          else resolve(message);
-        });
-      });
+      const builtMessage = await composeMime(composerOptions as any);
       const envelopeRecipients = [...options.to, ...(options.cc ?? []), ...(options.bcc ?? [])];
       const rawMessage = transformMime
         ? await transformMime(builtMessage, { fromHeader, recipients: envelopeRecipients })

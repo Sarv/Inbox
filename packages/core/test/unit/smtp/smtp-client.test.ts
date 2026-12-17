@@ -1,3 +1,7 @@
+import { mkdtempSync, rmSync, writeFileSync } from 'fs';
+import { tmpdir } from 'os';
+import { join } from 'path';
+
 import { simpleParser } from 'mailparser';
 import type { AddressObject } from 'mailparser';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -47,6 +51,9 @@ vi.mock('nodemailer', () => ({
 const { SMTPClient, smtpClient } = await import('../../../src/smtp/smtp-client');
 const { OutgoingMimeError, isStarttlsRefusedError } = await import('../../../src/smtp/smtp-errors');
 const { CERTIFICATE_UNTRUSTED, certificateUntrustedMessage } = await import('../../../src/utils/tls');
+const { PLAINTEXT_NOT_ALLOWED, PLAINTEXT_NOT_ALLOWED_MESSAGE } = await import('../../../src/utils/connection-security');
+const { isTransientSendError } = await import('../../../src/smtp/smtp-errors');
+const { UNSENDABLE_PART_MESSAGE } = await import('../../../src/smtp/outgoing-mime');
 
 const baseConfig = (over: Partial<SMTPConfig> = {}): SMTPConfig => ({
   host: 'smtp.sarv.com',
@@ -147,16 +154,61 @@ describe('SMTPClient.connect — transport + TLS policy', () => {
   // 'starttls' falls back to cleartext when the upgrade is stripped; 'none'
   // fails on a server that offers but refuses STARTTLS; or a stale `secure`
   // overrides the user's choice.
+  // Changed deliberately (CASA 4.1.2, 1.5.3): None is for a server on this
+  // computer only, so the None row now names one (a remote None is refused,
+  // see 'None for a remote server').
   it.each([
-    ['ssl', { secure: true, requireTLS: false, opportunisticTLS: false }],
-    ['starttls', { secure: false, requireTLS: true, opportunisticTLS: false }],
-    ['none', { secure: false, requireTLS: false, opportunisticTLS: true }],
-  ] as const)('maps security %s to the transport, whatever `secure` says', async (security, expected) => {
+    ['ssl', 'smtp.sarv.com', { secure: true, requireTLS: false, opportunisticTLS: false }],
+    ['starttls', 'smtp.sarv.com', { secure: false, requireTLS: true, opportunisticTLS: false }],
+    ['none', '127.0.0.1', { secure: false, requireTLS: false, opportunisticTLS: true }],
+  ] as const)('maps security %s to the transport, whatever `secure` says', async (security, host, expected) => {
     const client = new SMTPClient();
     for (const secure of [true, false]) {
-      await client.connect(baseConfig({ security, secure, port: 587 }));
+      await client.connect(baseConfig({ security, secure, port: 587, host }));
       expect(lastTransportOptions()).toMatchObject(expected);
     }
+  });
+
+  /**
+   * CASA 4.1.2 (1.5.3): Connection security None only for a server on this
+   * computer, refused before a transport exists, so no send path (smtp:connect,
+   * connectFor, the outbox) gets an unencrypted session with a remote server.
+   * Breaks if a remote None builds a transport, if a refused connect leaves the
+   * previous account's transport to send with, if the outbox retries it as a
+   * blip, or if a local bridge stops working.
+   */
+  describe('None for a remote server', () => {
+    it.each(['smtp.sarv.com', '10.1.2.3', 'localhost.evil.example'])('refuses None for %s before building a transport', async (host) => {
+      const client = new SMTPClient();
+      const before = h.state.createdOptions.length;
+      const error = await client.connect(baseConfig({ host, security: 'none', secure: false })).catch((e: unknown) => e as Error & { code?: string });
+      expect(error.code).toBe(PLAINTEXT_NOT_ALLOWED);
+      expect(error.message).toBe(PLAINTEXT_NOT_ALLOWED_MESSAGE);
+      expect(h.state.createdOptions.length).toBe(before);
+      expect(client.isConnected()).toBe(false);
+      expect(isTransientSendError(error)).toBe(false);
+    });
+
+    it.each(['127.0.0.1', 'localhost', '::1'])('connects a None account on %s (a local bridge)', async (host) => {
+      const client = new SMTPClient();
+      await client.connect(baseConfig({ host, port: 1025, security: 'none', secure: false }));
+      expect(lastTransportOptions()).toMatchObject({ host, secure: false, requireTLS: false, opportunisticTLS: true });
+      expect(client.isConnected()).toBe(true);
+    });
+
+    // The client is reused across accounts: a refused connect must not leave
+    // the previous one's transport in place for the next send.
+    it('closes the previous transport and sends nothing after a refused connect', async () => {
+      const client = new SMTPClient();
+      await client.connect(baseConfig());
+      const closedBefore = h.state.closed;
+      await expect(client.connect(baseConfig({ host: 'smtp.other.example', security: 'none' }))).rejects.toMatchObject({ code: PLAINTEXT_NOT_ALLOWED });
+      expect(h.state.closed).toBe(closedBefore + 1);
+      expect(client.isConnected()).toBe(false);
+      const sentBefore = h.state.sent.length;
+      expect(await client.sendEmail(send())).toMatchObject({ success: false });
+      expect(h.state.sent.length).toBe(sentBefore);
+    });
   });
 
   // An OAuth token never goes over an unencrypted session, whatever the config
@@ -173,6 +225,22 @@ describe('SMTPClient.connect — transport + TLS policy', () => {
     const client = new SMTPClient();
     await client.connect(baseConfig({ allowInsecureTLS: true }));
     expect(lastTransportOptions().tls.minVersion).toBe('TLSv1.2');
+  });
+});
+
+describe('SMTPClient.connect — the transport never reads a file or a URL (CASA 3.1.4)', () => {
+  // Breaks: the transport is built without nodemailer's access switches, so a
+  // message handed to it with a `{ path }` / `{ href }` part (raw, a body, an
+  // attachment) would be read from disk or fetched and mailed. The client only
+  // ever hands it prebuilt bytes; this is the backstop. (That the switches do
+  // what they say on the installed nodemailer: outgoing-mime.test.ts.)
+  it('creates every transport with disableFileAccess and disableUrlAccess', async () => {
+    await new SMTPClient().connect(baseConfig());
+    await new SMTPClient().connect(baseConfig({ authMethod: 'oauth2', accessToken: 'tok', port: 465, secure: true }));
+    expect(h.state.createdOptions).toHaveLength(2);
+    for (const options of h.state.createdOptions) {
+      expect(options).toMatchObject({ disableFileAccess: true, disableUrlAccess: true });
+    }
   });
 });
 
@@ -440,6 +508,79 @@ describe('SMTPClient.sendEmail — the message that reaches the wire', () => {
   });
 });
 
+describe('SMTPClient.sendEmail — parts that name a file or a URL (CASA 3.1.4)', () => {
+  let client: InstanceType<typeof SMTPClient>;
+  let dir: string;
+  let secretFile: string;
+  const SECRET = 'SENTINEL-SMTP-CLIENT-d41c';
+
+  beforeEach(async () => {
+    client = new SMTPClient();
+    await client.connect(baseConfig());
+    dir = mkdtempSync(join(tmpdir(), 'smtp-client-parts-'));
+    secretFile = join(dir, 'hosts');
+    writeFileSync(secretFile, SECRET);
+  });
+  afterEach(() => { rmSync(dir, { recursive: true, force: true }); });
+
+  // Breaks: THE regression. A send whose html, text or file names a path or a
+  // URL (a stored outbox row from a compromised window, replayed after a
+  // restart) is built, the file read, and the result mailed. It must fail
+  // permanently — the same message is refused on every retry — before
+  // anything reaches the wire.
+  const URL = 'http://127.0.0.1:9/x';
+  it.each<[string, (file: string) => Record<string, unknown>]>([
+    ['an html body { path }', (file) => ({ htmlBody: { path: file } })],
+    ['a text body { href }', () => ({ body: { href: URL } })],
+    ['an attachment with a path', (file) => ({ attachments: [{ filename: 'hosts.txt', path: file }] })],
+    ['an attachment with an href', () => ({ attachments: [{ filename: 'x.txt', href: URL }] })],
+    ['an attachment whose content is { path }', (file) => ({ attachments: [{ filename: 'hosts.txt', content: { path: file } }] })],
+  ])('refuses %s, permanently, sending nothing', async (_label, parts) => {
+    const result = await client.sendEmail(send(parts(secretFile) as Partial<SendEmailOptions>));
+
+    expect(result).toMatchObject({ success: false, transient: false, failure: 'unsendable-part', error: UNSENDABLE_PART_MESSAGE });
+    expect(h.state.sent).toHaveLength(0);
+  });
+
+  // Breaks: the guard refuses ordinary mail — an html body with an inline
+  // image (cid reference and a pasted data: URI), a base64 file from the
+  // composer (with its extra size/type fields), and a main-process Buffer.
+  it('still sends html with inline images and files', async () => {
+    const png = Buffer.from('89504e470d0a1a0a', 'hex');
+    const result = await client.sendEmail(send({
+      htmlBody: `<p>see</p><img src="cid:logo@x"><img src="data:image/png;base64,${png.toString('base64')}">`,
+      attachments: [
+        { filename: 'logo.png', content: png.toString('base64'), contentType: 'image/png', encoding: 'base64', size: png.length, type: 'attachment' } as any,
+        { filename: 'notes.txt', content: Buffer.from('notes'), contentType: 'text/plain' },
+      ],
+    }));
+
+    expect(result.success).toBe(true);
+    const mime = await parseLastSent();
+    expect(mime.html).toContain('cid:logo@x');
+    expect(mime.html).toContain('data:image/png;base64,');
+    expect(mime.attachments.map((a) => a.filename).sort()).toEqual(['logo.png', 'notes.txt']);
+    expect(mime.attachments.find((a) => a.filename === 'logo.png')!.content.equals(png)).toBe(true);
+    expect(lastSentMail().raw.toString()).not.toContain(SECRET);
+  });
+
+  // Breaks: a send the outbox stored as JSON and replays after a restart (or a
+  // retry) is refused. What the composer, a forward and a calendar reply put
+  // there survives the round trip as plain strings.
+  it('still sends a queued send replayed from the outbox', async () => {
+    const stored = JSON.parse(JSON.stringify(send({
+      htmlBody: '<p>hi</p>',
+      attachments: [
+        { filename: 'a.pdf', content: Buffer.from('%PDF').toString('base64'), contentType: 'application/pdf', encoding: 'base64' },
+        { filename: 'reply.ics', content: 'BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n', contentType: 'text/calendar; charset=utf-8; method=REPLY', encoding: 'utf-8' },
+      ],
+    })));
+
+    expect((await client.sendEmail(stored)).success).toBe(true);
+    expect((await parseLastSent()).attachments.map((a) => a.filename)).toEqual(['a.pdf', 'reply.ics']);
+  });
+});
+
 describe('SMTPClient.sendEmail — failure classification', () => {
   let client: InstanceType<typeof SMTPClient>;
 
@@ -499,7 +640,8 @@ describe('SMTPClient.connect — a required STARTTLS the server will not do (CAS
     const client = new SMTPClient();
     const error = await client.connect(baseConfig()).catch((e: unknown) => e as Error & Record<string, unknown>);
     expect(error.message).toContain('The outgoing mail server smtp.sarv.com did not agree to encrypt');
-    expect(error.message).toContain('set Connection security to None');
+    // Changed deliberately (CASA 4.1.2, 1.5.3): no longer suggests None.
+    expect(error.message).toContain('choose SSL/TLS in the account settings');
     expect(error).toMatchObject({ code: 'ETLS', responseCode: 502, command: 'STARTTLS', starttlsRefused: true });
     expect(client.isConnected()).toBe(false);
   });
@@ -721,6 +863,9 @@ describe('SMTPClient.sendEmail — what reaches the log', () => {
     expect(await client.sendEmail(send({ to: [] }))).toMatchObject({ failure: 'no-recipients' });
     expect(await client.sendEmail(send({ to: [`${NAME} <not-an-address>`] }))).toMatchObject({ failure: 'invalid-recipient', transient: false });
     expect(await new SMTPClient().sendEmail(recipients())).toMatchObject({ failure: 'not-connected', transient: true });
+    // The part refusal's line names the field, never the value it held.
+    expect(await client.sendEmail({ ...recipients(), htmlBody: { path: `/home/${NAME}/secret` } as any })).toMatchObject({ failure: 'unsendable-part', transient: false });
+    expect(logs.containing('Refused a send: its htmlBody is not text')).toHaveLength(1);
     expect(logs.containing(NAME)).toEqual([]);
   });
 });

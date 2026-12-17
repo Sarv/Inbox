@@ -167,6 +167,11 @@ export interface FolderRecord {
   lastSyncUid: number | null; // Last synced UID
   lastSyncTime: number | null; // Unix timestamp
   highestModseq?: number | null; // CONDSTORE: highest MODSEQ for efficient flag sync
+  // Unix seconds this folder last took a UID space: the sync's re-key after a
+  // UIDVALIDITY change, or the first UIDVALIDITY it stored. Null = none since
+  // v107. A queued action that recorded no UID space (one queued by 1.5.2) is
+  // trusted by UID only when nothing was taken at or after it was queued.
+  rekeyedAt?: number | null;
 
   // Counts
   totalCount: number;          // Rows TAGGED with this folder (a shared message counts under every name)

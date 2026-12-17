@@ -8,7 +8,13 @@
  *               from the capability list — the client stops BEFORE sending the
  *               password or OAuth token. It used to continue in cleartext.
  *   'none'      the user's explicit opt-out: no encryption required; the client
- *               still upgrades when the server offers STARTTLS.
+ *               still upgrades when the server offers STARTTLS. ONLY for a
+ *               server on this computer (`plaintextAllowedFor`: a local bridge
+ *               such as Proton Bridge on 127.0.0.1), where nothing crosses a
+ *               network. A 'none' config for any other host is refused by both
+ *               clients before a socket opens (`refusesPlaintext`, CASA 4.1.2),
+ *               whichever path dials it: a probe, a connect, the pool, a
+ *               background sync or the outbox.
  *
  * Accounts saved before the `security` field existed carry only `secure`:
  * true → 'ssl', false → 'starttls' (now required). An unrecognised value never
@@ -17,9 +23,12 @@
  * provider encrypts, so a config saying otherwise — stale, or sent by a
  * compromised window — must not be able to carry a token in cleartext.
  *
- * Pure, zero imports: the renderer imports it through the
- * `@sarvinbox/core/connection-security` alias (vite/renderer-aliases.ts).
+ * Pure; imports only `loopback` (itself import-free): the renderer imports it
+ * through the `@sarvinbox/core/connection-security` alias
+ * (vite/renderer-aliases.ts).
  */
+import { isLoopbackHost } from './loopback';
+
 export type ConnectionSecurity = 'ssl' | 'starttls' | 'none';
 
 /** The parts of an IMAP/SMTP config that decide its connection security. */
@@ -40,21 +49,61 @@ export function resolveConnectionSecurity(config: SecurityResolvable): Connectio
 }
 
 /**
+ * Whether 'none' may be used for a server at `host`: only when the host is
+ * this computer (`isLoopbackHost`, matched exactly — the same rule a plain-http
+ * AI endpoint has), such as a local bridge on 127.0.0.1. Every other server is
+ * reached over SSL/TLS or a required STARTTLS (CASA 4.1.2).
+ */
+export function plaintextAllowedFor(host: unknown): boolean {
+  return typeof host === 'string' && isLoopbackHost(host);
+}
+
+/** Error code of a connect refused because it asked for 'none' to a server that is not this computer. */
+export const PLAINTEXT_NOT_ALLOWED = 'PLAINTEXT_NOT_ALLOWED';
+
+/**
+ * What that refusal tells the user. Worded to stay clear of the
+ * transient-network and auth classifiers: a settled configuration fact, never
+ * a blip to retry and never a rejected password.
+ */
+export const PLAINTEXT_NOT_ALLOWED_MESSAGE =
+  "Sarv Inbox connects to remote mail servers only over SSL/TLS or STARTTLS. Choose one of those in the account's server settings.";
+
+/**
+ * Whether a connect must be refused before any socket opens: the config
+ * resolves to 'none' and its host is not this computer. A stale saved config
+ * or one a compromised window sent gets no unencrypted connection to anyone
+ * else's server this way.
+ */
+export function refusesPlaintext(config: SecurityResolvable & { host?: unknown }): boolean {
+  return resolveConnectionSecurity(config) === 'none' && !plaintextAllowedFor(config.host);
+}
+
+/** Whether `error` is that refusal (by code, so it survives bundle boundaries). */
+export function isPlaintextNotAllowedError(error: unknown): boolean {
+  return (error as { code?: unknown } | null | undefined)?.code === PLAINTEXT_NOT_ALLOWED;
+}
+
+/**
  * The message for a STARTTLS account whose server would not encrypt. Worded to
  * stay clear of the transient-network and auth classifiers (no "socket",
  * "timeout", "connection closed", "login failed", …): this is a settled
  * configuration fact, not a blip to retry and not a rejected password.
+ *
+ * Changed deliberately (CASA 4.1.2): it used to suggest Connection security
+ * None, which a remote server can no longer use.
  */
 export function starttlsUnavailableMessage(server: 'incoming' | 'outgoing', host: string): string {
   return `The ${server} mail server ${host} did not agree to encrypt this session (STARTTLS), `
     + 'so Sarv Inbox stopped before sending your password. Someone on this network may be blocking encryption. '
-    + 'If this server really has no encryption and you trust the network, set Connection security to None in the account settings.';
+    + 'Try another network, or choose SSL/TLS in the account settings if the server offers it.';
 }
 
 /**
  * The one way a mail connection can be weaker than verified-and-encrypted: not
  * requiring encryption at all (`security: 'none'`), a per-account choice the
- * user makes in the account form.
+ * user makes in the account form — and only for a server on this computer
+ * (`plaintextAllowedFor`).
  *
  * There used to be a second one, accepting any certificate ("allow
  * self-signed", `allowInsecureTLS`). It is gone (CASA 4.1.2): every connection

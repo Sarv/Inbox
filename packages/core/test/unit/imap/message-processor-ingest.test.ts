@@ -745,8 +745,10 @@ describe('processBatch — spam filter (header stage)', () => {
     expect(row.folderId).toBe(db.folderId('Spam'));
     expect(db.tagsOf(row.id).sort()).toEqual(['Spam', 'spam']);
     // The server-side move names the SOURCE folder and the uid the message has there.
+    // CHANGED: and the row's id — the re-file cleared its uid, so the id is how
+    // the queue records which message it is (for a UIDVALIDITY reset).
     expect(mover).toHaveBeenCalledTimes(1);
-    expect(mover).toHaveBeenCalledWith(INBOX, 7);
+    expect(mover).toHaveBeenCalledWith(INBOX, 7, row.id);
   });
 
   it('a sender the user reported is scored as such and filed', async () => {
@@ -1006,7 +1008,8 @@ describe('processBatch — filter rules are mirrored on the server', () => {
     expect(row.folderId).toBe(db.folderId(TRASH)); // archive, then delete: ends in Trash
     expect(db.tagsOf(row.id)).toEqual(expect.arrayContaining(['read', 'starred', TRASH]));
     // Flags first (the uid is still INBOX's), then one move to where it ended up — not two.
-    expect(queued(a)).toEqual([['markRead', INBOX, 7], ['star', INBOX, 7], ['moveToTrash', INBOX, 7]]);
+    // CHANGED: the move carries the row's id (see the phish test above).
+    expect(queued(a)).toEqual([['markRead', INBOX, 7], ['star', INBOX, 7], ['moveToTrash', INBOX, 7, row.id]]);
   });
 
   it('mirrors a move to a named folder, a spam rule and an archive rule as their own ops', async () => {
@@ -1026,7 +1029,13 @@ describe('processBatch — filter rules are mirrored on the server', () => {
       msg({ uid: 3, envelope: { subject: 'archive-me please' } as never }),
     ], db.folder(INBOX), db.asStorage());
 
-    expect(queued(a)).toEqual([['move', INBOX, 1, 'Projects'], ['moveToSpam', INBOX, 2], ['archive', INBOX, 3]]);
+    // CHANGED: each move carries its row's id.
+    const idOf = (subject: string) => db.allRows().find((e) => e.subject === subject)!.id;
+    expect(queued(a)).toEqual([
+      ['move', INBOX, 1, 'Projects', idOf('project plan')],
+      ['moveToSpam', INBOX, 2, idOf('junky offer')],
+      ['archive', INBOX, 3, idOf('archive-me please')],
+    ]);
   });
 
   // Spam wins: a message the spam filter already filed keeps a rule's flags
@@ -1043,7 +1052,7 @@ describe('processBatch — filter rules are mirrored on the server', () => {
     const row = db.allRows()[0];
     expect(row.folderId).toBe(db.folderId('Spam'));
     expect(db.tagsOf(row.id)).toContain('read');
-    expect(queued(a)).toEqual([['moveToSpam', INBOX, 4], ['markRead', INBOX, 4]]);
+    expect(queued(a)).toEqual([['moveToSpam', INBOX, 4, row.id], ['markRead', INBOX, 4]]); // CHANGED: + row id
   });
 
   // Labels are a local concept here (the UI's own emails:setLabel writes no
@@ -1153,7 +1162,7 @@ describe('processBatch — reputation stage', () => {
     const row = db.allRows()[0];
     expect(row.folderId).toBe(db.folderId('Spam'));
     expect(db.tagsOf(row.id)).toContain('spam');
-    expect(mover).toHaveBeenCalledWith(INBOX, 3);
+    expect(mover).toHaveBeenCalledWith(INBOX, 3, row.id); // CHANGED: + the row's id
   });
 
   it('asks about the origin IP and the registrable sender domain', async () => {

@@ -156,6 +156,49 @@ describe('partial failures', () => {
   });
 });
 
+// What breaks if this fails: an action queued by 1.5.2 (no UID space recorded)
+// is trusted by UID only while the folder has taken no new UID space since it
+// was queued, and the folder record's `rekeyedAt` is how the queue knows. Not
+// written → after a reset the old action runs by bare UID on whatever message
+// the new space gave that number.
+describe('the folder records when it took a UID space', () => {
+  it('stamps the re-key after a UIDVALIDITY change', async () => {
+    const { server, db, fs } = setup();
+    server.addMessages(INBOX, 2);
+    await fs.syncFolder(server, imapFolder(INBOX), db.asStorage());
+    expect(db.folder(INBOX).rekeyedAt ?? null).toBeNull(); // nothing changed yet
+    server.bumpUidValidity(INBOX, 5);
+    vi.spyOn(Date, 'now').mockReturnValue(1_800_000_000_000);
+
+    const res = await fs.syncFolder(server, imapFolder(INBOX), db.asStorage());
+
+    expect(res.uidValidityChanged).toBe(true);
+    expect(db.folder(INBOX)).toMatchObject({ uidValidity: 5, rekeyedAt: 1_800_000_000 });
+  });
+
+  // A folder that comes back without a stored space (deleted and created
+  // again on the server) takes one now: that counts too.
+  it('stamps the first UIDVALIDITY a folder stores', async () => {
+    const { server, fs } = setup([]);
+    const db = new FakeEmailStorage();
+    server.addFolder(INBOX, { uidValidity: 3 });
+    db.addFolder(INBOX); // no stored space
+    vi.spyOn(Date, 'now').mockReturnValue(1_800_000_000_000);
+
+    await fs.syncFolder(server, imapFolder(INBOX), db.asStorage());
+
+    expect(db.folder(INBOX)).toMatchObject({ uidValidity: 3, rekeyedAt: 1_800_000_000 });
+  });
+
+  it('leaves it alone when the space is unchanged', async () => {
+    const { server, db, fs } = setup();
+    server.addMessages(INBOX, 1);
+    await fs.syncFolder(server, imapFolder(INBOX), db.asStorage());
+    await fs.syncFolder(server, imapFolder(INBOX), db.asStorage());
+    expect(db.folder(INBOX).rekeyedAt ?? null).toBeNull();
+  });
+});
+
 describe('no-op syncs', () => {
   it('skips the new-mail fetch entirely when UIDNEXT says nothing arrived', async () => {
     const { server, db, fs } = setup();

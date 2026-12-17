@@ -46,7 +46,13 @@ import {
   hasBulkHeaderSignal,
   headerValueFromText,
 } from '../utils/bulk-mail';
-import { resolveConnectionSecurity, starttlsUnavailableMessage } from '../utils/connection-security';
+import {
+  PLAINTEXT_NOT_ALLOWED,
+  PLAINTEXT_NOT_ALLOWED_MESSAGE,
+  refusesPlaintext,
+  resolveConnectionSecurity,
+  starttlsUnavailableMessage,
+} from '../utils/connection-security';
 import { failureCause } from '../utils/error-diagnostic';
 import { GMAIL_CLASSIFICATION_CATEGORY_SLUGS } from '../utils/gmail-labels';
 import { folderLogLabel, labelLogLabel } from '../utils/log-labels';
@@ -58,6 +64,7 @@ import { CERTIFICATE_UNTRUSTED, certificateUntrustedMessage, resolveTlsOptions, 
 
 import { AttachmentSizeLimitError } from './attachment-size-limit';
 import { acquireConnectionSlot, type ConnectionPriority } from './connection-budget';
+import { expungeExactly } from './expunge-exactly';
 import { GMAIL_NATIVE_CATEGORY_SLUGS, modifyGmailNativeCategories, type GmailNativeCategory } from './gmail-category-api';
 import { isConnectionError, isAuthError, STARTTLS_UNAVAILABLE } from './imap-errors';
 import { isSarvHost } from './label-strategy';
@@ -207,6 +214,16 @@ export class ImapFlowClient extends EventEmitter implements IIMAPClient {
     if (this.connectionState === 'connecting') {
       logger.warn('connect() called while already connecting — ignoring the duplicate');
       return;
+    }
+
+    // Connection security None is for a server on this computer only (CASA
+    // 4.1.2). Refused here, before a bearer is minted or a socket opens, so no
+    // path — a probe, a connect, the pool, a background sync — and no stale or
+    // forged config can get an unencrypted session with a remote server. A
+    // security refusal: latched, never re-dialled (isSecurityRefusalError).
+    if (refusesPlaintext(config)) {
+      logger.warn('Refused before connecting: connection security None is allowed only for a mail server on this computer');
+      throw new IMAPError(PLAINTEXT_NOT_ALLOWED_MESSAGE, PLAINTEXT_NOT_ALLOWED);
     }
 
     if (config.authMethod === 'oauth2' && !config.accessToken && !config.resolveBearer) {
@@ -503,6 +520,22 @@ export class ImapFlowClient extends EventEmitter implements IIMAPClient {
     if (!this.isConnected() || !this.client) {
       throw new IMAPError('Not connected to IMAP server', 'NOT_CONNECTED');
     }
+  }
+
+  /**
+   * The throw for an ImapFlow command that answered `false` (or nothing)
+   * instead of throwing. ImapFlow catches every failure of STORE, COPY, MOVE,
+   * EXPUNGE and SEARCH — the server's NO or BAD and a socket that died
+   * mid-command alike — logs it and returns false. Read as a result, a refused
+   * STORE looked applied, a refused MOVE looked moved and a failed SEARCH
+   * looked like "no matches", so the queue deleted the user's action as done.
+   * When the connection is gone by then this is a connection error (re-queued,
+   * retried after reconnect, no retry burned); otherwise the server refused
+   * (the retry ladder, then the Failed actions list).
+   */
+  private commandFailed(label: string, code: string, refused = `The server refused IMAP ${label}`): IMAPError {
+    if (!this.isConnected()) return new IMAPError(`Connection not available: IMAP ${label} did not complete`, 'NOT_CONNECTED');
+    return new IMAPError(refused, code);
   }
 
   /**
@@ -1856,13 +1889,20 @@ export class ImapFlowClient extends EventEmitter implements IIMAPClient {
       rawMessage,
       flags && flags.length > 0 ? flags : undefined,
     ));
-    return res && res.uid ? res.uid : undefined;
+    // ImapFlow answers an APPEND it could not send (the session was no longer
+    // authenticated: the socket went) with false, and a server NO with a
+    // throw. Read as a result, the false was a draft "saved to the server" and
+    // a Sent copy "uploaded" that never were (see commandFailed). A uid of
+    // undefined is still a success: the server gave no APPENDUID.
+    if (!res) throw this.commandFailed('APPEND', 'APPEND_FAILED');
+    return res.uid ? res.uid : undefined;
   }
 
   // ========== Message Flags ==========
 
   async addFlags(uids: number[], flags: string[]): Promise<void> {
     this.ensureConnected();
+    if (uids.length === 0 || flags.length === 0) return;
     const matched = await this.op('STORE +FLAGS', this.client!.messageFlagsAdd(uids, flags, { uid: true }));
     // Custom-keyword (category-label) STOREs only — log the exact command and the
     // server's tagged result so keyword-label application is visible. The filter
@@ -1884,11 +1924,16 @@ export class ImapFlowClient extends EventEmitter implements IIMAPClient {
         }
       }
     }
+    // `false` is a refused (or never sent: a flag the mailbox does not accept)
+    // STORE, never a done one — see commandFailed.
+    if (matched !== true) throw this.commandFailed('STORE +FLAGS', 'STORE_FAILED');
   }
 
   async removeFlags(uids: number[], flags: string[]): Promise<void> {
     this.ensureConnected();
-    await this.op('STORE -FLAGS', this.client!.messageFlagsRemove(uids, flags, { uid: true }));
+    if (uids.length === 0 || flags.length === 0) return;
+    const done = await this.op('STORE -FLAGS', this.client!.messageFlagsRemove(uids, flags, { uid: true }));
+    if (done !== true) throw this.commandFailed('STORE -FLAGS', 'STORE_FAILED');
   }
 
   /**
@@ -1902,7 +1947,9 @@ export class ImapFlowClient extends EventEmitter implements IIMAPClient {
   async removeGmailLabels(uids: number[], labels: string[]): Promise<void> {
     this.ensureConnected();
     if (uids.length === 0 || labels.length === 0) return;
-    await this.op('STORE -X-GM-LABELS', this.client!.messageFlagsRemove(uids, labels, { uid: true, useLabels: true } as any));
+    const done = await this.op('STORE -X-GM-LABELS', this.client!.messageFlagsRemove(uids, labels, { uid: true, useLabels: true } as any));
+    // A refused (or never sent: no X-GM-EXT-1) label STORE is not a removal.
+    if (done !== true) throw this.commandFailed('STORE -X-GM-LABELS', 'STORE_FAILED');
   }
 
   canModifyGmailCategories(): boolean {
@@ -1986,18 +2033,40 @@ export class ImapFlowClient extends EventEmitter implements IIMAPClient {
 
   async moveMessages(uids: number[], destinationFolder: string): Promise<Map<number, number> | null> {
     this.ensureConnected();
+    if (uids.length === 0) return null;
+    // Without MOVE, ImapFlow emulates it with COPY + its messageDelete, whose
+    // EXPUNGE is mailbox-wide when the server lacks UIDPLUS too: every message
+    // another client had marked \Deleted and kept went with the move. So on
+    // such a server: COPY, then delete exactly these UIDs (expungeExactly).
+    // With UIDPLUS the library's own fallback is exact (UID EXPUNGE).
+    const capabilities = (this.client as { capabilities?: { has?: (name: string) => boolean } }).capabilities;
+    if (capabilities?.has?.('MOVE') !== true && capabilities?.has?.('UIDPLUS') !== true) {
+      const folder = this.ensureCurrentFolder();
+      const copied = await this.op('COPY', this.client!.messageCopy(uids, destinationFolder, { uid: true }));
+      if (!copied) throw this.commandFailed('COPY', 'COPY_FAILED');
+      // The copies exist from here on. If the delete fails the move is
+      // retried whole, and the repeated COPY can leave a second copy in the
+      // destination: a duplicate, never a lost message and never anyone
+      // else's mail removed.
+      await expungeExactly(this, uids, folder);
+      return copied.uidMap ?? null;
+    }
     // ImapFlow's messageMove resolves to a CopyResponseObject carrying `uidMap`
     // (source UID -> destination UID) when the server answers with COPYUID
     // (MOVE + UIDPLUS). Surface it so the caller can re-home the local rows'
-    // UIDs; return null when unavailable (server lacks UIDPLUS) or the command
-    // reported no move (false).
+    // UIDs; null when unavailable (server lacks UIDPLUS). A move the server
+    // refused (or the library could not complete) comes back as false: that
+    // is a failure, never "moved".
     const res = await this.op('MOVE', this.client!.messageMove(uids, destinationFolder, { uid: true }));
-    return res && res.uidMap ? res.uidMap : null;
+    if (!res) throw this.commandFailed('MOVE', 'MOVE_FAILED');
+    return res.uidMap ? res.uidMap : null;
   }
 
   async copyMessages(uids: number[], destinationFolder: string): Promise<void> {
     this.ensureConnected();
-    await this.op('COPY', this.client!.messageCopy(uids, destinationFolder, { uid: true }));
+    if (uids.length === 0) return;
+    const copied = await this.op('COPY', this.client!.messageCopy(uids, destinationFolder, { uid: true }));
+    if (!copied) throw this.commandFailed('COPY', 'COPY_FAILED');
   }
 
   /**
@@ -2084,16 +2153,36 @@ export class ImapFlowClient extends EventEmitter implements IIMAPClient {
   }
 
   /**
-   * Atomically set \Deleted AND expunge the given UIDs in a single command
-   * (ImapFlow messageDelete = STORE \Deleted + EXPUNGE those UIDs). Use this for
-   * draft deletion so there's NO window where the messages are flagged-but-not-
-   * purged — otherwise a concurrent sync pulls the \Deleted copies into the local
-   * DB as orphan rows right before they vanish from the server.
+   * Set \Deleted on AND expunge exactly the given UIDs, back to back (with
+   * UIDPLUS: one STORE + `UID EXPUNGE`). Use this for draft deletion so there's
+   * no lasting window where the messages are flagged-but-not-purged — otherwise
+   * a concurrent sync pulls the \Deleted copies into the local DB as orphan rows
+   * right before they vanish from the server.
+   *
+   * Exact, never mailbox-wide: ImapFlow's `messageDelete` falls back to a plain
+   * EXPUNGE without UIDPLUS, which also purges every message another client
+   * marked \Deleted and kept, and it reports a refused command as `false`. This
+   * goes through `expungeExactly` instead, and throws when the server refuses.
    */
   async deleteAndExpunge(uids: number[]): Promise<void> {
     if (!uids || uids.length === 0) return;
+    const folder = this.ensureCurrentFolder();
+    await expungeExactly(this, uids, folder);
+  }
+
+  async expungeUids(uids: number[]): Promise<void> {
+    if (!uids || uids.length === 0) return;
     this.ensureCurrentFolder();
-    await this.op('DELETE+EXPUNGE', this.client!.messageDelete(uids, { uid: true }));
+    // ImapFlow's messageDelete sends UID EXPUNGE only when the connection
+    // advertises UIDPLUS, and otherwise silently sends a plain EXPUNGE that
+    // purges every \Deleted message in the mailbox. Check the same live
+    // capability set it checks, and refuse rather than let it fall back.
+    if (!this.client!.capabilities?.has?.('UIDPLUS')) {
+      throw new IMAPError('This server cannot remove single messages (no UIDPLUS)', 'UIDPLUS_REQUIRED');
+    }
+    // messageDelete reports a refused STORE or EXPUNGE as `false`, not a throw.
+    const done = await this.op('UID EXPUNGE', this.client!.messageDelete(uids, { uid: true }));
+    if (done !== true) throw this.commandFailed('UID EXPUNGE', 'EXPUNGE_FAILED', 'The server did not remove the messages');
   }
 
   async expunge(): Promise<void> {
@@ -2101,8 +2190,12 @@ export class ImapFlowClient extends EventEmitter implements IIMAPClient {
     // ImapFlow has no standalone EXPUNGE; purge the \Deleted messages, which
     // messageDelete does (STORE \Deleted already set + EXPUNGE just those).
     const deleted = await this.op('SEARCH deleted', this.client!.search({ deleted: true }, { uid: true }));
-    if (deleted && deleted.length > 0) {
-      await this.op('EXPUNGE', this.client!.messageDelete(deleted, { uid: true }));
+    // A failed SEARCH is not "nothing marked": that read as a done EXPUNGE.
+    if (!Array.isArray(deleted)) throw this.commandFailed('SEARCH deleted', 'SEARCH_FAILED');
+    if (deleted.length > 0) {
+      // messageDelete reports a refused STORE or EXPUNGE as `false`, not a throw.
+      const done = await this.op('EXPUNGE', this.client!.messageDelete(deleted, { uid: true }));
+      if (done !== true) throw this.commandFailed('EXPUNGE', 'EXPUNGE_FAILED', 'The server did not remove the messages');
     }
   }
 
@@ -2157,7 +2250,12 @@ export class ImapFlowClient extends EventEmitter implements IIMAPClient {
     this.ensureCurrentFolder();
     const query = this.buildSearchObject(criteria);
     const result = await this.op('SEARCH', this.client!.search(query, { uid: true }));
-    return result || [];
+    // ImapFlow answers a failed SEARCH with false: an unreadable answer, not
+    // "no matches" (see commandFailed). Callers that act on zero hits — the
+    // queue dropping an action, the exact expunge checking what is marked —
+    // must never get the one for the other.
+    if (!Array.isArray(result)) throw this.commandFailed('SEARCH', 'SEARCH_FAILED');
+    return result;
   }
 
   private buildSearchObject(criteria: SearchCriteria): SearchObject {

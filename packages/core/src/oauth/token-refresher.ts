@@ -1,5 +1,6 @@
 import { createLogger } from '../utils/logger';
 
+import { describeEndpointOrigin } from './token-destinations';
 import type { OAuthProviderConfig, OAuthTokenResponse } from './types';
 import { OAuthError } from './types';
 
@@ -166,10 +167,99 @@ async function postToTokenEndpoint(
   }
 }
 
+/** A JSON object from `raw`, or null for anything else (not JSON, an array, `null`). */
+function parseJsonObject(raw: string): Record<string, unknown> | null {
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed as Record<string, unknown> : null;
+  } catch {
+    return null;
+  }
+}
+
+// RFC 6749 §5.2 error codes are ASCII tokens (`invalid_grant`); anything else
+// in `error` is not ours to write.
+const OAUTH_ERROR_CODE = /^[A-Za-z0-9_.:-]{1,64}$/;
+
 /**
- * Read an OK token-endpoint response into a validated `OAuthTokenResponse`.
+ * The OAuth `error` code a token endpoint's refusal names, or undefined. Only
+ * that token: never `error_description` or anything else in the body, which is
+ * prose the provider wrote (and, for Microsoft, a trace id and timestamp).
+ */
+export function oauthErrorCodeOf(raw: string): string | undefined {
+  const error = parseJsonObject(raw)?.error;
+  return typeof error === 'string' && OAUTH_ERROR_CODE.test(error) ? error : undefined;
+}
+
+// A token type is one word (`Bearer`, `DPoP`).
+const TOKEN_TYPE = /^[A-Za-z0-9_.-]{1,32}$/;
+// RFC 6749 §3.3 scope-token: printable ASCII without space, `"` or `\`.
+const SCOPE_TOKEN = /^[\x21\x23-\x5B\x5D-\x7E]{1,256}$/;
+/** How many granted scope names one log line lists. */
+const MAX_LOGGED_SCOPES = 32;
+
+/** The granted scope names for a log line, quoted; only well-formed scope tokens. */
+function scopesForLog(scope: unknown): string {
+  if (typeof scope !== 'string') return '(not stated)';
+  const names = scope.split(/\s+/).filter(Boolean);
+  const shown = names.filter((name) => SCOPE_TOKEN.test(name)).slice(0, MAX_LOGGED_SCOPES);
+  const left = names.length - shown.length;
+  return `"${shown.join(' ')}"${left > 0 ? ` (+${left} not shown)` : ''}`;
+}
+
+/** `expires_in` for a log line: a whole number of seconds, or `(not stated)`. */
+function lifetimeForLog(expiresIn: unknown): string {
+  const seconds = typeof expiresIn === 'string' && /^\d{1,10}$/.test(expiresIn) ? Number(expiresIn) : expiresIn;
+  return typeof seconds === 'number' && Number.isSafeInteger(seconds) && seconds >= 0 ? String(seconds) : '(not stated)';
+}
+
+/** One grant sent to the token endpoint, and how this module words and codes it. */
+interface TokenGrant {
+  provider: OAuthProviderConfig;
+  grantType: 'authorization_code' | 'refresh_token';
+  what: 'Token exchange' | 'Token refresh';
+  codes: { failed: string; invalidResponse: string; emptyAccessToken: string };
+}
+
+/**
+ * The ONE line every authorization-code exchange and every refresh writes when
+ * the token endpoint answers (CASA 6.5.1: the request and the response of the
+ * credential submission). The request: the provider, the endpoint's origin
+ * (no path or query) and the grant type. The response: the HTTP status and,
+ * on success, the token type, its lifetime and the granted scope names; on a
+ * refusal, the OAuth error code. Never a code, verifier, client secret or
+ * token, never the account's address, and nothing else of a body. Written at
+ * info: a release keeps it, and it is one line per ~45 minutes per account.
+ */
+function logTokenAnswer(grant: TokenGrant, status: number, outcome: string): void {
+  logger.info(
+    `[OAuth] Token request provider=${grant.provider.id} endpoint=${describeEndpointOrigin(grant.provider.tokenEndpoint)} `
+    + `grant_type=${grant.grantType} answered status=${status} ${outcome}`,
+  );
+}
+
+// A media type is a token (`text/html`), not prose; anything else is not written.
+const MEDIA_TYPE = /^[a-z0-9!#$&^_.+-]{1,64}\/[a-z0-9!#$&^_.+-]{1,64}$/;
+
+/** A body for a log line: its content type (without parameters) and its length. */
+function describeBody(res: Response, raw: string): string {
+  const type = (res.headers?.get?.('content-type') ?? '').split(';')[0].trim().toLowerCase();
+  const kind = MEDIA_TYPE.test(type) ? type : 'unknown type';
+  return raw.length === 0 ? `empty body, ${kind}` : `${raw.length} characters of ${kind}`;
+}
+
+/**
+ * Read a token-endpoint response into a validated `OAuthTokenResponse`, writing
+ * the one `logTokenAnswer` line for it whatever it says.
  *
- * Two failure modes are classified here instead of leaking out raw:
+ * A refusal (not 2xx) throws `codes.failed` with the HTTP status and the OAuth
+ * error code only: in the message (`Token refresh failed (400): invalid_grant`,
+ * which callers log and show), on `detail` (read by `isTerminalOAuthError`)
+ * and on `httpStatus` / `oauthError`. The rest of the body —
+ * `error_description`, a provider's trace — is dropped here, so no caller can
+ * log it.
+ *
+ * Two failure modes of a 2xx are classified instead of leaking out raw:
  *
  *  1. NON-JSON 200 — a captive portal / corporate proxy / misrouted reverse
  *     proxy answers 200 with an HTML interstitial. `res.json()` then rejects
@@ -191,27 +281,30 @@ async function postToTokenEndpoint(
  *     the source gives it its own code so the caller can tell "the server gave
  *     us nothing usable" from "our token is dead".
  */
-// A media type is a token (`text/html`), not prose; anything else is not written.
-const MEDIA_TYPE = /^[a-z0-9!#$&^_.+-]{1,64}\/[a-z0-9!#$&^_.+-]{1,64}$/;
-
-/** A body for a log line: its content type (without parameters) and its length. */
-function describeBody(res: Response, raw: string): string {
-  const type = (res.headers?.get?.('content-type') ?? '').split(';')[0].trim().toLowerCase();
-  const kind = MEDIA_TYPE.test(type) ? type : 'unknown type';
-  return raw.length === 0 ? `empty body, ${kind}` : `${raw.length} characters of ${kind}`;
-}
-
-async function parseTokenResponse(
-  res: Response,
-  codes: { invalidResponse: string; emptyAccessToken: string },
-  what: 'Token exchange' | 'Token refresh',
-): Promise<OAuthTokenResponse> {
+async function readTokenAnswer(res: Response, grant: TokenGrant): Promise<OAuthTokenResponse> {
+  const { what, codes } = grant;
   const raw = await res.text().catch(() => '');
+
+  if (!res.ok) {
+    const oauthError = oauthErrorCodeOf(raw);
+    logTokenAnswer(grant, res.status, `error=${oauthError ?? '(none)'}`);
+    logger.error(`[OAuth] ${what} failed: status=${res.status} error=${oauthError ?? '(none)'}`);
+    const error = new OAuthError(
+      `${what} failed (${res.status}): ${oauthError ?? (raw ? 'no error code' : 'no body')}`,
+      codes.failed,
+      oauthError,
+    );
+    error.httpStatus = res.status;
+    if (oauthError) error.oauthError = oauthError;
+    throw error;
+  }
+
   let parsed: OAuthTokenResponse;
   try {
     parsed = JSON.parse(raw) as OAuthTokenResponse;
   } catch {
     const shape = describeBody(res, raw);
+    logTokenAnswer(grant, res.status, 'error=(not JSON)');
     logger.error(`[OAuth] ${what} returned a non-JSON body: ${shape}`);
     throw new OAuthError(
       `${what} returned a non-JSON body (${res.status}): ${shape}`,
@@ -221,6 +314,7 @@ async function parseTokenResponse(
   }
 
   if (typeof parsed?.access_token !== 'string' || parsed.access_token.trim() === '') {
+    logTokenAnswer(grant, res.status, 'error=(no access_token)');
     logger.error(`[OAuth] ${what} succeeded but carried no usable access_token`);
     throw new OAuthError(
       `${what} succeeded (${res.status}) but returned an empty access_token`,
@@ -229,6 +323,10 @@ async function parseTokenResponse(
     );
   }
 
+  const tokenType = typeof parsed.token_type === 'string' && TOKEN_TYPE.test(parsed.token_type) ? parsed.token_type : '(not stated)';
+  // token_type LAST: the release scrubber reads `Bearer <word>` as a bearer
+  // credential and would blank the field after it.
+  logTokenAnswer(grant, res.status, `expires_in=${lifetimeForLog(parsed.expires_in)} scope=${scopesForLog(parsed.scope)} token_type=${tokenType}`);
   return parsed;
 }
 
@@ -264,27 +362,19 @@ export async function exchangeCodeForTokens(opts: {
     { signal: opts.signal, timeoutMs: opts.timeoutMs ?? TOKEN_EXCHANGE_TIMEOUT_MS },
   );
 
-  if (!res.ok) {
-    const text = await res.text().catch(() => '');
-    // Surface the provider's actual error in the message so the renderer
-    // shows "invalid_grant" / "redirect_uri_mismatch" etc. instead of just
-    // "400".
-    logger.error('[OAuth] Token exchange failed:', res.status, text);
-    throw new OAuthError(
-      `Token exchange failed (${res.status}): ${text || 'no body'}`,
-      'TOKEN_EXCHANGE_FAILED',
-      text,
-    );
-  }
-
-  return parseTokenResponse(
-    res,
-    {
+  // A refusal says why as its OAuth error code (`invalid_grant`,
+  // `redirect_uri_mismatch`), which the message carries so the renderer shows
+  // more than "400".
+  return readTokenAnswer(res, {
+    provider: opts.provider,
+    grantType: 'authorization_code',
+    what: 'Token exchange',
+    codes: {
+      failed: 'TOKEN_EXCHANGE_FAILED',
       invalidResponse: 'TOKEN_EXCHANGE_INVALID_RESPONSE',
       emptyAccessToken: 'TOKEN_EXCHANGE_EMPTY_ACCESS_TOKEN',
     },
-    'Token exchange',
-  );
+  });
 }
 
 /**
@@ -316,24 +406,16 @@ export async function refreshAccessToken(opts: {
     { signal: opts.signal, timeoutMs: opts.timeoutMs },
   );
 
-  if (!res.ok) {
-    const text = await res.text().catch(() => '');
-    logger.error('[OAuth] Token refresh failed:', res.status, text);
-    throw new OAuthError(
-      `Token refresh failed (${res.status}): ${text || 'no body'}`,
-      'TOKEN_REFRESH_FAILED',
-      text,
-    );
-  }
-
-  return parseTokenResponse(
-    res,
-    {
+  return readTokenAnswer(res, {
+    provider: opts.provider,
+    grantType: 'refresh_token',
+    what: 'Token refresh',
+    codes: {
+      failed: 'TOKEN_REFRESH_FAILED',
       invalidResponse: 'TOKEN_REFRESH_INVALID_RESPONSE',
       emptyAccessToken: 'TOKEN_REFRESH_EMPTY_ACCESS_TOKEN',
     },
-    'Token refresh',
-  );
+  });
 }
 
 /**
@@ -348,16 +430,6 @@ export async function refreshAccessToken(opts: {
  *                 live on the provider's side
  */
 export type RevokeOutcome = 'revoked' | 'already-invalid' | 'unsupported' | 'failed';
-
-/** A JSON object from `raw`, or null for anything else (not JSON, an array, `null`). */
-function parseJsonObject(raw: string): Record<string, unknown> | null {
-  try {
-    const parsed: unknown = JSON.parse(raw);
-    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed as Record<string, unknown> : null;
-  } catch {
-    return null;
-  }
-}
 
 /**
  * What a 2xx from a revocation endpoint means, from its body. Google answers

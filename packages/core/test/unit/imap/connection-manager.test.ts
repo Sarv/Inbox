@@ -633,6 +633,25 @@ describe('ConnectionManager — a required STARTTLS the server will not do (CASA
     expect(manager.securityFailed).toBe(true);
   });
 
+  // CASA 4.1.2 (1.5.3): Connection security None for a remote server is
+  // refused in the client before any socket opens. Breaks: the ladder re-dials
+  // it as a blip (a retry loop the user cannot see), or it is reported as a
+  // rejected password and the saved account is forgotten.
+  it('latches a refused None for a remote server the same way, and never re-dials it', async () => {
+    const { manager, events } = makeManager();
+    connectScript.push(Object.assign(new Error("Sarv Inbox connects to remote mail servers only over SSL/TLS or STARTTLS. Choose one of those in the account's server settings."), { code: 'PLAINTEXT_NOT_ALLOWED' }));
+    await expect(manager.connect(CONFIG)).rejects.toMatchObject({ code: 'PLAINTEXT_NOT_ALLOWED' });
+
+    expect(countOf(events, 'security-error')).toBe(1);
+    expect(countOf(events, 'auth-error')).toBe(0);
+    expect(manager.authFailed).toBe(false);
+    expect(manager.securityFailed).toBe(true);
+    await manager.forceReconnect();
+    expect(await manager.ensureConnection()).toBe(false);
+    await vi.advanceTimersByTimeAsync(300_000);
+    expect(clients).toHaveLength(1);
+  });
+
   // The way out: the user changes the account's security (or moves to a
   // trustworthy network, where the renderer reconnects) — an explicit
   // connect() clears the latch and dials again.

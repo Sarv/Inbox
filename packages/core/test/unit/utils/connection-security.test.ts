@@ -3,8 +3,13 @@ import { describe, expect, it } from 'vitest';
 import { isAuthError, isConnectionError, isQuotaError, isRateLimited } from '../../../src/imap/imap-errors';
 import { isAuthTokenError, isTransientSendError } from '../../../src/smtp/smtp-errors';
 import {
+  PLAINTEXT_NOT_ALLOWED,
+  PLAINTEXT_NOT_ALLOWED_MESSAGE,
   STRICT_TRANSPORT,
+  isPlaintextNotAllowedError,
   limitTransport,
+  plaintextAllowedFor,
+  refusesPlaintext,
   resolveConnectionSecurity,
   starttlsUnavailableMessage,
   transportOptInBeyond,
@@ -52,12 +57,15 @@ describe('resolveConnectionSecurity', () => {
 describe('starttlsUnavailableMessage', () => {
   const messages = [starttlsUnavailableMessage('incoming', 'imap.x.com'), starttlsUnavailableMessage('outgoing', 'smtp.x.com')];
 
+  // Changed deliberately (CASA 4.1.2, 1.5.3): the advice used to be "set
+  // Connection security to None", which a remote server can no longer use.
   it('names the server and says what the user can change', () => {
     expect(messages[0]).toContain('The incoming mail server imap.x.com did not agree to encrypt');
     expect(messages[1]).toContain('The outgoing mail server smtp.x.com');
     for (const message of messages) {
       expect(message).toContain('stopped before sending your password');
-      expect(message).toContain('set Connection security to None');
+      expect(message).toContain('Try another network, or choose SSL/TLS in the account settings if the server offers it.');
+      expect(message).not.toContain('None');
     }
   });
 
@@ -139,5 +147,71 @@ describe('limitTransport', () => {
   // anything still reading it would relax the connection again.
   it('drops a legacy allowInsecureTLS from the config', () => {
     expect(limitTransport({ host: 'h', security: 'ssl' as const, allowInsecureTLS: true } as never, { allowPlaintext: true })).toEqual({ host: 'h', security: 'ssl' });
+  });
+});
+
+/**
+ * CASA 4.1.2 (1.5.3): Connection security None only for a server on this
+ * computer. What breaks if this block fails: a password account set to None —
+ * saved before 1.5.3, or sent by a compromised window — gets an unencrypted
+ * session with a remote server; or a local bridge on 127.0.0.1 can no longer
+ * be used; or the refusal reads as a blip to retry or a rejected password.
+ */
+describe('None only for this computer', () => {
+  // The same exact-match rule as a plain-http AI endpoint (isLoopbackHost).
+  it.each(['127.0.0.1', 'localhost', 'LOCALHOST', '::1', '[::1]'])('allows None for %s', (host) => {
+    expect(plaintextAllowedFor(host)).toBe(true);
+    expect(refusesPlaintext({ host, security: 'none' })).toBe(false);
+  });
+
+  it.each([
+    'mail.example.com', '127.0.0.2', '10.0.0.5', '192.168.1.10', 'localhost.evil.example', '127.0.0.1.nip.io',
+    'localhost.', ' 127.0.0.1', '0.0.0.0', '::ffff:127.0.0.1', '',
+  ])('refuses None for %s', (host) => {
+    expect(plaintextAllowedFor(host)).toBe(false);
+    expect(refusesPlaintext({ host, security: 'none' })).toBe(true);
+  });
+
+  // A config with no usable host is refused, not let through.
+  it('refuses None when the host is missing or not a string', () => {
+    expect(refusesPlaintext({ security: 'none' })).toBe(true);
+    expect(refusesPlaintext({ security: 'none', host: 127 })).toBe(true);
+    expect(plaintextAllowedFor(undefined)).toBe(false);
+  });
+
+  // Only None is refused; an OAuth "none" already resolves to STARTTLS.
+  it('leaves SSL/TLS, STARTTLS, legacy configs and OAuth alone', () => {
+    for (const config of [
+      { host: 'mail.example.com', security: 'ssl' },
+      { host: 'mail.example.com', security: 'starttls' },
+      { host: 'mail.example.com', secure: false },
+      { host: 'mail.example.com', secure: true },
+      { host: 'mail.example.com', security: 'none', authMethod: 'oauth2' },
+    ]) {
+      expect(refusesPlaintext(config), JSON.stringify(config)).toBe(false);
+    }
+  });
+
+  it('recognises the refusal by its code', () => {
+    const error = Object.assign(new Error(PLAINTEXT_NOT_ALLOWED_MESSAGE), { code: PLAINTEXT_NOT_ALLOWED });
+    expect(isPlaintextNotAllowedError(error)).toBe(true);
+    expect(isPlaintextNotAllowedError({ code: PLAINTEXT_NOT_ALLOWED })).toBe(true);
+    expect(isPlaintextNotAllowedError(new Error(PLAINTEXT_NOT_ALLOWED_MESSAGE))).toBe(false);
+    expect(isPlaintextNotAllowedError(null)).toBe(false);
+  });
+
+  // The words the user reads, and that no classifier mistakes them for a blip
+  // (retried forever) or a rejected password (saved account forgotten).
+  it('tells the user what to change, in words no classifier misreads', () => {
+    expect(PLAINTEXT_NOT_ALLOWED_MESSAGE).toBe(
+      "Sarv Inbox connects to remote mail servers only over SSL/TLS or STARTTLS. Choose one of those in the account's server settings.",
+    );
+    const error = Object.assign(new Error(PLAINTEXT_NOT_ALLOWED_MESSAGE), { code: PLAINTEXT_NOT_ALLOWED });
+    expect(isConnectionError(error)).toBe(false);
+    expect(isAuthError(error)).toBe(false);
+    expect(isQuotaError(error)).toBe(false);
+    expect(isRateLimited(error)).toBe(false);
+    expect(isTransientSendError(error)).toBe(false);
+    expect(isAuthTokenError(error)).toBe(false);
   });
 });
