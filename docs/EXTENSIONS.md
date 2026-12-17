@@ -501,6 +501,21 @@ higher `priority` wins; ties break by extension id, so the answer is the same on
 every run rather than depending on activation order. A capability whose `export`
 is missing is skipped, and the next provider is asked.
 
+Declaring a capability does not grant you what its calls carry. A call is only
+handed to an extension that holds the permission for its arguments, the same
+permission `context.mail` would need for them; one without it is skipped like a
+missing export, and the next provider is asked:
+
+| Capability | What the call carries | Permission |
+| --- | --- | --- |
+| `thread.summarize` | every message of the thread: subject, addresses, body | `email:read` |
+| `email.summarize` | one message | `email:read` |
+| `email.categorize` | email records and the user's address | `email:read` |
+| `attachment.scan` | attachments chosen for scanning | `security:scan-attachments` |
+| any other id | anything the app holds, so treated as mail | `email:read` |
+
+The table lives in `packages/core/src/extensions/capability-permissions.ts`.
+
 `extensions.capabilities()` lists what is currently served, so a surface can
 decide whether to offer a feature at all before invoking it.
 
