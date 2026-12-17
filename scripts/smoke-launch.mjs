@@ -12,6 +12,10 @@
  * touching a database (see apps/desktop/electron/services/smoke-test.ts). That
  * Electron must be the exact version apps/desktop/package.json pins.
  *
+ * It is then launched a second time with `--remote-debugging-port=0`, which a
+ * release must refuse (exit 78, release-debug-boot.ts; CASA 6.2.1): a build
+ * that starts with a debugger port open fails the release here.
+ *
  * Usage:
  *   node scripts/smoke-launch.mjs <path-to-app-binary> [--timeout=120]
  *
@@ -28,7 +32,14 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { SMOKE_TEST_OK_MARKER, evaluateSmokeRun, expectedElectronVersion, smokeLaunchArgs } from './lib/smoke-run.mjs';
+import {
+  SMOKE_TEST_OK_MARKER,
+  debugRefusalLaunchArgs,
+  evaluateDebugRefusalRun,
+  evaluateSmokeRun,
+  expectedElectronVersion,
+  smokeLaunchArgs,
+} from './lib/smoke-run.mjs';
 
 /** Long enough for a cold first start on a loaded runner, short enough to fail a hang. */
 const DEFAULT_TIMEOUT_MS = 120_000;
@@ -90,62 +101,94 @@ async function run(binary, timeoutMs) {
   // A private userData dir keeps the run from adopting (or leaving behind) any
   // state on the runner, so a second smoke run is identical to the first.
   const scratch = mkdtempSync(join(tmpdir(), 'sarv-smoke-'));
-  const markerFile = join(scratch, 'ok');
 
   try {
-    const outcome = await new Promise((resolve) => {
-      const child = spawn(binary, smokeLaunchArgs(process.platform), {
-        env: {
-          ...process.env,
-          SARV_SMOKE_TEST: '1',
-          SARV_SMOKE_TEST_FILE: markerFile,
-        },
-        stdio: ['ignore', 'pipe', 'pipe'],
-      });
-
-      let output = '';
-      /** @param {Buffer} chunk */
-      const collect = (chunk) => {
-        output += chunk.toString();
-      };
-      child.stdout.on('data', collect);
-      child.stderr.on('data', collect);
-
-      const timer = setTimeout(() => {
-        child.kill('SIGKILL');
-        resolve({ code: null, signal: 'SIGKILL', timedOut: true, output, markerText: readMarker(markerFile), timeoutMs, expectedElectron });
-      }, timeoutMs);
-      timer.unref?.();
-
-      child.on('error', (error) => {
-        clearTimeout(timer);
-        resolve({ code: 1, signal: null, timedOut: false, output: `${output}\n${error.message}`, markerText: null, timeoutMs, expectedElectron });
-      });
-      child.on('close', (code, signal) => {
-        clearTimeout(timer);
-        resolve({ code, signal, timedOut: false, output, markerText: readMarker(markerFile), timeoutMs, expectedElectron });
-      });
-    });
-
-    const { ok, reason } = evaluateSmokeRun(outcome);
+    const outcome = await launch(binary, smokeLaunchArgs(process.platform), join(scratch, 'ok'), timeoutMs);
+    const { ok, reason } = evaluateSmokeRun({ ...outcome, expectedElectron });
     if (!ok) {
-      console.error(`FAIL: ${binary}`);
-      console.error(`      ${reason}`);
-      console.error('');
-      console.error('--- app output (tail) ---');
-      console.error(outcome.output.slice(-OUTPUT_TAIL) || '(the app printed nothing at all)');
-      console.error('--- end ---');
-      console.error('');
+      reportFailure(binary, reason, outcome.output);
       console.error('Do not publish this build: it fails the same way on a user machine, and');
       console.error('an app that cannot open its database looks like one with no mail.');
       return 1;
     }
-
     console.log(`OK: ${reason} (${SMOKE_TEST_OK_MARKER})`);
+
+    // CASA 6.2.1: the packaged release must refuse to start with a debugging
+    // switch (apps/desktop/electron/release-debug-boot.ts). Proven here, on
+    // each platform's own build, rather than assumed from a unit test.
+    const refusal = await launch(binary, debugRefusalLaunchArgs(process.platform), join(scratch, 'refusal'), timeoutMs);
+    const refused = evaluateDebugRefusalRun(refusal);
+    if (!refused.ok) {
+      reportFailure(binary, refused.reason, refusal.output);
+      console.error('Do not publish this build: a release that accepts --remote-debugging-port');
+      console.error('hands a debugger the window that holds the whole IPC bridge.');
+      return 1;
+    }
+    console.log(`OK: ${refused.reason}`);
     return 0;
   } finally {
     rmSync(scratch, { recursive: true, force: true });
   }
+}
+
+/**
+ * Start the packaged app once in smoke-test mode and wait for it to end.
+ *
+ * @param {string} binary
+ * @param {string[]} args
+ * @param {string} markerFile Where the app records success; fresh per launch.
+ * @param {number} timeoutMs
+ * @returns {Promise<{ code: number | null, signal: string | null, timedOut: boolean, output: string, markerText: string | null, timeoutMs: number }>}
+ */
+function launch(binary, args, markerFile, timeoutMs) {
+  return new Promise((resolve) => {
+    const child = spawn(binary, args, {
+      env: {
+        ...process.env,
+        SARV_SMOKE_TEST: '1',
+        SARV_SMOKE_TEST_FILE: markerFile,
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+
+    let output = '';
+    /** @param {Buffer} chunk */
+    const collect = (chunk) => {
+      output += chunk.toString();
+    };
+    child.stdout.on('data', collect);
+    child.stderr.on('data', collect);
+
+    const timer = setTimeout(() => {
+      child.kill('SIGKILL');
+      resolve({ code: null, signal: 'SIGKILL', timedOut: true, output, markerText: readMarker(markerFile), timeoutMs });
+    }, timeoutMs);
+    timer.unref?.();
+
+    child.on('error', (error) => {
+      clearTimeout(timer);
+      resolve({ code: 1, signal: null, timedOut: false, output: `${output}\n${error.message}`, markerText: null, timeoutMs });
+    });
+    child.on('close', (code, signal) => {
+      clearTimeout(timer);
+      resolve({ code, signal, timedOut: false, output, markerText: readMarker(markerFile), timeoutMs });
+    });
+  });
+}
+
+/**
+ * @param {string} binary
+ * @param {string} reason
+ * @param {string} output
+ */
+function reportFailure(binary, reason, output) {
+  console.error(`FAIL: ${binary}`);
+  console.error(`      ${reason}`);
+  console.error('');
+  console.error('--- app output (tail) ---');
+  console.error(output.slice(-OUTPUT_TAIL) || '(the app printed nothing at all)');
+  console.error('--- end ---');
+  console.error('');
 }
 
 const { binary, timeoutMs } = parseArgs(process.argv.slice(2));
