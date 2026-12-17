@@ -2736,7 +2736,7 @@ async function executeAgentAction(emailId: string, action: UserActionType, _valu
           logger.error(`[Pipeline] agent ${what} did not reach IMAP for ${emailId}:`, errorDiagnostic(err));
         if (action === 'read') syncEngine.markAsRead(folder.path, email.uid).catch(onFail('mark-read'));
         else if (action === 'star') syncEngine.markAsStarred(folder.path, email.uid, true).catch(onFail('star'));
-        else if (action === 'archive') (syncEngine as any).operationQueue?.archive(folder.path, email.uid).catch(onFail('archive'));
+        else if (action === 'archive') (syncEngine as any).operationQueue?.archive(folder.path, email.uid, emailId).catch(onFail('archive'));
       }
     }
   }
@@ -3153,27 +3153,7 @@ function registerPipelineIPC(): void {
     return { success: true };
   });
 
-  ipcMain.handle('pipeline:processBatch', async (_e, options?: { limit?: number }) => {
-    if (!pipeline) return { success: false, error: 'Not initialized' };
-    try {
-      const storage = getStorage();
-      if (!storage) return { success: false, error: 'No storage' };
-      const repos = (storage as any).getRepositories();
-      const emails = repos?.ai?.getEligibleEmailsForAI?.(options?.limit || 100, true);
-      if (!emails?.length) return { success: true, data: { processed: 0 } };
-      const results = await pipeline.processBatch(emails);
-      return { success: true, data: { processed: results.length } };
-    } catch (error) { return { success: false, error: (error as Error).message }; }
-  });
-
-  ipcMain.handle('pipeline:status', async () => ({
-    success: true,
-    data: {
-      initialized: !!pipeline,
-      enabled: pipeline?.getConfig().enabled || false,
-      hasAIProvider: !!aiConfig,
-      hasIntelligence: !!intelligence,
-      processing: processingLock.size,
-    },
-  }));
+  // `pipeline:processBatch` and `pipeline:status` were removed (CASA
+  // revalidation): never bound in the preload, so no window could call them.
+  // The pipeline runs its own batches (the poll loop above).
 }

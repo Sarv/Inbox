@@ -73,7 +73,7 @@ describe('repairMessage', () => {
     expect(u.spamReasons).toBe('[]');
     expect(u.folderId).toBe('f-inbox');
     expect(u.tags).not.toContain('|spam|');
-    expect(queue.move).toHaveBeenCalledWith('Spam', 42, 'INBOX');
+    expect(queue.move).toHaveBeenCalledWith('Spam', 42, 'INBOX', 'e1'); // CHANGED: + the row's id (re-filed before the move)
   });
 
   // Attachment reasons cannot be recomputed (no bytes): they stay charged,
@@ -118,7 +118,7 @@ describe('repairMessage', () => {
     const { storage, queue } = fakes();
     const r = await repairMessage(email({ aiProcessedAt: T0 }), 6, FOLDERS, storage, queue);
     expect(r.unfiled).toBe(true);
-    expect(queue.move).toHaveBeenCalledWith('Spam', 42, 'INBOX');
+    expect(queue.move).toHaveBeenCalledWith('Spam', 42, 'INBOX', 'e1'); // CHANGED: + the row's id (re-filed before the move)
   });
 
   // A repair corrects what the two bugs wrote; it does not judge afresh. A

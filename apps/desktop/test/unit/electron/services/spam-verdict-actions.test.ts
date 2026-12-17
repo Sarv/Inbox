@@ -59,7 +59,7 @@ describe('applyUserSpamVerdict — spam', () => {
     const out = await applyUserSpamVerdict(h.deps, 'e1', 'spam');
     expect(out).toMatchObject({ success: true, moved: true });
     expect(h.storage.updateEmail).toHaveBeenCalledWith('e1', { tags: '|spam|Spam|', folderId: 'f-spam' });
-    expect(h.queue.moveToSpam).toHaveBeenCalledWith('INBOX', 42);
+    expect(h.queue.moveToSpam).toHaveBeenCalledWith('INBOX', 42, 'e1'); // CHANGED: + the row's id (re-filed before the move; how the queue knows the message)
     expect(h.calls).toContain('addSpammer spammer@evil.example');
     expect(h.calls).toContain('verdict e1 spam');
     expect(h.calls).toContain('recount');
@@ -82,7 +82,7 @@ describe('applyUserSpamVerdict — not spam', () => {
     const out = await applyUserSpamVerdict(h.deps, 'e1', 'ham');
     expect(out.moved).toBe(true);
     expect(h.storage.updateEmail).toHaveBeenCalledWith('e1', { tags: '|read|INBOX|', folderId: 'f-inbox' });
-    expect(h.queue.move).toHaveBeenCalledWith('Spam', 42, 'INBOX');
+    expect(h.queue.move).toHaveBeenCalledWith('Spam', 42, 'INBOX', 'e1'); // CHANGED: + the row's id (re-filed before the move; how the queue knows the message)
     expect(h.calls).toContain('removeSpammer spammer@evil.example');
     expect(h.calls).toContain('verdict e1 ham');
     expect(h.reports).toEqual([{ domain: 'evil.example', ip: '5.6.7.8', verdict: 'ham' }]);
@@ -147,7 +147,7 @@ describe('applyUserSpamVerdict — remaining branches', () => {
     const h = harness(email({ folderId: 'f-spam', tags: '|spam|Spam|', fromName: null }), [PLAIN_INBOX, SPAM]);
     const out = await applyUserSpamVerdict({ storage: h.storage, queue: h.queue }, 'e1', 'ham');
     expect(out.moved).toBe(true);
-    expect(h.queue.move).toHaveBeenCalledWith('Spam', 42, 'INBOX');
+    expect(h.queue.move).toHaveBeenCalledWith('Spam', 42, 'INBOX', 'e1'); // CHANGED: + the row's id (re-filed before the move; how the queue knows the message)
     expect(h.reports).toEqual([]);
   });
 
@@ -273,7 +273,7 @@ describe('revertUserSpamVerdict', () => {
     // read stays: a flag changed since the verdict is the user's.
     expect(h.storage.updateEmail).toHaveBeenCalledWith('e1', { tags: '|read|INBOX|', folderId: 'f-inbox' });
     expect(h.calls).toEqual(expect.arrayContaining(['verdict e1 null', 'removeSpammer spammer@evil.example', 'trust spammer@evil.example', 'recount']));
-    expect(h.queue.move).toHaveBeenCalledWith('Spam', 77, 'INBOX');
+    expect(h.queue.move).toHaveBeenCalledWith('Spam', 77, 'INBOX', 'e1'); // CHANGED: + the row's id (re-filed before the move; how the queue knows the message)
     // Undo is never reported anywhere.
     expect(h.reports).toEqual([]);
   });
@@ -285,7 +285,7 @@ describe('revertUserSpamVerdict', () => {
     expect(out.success).toBe(true);
     expect(h.storage.updateEmail).toHaveBeenCalledWith('e1', { tags: '|spam|Spam|', folderId: 'f-spam' });
     expect(h.calls).toEqual(expect.arrayContaining(['verdict e1 spam', 'addSpammer spammer@evil.example', 'untrust spammer@evil.example']));
-    expect(h.queue.move).toHaveBeenCalledWith('INBOX', 9, 'Spam');
+    expect(h.queue.move).toHaveBeenCalledWith('INBOX', 9, 'Spam', 'e1'); // CHANGED: + the row's id (re-filed before the move; how the queue knows the message)
   });
 
   it('restores a verdict on mail that never moved (no spam folder) without a server move or a sender change when none was given', async () => {

@@ -2,9 +2,10 @@ import * as fs from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
-import { buildAttachmentUrl, parseAttachmentUrl } from '@sarvinbox/core';
+import { ATTACHMENT_CONTENT_MISMATCH_MESSAGE, buildAttachmentUrl, parseAttachmentUrl } from '@sarvinbox/core';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import * as sample from '../../../../../../packages/core/src/test-support/file-signatures';
 import { AttachmentError, MAX_ATTACHMENT_BYTES } from '../../../../electron/services/attachment-cache';
 import {
   AttachmentOperationProtection,
@@ -858,6 +859,37 @@ describe('openTemporaryCopy', () => {
     expect(await fs.readdir(path.dirname(f.root))).not.toContain('escape.ics');
   });
 
+  // THE regression (CASA re-validation): the bytes were checked as the type
+  // the attachment's name says, then written under a name cut to 255 bytes at
+  // its END. `<83 CJK>ab.bat.txt` passed as text and was written, and opened by
+  // the OS, as `….bat`: a batch script run on a click. The copy must keep the
+  // extension it was checked as.
+  it('writes a name too long for the file system with the extension it was checked as', async () => {
+    const f = await fixture();
+    const name = `${'文'.repeat(83)}ab.bat.txt`;
+    await f.preview.openTemporaryCopy(name, Buffer.from('@echo off\r\nstart calc\r\n'), operation());
+    const opened = path.basename(f.openPath.mock.calls[0][0]);
+    expect(opened.endsWith('.txt')).toBe(true);
+    expect(opened.endsWith('.bat')).toBe(false);
+    expect(Buffer.byteLength(opened, 'utf8')).toBeLessThanOrEqual(255);
+  });
+
+  // Breaks: a name whose extension cannot survive the file system's limit or
+  // its cleaning is written under another extension than it was checked as.
+  it('opens nothing when the file name cannot keep its extension', async () => {
+    const f = await fixture();
+    const op = operation();
+    for (const name of [`notes.${'t'.repeat(300)}`, 'notes.txt ', 'notes.txt.']) {
+      await expect(f.preview.openTemporaryCopy(name, Buffer.from(INVITE), op)).rejects.toMatchObject({
+        status: 403,
+        message: 'This file type cannot be opened from Sarv Inbox',
+      });
+    }
+    expect(f.openPath).not.toHaveBeenCalled();
+    expect(op.assertCurrent).not.toHaveBeenCalled();
+    await expect(fs.readdir(f.root)).resolves.toEqual([]);
+  });
+
   // Breaks: invites get their own unbounded budget beside attachment opens, or
   // keep opening after shutdown.
   it('shares the open-copy cap with attachment opens and refuses after shutdown', async () => {
@@ -875,5 +907,80 @@ describe('openTemporaryCopy', () => {
       f.preview.openTemporaryCopy('calendar-event.ics', Buffer.from(INVITE), operation())
     ).rejects.toMatchObject({ status: 403 });
     expect(f.openPath).toHaveBeenCalledTimes(16);
+  });
+});
+
+// CASA 5.2.1. Breaks: bytes that are not the type their name says — a program
+// named `.pdf`, an HTML page named `.pdf` — are rendered in the app or handed
+// to the system's default app, whether or not a scanner passed them, and
+// whether or not scanning is on. Refused means download-only: nothing is
+// retained, nothing is written for another app, nothing is launched.
+describe('the bytes must be the type the name says', () => {
+  /** Make the scanner's next clean receipt carry these bytes instead of a PDF. */
+  function scannerReturns(f: Awaited<ReturnType<typeof fixture>>, bytes: Buffer) {
+    vi.mocked(f.deps.scan).mockImplementationOnce(async (_id, _message, _account, _name, request) => {
+      const content = Buffer.from(bytes);
+      const receipt = { content, assertCurrent: vi.fn(async () => {}), dispose: vi.fn(() => content.fill(0)) };
+      f.receipts.push(receipt);
+      request.onProgress('scanning');
+      return receipt;
+    });
+  }
+
+  it('refuses a scanned preview whose bytes are HTML, and keeps no lease', async () => {
+    const f = await fixture();
+    scannerReturns(f, sample.html());
+    await expect(f.prepare('mismatch-1')).rejects.toMatchObject({ status: 415, message: ATTACHMENT_CONTENT_MISMATCH_MESSAGE });
+    expect(f.receipts[0].dispose).toHaveBeenCalledOnce();
+    expect(f.receipts[0].content.every((byte) => byte === 0)).toBe(true);
+    // The refusal used no viewer slot: a real PDF still prepares.
+    expect(new URL(await f.prepare('mismatch-2')).searchParams.get('preview')).toBeTruthy();
+  });
+
+  it('refuses a preview without scanning when the cached bytes are a program, and wipes the read', async () => {
+    const f = await fixture({ enabled: false });
+    // sealForTest takes a UTF-8 string; a program's bytes are sealed directly.
+    await fs.writeFile(f.cacheFile, Buffer.from(SEALED + sample.windowsExecutable().toString('base64')));
+    await expect(f.prepare()).rejects.toMatchObject({ status: 415, message: ATTACHMENT_CONTENT_MISMATCH_MESSAGE });
+    expect(f.decrypted).toHaveLength(1);
+    expect(f.decrypted[0].every((byte) => byte === 0)).toBe(true);
+  });
+
+  it('still returns the plain viewer URL without scanning when the cached bytes match, wiping the check read', async () => {
+    const f = await fixture({ enabled: false });
+    const url = await f.prepare();
+    expect(url).toBe(buildAttachmentUrl(f.ref));
+    expect(f.readLegacy).toHaveBeenCalledWith(f.cacheFile, expect.any(AbortSignal), undefined);
+    expect(f.decrypted.at(-1)!.every((byte) => byte === 0)).toBe(true);
+  });
+
+  it('refuses to open a scanned program named .pdf: no private copy, no launch', async () => {
+    const f = await fixture();
+    scannerReturns(f, sample.windowsExecutable());
+    await expect(f.open('open-mismatch')).rejects.toMatchObject({ status: 415, message: ATTACHMENT_CONTENT_MISMATCH_MESSAGE });
+    expect(f.openPath).not.toHaveBeenCalled();
+    expect(f.markDownloaded).not.toHaveBeenCalled();
+    expect(await fs.readdir(f.root)).toEqual([]);
+    expect(f.receipts[0].dispose).toHaveBeenCalledOnce();
+    // The refusal released its slot: the next real PDF opens.
+    await f.open('open-after');
+    expect(f.openPath).toHaveBeenCalledOnce();
+  });
+
+  it('refuses to open cached HTML named .pdf without scanning, and wipes the read', async () => {
+    const f = await fixture({ enabled: false });
+    await fs.writeFile(f.cacheFile, sealForTest(sample.html().toString('latin1')));
+    await expect(f.open()).rejects.toMatchObject({ status: 415 });
+    expect(f.openPath).not.toHaveBeenCalled();
+    expect(f.decrypted.at(-1)!.every((byte) => byte === 0)).toBe(true);
+  });
+
+  it('refuses a temporary copy whose bytes are not its type, before writing anything', async () => {
+    const f = await fixture();
+    const op = { signal: new AbortController().signal, assertCurrent: vi.fn(async () => {}) };
+    await expect(f.preview.openTemporaryCopy('calendar-event.ics', sample.windowsExecutable(), op)).rejects.toMatchObject({ status: 415 });
+    expect(f.openPath).not.toHaveBeenCalled();
+    expect(op.assertCurrent).not.toHaveBeenCalled();
+    await expect(fs.readdir(f.root)).resolves.toEqual([]);
   });
 });

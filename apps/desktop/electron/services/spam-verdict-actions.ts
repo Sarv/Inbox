@@ -43,8 +43,10 @@ export interface VerdictStorage {
 
 /** The server-side ops, from the account's OperationQueue. Null when offline with no queue. */
 export interface VerdictQueue {
-  moveToSpam(folderPath: string, uid: number): Promise<unknown>;
-  move(sourcePath: string, uid: number, destPath: string): Promise<unknown>;
+  // The row's id goes with each move: the row is re-filed (its UID cleared)
+  // before the move is queued, so the id is how the queue knows the message.
+  moveToSpam(folderPath: string, uid: number, emailId?: string): Promise<unknown>;
+  move(sourcePath: string, uid: number, destPath: string, emailId?: string): Promise<unknown>;
 }
 
 export interface VerdictDeps {
@@ -167,8 +169,8 @@ export async function applyUserSpamVerdict(deps: VerdictDeps, emailId: string, v
   // Server side: the source uid names the message until the move lands.
   if (moved && deps.queue && email.uid > 0 && source) {
     const op = verdict === 'spam'
-      ? deps.queue.moveToSpam(source.path, email.uid)
-      : deps.queue.move(source.path, email.uid, destPath ?? 'INBOX');
+      ? deps.queue.moveToSpam(source.path, email.uid, emailId)
+      : deps.queue.move(source.path, email.uid, destPath ?? 'INBOX', emailId);
     op.catch((err: unknown) => logger.error(`[SpamVerdict] IMAP move (${verdict}) failed:`, err));
   }
 
@@ -237,7 +239,7 @@ export async function revertUserSpamVerdict(deps: VerdictDeps, row: VerdictRever
   }
 
   if (moved && deps.queue && email.uid > 0 && source) {
-    deps.queue.move(source.path, email.uid, dest.path).catch((err: unknown) => logger.error(`[SpamVerdict] IMAP move (undo) failed: ${(err as Error)?.name ?? 'Error'}`));
+    deps.queue.move(source.path, email.uid, dest.path, row.emailId).catch((err: unknown) => logger.error(`[SpamVerdict] IMAP move (undo) failed: ${(err as Error)?.name ?? 'Error'}`));
   }
   return { success: true, email, moved };
 }

@@ -10,6 +10,7 @@ import {
 import { protocol } from 'electron';
 
 import { AttachmentError, readCachedAttachment, resolveAttachmentFile } from './attachment-cache';
+import { requireMatchingAttachmentContent } from './attachment-content-gate';
 import { getAttachmentPreviewProtection } from './attachment-preview-protection';
 
 const logger = createLogger('attachment-protocol');
@@ -195,6 +196,7 @@ export async function handleAttachmentRequest(request: Request): Promise<Respons
   let cached: Buffer | undefined;
   let heldPath: string | undefined;
   let size: number;
+  let detected: string;
   try {
     const previews = getAttachmentPreviewProtection();
     if (!previews) {
@@ -223,8 +225,15 @@ export async function handleAttachmentRequest(request: Request): Promise<Respons
       // during that wait must not expose unchecked bytes when it completes.
       await previews.contentForRequest(ref, contentUrl.toString(), request.signal);
     }
+    // SECOND HALF OF THE GATE (CASA 5.2.1): the name passed the allow-list
+    // above; the BYTES must be that type too. A `.pdf` that is HTML, a `.png`
+    // that is a program, an `.svg` that is not an SVG never reaches a renderer
+    // element, whichever path supplied them (clean lease or cache), on every
+    // request including each range.
+    ({ detected } = await requireMatchingAttachmentContent(ref.filename, verified ?? cached!, 'view'));
   } catch (error) {
-    // Opened, then refused (scanning was switched on meanwhile): hold nothing.
+    // Opened, then refused (scanning was switched on meanwhile, or the bytes
+    // are not the type the name says): hold nothing.
     if (heldPath) forgetRecentEntry(heldPath);
     if (error instanceof AttachmentError) {
       return errorResponse(request, error.status, error.message);
@@ -237,13 +246,15 @@ export async function handleAttachmentRequest(request: Request): Promise<Respons
   const content = verified ?? cached!;
 
   const headers = new Headers({
-    'Content-Type': attachmentContentType(ref.filename),
+    // An image is served as the format its bytes are (a WebP named `.jpg` as
+    // image/webp), which the content check above has found.
+    'Content-Type': attachmentContentType(ref.filename, detected),
     // `inline`, because the whole point is that nothing is downloaded. The
     // filename is quoted and percent-escaped by `encodeURIComponent` so a name
     // containing a quote or newline can't inject another header.
     'Content-Disposition': `inline; filename*=UTF-8''${encodeURIComponent(ref.filename)}`,
-    // The content type above is derived from the extension allow-list, not from
-    // anything the sender said. `nosniff` stops Chromium second-guessing it and
+    // The content type above is derived from the extension allow-list and the
+    // bytes, not from anything the sender said. `nosniff` stops Chromium second-guessing it and
     // re-discovering, say, HTML inside a file we typed as octet-stream.
     'X-Content-Type-Options': 'nosniff',
     // Attachment bytes are private mail content: never let them into a disk cache

@@ -10,9 +10,8 @@
  * tested without Electron; `registerPgpHandlers` is only the wiring.
  */
 import { writeFile } from 'fs/promises';
-import path from 'path';
 
-import { createLogger, errorDiagnostic, waitForAbortableOperation } from '@sarvinbox/core';
+import { createLogger, errorDiagnostic, safeAttachmentFilename, waitForAbortableOperation } from '@sarvinbox/core';
 import { PGP_ENCRYPTED_PLACEHOLDER, PGP_FAILURE_MESSAGE, type PgpFlowCode } from '@sarvinbox/core/pgp';
 import { dialog, ipcMain } from 'electron';
 
@@ -136,14 +135,12 @@ const requireText = (value: unknown): string => {
 
 /**
  * A name for the save dialog's default. The dialog's own choice is the real
- * path; this only keeps a crafted attachment name ("../../x") from pointing it
- * somewhere else to begin with.
+ * path; this keeps a crafted attachment name ("../../x") from pointing it
+ * somewhere else to begin with, and cleans and cuts it as every file written
+ * from an attachment is (`safeAttachmentFilename`): too long, it loses
+ * characters from its stem, never its extension.
  */
-export const safeDefaultName = (name: string, fallback: string): string => {
-  // win32.basename strips both separators, whichever OS this runs on.
-  const base = path.win32.basename(name).trim();
-  return base && base !== '.' && base !== '..' ? base : fallback;
-};
+export const safeDefaultName = (name: string, fallback: string): string => safeAttachmentFilename(name, fallback);
 
 const ASC_FILTER = [{ name: 'OpenPGP key', extensions: ['asc'] }];
 

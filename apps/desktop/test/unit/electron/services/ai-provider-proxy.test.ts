@@ -1,3 +1,4 @@
+import { AI_KEY_REENTRY_MESSAGE } from '@sarvinbox/core';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 /**
@@ -39,7 +40,9 @@ describe('proxyAiProviderFetch', () => {
   // Breaks: AI features that use a saved key stop working.
   it('attaches the saved key for its own origin and returns the response', async () => {
     const res = await proxyAiProviderFetch(request());
-    expect(h.resolveAiKey).toHaveBeenCalledWith('p1', URL_OK);
+    // Changed deliberately (CASA revalidation): the provider type goes with the
+    // lookup, since a key saved before binding binds only to its type's own address.
+    expect(h.resolveAiKey).toHaveBeenCalledWith('p1', URL_OK, 'openai');
     // Changed deliberately (CASA I-2): the result now also carries the
     // forwarded response headers (none here).
     expect(res).toEqual({ ok: true, status: 200, statusText: '', contentType: 'application/json', headers: {}, body: '{"ok":true}' });
@@ -69,6 +72,18 @@ describe('proxyAiProviderFetch', () => {
       ok: false, reason: 'origin-mismatch',
       error: 'Your saved API key is for https://api.openai.com. Re-enter your API key to use https://evil.example.',
     });
+    expect(h.fetch).not.toHaveBeenCalled();
+  });
+
+  // CASA revalidation. Breaks: a key saved before keys were bound to an
+  // address is sent to whatever address the request names, or the refusal
+  // reads as "no key saved" and the user is never told to enter it again.
+  it('refuses a pre-binding key away from its provider with a re-enter message, without any request', async () => {
+    h.resolveAiKey.mockResolvedValue({ status: 'reentry-required' });
+    const res = await proxyAiProviderFetch(request({ type: 'custom', url: 'https://attacker.example/v1/chat/completions' }));
+    expect(h.resolveAiKey).toHaveBeenCalledWith('p1', 'https://attacker.example/v1/chat/completions', 'custom');
+    expect(res).toEqual({ ok: false, reason: 'key-reentry-required', error: AI_KEY_REENTRY_MESSAGE });
+    expect(res).toMatchObject({ error: expect.stringContaining('Enter it again in Settings → AI') });
     expect(h.fetch).not.toHaveBeenCalled();
   });
 

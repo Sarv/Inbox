@@ -141,3 +141,70 @@ describe('ai:search and ai:searchCount — what reaches the log', () => {
     expect(logs.lines).toEqual([]);
   });
 });
+
+// CASA revalidation. What breaks if these fail: a search or count limited to a
+// folder this mailbox does not have (a folder removed on the server, an id from
+// another account, a stale view) quietly drops the folder and searches the
+// whole active mailbox — results the caller never asked for, and a total that
+// disagrees with the folder. The category routes already answer empty / 0.
+describe('ai:search and ai:searchCount — a folder this mailbox does not have', () => {
+  it('searches nothing and counts zero for an unknown folder id', async () => {
+    h.getFolder.mockResolvedValue(null);
+
+    await expect(search({ textQuery: 'invoice', folderId: 'folder-gone' })).resolves.toEqual({ success: true, data: [] });
+    await expect(searchCount({ textQuery: 'invoice', folderId: 'folder-gone' })).resolves.toEqual({ success: true, data: 0 });
+
+    expect(h.getFolder).toHaveBeenCalledWith('folder-gone');
+    expect(h.searchEmails).not.toHaveBeenCalled();
+    expect(h.searchEmailsCount).not.toHaveBeenCalled();
+    expect(logs.containing('[AI Search] Found 0 results (folder=not in this mailbox)')).toHaveLength(1);
+  });
+
+  // A folder row without a path cannot limit the search to anything.
+  it('treats a folder with no path as unknown', async () => {
+    h.getFolder.mockResolvedValue({ id: 'f1', path: '' });
+
+    await expect(search({ folderId: 'f1' })).resolves.toEqual({ success: true, data: [] });
+    await expect(searchCount({ folderId: 'f1' })).resolves.toEqual({ success: true, data: 0 });
+    expect(h.searchEmails).not.toHaveBeenCalled();
+    expect(h.searchEmailsCount).not.toHaveBeenCalled();
+  });
+
+  // Breaks: a folder id that is not a string (a number, an object) reaches the
+  // folder lookup, or is read as "no folder" and searches everything.
+  it.each([42, { id: 'f1' }, ['f1'], true])('matches nothing for a folder id of the wrong type (%j)', async (folderId) => {
+    await expect(search({ folderId })).resolves.toEqual({ success: true, data: [] });
+    await expect(searchCount({ folderId })).resolves.toEqual({ success: true, data: 0 });
+    expect(h.getFolder).not.toHaveBeenCalled();
+    expect(h.searchEmails).not.toHaveBeenCalled();
+    expect(h.searchEmailsCount).not.toHaveBeenCalled();
+  });
+
+  // Breaks: the fix over-reaches, and a search with no folder (All mail, a
+  // virtual view) or a real folder stops returning anything.
+  it.each([undefined, null, ''])('still searches the whole mailbox when no folder is named (%j)', async (folderId) => {
+    await expect(search({ textQuery: 'invoice', folderId })).resolves.toEqual({ success: true, data: [{ id: 'e1' }] });
+    await expect(searchCount({ textQuery: 'invoice', folderId })).resolves.toEqual({ success: true, data: 1 });
+    expect(h.getFolder).not.toHaveBeenCalled();
+    expect(h.searchEmails).toHaveBeenCalledWith(expect.objectContaining({ folderPath: undefined, scope: 'all' }));
+    expect(h.searchEmailsCount).toHaveBeenCalledWith(expect.objectContaining({ folderPath: undefined, scope: 'all' }));
+  });
+
+  it('limits a known folder to its path, for the page and the total alike', async () => {
+    await search({ textQuery: 'invoice', folderId: 'folder-1', tags: ['otp'] });
+    await searchCount({ textQuery: 'invoice', folderId: 'folder-1', tags: ['otp'] });
+    const same = expect.objectContaining({ query: 'invoice', folderPath: 'INBOX', scope: 'folder', tags: ['otp'], collapseThreads: true });
+    expect(h.searchEmails).toHaveBeenCalledWith(same);
+    expect(h.searchEmailsCount).toHaveBeenCalledWith(same);
+  });
+
+  // Failure path: a folder lookup that throws is an error, never a whole-mailbox search.
+  it('answers an error when the folder lookup fails', async () => {
+    h.getFolder.mockRejectedValue(Object.assign(new Error('database is locked'), { code: 'SQLITE_BUSY' }));
+
+    await expect(search({ folderId: 'folder-1' })).resolves.toEqual({ success: false, error: 'database is locked' });
+    await expect(searchCount({ folderId: 'folder-1' })).resolves.toEqual({ success: false, error: 'database is locked' });
+    expect(h.searchEmails).not.toHaveBeenCalled();
+    expect(h.searchEmailsCount).not.toHaveBeenCalled();
+  });
+});

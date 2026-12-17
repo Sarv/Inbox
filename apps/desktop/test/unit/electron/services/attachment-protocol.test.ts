@@ -2,6 +2,7 @@ import { copyFileSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileS
 import { tmpdir } from 'os';
 import { join } from 'path';
 
+import { ATTACHMENT_CONTENT_MISMATCH_MESSAGE } from '@sarvinbox/core';
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
 /**
@@ -83,6 +84,7 @@ vi.mock('../../../../electron/services/attachment-preview-protection', () => ({
   getAttachmentPreviewProtection: () => (h.preview ? { contentForRequest: h.preview } : undefined),
 }));
 
+import * as sample from '../../../../../../packages/core/src/test-support/file-signatures';
 import { AttachmentError, getOrCacheAttachment } from '../../../../electron/services/attachment-cache';
 import {
   forgetRecentAttachmentEntries,
@@ -122,6 +124,13 @@ async function serving(filename: string, contents: Buffer | string): Promise<str
   h.resolve = async () => ({ filePath, filename });
   return filePath;
 }
+
+/**
+ * Twenty bytes that ARE the start of an MP4 (box size, `ftyp`, a brand), then
+ * printable bytes: the content check (CASA 5.2.1) accepts it as video, and a
+ * range's slice still reads as text. Bytes 10-19 are 'abcdefghij'.
+ */
+const MP4_BODY = Buffer.concat([Buffer.from([0, 0, 0, 20]), Buffer.from('ftypmpabcdefghij')]);
 
 function url(filename: string, { emailId = 'e1', account = '' } = {}): string {
   const query = account ? `?account=${encodeURIComponent(account)}` : '';
@@ -180,7 +189,7 @@ describe('handleAttachmentRequest — verified preview bytes', () => {
 
   // Regression: PDFs and video must seek within the same scanned buffer.
   it('answers ranges and HEAD using the verified buffer', async () => {
-    h.preview = async () => Buffer.from('0123456789abcdefghij');
+    h.preview = async () => MP4_BODY;
     const requestUrl = `${url('clip.mp4', { account: 'acct-1' })}&preview=lease`;
     const res = await handleAttachmentRequest(
       new Request(requestUrl, { headers: { Range: 'bytes=-5' } })
@@ -321,7 +330,7 @@ describe('handleAttachmentRequest — serving', () => {
 });
 
 describe('handleAttachmentRequest — range requests', () => {
-  const body = Buffer.from('0123456789abcdefghij');
+  const body = MP4_BODY;
 
   // Breaks: video seeking and the PDF viewer's partial loads. Both send a Range
   // and treat a 200 as "this server cannot seek".
@@ -380,7 +389,7 @@ describe('handleAttachmentRequest — range requests', () => {
 });
 
 describe('handleAttachmentRequest — sealed cache entries (CASA M-7)', () => {
-  const body = Buffer.from('0123456789abcdefghij');
+  const body = MP4_BODY;
 
   // Breaks: a range cut from the SEALED file (ciphertext at plaintext offsets),
   // or a Content-Length that counts the seal's overhead, so the viewer decodes
@@ -399,7 +408,7 @@ describe('handleAttachmentRequest — sealed cache entries (CASA M-7)', () => {
     expect(res.status).toBe(206);
     expect(res.headers.get('Content-Range')).toBe('bytes 3-7/20');
     expect(res.headers.get('Content-Length')).toBe('5');
-    expect(await res.text()).toBe('34567');
+    expect(Buffer.from(await res.arrayBuffer())).toEqual(body.subarray(3, 8));
 
     const whole = await handleAttachmentRequest(new Request(url('clip.mp4')));
     expect(whole.headers.get('Content-Length')).toBe(String(body.length));
@@ -694,7 +703,7 @@ describe('handleAttachmentRequest — cross-origin reads', () => {
   // keyed off one that isn't there must not turn those into failures.
   it('serves a request with no Origin header at all', async () => {
     registerAttachmentProtocol('http://localhost:5173');
-    await serving('photo.png', Buffer.from([0x89, 0x50]));
+    await serving('photo.png', sample.png());
 
     const res = await handleAttachmentRequest(new Request(url('photo.png')));
 
@@ -714,5 +723,94 @@ describe('handleAttachmentRequest — cross-origin reads', () => {
 
     expect(res.status).toBe(403);
     expect(res.headers.get('Access-Control-Allow-Origin')).toBe('http://localhost:5173');
+  });
+});
+
+// CASA 5.2.1. Breaks: the name passes the allow-list and the handler serves
+// whatever the bytes are — an HTML page named `.pdf` reaches Chromium's PDF
+// frame, a program named `.png` an <img>, a script named `.svg` the viewer.
+describe('handleAttachmentRequest — the bytes must be the type the name says', () => {
+  it('refuses cached HTML named .pdf with 415 and its reason, and holds nothing', async () => {
+    registerAttachmentProtocol('http://localhost:5173');
+    await serving('invoice.pdf', sample.html());
+
+    const res = await handleAttachmentRequest(
+      new Request(url('invoice.pdf'), { headers: { Origin: 'http://localhost:5173' } })
+    );
+
+    expect(res.status).toBe(415);
+    expect(await res.text()).toBe(ATTACHMENT_CONTENT_MISMATCH_MESSAGE);
+    // The refusal carries CORS too, so the viewer can read why.
+    expect(res.headers.get('Access-Control-Allow-Origin')).toBe('http://localhost:5173');
+    // Opened to be checked, then wiped rather than held for further ranges.
+    expect(h.opened).toHaveLength(1);
+    expect(h.opened[0].every((byte) => byte === 0)).toBe(true);
+  });
+
+  it('refuses a scanned program named .png on every range request', async () => {
+    h.preview = async () => sample.windowsExecutable();
+    const requestUrl = `${url('photo.png', { account: 'acct-1' })}&preview=lease`;
+
+    for (const init of [{}, { headers: { Range: 'bytes=0-1' } }, { method: 'HEAD' }]) {
+      const res = await handleAttachmentRequest(new Request(requestUrl, init));
+      expect(res.status).toBe(415);
+      expect(await res.text()).toBe(ATTACHMENT_CONTENT_MISMATCH_MESSAGE);
+    }
+  });
+
+  it('refuses an .svg whose root is not <svg>', async () => {
+    await serving('logo.svg', sample.html());
+    expect((await handleAttachmentRequest(new Request(url('logo.svg')))).status).toBe(415);
+  });
+
+  it('still serves a matching file of each kind the viewer draws', async () => {
+    for (const [name, bytes, type] of [
+      ['photo.png', sample.png(), 'image/png'],
+      ['logo.svg', sample.svg('<?xml version="1.0"?>'), 'image/svg+xml'],
+      ['song.mp3', sample.mp3(), 'audio/mpeg'],
+      ['notes.txt', Buffer.from('plain notes'), 'text/plain; charset=utf-8'],
+    ] as const) {
+      await serving(name, bytes);
+      const res = await handleAttachmentRequest(new Request(url(name)));
+      expect(res.status).toBe(200);
+      expect(res.headers.get('Content-Type')).toBe(type);
+      expect(Buffer.from(await res.arrayBuffer())).toEqual(bytes);
+    }
+  });
+
+  // Changed (CASA re-validation review): a WebP saved as `.jpg`, a PNG
+  // exported as `.jpeg` was refused, though it is a picture either way. It is
+  // previewed now, and SERVED AS WHAT IT IS: with nosniff, a WebP sent as
+  // image/jpeg would not be drawn. Breaks if those are refused again, or
+  // served under the name's type.
+  it('serves an image under another image format\'s name as the format its bytes are', async () => {
+    for (const [name, bytes, type] of [
+      ['saved.jpg', sample.webp(), 'image/webp'],
+      ['export.jpeg', sample.png(), 'image/png'],
+      ['photo.png', sample.jpeg(), 'image/jpeg'],
+      ['anim.webp', sample.gif(), 'image/gif'],
+      ['favicon.png', sample.ico(), 'image/x-icon'],
+    ] as const) {
+      await serving(name, bytes);
+      const res = await handleAttachmentRequest(new Request(url(name)));
+      expect(res.status, name).toBe(200);
+      expect(res.headers.get('Content-Type'), name).toBe(type);
+      expect(res.headers.get('X-Content-Type-Options')).toBe('nosniff');
+    }
+  });
+
+  // Breaks if an image the viewer cannot draw (TIFF, HEIC) under a drawable
+  // name is served to an <img> that shows a broken picture, rather than
+  // refused with the reason and a "Save a copy".
+  it('refuses, in the viewer, an image format it cannot draw under a drawable name', async () => {
+    for (const [name, bytes] of [
+      ['scan.jpg', sample.tiff()],
+      ['iphone.png', sample.isoMedia('heic')],
+    ] as const) {
+      await serving(name, bytes);
+      const res = await handleAttachmentRequest(new Request(url(name)));
+      expect(res.status, name).toBe(415);
+      expect(await res.text()).toBe(ATTACHMENT_CONTENT_MISMATCH_MESSAGE);
+    }
   });
 });

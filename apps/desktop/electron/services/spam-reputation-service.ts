@@ -193,7 +193,7 @@ export interface ReputationStorage {
 export interface ReputationTarget {
   storage: ReputationStorage;
   /** The account's sync engine when connected — for the server-side move. */
-  engine: { moveToSpam(folderPath: string, uid: number): Promise<unknown> } | null;
+  engine: { moveToSpam(folderPath: string, uid: number, emailId?: string): Promise<unknown> } | null;
   label: string;
 }
 
@@ -487,7 +487,7 @@ async function judgeRows<R extends JudgeableRow>(
       const moved = computeFilterActionResult({ tags: tagged, folderId: row.folderId }, [{ type: 'moveToSpam' }], folders);
       await target.storage.updateEmail(row.id, { tags: moved.tags, folderId: moved.folderId });
       if (moved.changed && target.engine) {
-        target.engine.moveToSpam(row.folderPath, row.uid).catch((err: unknown) => {
+        target.engine.moveToSpam(row.folderPath, row.uid, row.id).catch((err: unknown) => {
           logger.warn(`[Reputation] server-side move failed for uid ${row.uid} in ${folderLogLabel(row.folderPath)}: ${failureCause(err)}`);
         });
       }
@@ -547,7 +547,7 @@ function liveTargets(): ReputationTarget[] {
   for (const [accountId, rt] of getAllAccountRuntimes()) {
     const storage = rt.storage as unknown as ReputationStorage | null;
     if (!storage?.getEmailsPendingReputation) continue;
-    const engine = rt.syncEngine as unknown as { isConnected?: () => boolean; moveToSpam(folderPath: string, uid: number): Promise<unknown> } | null;
+    const engine = rt.syncEngine as unknown as { isConnected?: () => boolean; moveToSpam(folderPath: string, uid: number, emailId?: string): Promise<unknown> } | null;
     out.push({ storage, engine: engine?.isConnected?.() ? engine : null, label: accountId });
   }
   return out;

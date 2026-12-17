@@ -18,6 +18,7 @@
  * come here: the renderer already has those and sends them directly.
  */
 import {
+  AI_KEY_REENTRY_MESSAGE,
   aiApiKeyHeaders,
   aiEndpointOrigin,
   createLogger,
@@ -64,8 +65,12 @@ export type AiProviderFetchResult =
     headers: Record<string, string>;
     body: string;
   }
-  /** No usable saved key: none saved, or saved for a different endpoint. */
-  | { ok: false; reason: 'no-key' | 'origin-mismatch' | 'invalid-request'; error: string }
+  /**
+   * No usable saved key: none saved, saved for a different endpoint, or saved
+   * before keys were bound to one and asked for away from its provider's own
+   * address (`key-reentry-required`: the user enters it again).
+   */
+  | { ok: false; reason: 'no-key' | 'origin-mismatch' | 'key-reentry-required' | 'invalid-request'; error: string }
   /** The OAuth sign-in may not authenticate this URL (not Sarv, or not a Sarv AI endpoint). */
   | { ok: false; reason: 'oauth-refused'; error: string }
   /** Permanent: only signing in again yields a token (revoked, signed out). */
@@ -140,9 +145,12 @@ export async function proxyAiProviderFetch(req: AiProviderFetchRequest): Promise
         (bearer) => send({ Authorization: `Bearer ${bearer}` }),
       );
     } else {
-      const saved = await resolveAiKey(req.providerId, req.url);
+      const saved = await resolveAiKey(req.providerId, req.url, req.type);
       if (saved.status === 'none') {
         return { ok: false, reason: 'no-key', error: 'No API key is saved for this AI provider. Enter it in Settings → AI.' };
+      }
+      if (saved.status === 'reentry-required') {
+        return { ok: false, reason: 'key-reentry-required', error: AI_KEY_REENTRY_MESSAGE };
       }
       if (saved.status === 'origin-mismatch') {
         return {

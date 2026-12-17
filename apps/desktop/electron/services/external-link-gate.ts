@@ -18,12 +18,16 @@
  *  3. A link the app wrote (`isAppLink`, the app-links allowlist in core) opens
  *     at once.
  *  4. A host the user chose "Don't ask again" for opens at once — exact
- *     hostname, never a subdomain. A store that cannot be read means ASK: an
- *     unreadable store and an empty one are the same value and opposite facts,
- *     and "trusted" is the wrong default for both. Never for a link through a
- *     known forwarder (`isLinkWrapper`: Safe Links, google.com/url, Translate,
- *     shorteners, click trackers): trusting the first hop would trust every
- *     destination behind it, so those always ask and offer no checkbox.
+ *     hostname, never a subdomain, and only over https on the default port
+ *     (`isRememberable`): the user trusted the site they saw, not whatever
+ *     answers plain http (readable and changeable on the way) or another
+ *     service on another port of that machine. A store that cannot be read
+ *     means ASK: an unreadable store and an empty one are the same value and
+ *     opposite facts, and "trusted" is the wrong default for both. Never for a
+ *     link through a known forwarder (`isLinkWrapper`: Safe Links,
+ *     google.com/url, Translate, shorteners, click trackers): trusting the
+ *     first hop would trust every destination behind it, so those always ask.
+ *     Only a link that could be remembered offers the checkbox at all.
  *  5. Everything else gets a native warning naming the host (punycode, so a
  *     look-alike Unicode host shows as xn--…) and the address — and, for a
  *     forwarder that says where it goes, the destination's host too. Cancel is
@@ -122,6 +126,18 @@ function parseOpenable(url: unknown): URL | null {
   }
 }
 
+/**
+ * Whether "Don't ask again" can cover this link: https on the default port (a
+ * URL parser writes `:443` as no port at all), and not through a forwarder.
+ * The store keeps hostnames only, so this is also the whole of what a
+ * remembered entry means: an http link, or one to another port, of a
+ * remembered host still asks — and the warning for one offers no checkbox,
+ * since ticking it would trust a different link than the one on screen.
+ */
+export function isRememberable(parsed: URL): boolean {
+  return parsed.protocol === 'https:' && parsed.port === '' && !isLinkWrapper(parsed);
+}
+
 /** The host as the warning shows it: exactly, unless it is longer than any DNS name. */
 function shownHost(hostname: string): string {
   return hostname.length <= MAX_SHOWN_HOST_CHARS
@@ -135,19 +151,23 @@ function shownHost(hostname: string): string {
  * else non-ASCII in the address is percent-encoded, so neither line can hide a
  * look-alike character or a direction override.
  *
- * A link through a known forwarder gets no "Don't ask again" (see
- * LINK_WRAPPERS) and, when it carries its destination as a URL parameter, a
- * second host line naming where it goes on to — parsed the same way, shown
- * only, never opened in place of the link.
+ * "Don't ask again" is offered only for a link `isRememberable` allows. A link
+ * through a known forwarder (see LINK_WRAPPERS) says why it always asks and,
+ * when it carries its destination as a URL parameter, gets a second host line
+ * naming where it goes on to — parsed the same way, shown only, never opened
+ * in place of the link. A link to a port other than the default says that
+ * links to other ports always ask; an http one already says it is not secure.
  */
 export function linkWarningOptions(parsed: URL): MessageBoxOptions {
   const host = shownHost(parsed.hostname);
   const forwarder = isLinkWrapper(parsed);
+  const rememberable = isRememberable(parsed);
   const destination = forwarder ? unwrappedDestination(parsed) : null;
   const lines = [host];
   if (destination) lines.push(`It goes on to: ${shownHost(destination.hostname)}`);
   lines.push('', truncateMiddle(parsed.href, MAX_SHOWN_URL_CHARS, '…'));
   if (parsed.protocol === 'http:') lines.push('', 'This link is not secure (http).');
+  if (parsed.port !== '') lines.push('', `This link goes to port ${parsed.port}, not the site's usual one, so it always asks.`);
   if (forwarder) lines.push('', 'This site forwards links to other sites, so its links always ask.');
   return {
     type: 'warning',
@@ -157,9 +177,10 @@ export function linkWarningOptions(parsed: URL): MessageBoxOptions {
     buttons: ['Open link', 'Cancel'],
     defaultId: CANCEL_BUTTON,
     cancelId: CANCEL_BUTTON,
-    // No checkbox at all for a forwarder: remembering it would trust every
-    // site it forwards to.
-    ...(forwarder ? {} : { checkboxLabel: `Don't ask again for ${host}`, checkboxChecked: false }),
+    // No checkbox at all for a forwarder (remembering it would trust every
+    // site it forwards to), nor for an http link or another port (what is
+    // remembered opens only over https on the default port).
+    ...(rememberable ? { checkboxLabel: `Don't ask again for ${host}`, checkboxChecked: false } : {}),
     // Windows: keep the two buttons as buttons, not "command links".
     noLink: true,
   };
@@ -234,10 +255,12 @@ export function createExternalLinkGate<W extends object>(deps: ExternalLinkGateD
       return 'busy';
     }
 
-    // A forwarder's remembered entry is never honoured: it would trust every
-    // destination behind it (Safe Links: all mail in the tenant).
+    // A remembered entry is honoured only for https on the default port, and
+    // never for a forwarder: it would trust every destination behind it (Safe
+    // Links: all mail in the tenant).
     const forwarder = isLinkWrapper(parsed);
-    if (parsed.protocol === 'mailto:' || isAppLink(parsed.href) || (!forwarder && isRemembered(parsed.hostname))) {
+    const rememberable = isRememberable(parsed);
+    if (parsed.protocol === 'mailto:' || isAppLink(parsed.href) || (rememberable && isRemembered(parsed.hostname))) {
       return launch(parsed);
     }
 
@@ -257,9 +280,10 @@ export function createExternalLinkGate<W extends object>(deps: ExternalLinkGateD
     }
 
     const confirmed = answer.response === OPEN_BUTTON;
-    // The forwarder check again, not only the missing checkbox: a forwarder is
-    // never written down, whatever the dialog answered.
-    const remembered = confirmed && !forwarder && answer.checkboxChecked === true && remember(parsed.hostname);
+    // The rememberable check again, not only the missing checkbox: a forwarder,
+    // an http link or another port is never written down, whatever the
+    // dialog answered.
+    const remembered = confirmed && rememberable && answer.checkboxChecked === true && remember(parsed.hostname);
     // `remembered`: the host is in the list now, not merely that the box was ticked.
     logger.info(
       `[ExternalLink] Warned before a ${parsed.protocol} link: opened=${confirmed}, remembered=${remembered}, forwarder=${forwarder}`,

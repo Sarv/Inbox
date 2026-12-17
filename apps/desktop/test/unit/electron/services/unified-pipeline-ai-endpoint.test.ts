@@ -627,3 +627,19 @@ describe('the sign-in behind the AI provider is removed', () => {
     expect(s.svc.getPipelineAIConfig()).toBeNull();
   });
 });
+
+// CASA revalidation. What breaks if this fails: `pipeline:processBatch` (runs
+// the AI over up to 100 emails of the active account on request) or
+// `pipeline:status` is registered again. Neither was ever bound in the
+// preload, so they were IPC surface no window used; the pipeline runs its own
+// batches. The channels the renderer does use stay registered.
+describe('pipeline IPC surface', () => {
+  it('registers no processBatch or status channel, and keeps the ones the renderer binds', async () => {
+    await launch();
+    expect(h.handlers.has('pipeline:processBatch')).toBe(false);
+    expect(h.handlers.has('pipeline:status')).toBe(false);
+    for (const channel of ['pipeline:setAIConfig', 'pipeline:clearAIConfig', 'pipeline:setCategoryLabels', 'pipeline:syncCategoryLabels', 'pipeline:removeCategoryLabels']) {
+      expect(h.handlers.has(channel)).toBe(true);
+    }
+  });
+});
