@@ -1,9 +1,9 @@
 import { describe, expect, it, vi } from 'vitest';
 
-import { LATEST_RELEASE_API } from '../src/download-view.js';
-import { fetchLatestRelease } from '../src/latest-release.js';
+import { LATEST_RELEASE_API, RECENT_RELEASES_API } from '../src/download-view.js';
+import { fetchLatestRelease, fetchRecentReleases } from '../src/latest-release.js';
 
-import { releaseV122 } from './fixtures.js';
+import { releaseV122, releaseWithWindows, releaseWithoutWindows } from './fixtures.js';
 
 const respond = (body, { ok = true } = {}) => vi.fn(async () => ({ ok, json: async () => body }));
 
@@ -64,5 +64,43 @@ describe('fetchLatestRelease', () => {
         )
     );
     expect(await fetchLatestRelease(hang, { timeoutMs: 10 })).toBeNull();
+  });
+});
+
+describe('fetchRecentReleases', () => {
+  // Breaks: the fallback asks the wrong endpoint, or serves a stale list.
+  it('asks the releases list, revalidating the cache', async () => {
+    const fetchImpl = respond([]);
+    await fetchRecentReleases(fetchImpl);
+    const [url, init] = fetchImpl.mock.calls[0];
+    expect(url).toBe(RECENT_RELEASES_API);
+    expect(url).toBe('https://api.github.com/repos/Sarv/Inbox/releases?per_page=10');
+    expect(init.cache).toBe('no-cache');
+    expect(init.signal).toBeInstanceOf(AbortSignal);
+  });
+
+  // Breaks: a draft or pre-release (or an entry without assets) is offered
+  // as a download.
+  it('keeps published releases only, in order', async () => {
+    const list = [
+      { ...releaseWithWindows({ tag: 'v1.6.0' }), prerelease: true },
+      releaseWithoutWindows(),
+      { ...releaseWithWindows({ tag: 'v1.5.3-draft' }), draft: true },
+      null,
+      { tag_name: 'v1.5.0' },
+      releaseWithWindows(),
+    ];
+    const tags = (await fetchRecentReleases(respond(list))).map((release) => release.tag_name);
+    expect(tags).toEqual(['v1.5.3', 'v1.5.2']);
+  });
+
+  // Breaks: a failed or unexpected answer throws out of the page instead of
+  // leaving the latest release's view as it was.
+  it('null on an HTTP error, a non-list body or a network failure', async () => {
+    expect(await fetchRecentReleases(respond([], { ok: false }))).toBeNull();
+    expect(await fetchRecentReleases(respond({ message: 'nope' }))).toBeNull();
+    expect(
+      await fetchRecentReleases(vi.fn().mockRejectedValue(new TypeError('Failed to fetch')))
+    ).toBeNull();
   });
 });

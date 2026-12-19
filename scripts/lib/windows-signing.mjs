@@ -62,6 +62,12 @@ import {
   readPeCertificateTable,
   WIN_CERTIFICATE_HEADER_BYTES,
 } from './pe-machine.mjs';
+import {
+  DEFAULT_RELEASE_PLATFORMS_PATH,
+  RELEASE_PLATFORMS_IN_REPO,
+  loadReleasePlatforms,
+  releasePlan,
+} from './release-plan.mjs';
 
 const LIB_DIR = path.dirname(fileURLToPath(import.meta.url));
 
@@ -792,6 +798,35 @@ export function previousReleaseProblems(previous, current) {
     ];
   }
   return [];
+}
+
+/**
+ * What the last published release demands of a release that builds NO
+ * Windows installer (.github/release-platforms.json skips Windows). Nothing is
+ * signed, so previousReleaseProblems does not apply. But this release becomes
+ * Latest, and the next release's latch reads ITS windows-signing.json. So it
+ * must pin exactly what the installs pin today:
+ *  - no fewer names: a Latest that pins nothing would let the next release
+ *    ship an unsigned Windows build, which every signed install refuses;
+ *  - no other names: a name added here never reaches a Windows install (there
+ *    is no Windows build to carry it), so a later release signed under it would
+ *    pass the latch and still be refused by every one of them.
+ * Order counts too, so the file the next release reads is the one installs got.
+ *
+ * @param {PreviousRelease} previous
+ * @param {string[]} publisherNames This tree's publisherNames.
+ * @returns {string[]}
+ */
+export function skippedReleaseProblems(previous, publisherNames) {
+  if (previous.kind !== 'config' || previous.publisherNames.length === 0) return [];
+  const pinned = JSON.stringify(previous.publisherNames);
+  if (JSON.stringify(publisherNames) === pinned) return [];
+  return [
+    `this release builds no Windows installer, so it must carry forward exactly the publisher names the last ` +
+      `published release (${previous.tag}) pins, ${pinned}; it has ${JSON.stringify(publisherNames)}. The next ` +
+      'release reads them from this one: change them only in a release that ships Windows ' +
+      '("Releasing without Windows" in docs/RELEASING.md).',
+  ];
 }
 
 /* ------------------------------------------------------------------------ */
@@ -1818,6 +1853,7 @@ export async function fetchJsign({ jsign, destDir, fetchImpl = fetch }) {
  * @property {(message: string) => void} [log]
  * @property {(message: string) => void} [error]
  * @property {string} [configPath]
+ * @property {string} [releasePlatformsPath] .github/release-platforms.json, read only for --windows-skipped.
  * @property {Date} [now]
  * @property {typeof fetch} [fetchImpl]
  * @property {(files: string[]) => Promise<AuthenticodeResult[]>} [query]
@@ -1835,7 +1871,25 @@ function writeGithubOutput(target, outputs) {
 
 const USAGE =
   'usage: node scripts/windows-signing.mjs status [--previous-release <owner/repo>] [--github-output] | ' +
+  'status --previous-release <owner/repo> --windows-skipped | ' +
   'fetch-jsign --dest <dir> [--github-output]';
+
+/**
+ * This tree's publisherNames, for a release that builds no Windows installer.
+ * The whole file must still be valid (the next release reads it), but the
+ * chain is not loaded: nothing is signed.
+ *
+ * @param {string} configPath
+ * @returns {string[]}
+ */
+function readSkippedReleaseNames(configPath) {
+  const raw = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+  const problems = configShapeProblems(raw);
+  if (problems.length > 0) {
+    throw new Error(`${path.basename(configPath)} is invalid:\n  - ${problems.join('\n  - ')}`);
+  }
+  return [...raw.publisherNames];
+}
 
 /**
  * `node scripts/windows-signing.mjs status [--previous-release <owner/repo>] [--github-output]`
@@ -1844,6 +1898,10 @@ const USAGE =
  * With --previous-release, `status` first asks GitHub what the release marked
  * Latest pins, and exits 1 if this build would be refused by the installs it
  * updated (previousReleaseProblems). The release workflow always passes it.
+ *
+ * With --windows-skipped as well (a release that builds no Windows installer),
+ * it checks instead that this tree carries the pinned names forward unchanged
+ * (skippedReleaseProblems), without loading the certificate chain.
  *
  * @param {string[]} argv
  * @param {CliIo} [io]
@@ -1855,6 +1913,7 @@ export async function windowsSigningCli(argv, io = {}) {
     log = console.log,
     error = console.error,
     configPath = DEFAULT_CONFIG_PATH,
+    releasePlatformsPath = DEFAULT_RELEASE_PLATFORMS_PATH,
     now,
     fetchImpl,
     run,
@@ -1869,12 +1928,38 @@ export async function windowsSigningCli(argv, io = {}) {
         error(USAGE);
         return 2;
       }
+      const windowsSkipped = rest.includes('--windows-skipped');
+      if (windowsSkipped && (repository === undefined || githubOutput)) {
+        // Skipping Windows is only ever checked against what installs pin,
+        // and drives no signing step, so it has no outputs to write.
+        error(USAGE);
+        return 2;
+      }
       // What installed copies pin comes first: it decides what this build may be.
       const previous =
         repository === undefined
           ? undefined
           : await lookupPreviousRelease({ repository, ...(run ? { run } : {}) });
       if (previous) log(describePreviousRelease(previous));
+
+      if (windowsSkipped && previous) {
+        // The flag must agree with the committed switch: a release that does
+        // build Windows gets the full check above, never this one.
+        if (releasePlan(loadReleasePlatforms(releasePlatformsPath)).windows) {
+          throw new Error(
+            `--windows-skipped given, but ${RELEASE_PLATFORMS_IN_REPO} builds Windows in this release`
+          );
+        }
+        // No Windows build: the chain and the key are not used, so only the
+        // file's shape and the names it carries forward are checked.
+        const names = readSkippedReleaseNames(configPath);
+        const refusedSkip = skippedReleaseProblems(previous, names);
+        if (refusedSkip.length > 0) throw new Error(`windows signing: ${refusedSkip.join('\n')}`);
+        log(
+          `Windows is not built in this release; it carries publisherNames ${JSON.stringify(names)} forward unchanged.`
+        );
+        return 0;
+      }
 
       const loaded = loadWindowsSigningConfig(configPath, now ? { now } : {});
       const refused = previous ? previousReleaseProblems(previous, loaded) : [];

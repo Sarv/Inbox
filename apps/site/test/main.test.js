@@ -4,7 +4,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import iconSvg from '../../desktop/public/icon.svg?raw';
 import { readClientHints, showAppIcon, start } from '../src/main.js';
 
-import { UA, releaseV122 } from './fixtures.js';
+import { UA, releaseV122, releaseWithWindows, releaseWithoutWindows } from './fixtures.js';
 
 const fakeWindow = ({ userAgent = UA.macSafari, userAgentData, fetchImpl } = {}) => ({
   document,
@@ -106,6 +106,40 @@ describe('start', () => {
     await start(fakeWindow({ userAgent: UA.linuxNoArch, userAgentData }));
     expect(document.querySelector('a.btn-primary').getAttribute('href')).toContain(
       'arm64.AppImage'
+    );
+  });
+
+  // Breaks: a latest release without Windows leaves a Windows visitor at a
+  // dead end, or the page stops making the second request only when needed.
+  it('asks for the recent releases only when the latest lacks a desktop', async () => {
+    const fetchImpl = vi.fn(async (url) => ({
+      ok: true,
+      json: async () =>
+        url.endsWith('/releases/latest')
+          ? releaseWithoutWindows()
+          : [releaseWithoutWindows(), releaseWithWindows({ tag: 'v1.5.2' })],
+    }));
+    await start(fakeWindow({ userAgent: UA.windowsChrome, fetchImpl }));
+    expect(fetchImpl.mock.calls.map(([url]) => url)).toEqual([
+      'https://api.github.com/repos/Sarv/Inbox/releases/latest',
+      'https://api.github.com/repos/Sarv/Inbox/releases?per_page=10',
+    ]);
+    expect(document.querySelector('a.btn-primary').getAttribute('href')).toContain(
+      '/v1.5.2/Sarv.Inbox.Setup.1.5.2.exe'
+    );
+  });
+
+  // Breaks: the releases list failing (rate limit) breaks the page instead
+  // of leaving the existing "no Windows installer" view.
+  it('keeps the unavailable view when the recent releases cannot be had', async () => {
+    const fetchImpl = vi.fn(async (url) =>
+      url.endsWith('/releases/latest')
+        ? { ok: true, json: async () => releaseWithoutWindows() }
+        : { ok: false, json: async () => ({ message: 'API rate limit exceeded' }) }
+    );
+    await start(fakeWindow({ userAgent: UA.windowsChrome, fetchImpl }));
+    expect(document.querySelector('.banner').textContent).toBe(
+      'The latest release has no Windows installer.'
     );
   });
 

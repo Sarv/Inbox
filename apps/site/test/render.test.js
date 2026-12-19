@@ -5,7 +5,7 @@ import { LATEST_RELEASE_URL, buildDownloadView } from '../src/download-view.js';
 import { ARCH, OS } from '../src/platform.js';
 import { formatDate, formatSize, renderDownloadPage } from '../src/render.js';
 
-import { releaseV122 } from './fixtures.js';
+import { releaseV122, releaseWithWindows, releaseWithoutWindows } from './fixtures.js';
 
 let root;
 beforeEach(() => {
@@ -119,6 +119,31 @@ describe('renderDownloadPage', () => {
     expect(text('.banner')).toBe('The latest release has no macOS installer.');
     root.querySelector('button[data-os="windows"]').click();
     expect(primaryHref()).toContain('.exe');
+  });
+
+  // Breaks: a Windows visitor downloads the older installer believing it is
+  // the latest release named on the page, or gets no link to its notes.
+  it('says when the installer comes from an older release than the latest', () => {
+    const view = buildDownloadView({
+      platform: { os: OS.WINDOWS, arch: ARCH.X64 },
+      release: releaseWithoutWindows(),
+      earlier: [releaseWithWindows({ tag: 'v1.5.2' })],
+    });
+    renderDownloadPage(root, view, 'en-US');
+    expect(primaryHref()).toBe(
+      'https://github.com/Sarv/Inbox/releases/download/v1.5.2/Sarv.Inbox.Setup.1.5.2.exe'
+    );
+    const note = root.querySelector('.download-choice .download-note');
+    expect(note.textContent).toBe(
+      'Version 1.5.2, the newest with a Windows installer: the latest release (1.5.3) does not include Windows yet. It updates itself once one does. Its release notes ↗'
+    );
+    expect(note.querySelector('a').getAttribute('href')).toBe(
+      'https://github.com/Sarv/Inbox/releases/tag/v1.5.2'
+    );
+    // macOS still comes from the latest release, with no note.
+    root.querySelector('.os-picker button[data-os="mac"]').click();
+    expect(primaryHref()).toContain('/v1.5.3/');
+    expect(root.querySelector('.download-choice .download-note')).toBeNull();
   });
 
   // Breaks if a zero-size asset is displayed as a real 0 MB download.

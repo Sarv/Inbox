@@ -96,6 +96,25 @@ const deviceNote = (doc, view) => {
   });
 };
 
+// The installer offered comes from an older release than the one the page
+// names as latest: say which, and why, so nobody takes it for the latest.
+const olderReleaseNote = (doc, view, platform) =>
+  element(doc, 'p', { className: 'download-note' }, [
+    'Version ' +
+      platform.fromRelease.version +
+      ', the newest with a ' +
+      platform.osName +
+      ' installer: the latest release' +
+      (view.version ? ' (' + view.version + ')' : '') +
+      ' does not include ' +
+      platform.osName +
+      ' yet. It updates itself once one does. ',
+    element(doc, 'a', {
+      text: 'Its release notes ↗',
+      attrs: { href: platform.fromRelease.notesUrl },
+    }),
+  ]);
+
 const choiceFor = (doc, view, platform, locale) => {
   const choice = element(doc, 'div', {
     className: 'download-choice',
@@ -109,6 +128,7 @@ const choiceFor = (doc, view, platform, locale) => {
         element(doc, 'p', {
           text: platform.primary.label + ' · ' + linkMeta(platform.primary, locale),
         }),
+        platform.fromRelease ? olderReleaseNote(doc, view, platform) : null,
       ]),
       downloadButton(
         doc,

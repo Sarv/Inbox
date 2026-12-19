@@ -192,6 +192,15 @@ export declare function previousReleaseProblems(
   previous: PreviousRelease,
   current: LoadedSigning
 ): string[];
+/**
+ * For a release that builds no Windows installer: [] when this tree's
+ * publisherNames are exactly what the last published release pins (or it
+ * pins nothing), else why not.
+ */
+export declare function skippedReleaseProblems(
+  previous: PreviousRelease,
+  publisherNames: string[]
+): string[];
 export declare function fetchJsign(options: {
   jsign: { version: string; url: string; sha256: string };
   destDir: string;
@@ -203,6 +212,8 @@ export interface CliIo {
   log?: (message: string) => void;
   error?: (message: string) => void;
   configPath?: string;
+  /** .github/release-platforms.json, read only for --windows-skipped. */
+  releasePlatformsPath?: string;
   now?: Date;
   fetchImpl?: typeof fetch;
   query?: (files: string[]) => Promise<AuthenticodeResult[]>;

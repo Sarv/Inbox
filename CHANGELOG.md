@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [1.5.3] - 2026-12-19
 
+> **1.5.3 is for macOS and Linux only.** The service that signs the Windows
+> installer is moving, so this release has no Windows installer. Windows
+> gets these same fixes in 1.5.4. Until then Windows stays on 1.5.2, and
+> its update check may say it couldn't check for updates: that is expected
+> and nothing needs doing. It updates itself once 1.5.4 is out.
+
 ### Security
 - **A released Sarv Inbox no longer starts with debugging switched on.** If it
   is launched with a debugging or diagnostics switch (such as

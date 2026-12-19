@@ -77,3 +77,49 @@ export const UA = {
     'Mozilla/5.0 (X11; CrOS x86_64 14541.0.0) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36',
   bot: 'curl/8.4.0',
 };
+
+// A release built without Windows (.github/release-platforms.json), as 1.5.3
+// published: macOS and Linux files and feeds, no .exe and no latest.yml.
+// Built from the v1.2.2 asset list so the names stay real.
+export const releaseWithoutWindows = ({
+  tag = 'v1.5.3',
+  publishedAt = '2026-12-19T12:00:00Z',
+} = {}) => {
+  const version = tag.replace(/^v/, '');
+  return {
+    tag_name: tag,
+    html_url: `https://github.com/Sarv/Inbox/releases/tag/${tag}`,
+    published_at: publishedAt,
+    assets: V122_ASSETS.filter(({ name }) => name !== 'latest.yml' && !name.includes('.exe')).map(
+      ({ name, size }) => {
+        const renamed = name.replace('1.2.2', version);
+        return {
+          name: renamed,
+          size,
+          browser_download_url: `https://github.com/Sarv/Inbox/releases/download/${tag}/${renamed}`,
+        };
+      }
+    ),
+  };
+};
+
+// A complete release under another tag: every platform, Windows included.
+export const releaseWithWindows = ({
+  tag = 'v1.5.2',
+  publishedAt = '2026-12-03T09:15:00Z',
+} = {}) => {
+  const version = tag.replace(/^v/, '');
+  return {
+    tag_name: tag,
+    html_url: `https://github.com/Sarv/Inbox/releases/tag/${tag}`,
+    published_at: publishedAt,
+    assets: V122_ASSETS.map(({ name, size }) => {
+      const renamed = name.replace('1.2.2', version);
+      return {
+        name: renamed,
+        size,
+        browser_download_url: `https://github.com/Sarv/Inbox/releases/download/${tag}/${renamed}`,
+      };
+    }),
+  };
+};

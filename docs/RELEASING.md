@@ -56,6 +56,11 @@ both slices actually survived.
 `.deb` covers Debian, Ubuntu, Mint and Pop!\_OS; `.rpm` covers Fedora, RHEL and
 openSUSE; the AppImage runs on anything else without installing.
 
+The legs themselves (runner, electron-builder arguments, what is smoke-launched)
+are `RELEASE_MATRIX` in `scripts/lib/release-plan.mjs`; release.yml's plan job
+hands them to the build job. A release can leave Windows out: see "Releasing
+without Windows" below.
+
 Every artifact ships the Electron runtime named by the **exact** `"electron"`
 pin in `apps/desktop/package.json`, the same one dev and the tests run.
 electron-builder derives it from that pin, which is why it is not a `^` range
@@ -69,7 +74,8 @@ ever disagree.
 > **Linux arm64 needs the free arm runners, which require the repository to be
 > public.** While the repo is private that matrix entry fails; either make the
 > repo public first (see [GITHUB-SETUP.md](./GITHUB-SETUP.md)) or drop the
-> `linux-arm64` entry until you do.
+> `linux-arm64` entry from `RELEASE_MATRIX` (`scripts/lib/release-plan.mjs`)
+> until you do.
 
 ## One-time setup
 
@@ -391,6 +397,68 @@ copy, which will download and apply it on its own within the hour. See
 > `CHANGELOG.md` already documents 1.1.0 by hand, and that entry is the model to
 > follow.
 
+## Releasing without Windows
+
+The Windows installer is signed with a key in Google Cloud KMS (see
+[WINDOWS_SIGNING.md](./WINDOWS_SIGNING.md)). When that key cannot be reached,
+macOS and Linux need not wait: a committed switch,
+`.github/release-platforms.json`, leaves Windows out of a release.
+
+```json
+{
+  "skip": {
+    "windows": "Why, in one line: it is printed in the release run."
+  }
+}
+```
+
+`"skip": {}` builds every platform. Only `windows` can be skipped, and only
+with a reason; anything else in the file stops the release at its first job.
+The file is read from the **tag**, so the choice goes through a pull request
+like any other change, and a tag cut from a tree without it builds Windows
+again.
+
+With Windows skipped, a pushed tag:
+
+- **never builds the Windows leg.** The plan job hands the build job only the
+  macOS and Linux legs, so nothing unsigned is ever made. Every other check
+  (the test suite, the sandbox-escape test, every per-platform check and smoke
+  launch, the signed update manifest, the GPG-signed `SHA256SUMS`) runs as
+  usual.
+- **refuses any Windows file that reaches publish** (`.exe`, its blockmap,
+  `latest.yml`, or another Windows package): `release-plan.mjs
+  check-artifacts` runs in place of the installer signature check, before the
+  manifest is signed.
+- **keeps the cross-release latch.** In place of the usual check against the
+  Latest release, `windows-signing.mjs status --windows-skipped` requires
+  `apps/desktop/build/windows-signing.json` to pin **exactly** the
+  `publisherNames` the Latest release pins. This release becomes Latest, and
+  the next release's latch reads its file: an emptied list would let the next
+  release ship unsigned, and a name added here never reached any Windows
+  install. So the next Windows release must still be signed under the name
+  installs trust. Change publisher names only in a release that ships Windows.
+- **publishes** a release with no Windows files and the CHANGELOG notes as
+  usual. Say in the version's notes that Windows is not in it, and when it
+  will be.
+
+Gating fails closed: only an explicit `false` from the plan job takes the
+skip-mode checks. Anything else runs the Windows checks, which then find no
+installer and stop the release.
+
+**What Windows users see meanwhile.** Installed Windows copies look for
+`latest.yml` in the Latest release. It is not there, so their hourly
+background check fails quietly: `[Update] Update check failed … Cannot find
+latest.yml` in `app.log`, and nothing on screen. A check the user starts
+shows "Couldn't check for updates". The app's wording blames the connection,
+which is not the cause here. They stay on the version they have, and the
+next release that ships Windows reaches them as a normal update. The download
+page offers Windows visitors the newest older release that has an installer
+(see "The download page").
+
+**To bring Windows back,** set `"skip": {}` (or delete the `windows` entry) in
+the next release's tree. `apps/desktop/test/unit/scripts/release-plan.test.ts`
+pins that this builds exactly the four legs a release always built.
+
 ## Auto-update: what publishing actually does
 
 The shipped app checks GitHub Releases for this repository every hour and 30
@@ -465,6 +533,10 @@ same way — there is no `app-update.yml` in a `pnpm dev` tree.
 
 ### If a user says updates never arrive
 
+On Windows, first check whether the Latest release skipped Windows (see
+"Releasing without Windows"): until a release ships Windows again, its copies
+cannot find `latest.yml` and stay where they are.
+
 Check, in this order: the release is published rather than draft; `latest.yml`
 (or `latest-mac.yml`/`latest-linux.yml`) is attached to it, and so are
 `update-manifest.json` and `update-manifest.json.sig`; the version in that file
@@ -481,7 +553,15 @@ was refused.
 offers the matching installer. It reads `/releases/latest` from the GitHub API
 in the visitor's browser, so it always offers the latest **published** release
 and needs no redeploy when you publish one — like auto-update, it cannot see a
-draft. `.github/workflows/pages.yml` redeploys it only when `apps/site` changes.
+draft. `.github/workflows/pages.yml` redeploys it only when `apps/site` changes
+(on a push to `main`, or by hand from the Actions tab).
+
+When the latest release has no installer for some desktop (a release without
+Windows), the page also reads the ten newest releases and offers that desktop
+the newest **older** release that has one, with a note naming that version and
+saying the latest does not include that OS yet. If that second request fails,
+the page says the latest release has no installer for it and links to the
+release, as before.
 
 - **One-time setup:** Settings → Pages → Source: *GitHub Actions*.
 - **It matches files by name.** If you change an `artifactName` in
