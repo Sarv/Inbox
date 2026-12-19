@@ -3,18 +3,20 @@ import * as fs from 'node:fs/promises';
 import path from 'node:path';
 
 import {
+  attachmentExtension,
   buildAttachmentUrl,
   createLogger,
   errorDiagnostic,
   isInlineRenderableAttachment,
   isPreviewableAttachment,
   parseAttachmentUrl,
-  safeFilename,
+  safeAttachmentFilename,
   waitForAbortableOperation,
   type AttachmentRef,
 } from '@sarvinbox/core';
 
 import { AttachmentError, MAX_ATTACHMENT_BYTES } from './attachment-cache';
+import { requireMatchingAttachmentContent } from './attachment-content-gate';
 import {
   AttachmentOperationProtection,
   type ProtectedAttachmentOperation,
@@ -110,7 +112,16 @@ export class AttachmentPreviewProtection {
           const ref = { emailId: messageId, accountId, filename };
           if (operation.notScanned) onUnscanned?.();
           if (!operation.content && !operation.notScanned) {
-            await this.deps.resolveLegacy(messageId, filename, accountId);
+            // Scanning is off: the viewer will read the cache through the
+            // protocol, which checks the bytes on every request. Checked here
+            // too, so a disguised file is refused with its reason before any
+            // URL exists, rather than as a broken element in the viewer.
+            const cached = await this.readCached(ref, operation);
+            try {
+              await requireMatchingAttachmentContent(filename, cached.content, 'view');
+            } finally {
+              cached.dispose();
+            }
             await operation.assertCurrent();
             return buildAttachmentUrl(ref);
           }
@@ -118,6 +129,8 @@ export class AttachmentPreviewProtection {
           // behind a lease rather than allowing raw cache URLs to bypass AV.
           if (operation.notScanned) unscanned = await this.readCached(ref, operation);
           const receipt = operation.content ?? unscanned!;
+          // Clean of malware is not the same as being the type it claims.
+          await requireMatchingAttachmentContent(filename, receipt.content, 'view');
           await operation.assertCurrent();
           // Concurrent scans may finish together; bound retained bytes at completion too.
           this.prune();
@@ -326,18 +339,36 @@ export class AttachmentPreviewProtection {
     this.pendingOpened++;
   }
 
-  /** Write a private copy, open it, and keep it only for the TTL. The slot is reserved. */
+  /**
+   * Write a private copy, open it, and keep it only for the TTL. The slot is
+   * reserved. Every hand-off to the system's default app comes through here,
+   * so this is where the bytes must be the type the name says (CASA 5.2.1):
+   * the OS picks the app by the name, and a program named `.pdf` is not given
+   * the chance to be launched by whatever else might look at its content.
+   *
+   * "The name" is the one the copy is WRITTEN under, since that is the one
+   * the OS reads: it is worked out first, must keep the attachment's
+   * extension (a name too long for the file system once lost its end, and
+   * with it `.txt` from `….bat.txt`), and the bytes are checked against it.
+   */
   private async openReserved(
     filename: string,
     content: Buffer,
     operation: Pick<ProtectedAttachmentOperation, 'signal' | 'assertCurrent'>
   ): Promise<string> {
+    const diskName = safeAttachmentFilename(filename);
+    if (attachmentExtension(diskName) !== attachmentExtension(filename)) {
+      // Never the names: they come from the mail.
+      logger.warn('[attachment-preview] open refused: the file name could not keep its extension');
+      throw new AttachmentError('This file type cannot be opened from Sarv Inbox', 403);
+    }
+    await requireMatchingAttachmentContent(diskName, content, 'open');
     let directory: string | undefined;
     let keep = false;
     try {
       const root = await this.prepareTemporaryRoot();
       directory = await fs.mkdtemp(path.join(root, 'preview-'));
-      const filePath = path.join(directory, safeFilename(filename));
+      const filePath = path.join(directory, diskName);
       await operation.assertCurrent();
       await fs.writeFile(filePath, content, { mode: 0o600, flag: 'wx', signal: operation.signal });
       // The other app is the one that must see the mark (Gatekeeper, Office

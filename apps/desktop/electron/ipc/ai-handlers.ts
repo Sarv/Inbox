@@ -131,6 +131,73 @@ export async function clearFirstSplitsInEveryAccount(): Promise<FirstSplitClearA
   return { cleared, splits, failedAccounts };
 }
 
+/** The structured query `ai:search` and `ai:searchCount` receive (parsed from what the user typed). */
+interface AISearchQuery {
+  from?: string;
+  to?: string;
+  subject?: string;
+  hasAttachments?: boolean;
+  isUnread?: boolean;
+  isFlagged?: boolean;
+  dateFrom?: number;
+  dateTo?: number;
+  textQuery?: string;
+  labels?: string[];
+  tags?: string[];
+  /** Typed as a string, but it crosses IPC: `searchFolderScope` checks it. */
+  folderId?: string;
+  aiCategory?: string;
+  noCategory?: boolean;
+  doesntHave?: string;
+  sizeMin?: number;
+  sizeMax?: number;
+  cc?: string;
+  limit?: number;
+  offset?: number;
+}
+
+/**
+ * The folder path a search is limited to, or `null` when the query names a
+ * folder this mailbox does not have. A null answer means the search matches
+ * nothing, as the category routes do for an unknown folder: dropping the
+ * filter instead would search the whole mailbox for a query the caller meant
+ * for one folder. No folder named: `{}` (the whole mailbox).
+ */
+async function searchFolderScope(storage: SQLiteStorage, folderId: unknown): Promise<{ folderPath?: string } | null> {
+  if (folderId === undefined || folderId === null || folderId === '') return {};
+  if (typeof folderId !== 'string') return null;
+  const folder = await storage.getFolder(folderId);
+  return folder?.path ? { folderPath: folder.path } : null;
+}
+
+/** The filters `ai:search` and `ai:searchCount` share, so a page and its total use one predicate. */
+function searchFilters(searchQuery: AISearchQuery, folderPath: string | undefined) {
+  return {
+    query: searchQuery.textQuery || '',
+    collapseThreads: true,
+    folderPath,
+    scope: folderPath ? 'folder' : 'all',
+    aiCategory: searchQuery.aiCategory,
+    noCategory: searchQuery.noCategory,
+    from: searchQuery.from,
+    to: searchQuery.to,
+    subject: searchQuery.subject,
+    hasAttachments: searchQuery.hasAttachments,
+    isUnread: searchQuery.isUnread,
+    isFlagged: searchQuery.isFlagged,
+    dateFrom: searchQuery.dateFrom,
+    dateTo: searchQuery.dateTo,
+    labels: searchQuery.labels,
+    // `tag:` — the only route to a tag an extension applied; dropping it
+    // here would silently widen the search back to the whole mailbox.
+    tags: searchQuery.tags,
+    doesntHave: searchQuery.doesntHave,
+    sizeMin: searchQuery.sizeMin,
+    sizeMax: searchQuery.sizeMax,
+    cc: searchQuery.cc,
+  } as const;
+}
+
 export function registerAIHandlers(): void {
   // ── AI provider API keys — safeStorage vault (never renderer localStorage) ──
   // Deliberately NO handler returns a saved key (there was `aiSecrets:getAll`).
@@ -581,28 +648,7 @@ export function registerAIHandlers(): void {
     'ai:search',
     async (
       _event,
-      searchQuery: {
-        from?: string;
-        to?: string;
-        subject?: string;
-        hasAttachments?: boolean;
-        isUnread?: boolean;
-        isFlagged?: boolean;
-        dateFrom?: number;
-        dateTo?: number;
-        textQuery?: string;
-        labels?: string[];
-        tags?: string[];
-        folderId?: string;
-        aiCategory?: string;
-        noCategory?: boolean;
-        doesntHave?: string;
-        sizeMin?: number;
-        sizeMax?: number;
-        cc?: string;
-        limit?: number;
-        offset?: number;
-      }
+      searchQuery: AISearchQuery
     ) => {
       try {
         const storage = requireStorage();
@@ -615,37 +661,18 @@ export function registerAIHandlers(): void {
             `limit=${Number.isFinite(searchQuery.limit) ? searchQuery.limit : 'default'} offset=${Number.isFinite(searchQuery.offset) ? searchQuery.offset : 0}`,
         );
 
-        // Resolve folder path from folderId
-        let folderPath: string | undefined;
-        if (searchQuery.folderId) {
-          const folder = await storage.getFolder(searchQuery.folderId);
-          folderPath = folder?.path;
+        // The folder the query is limited to. One this mailbox does not have
+        // matches nothing; it never widens the search to every folder.
+        const scope = await searchFolderScope(storage, searchQuery.folderId);
+        if (!scope) {
+          logger.info('[AI Search] Found 0 results (folder=not in this mailbox)');
+          return { success: true, data: [] };
         }
+        const { folderPath } = scope;
 
         // Single DB query with all filters combined
         const emails = await storage.searchEmails({
-          query: searchQuery.textQuery || '',
-          collapseThreads: true,
-          folderPath,
-          scope: folderPath ? 'folder' : 'all',
-          aiCategory: searchQuery.aiCategory,
-          noCategory: searchQuery.noCategory,
-          from: searchQuery.from,
-          to: searchQuery.to,
-          subject: searchQuery.subject,
-          hasAttachments: searchQuery.hasAttachments,
-          isUnread: searchQuery.isUnread,
-          isFlagged: searchQuery.isFlagged,
-          dateFrom: searchQuery.dateFrom,
-          dateTo: searchQuery.dateTo,
-          labels: searchQuery.labels,
-          // `tag:` — the only route to a tag an extension applied; dropping it
-          // here would silently widen the search back to the whole mailbox.
-          tags: searchQuery.tags,
-          doesntHave: searchQuery.doesntHave,
-          sizeMin: searchQuery.sizeMin,
-          sizeMax: searchQuery.sizeMax,
-          cc: searchQuery.cc,
+          ...searchFilters(searchQuery, folderPath),
           // Paginated: the renderer requests one page (offset = page * pageSize)
           // so a filter matching thousands of mails pages through them all rather
           // than being capped. Defaults keep non-paginated callers working.
@@ -669,38 +696,13 @@ export function registerAIHandlers(): void {
   // messages in one thread occupy one row and one position in the paginator.
   ipcMain.handle(
     'ai:searchCount',
-    async (_event, searchQuery: Record<string, any>) => {
+    async (_event, searchQuery: AISearchQuery) => {
       try {
         const storage = requireStorage();
-        let folderPath: string | undefined;
-        if (searchQuery.folderId) {
-          const folder = await storage.getFolder(searchQuery.folderId);
-          folderPath = folder?.path;
-        }
-        const total = await (storage as any).searchEmailsCount({
-          query: searchQuery.textQuery || '',
-          collapseThreads: true,
-          folderPath,
-          scope: folderPath ? 'folder' : 'all',
-          aiCategory: searchQuery.aiCategory,
-          noCategory: searchQuery.noCategory,
-          from: searchQuery.from,
-          to: searchQuery.to,
-          subject: searchQuery.subject,
-          hasAttachments: searchQuery.hasAttachments,
-          isUnread: searchQuery.isUnread,
-          isFlagged: searchQuery.isFlagged,
-          dateFrom: searchQuery.dateFrom,
-          dateTo: searchQuery.dateTo,
-          labels: searchQuery.labels,
-          // `tag:` — the only route to a tag an extension applied; dropping it
-          // here would silently widen the search back to the whole mailbox.
-          tags: searchQuery.tags,
-          doesntHave: searchQuery.doesntHave,
-          sizeMin: searchQuery.sizeMin,
-          sizeMax: searchQuery.sizeMax,
-          cc: searchQuery.cc,
-        });
+        // The same rule as ai:search: an unknown folder counts nothing.
+        const scope = await searchFolderScope(storage, searchQuery.folderId);
+        if (!scope) return { success: true, data: 0 };
+        const total = await (storage as any).searchEmailsCount(searchFilters(searchQuery, scope.folderPath));
         return { success: true, data: total };
       } catch (error) {
         // The same query as ai:search, so the same rule: class and code only.

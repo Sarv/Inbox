@@ -2,7 +2,9 @@ import { randomUUID } from 'node:crypto';
 import * as fs from 'node:fs/promises';
 import path from 'node:path';
 
-import { isPreviewableAttachment, safeFilename } from '@sarvinbox/core';
+import { checkAttachmentFileContent, isPreviewableAttachment, safeAttachmentFilename } from '@sarvinbox/core';
+
+import { requireMatchingAttachmentFile } from './attachment-content-gate';
 
 interface SavedFile {
   filePath: string;
@@ -31,11 +33,9 @@ export class AttachmentSavedFiles {
   async chooseDownloadPath(filename: string): Promise<string> {
     const directory = this.deps.downloadsDirectory();
     await fs.mkdir(directory, { recursive: true, mode: 0o700 });
-    const name = safeFilename(path.win32.basename(filename)) || 'attachment';
-    const extension = path.extname(name);
-    const stem = name.slice(0, name.length - extension.length);
     for (let suffix = 0; suffix < 10_000; suffix++) {
-      const destination = path.join(directory, suffix ? `${stem} (${suffix})${extension}` : name);
+      // Cut in the stem when too long, never in the extension the OS opens it by.
+      const destination = path.join(directory, safeAttachmentFilename(filename, 'attachment', suffix ? ` (${suffix})` : ''));
       if (this.reserved.has(destination)) continue;
       try { await fs.lstat(destination); }
       catch (error) {
@@ -58,7 +58,21 @@ export class AttachmentSavedFiles {
     const savedFileId = randomUUID();
     this.receipts.set(savedFileId, { filePath, originalFilename, device: stat.dev, inode: stat.ino,
       size: stat.size, modified: stat.mtimeMs, expiresAt: this.now() + 60 * 60_000 });
-    return { savedFileId, canOpenSavedFile: isPreviewableAttachment(originalFilename) && isPreviewableAttachment(filePath) };
+    return { savedFileId, canOpenSavedFile: await this.mayOpen(originalFilename, filePath) };
+  }
+
+  /**
+   * Whether "Open file" is offered: both names on the launch allow-list, and
+   * the saved bytes the type the saved name says (the OS opens it by that name).
+   * A file that cannot be checked is not offered; "Show in folder" still is.
+   */
+  private async mayOpen(originalFilename: string, filePath: string): Promise<boolean> {
+    if (!isPreviewableAttachment(originalFilename) || !isPreviewableAttachment(filePath)) return false;
+    try {
+      return (await checkAttachmentFileContent(path.basename(filePath), filePath)).matches;
+    } catch {
+      return false;
+    }
   }
 
   private async resolve(id: string): Promise<SavedFile> {
@@ -81,6 +95,13 @@ export class AttachmentSavedFiles {
     const receipt = await this.resolve(id);
     if (!isPreviewableAttachment(receipt.originalFilename) || !isPreviewableAttachment(receipt.filePath))
       throw new Error('This file type cannot be opened from Sarv Inbox. Use Show in folder instead.');
+    // The bytes, too (CASA 5.2.1), read through a handle that refuses a link,
+    // and only if that handle is still the very file the receipt describes.
+    const file = await requireMatchingAttachmentFile(path.basename(receipt.filePath), receipt.filePath, 'saved-open');
+    if (file.dev !== receipt.device || file.ino !== receipt.inode || file.size !== receipt.size || file.mtimeMs !== receipt.modified) {
+      this.receipts.delete(id);
+      throw new Error('The saved attachment was moved or changed. Download it again.');
+    }
     const error = await this.deps.openPath(receipt.filePath);
     if (error) throw new Error(error);
   }

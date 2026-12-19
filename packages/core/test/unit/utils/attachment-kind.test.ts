@@ -1,7 +1,9 @@
 import { describe, it, expect } from 'vitest';
 
 import {
+  ATTACHMENT_CONTENT_MISMATCH_MESSAGE,
   ATTACHMENT_SCHEME,
+  allowlistedAttachmentExtensions,
   attachmentContentType,
   attachmentExtension,
   attachmentViewerKind,
@@ -143,13 +145,48 @@ describe('isPreviewableAttachment', () => {
     expect(isPreviewableAttachment('evil.js')).toBe(false);
   });
 
-  // Regression: anything the in-app viewer renders must also be something we
-  // were already willing to open, so the viewer never widens the trust boundary.
-  it('covers every extension the in-app viewer will render', () => {
-    for (const name of ['a.pdf', 'a.png', 'a.svg', 'a.txt', 'a.csv', 'a.json', 'a.mp3', 'a.mp4', 'a.webm']) {
+  // Regression: what the in-app viewer renders is something we were already
+  // willing to open, so the viewer never widens the trust boundary — except the
+  // two below, which the viewer shows safely and the OS must never be handed.
+  it('covers every extension the in-app viewer will render, but svg and xml', () => {
+    for (const name of ['a.pdf', 'a.png', 'a.txt', 'a.csv', 'a.json', 'a.mp3', 'a.mp4', 'a.webm']) {
       expect(isPreviewableAttachment(name)).toBe(true);
       expect(attachmentViewerKind(name)).not.toBe('unsupported');
     }
+  });
+
+  // Regression (CASA 5.2.1 review): on Windows and most Linux desktops the
+  // default app for .svg — and often .xml — is a browser, which runs an SVG's
+  // scripts and renders XHTML-namespaced XML as a scripted page. Handing either
+  // to the OS is opening an HTML attachment by another name. In the app they
+  // stay viewable: an SVG through <img>, XML as escaped text.
+  it('never hands an svg or xml file to the OS, but still shows it in the app', () => {
+    expect(isPreviewableAttachment('logo.svg')).toBe(false);
+    expect(isPreviewableAttachment('LOGO.SVG')).toBe(false);
+    expect(isPreviewableAttachment('feed.xml')).toBe(false);
+    expect(attachmentViewerKind('logo.svg')).toBe('image');
+    expect(attachmentViewerKind('feed.xml')).toBe('text');
+    expect(isInlineRenderableAttachment('logo.svg')).toBe(true);
+  });
+});
+
+describe('allowlistedAttachmentExtensions', () => {
+  // Regression: the content-rule exhaustiveness test walks this list; if it
+  // missed one allow-list, a type could be opened with no content rule.
+  it('is the union of both allow-lists, sorted', () => {
+    const all = allowlistedAttachmentExtensions();
+    expect(all).toEqual([...all].sort());
+    for (const ext of ['pdf', 'docx', 'svg', 'xml', 'mkv', 'heic', 'txt']) expect(all).toContain(ext);
+    expect(all).not.toContain('exe');
+    expect(all).not.toContain('html');
+    for (const ext of all) {
+      expect(isPreviewableAttachment(`a.${ext}`) || isInlineRenderableAttachment(`a.${ext}`)).toBe(true);
+    }
+  });
+
+  // Regression: the renderer matches this exact text to offer "Save a copy".
+  it('exposes the fixed mismatch message', () => {
+    expect(ATTACHMENT_CONTENT_MISMATCH_MESSAGE).toMatch(/save a copy/i);
   });
 });
 
@@ -196,6 +233,32 @@ describe('attachmentContentType', () => {
     expect(attachmentViewerKind('report.pdf')).toBe('pdf');
     expect(attachmentContentType('invoice.html')).toBe('application/octet-stream');
     expect(attachmentViewerKind('invoice.html')).toBe('unsupported');
+  });
+
+  // Breaks: an image under another image format's name (a WebP saved as
+  // .jpg), which the content check accepts, is served under the NAME's type;
+  // with nosniff Chromium then refuses to draw it.
+  it('serves an image as the format its bytes are, when the viewer draws it', () => {
+    expect(attachmentContentType('saved.jpg', 'webp')).toBe('image/webp');
+    expect(attachmentContentType('export.jpeg', 'png')).toBe('image/png');
+    expect(attachmentContentType('anim.png', 'apng')).toBe('image/png');
+    expect(attachmentContentType('icon.png', 'cur')).toBe('image/x-icon');
+    expect(attachmentContentType('logo.svg', 'svg')).toBe('image/svg+xml');
+    // One it cannot draw, or a label that is no image, is never given a type.
+    expect(attachmentContentType('scan.jpg', 'tif')).toBe('application/octet-stream');
+    expect(attachmentContentType('scan.jpg', 'heic')).toBe('application/octet-stream');
+    expect(attachmentContentType('photo.png', 'pdf')).toBe('application/octet-stream');
+    expect(attachmentContentType('photo.png', 'constructor')).toBe('application/octet-stream');
+  });
+
+  // Breaks: the bytes' format overrides the name for anything but an image,
+  // or lets a name the viewer refuses be served at all.
+  it('lets the bytes decide only for images the viewer may show', () => {
+    expect(attachmentContentType('report.pdf', 'pdf')).toBe('application/pdf');
+    expect(attachmentContentType('notes.txt', 'text')).toBe('text/plain; charset=utf-8');
+    expect(attachmentContentType('movie.mp4', 'mov')).toBe('video/mp4');
+    expect(attachmentContentType('invoice.html', 'png')).toBe('application/octet-stream');
+    expect(attachmentContentType('scan.tiff', 'png')).toBe('application/octet-stream');
   });
 });
 

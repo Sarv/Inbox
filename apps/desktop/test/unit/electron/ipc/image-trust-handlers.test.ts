@@ -36,7 +36,8 @@ vi.mock('../../../../electron/services/account-target', () => ({
   requireNamedOrActiveStorage: vi.fn(async (accountId?: string) => {
     if (!accountId) return h.active;
     const storage = h.accounts.get(accountId);
-    if (!storage) throw new Error(`Account ${accountId} is not available`);
+    // Fixed words, as production refuses since 1.5.3 (never the id).
+    if (!storage) throw Object.assign(new Error('This account is not available right now.'), { code: 'ACCOUNT_UNAVAILABLE' });
     return storage;
   }),
 }));
@@ -68,10 +69,14 @@ describe('images:* IPC — per-account routing', () => {
 
   // Breaks: an allowance for a removed/unknown account lands in whichever
   // account is active. It must fail, visibly, so the renderer rolls back.
+  // Changed deliberately (1.5.3): the refusal no longer names the account — it
+  // used to be "Account <id> is not available", and an id spells its owner's
+  // address. It is the strict resolver's fixed words now.
   it('fails for an unknown account instead of falling back to the active one', async () => {
     const res = await call('images:allowSender', 'boss@x.test', 'acct-gone') as { success: boolean; error?: string };
     expect(res.success).toBe(false);
-    expect(res.error).toContain('acct-gone');
+    expect(res.error).toBe('This account is not available right now.');
+    expect(res.error).not.toContain('acct-gone');
     expect(h.active.allowSenderImages).not.toHaveBeenCalled();
   });
 

@@ -62,6 +62,7 @@ vi.mock('../../../../electron/services/accounts-registry', () => {
     clearAccountRemoved: h.clearRemoved,
     upsertRegistryAccounts: () => {},
     getRegistryActiveAccountId: () => h.persisted,
+    readRegistryActiveAccountId: () => h.persisted,
     setRegistryActiveAccountId: h.persist,
     getAllAppSettings: () => ({}),
     setAppSetting: () => {},

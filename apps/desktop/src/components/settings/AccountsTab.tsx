@@ -6,7 +6,7 @@ import { useOAuthSignIn } from '../../hooks/useOAuthSignIn';
 import { useReauthSessions } from '../../hooks/useReauthSessions';
 import { aiProvidersUsingSignIn } from '../../services/ai-service';
 import { useEmailStore } from '../../store/email-store';
-import { accountHost, connectAccountId, isAccountEmailDuplicated, effectiveSmtpConfig } from '../../store/helpers';
+import { accountHost, accountMailboxChangeRefusal, findAccountByEmailHost, isAccountEmailDuplicated, effectiveSmtpConfig, SERVER_FIXED_HINT } from '../../store/helpers';
 import { allowCertificateReview } from '../../utils/certificate-review';
 import { findReauthSession } from '../../utils/reauth-sessions';
 import { savedAccountSecurity } from '../../utils/saved-account-security';
@@ -38,7 +38,7 @@ const OAUTH_PROVIDER_LABELS: Record<string, string> = {
 
 export function AccountsTab({ settings, updateSetting, openAddAccount, onAddAccountConsumed }: SettingsTabProps & { openAddAccount?: boolean; onAddAccountConsumed?: () => void }) {
   // IMAP Account settings
-  const { connected, imapConfig, connect, disconnect, connectionStatus, smtpConfigured, smtpConfig, accounts, activeAccountId, selectAccount, removeAccountById, removeSmtp, setAccountIdentities, deletingAccountIds, accountActionError } = useEmailStore();
+  const { connected, imapConfig, connect, addAccount, disconnect, connectionStatus, smtpConfigured, smtpConfig, accounts, activeAccountId, selectAccount, removeAccountById, removeSmtp, setAccountIdentities, deletingAccountIds, accountActionError } = useEmailStore();
   const [showSmtpForm, setShowSmtpForm] = useState(false);
   const [showAddAccount, setShowAddAccount] = useState(false);
   const [showRemoveConfirm, setShowRemoveConfirm] = useState(false);
@@ -96,20 +96,29 @@ export function AccountsTab({ settings, updateSetting, openAddAccount, onAddAcco
   const handleSaveImap = async () => {
     if (!imapConfig) return;
     setImapError('');
+    // The account being edited (the form is only open on the active one). It
+    // keeps its mailbox: another server or user is refused here, before anything
+    // is sent (main refuses it too), and the connect runs as THIS account's id.
+    const editing = accounts.find((a) => a.id === activeAccountId);
+    const config = {
+      ...imapConfig,
+      ...(imapForm.host.trim() ? { host: imapForm.host.trim() } : {}),
+      port: parseInt(imapForm.port) || imapConfig.port || 993,
+      security: imapForm.security,
+      secure: imapForm.security === 'ssl',
+      ...(imapForm.password ? { password: imapForm.password } : {}),
+    };
+    const refusal = accountMailboxChangeRefusal(editing, config);
+    if (refusal || !editing) {
+      setImapError(refusal ?? 'Choose the account to edit first.');
+      return;
+    }
     setImapLoading(true);
     try {
       // The user asked to reconnect: this connect may ask (in main) about an
       // untrusted certificate — armed for the account id the connect runs as.
-      const host = imapForm.host.trim() || imapConfig.host;
-      allowCertificateReview(connectAccountId(accounts, imapConfig.username, host), 'imap');
-      await connect({
-        ...imapConfig,
-        ...(imapForm.host.trim() ? { host: imapForm.host.trim() } : {}),
-        port: parseInt(imapForm.port) || imapConfig.port || 993,
-        security: imapForm.security,
-        secure: imapForm.security === 'ssl',
-        ...(imapForm.password ? { password: imapForm.password } : {}),
-      });
+      allowCertificateReview(editing.id, 'imap');
+      await connect(config, { accountId: editing.id });
       setShowImapEdit(false);
       setImapForm((prev) => ({ ...prev, password: '' }));
     } catch (err) {
@@ -167,7 +176,7 @@ export function AccountsTab({ settings, updateSetting, openAddAccount, onAddAcco
         throw new Error(`${providerId} returned no IMAP config`);
       }
       // Kick off IMAP connect using OAuth — main process will inject the token.
-      await connect({
+      const config = {
         host: imap.host,
         port: imap.port,
         secure: imap.secure,
@@ -175,7 +184,26 @@ export function AccountsTab({ settings, updateSetting, openAddAccount, onAddAcco
         password: '',
         authMethod: 'oauth2',
         oauthProvider: providerId,
-      } as any);
+      };
+      // A new address is a new account: the add flow (main's sign-in proof, its
+      // own database) — a plain connect would fill whichever mailbox is open
+      // and leave an account main never registered. Signing in again to an
+      // account already here reconnects it, with the token main just saved.
+      // Read the store NOW, not the render this handler closed over: the
+      // browser sign-in can take minutes, and meanwhile the account shown may
+      // have become (or stopped being) the open one — or the switch to it was
+      // refused.
+      const { accounts: current, activeAccountId: open, runBackgroundSyncCycle } = useEmailStore.getState();
+      const existing = findAccountByEmailHost(current, email, imap.host);
+      if (!existing) await addAccount(config);
+      // The open account: reconnect its mailbox (imap:connect fills it).
+      else if (existing.id === open) await connect(config, { accountId: existing.id });
+      // Another account: imap:connect would refuse it (it fills only the open
+      // account, connect-owner.ts), so its own background connection takes the
+      // saved token — kicked now rather than at the next cycle. Switching to it
+      // here instead would move the mailbox on screen, and a switch main
+      // refuses would leave the sign-in reported as failed.
+      else void runBackgroundSyncCycle();
       setImapSuccess(true);
       setTimeout(() => setImapSuccess(false), 3000);
     } catch (err) {
@@ -241,19 +269,23 @@ export function AccountsTab({ settings, updateSetting, openAddAccount, onAddAcco
     setImapLoading(true);
     setImapSuccess(false);
     try {
-      // The user asked to reconnect: this connect may ask (in main) about an
-      // untrusted certificate — armed for the account id the connect runs as.
-      if (savedAccount.authMethod !== 'oauth2') {
-        allowCertificateReview(connectAccountId(accounts, savedAccount.username, imapForm.host.trim() || savedAccount.host), 'imap');
-      }
-      await connect({
+      // The account being reconnected (the form is only shown for the active
+      // one): it keeps its mailbox, and the connect runs as its id.
+      const editing = accounts.find((a) => a.id === activeAccountId);
+      const config = {
         ...savedAccount,
         ...(imapForm.host.trim() ? { host: imapForm.host.trim() } : {}),
         port: parseInt(imapForm.port) || savedAccount.port,
         security: imapForm.security,
         secure: imapForm.security === 'ssl',
         ...(imapForm.password ? { password: imapForm.password } : {}),
-      });
+      };
+      const refusal = accountMailboxChangeRefusal(editing, config);
+      if (refusal || !editing) throw new Error(refusal ?? 'Choose the account to reconnect first.');
+      // The user asked to reconnect: this connect may ask (in main) about an
+      // untrusted certificate — armed for the account id the connect runs as.
+      if (savedAccount.authMethod !== 'oauth2') allowCertificateReview(editing.id, 'imap');
+      await connect(config, { accountId: editing.id });
       setImapForm((prev) => ({ ...prev, password: '' }));
       setImapSuccess(true);
       setTimeout(() => setImapSuccess(false), 3000);
@@ -571,13 +603,15 @@ export function AccountsTab({ settings, updateSetting, openAddAccount, onAddAcco
                 <div className="grid grid-cols-3 gap-3">
                   <div className="col-span-2">
                     <label className="block text-sm font-medium mb-1">IMAP server</label>
+                    {/* The account keeps its server: another one is another account. */}
                     <input
                       type="text"
                       value={imapForm.host}
-                      onChange={(e) => setImapForm(prev => ({ ...prev, host: e.target.value }))}
-                      placeholder="imap.example.com"
-                      className="w-full px-3 py-2 bg-background border border-input rounded-md focus:outline-none focus:ring-2 focus:ring-ring"
+                      readOnly
+                      aria-label="IMAP server"
+                      className="w-full px-3 py-2 bg-muted/40 text-muted-foreground border border-input rounded-md cursor-not-allowed focus:outline-none"
                     />
+                    <p className="mt-1 text-xs text-muted-foreground">{SERVER_FIXED_HINT}</p>
                   </div>
                   <div>
                     <label className="block text-sm font-medium mb-1">Port</label>
@@ -592,6 +626,7 @@ export function AccountsTab({ settings, updateSetting, openAddAccount, onAddAcco
                 </div>
                 <ConnectionSecuritySelect
                   server="imap"
+                  host={imapForm.host}
                   value={imapForm.security}
                   onChange={(security, port) => setImapForm(prev => ({ ...prev, security, port: String(port) }))}
                   className="w-full px-3 py-2 bg-background border border-input rounded-md focus:outline-none focus:ring-2 focus:ring-ring"
@@ -636,7 +671,7 @@ export function AccountsTab({ settings, updateSetting, openAddAccount, onAddAcco
                     <div className="shrink-0 flex items-center gap-1">
                       {/* OAuth accounts have provider-managed credentials — nothing to edit. */}
                       {!dIsOAuth && (
-                        <Tooltip content="Edit incoming (IMAP host / port / password)" delayMs={40}>
+                        <Tooltip content="Edit incoming (IMAP port / security / password)" delayMs={40}>
                           <button
                             onClick={() => { setImapError(''); setImapForm((prev) => ({ ...prev, host: String(dImap.host || ''), port: String(dImap.port || 993), password: '', security: resolveConnectionSecurity(dImap) })); setShowImapEdit((v) => !v); }}
                             disabled={!detailIsActive}
@@ -663,13 +698,15 @@ export function AccountsTab({ settings, updateSetting, openAddAccount, onAddAcco
                       <div className="grid grid-cols-3 gap-3">
                         <div className="col-span-2">
                           <label className="block text-sm font-medium mb-1">IMAP server</label>
+                          {/* The account keeps its server: another one is another account. */}
                           <input
                             type="text"
                             value={imapForm.host}
-                            onChange={(e) => setImapForm((prev) => ({ ...prev, host: e.target.value }))}
-                            placeholder="imap.example.com"
-                            className="w-full px-3 py-2 bg-background border border-input rounded-md focus:outline-none focus:ring-2 focus:ring-ring"
+                            readOnly
+                            aria-label="IMAP server"
+                            className="w-full px-3 py-2 bg-muted/40 text-muted-foreground border border-input rounded-md cursor-not-allowed focus:outline-none"
                           />
+                          <p className="mt-1 text-xs text-muted-foreground">{SERVER_FIXED_HINT}</p>
                         </div>
                         <div>
                           <label className="block text-sm font-medium mb-1">Port</label>
@@ -684,6 +721,7 @@ export function AccountsTab({ settings, updateSetting, openAddAccount, onAddAcco
                       </div>
                       <ConnectionSecuritySelect
                         server="imap"
+                        host={imapForm.host}
                         value={imapForm.security}
                         onChange={(security, port) => setImapForm((prev) => ({ ...prev, security, port: String(port) }))}
                         className="w-full px-3 py-2 bg-background border border-input rounded-md focus:outline-none focus:ring-2 focus:ring-ring"

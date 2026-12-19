@@ -39,6 +39,8 @@ const h = vi.hoisted(() => ({
     bulkMoveToTrash: vi.fn(),
     bulkDelete: vi.fn(),
     bulkArchive: vi.fn(),
+    bulkMoveToSpam: vi.fn(),
+    bulkMove: vi.fn(),
     markAsRead: vi.fn(),
     markAsUnread: vi.fn(),
     markAsStarred: vi.fn(),
@@ -79,6 +81,7 @@ import {
   registerEmailHandlers,
   restoreEmailsFromTrash,
 } from '../../../../electron/ipc/email-handlers';
+import { ACCOUNT_UNAVAILABLE_MESSAGE } from '../../../../electron/services/account-target';
 import { ensureAccountRuntime } from '../../../../electron/services/accounts-runtime';
 import { isRetryableBodyFetchError, looksGoneFromServer } from '../../../../src/store/body-fetch-failures';
 
@@ -112,6 +115,8 @@ beforeEach(() => {
   h.syncEngine.move.mockReset().mockResolvedValue('success');
   h.syncEngine.bulkMoveToTrash.mockReset().mockResolvedValue('success');
   h.syncEngine.bulkDelete.mockReset().mockResolvedValue('success');
+  h.syncEngine.bulkMoveToSpam.mockReset().mockResolvedValue('success');
+  h.syncEngine.bulkMove.mockReset().mockResolvedValue('success');
   for (const method of ['bulkMarkAsRead', 'bulkMarkAsUnread', 'bulkStar', 'bulkUnstar', 'bulkArchive', 'markAsRead', 'markAsUnread', 'markAsStarred'] as const) {
     h.syncEngine[method].mockReset().mockResolvedValue(undefined);
   }
@@ -1184,12 +1189,16 @@ describe('row actions on a named account that cannot be resolved — an error, n
     vi.mocked(ensureAccountRuntime).mockReset().mockResolvedValue(null); // and it cannot be opened (held)
   });
 
+  // Changed deliberately (1.5.3): the refusal is fixed words
+  // (ACCOUNT_UNAVAILABLE_MESSAGE, an AccountUnavailableError). It used to be
+  // "Account <id> is not available", and an id spells its owner's address —
+  // shown in the window and written to app.log by every caller that logged it.
   // Breaks: the storage bar shows the active account's quota for another account.
   it("account:getQuota does not answer with the active account's quota", async () => {
     const getQuota = vi.fn(async () => ({ used: 1, limit: 2 }));
     (h.syncEngine as unknown as { getQuota: typeof getQuota }).getQuota = getQuota;
     const res = await h.handlers.get('account:getQuota')!({}, 'other-account');
-    expect(res).toEqual({ success: false, error: 'Account other-account is not available' });
+    expect(res).toEqual({ success: false, error: ACCOUNT_UNAVAILABLE_MESSAGE });
     expect(getQuota).not.toHaveBeenCalled();
     // The single-account path still works.
     expect(await h.handlers.get('account:getQuota')!({}, undefined)).toEqual({ success: true, data: { used: 1, limit: 2 } });
@@ -1201,7 +1210,7 @@ describe('row actions on a named account that cannot be resolved — an error, n
     const serverSearch = vi.fn(async () => []);
     (h.syncEngine as unknown as { serverSearch: typeof serverSearch }).serverSearch = serverSearch;
     const res = await h.handlers.get('emails:searchServer')!({}, { query: { text: 'x' }, accountId: 'other-account' });
-    expect(res).toMatchObject({ success: false, error: 'Account other-account is not available' });
+    expect(res).toMatchObject({ success: false, error: ACCOUNT_UNAVAILABLE_MESSAGE });
     expect(serverSearch).not.toHaveBeenCalled();
   });
 
@@ -1215,7 +1224,7 @@ describe('row actions on a named account that cannot be resolved — an error, n
     ['emails:setCalendarAdded', ['e1', true]],
   ])('%s refuses instead of looking in the active account', async (channel, args) => {
     const res = await h.handlers.get(channel)!({}, ...args, 'other-account');
-    expect(res).toMatchObject({ success: false, error: 'Account other-account is not available' });
+    expect(res).toMatchObject({ success: false, error: ACCOUNT_UNAVAILABLE_MESSAGE });
     expect(h.storage.getEmail).not.toHaveBeenCalled();
     expect(h.storage.updateEmail).not.toHaveBeenCalled();
   });
@@ -1224,7 +1233,54 @@ describe('row actions on a named account that cannot be resolved — an error, n
   // (production would create a blank database for it).
   it('never tries to open an account the registry does not list', async () => {
     const res = await h.handlers.get('emails:markRead')!({}, 'e1', true, 'gone-account');
-    expect(res).toMatchObject({ success: false, error: 'Account gone-account is not available' });
+    expect(res).toMatchObject({ success: false, error: ACCOUNT_UNAVAILABLE_MESSAGE });
     expect(ensureAccountRuntime).not.toHaveBeenCalled();
+  });
+});
+
+
+// What breaks if this fails: after a server renumbers a folder (UIDVALIDITY),
+// a move queued offline is dropped — or, before the queue checked, lands on a
+// DIFFERENT message. Every move re-files its local rows first, which clears
+// their UIDs, so the row ids sent with the UIDs are the only way the queue can
+// know which messages they are.
+describe('emails:bulkAction — moves send each row id with its server UID', () => {
+  const bulk = () => h.handlers.get('emails:bulkAction')!;
+  const folders = [
+    { id: 'inbox', path: 'INBOX' },
+    { id: 'archive', path: 'Archive', specialUse: '\\Archive' },
+    { id: 'spam', path: 'Spam', specialUse: '\\Junk' },
+  ];
+  const row = (id: string, uid: number | null, folderId = 'inbox', tags = '|INBOX|') => ({
+    id, uid, folderId, tags, threadId: `thread-${id}`, fromAddress: 'someone@example.test',
+  });
+  const seed = (rows: ReturnType<typeof row>[]) => {
+    h.storage.getFolders.mockResolvedValue(folders);
+    h.storage.getFolder.mockImplementation(async (id: string) => folders.find((folder) => folder.id === id));
+    h.storage.getEmailsByIds.mockResolvedValue(rows);
+    h.storage.getEmail.mockImplementation(async (id: string) => rows.find((email) => email.id === id));
+    // The spam / not-spam paths also record the verdict and the sender lists.
+    Object.assign(h.storage, {
+      setSpamUserVerdict: vi.fn(async () => {}), addSpammer: vi.fn(async () => {}), removeSpammer: vi.fn(async () => {}),
+    });
+  };
+
+  it('archive: the ids line up with the UIDs, and a UID-less row is sent neither', async () => {
+    seed([row('a', 21), row('local-only', null), row('b', 22)]);
+    await bulk()(null, ['a', 'local-only', 'b'], 'archive');
+    expect(h.syncEngine.bulkArchive).toHaveBeenCalledExactlyOnceWith('INBOX', [21, 22], ['a', 'b']);
+  });
+
+  it('spam: the ids line up with the UIDs', async () => {
+    seed([row('a', 21), row('b', 22)]);
+    await bulk()(null, ['a', 'b'], 'spam');
+    expect(h.syncEngine.bulkMoveToSpam).toHaveBeenCalledExactlyOnceWith('INBOX', [21, 22], ['a', 'b']);
+  });
+
+  it('not spam: the move back to INBOX carries the ids too', async () => {
+    seed([row('a', 31, 'spam', '|Spam|spam|'), row('local-only', null, 'spam', '|Spam|spam|'), row('b', 32, 'spam', '|Spam|spam|')]);
+    await bulk()(null, ['a', 'local-only', 'b'], 'notspam');
+    await vi.waitFor(() => expect(h.syncEngine.bulkMove).toHaveBeenCalled());
+    expect(h.syncEngine.bulkMove).toHaveBeenCalledExactlyOnceWith('Spam', [31, 32], 'INBOX', ['a', 'b']);
   });
 });

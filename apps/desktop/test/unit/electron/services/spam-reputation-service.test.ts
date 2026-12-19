@@ -249,7 +249,7 @@ describe('runReputationPass — the sender stage', () => {
     const s = await runReputationPass(deps([t], brandNew().source, engine));
     expect(s).toMatchObject({ judged: 1, scored: 1, filed: 1 });
     expect(t.updates).toEqual([{ id: 'a', tags: '|spam|Spam|', folderId: 'f-spam' }]);
-    expect(engine.moveToSpam).toHaveBeenCalledWith('INBOX', 42);
+    expect(engine.moveToSpam).toHaveBeenCalledWith('INBOX', 42, 'a'); // CHANGED: + the row's id (re-filed before the move; how the queue knows the message)
     const stamped = t.stamped[0];
     expect(stamped.spamScore).toBe(6);
     expect(JSON.parse(stamped.spamReasons).map((r: { id: string }) => r.id)).toEqual(['auth-failed', 'reputation-domain-new']);
@@ -328,7 +328,7 @@ describe('runReputationPass — the body stage (link domains)', () => {
     expect(t.linkStamped[0].spamScore).toBe(5);
     expect(JSON.parse(t.linkStamped[0].spamReasons)).toEqual([{ id: 'reputation-link-listed', points: 5, detail: expect.stringContaining('evil.example') }]);
     expect(t.updates).toEqual([{ id: 'a', tags: '|spam|Spam|', folderId: 'f-spam' }]);
-    expect(engine.moveToSpam).toHaveBeenCalledWith('INBOX', 9);
+    expect(engine.moveToSpam).toHaveBeenCalledWith('INBOX', 9, 'a'); // CHANGED: + the row's id (re-filed before the move; how the queue knows the message)
   });
 
   it("does not look up the sender's own domain among the links, and stamps a link-free body without asking", async () => {

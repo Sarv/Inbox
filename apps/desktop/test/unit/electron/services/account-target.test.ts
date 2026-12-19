@@ -60,11 +60,22 @@ import {
   requireNamedOrActiveStorage,
   requireTargetAccountId,
   resolveNamedOrActiveAccountTarget,
+  ACCOUNT_UNAVAILABLE,
+  ACCOUNT_UNAVAILABLE_MESSAGE,
+  AccountUnavailableError,
+  isAccountUnavailableError,
 } from '../../../../electron/services/account-target';
 import { readRegistryAccounts } from '../../../../electron/services/accounts-registry';
 import { ensureAccountRuntime } from '../../../../electron/services/accounts-runtime';
 
 const B = { name: 'storage-b' };
+
+// Changed deliberately (1.5.3): a named account that cannot be resolved is
+// refused with fixed words now — an AccountUnavailableError whose message is
+// ACCOUNT_UNAVAILABLE_MESSAGE. It used to be "Account <id> is not available",
+// and an id spells its owner's address, which then reached the window and the
+// log lines of every caller that logged the error.
+const unavailable = new AccountUnavailableError();
 
 beforeEach(() => {
   h.current = 'acct-a';
@@ -125,7 +136,7 @@ describe('requireAccountStorage — strict, per account', () => {
   // registered runtime for the dead account, which then joined every
   // all-accounts loop. The id is checked against the registry FIRST.
   it('throws for an id the registry does not list, and never opens (creates) a database for it', async () => {
-    await expect(requireAccountStorage('acct-gone')).rejects.toThrow(/acct-gone is not available/);
+    await expect(requireAccountStorage('acct-gone')).rejects.toThrow(unavailable);
     expect(ensureAccountRuntime).not.toHaveBeenCalled();
     expect(h.created).toEqual([]);
     expect(h.storages.has('acct-gone')).toBe(false);
@@ -145,7 +156,7 @@ describe('requireAccountStorage — strict, per account', () => {
   // writes the ACTIVE account's database.
   it('throws instead of falling back to the active account', async () => {
     vi.mocked(ensureAccountRuntime).mockResolvedValueOnce(null); // configured, but held for maintenance
-    await expect(requireAccountStorage('acct-c')).rejects.toThrow(/acct-c is not available/);
+    await expect(requireAccountStorage('acct-c')).rejects.toThrow(unavailable);
     await expect(requireAccountStorage('')).rejects.toThrow(/account id is required/);
     await expect(requireAccountStorage(undefined as unknown as string)).rejects.toThrow(/account id is required/);
   });
@@ -155,7 +166,7 @@ describe('requireAccountStorage — strict, per account', () => {
   it('resolves strictly while no account is active yet', async () => {
     h.current = null;
     await expect(requireAccountStorage('acct-b')).resolves.toBe(B);
-    await expect(requireAccountStorage('acct-gone')).rejects.toThrow(/not available/);
+    await expect(requireAccountStorage('acct-gone')).rejects.toThrow(unavailable);
     expect(h.created).toEqual([]);
   });
 });
@@ -174,7 +185,7 @@ describe('requireNamedOrActiveStorage — strict when named, active when not', (
   // the named one cannot be resolved — the lenient resolver's fallback.
   it('resolves a named account strictly and throws rather than falling back', async () => {
     await expect(requireNamedOrActiveStorage('acct-b')).resolves.toBe(B);
-    await expect(requireNamedOrActiveStorage('acct-gone')).rejects.toThrow(/acct-gone is not available/);
+    await expect(requireNamedOrActiveStorage('acct-gone')).rejects.toThrow(unavailable);
     expect(h.created).toEqual([]);
   });
 });
@@ -215,7 +226,7 @@ describe('resolveNamedOrActiveAccountTarget — the one resolver, strict when na
   // Breaks: a removed account's late request recreates a blank database, or
   // writes into the ACTIVE account's — the lenient resolver's old fallback.
   it('rejects a removed account without creating it or using the active account', async () => {
-    await expect(resolveNamedOrActiveAccountTarget('acct-gone')).rejects.toThrow(/acct-gone is not available/);
+    await expect(resolveNamedOrActiveAccountTarget('acct-gone')).rejects.toThrow(unavailable);
     expect(ensureAccountRuntime).not.toHaveBeenCalled();
     expect(h.created).toEqual([]);
   });
@@ -227,7 +238,7 @@ describe('resolveNamedOrActiveAccountTarget — the one resolver, strict when na
   // drafts and created labels in the wrong mailbox. It is an error now.
   it('rejects an unavailable configured account (held for maintenance) instead of falling back', async () => {
     vi.mocked(ensureAccountRuntime).mockResolvedValueOnce(null);
-    await expect(resolveNamedOrActiveAccountTarget('acct-c')).rejects.toThrow(/acct-c is not available/);
+    await expect(resolveNamedOrActiveAccountTarget('acct-c')).rejects.toThrow(unavailable);
   });
 
   // Breaks: on the pre-account default slot (no active id yet) the result
@@ -278,5 +289,32 @@ describe('openAccountStorages — the one "every open account" enumerator', () =
 
     h.active = null;
     expect(openAccountStorages()).toEqual([{ accountId: 'acct-b', storage: B }]);
+  });
+});
+
+// Breaks (log privacy, and callers that branch on the cause): the refusal must
+// say WHICH failure it is without its text naming the account. It is typed and
+// coded; it carries no account id at all — not in its message, and not as a
+// property a caller logging the error object whole would print.
+describe('the refusal for an account that cannot be resolved', () => {
+  it.each([
+    ['requireAccountStorage', () => requireAccountStorage('acct-sentinelowner-x-test--imap-x-test')],
+    ['requireNamedOrActiveStorage', () => requireNamedOrActiveStorage('acct-sentinelowner-x-test--imap-x-test')],
+    ['resolveNamedOrActiveAccountTarget', () => resolveNamedOrActiveAccountTarget('acct-sentinelowner-x-test--imap-x-test')],
+  ])('%s throws a coded AccountUnavailableError that never names the account', async (_name, resolve) => {
+    const error = await resolve().then(() => null, (e: unknown) => e);
+    expect(error).toBeInstanceOf(AccountUnavailableError);
+    expect(isAccountUnavailableError(error)).toBe(true);
+    expect(error).toMatchObject({ name: 'AccountUnavailableError', code: ACCOUNT_UNAVAILABLE, message: ACCOUNT_UNAVAILABLE_MESSAGE });
+    expect(JSON.stringify(error, Object.getOwnPropertyNames(error))).not.toContain('sentinelowner');
+  });
+
+  // Another failure (an unreadable registry) is not mistaken for this one.
+  it('is told apart from any other failure', async () => {
+    h.registryError = new Error('core DB unreadable');
+    const error = await requireAccountStorage('acct-c').then(() => null, (e: unknown) => e);
+    expect(isAccountUnavailableError(error)).toBe(false);
+    expect(isAccountUnavailableError(null)).toBe(false);
+    expect(isAccountUnavailableError(new AccountUnavailableError('The account this message is sent from is not available right now.'))).toBe(true);
   });
 });

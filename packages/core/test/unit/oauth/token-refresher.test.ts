@@ -2,6 +2,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
 import {
   exchangeCodeForTokens,
+  oauthErrorCodeOf,
   refreshAccessToken,
   TOKEN_EXCHANGE_TIMEOUT_MS,
   TOKEN_REQUEST_TIMEOUT_MS,
@@ -10,6 +11,7 @@ import { OAuthError } from '../../../src/oauth/types';
 import type { OAuthProviderConfig } from '../../../src/oauth/types';
 import { captureLogs } from '../../../src/test-support/log-capture';
 import { getLogLevel, setLogLevel, setLogSink } from '../../../src/utils/logger';
+import { scrubText } from '../../../src/utils/telemetry-scrub';
 
 // This module is the single point every signed-in account passes through on
 // every token expiry. A regression here logs EVERY user out: a wrong
@@ -241,9 +243,14 @@ describe('refreshAccessToken — success payloads', () => {
 
 describe('refreshAccessToken — terminal auth failures', () => {
   // invalid_grant means the refresh token is dead (revoked / password changed):
-  // the body must reach the UI verbatim, otherwise the user only sees "400" and
-  // there is no way to tell "re-login" from "server hiccup".
-  it('400 invalid_grant → OAuthError carrying the server body in message AND detail', async () => {
+  // the OAuth error code must reach the UI, otherwise the user only sees "400"
+  // and there is no way to tell "re-login" from "server hiccup".
+  // Changed deliberately (CASA 6.5.1 review, 2026-12): the error used to carry
+  // the provider's WHOLE body in its message and on `detail`, and callers log
+  // the message — so `error_description` reached app.log. It now carries the
+  // status and the OAuth error code only (message, `detail`, `httpStatus`,
+  // `oauthError`); classification reads the same code.
+  it('400 invalid_grant → OAuthError carrying the status and the OAuth error code, nothing else of the body', async () => {
     const body = '{"error":"invalid_grant","error_description":"Token has been expired or revoked."}';
     fetchMock.mockResolvedValue(errorResponse(400, body));
 
@@ -251,12 +258,14 @@ describe('refreshAccessToken — terminal auth failures', () => {
 
     expect(err).toBeInstanceOf(OAuthError);
     expect(err.code).toBe('TOKEN_REFRESH_FAILED');
-    expect(err.detail).toBe(body); // raw response preserved for the renderer
-    expect(err.message).toContain('400');
-    expect(err.message).toContain('invalid_grant');
+    expect(err.message).toBe('Token refresh failed (400): invalid_grant');
+    expect(err.detail).toBe('invalid_grant');
+    expect(err.httpStatus).toBe(400);
+    expect(err.oauthError).toBe('invalid_grant');
+    expect(JSON.stringify({ ...err, message: err.message })).not.toContain('expired or revoked');
   });
 
-  it('401 invalid_client → OAuthError carrying the server body (misconfigured client, not a dead token)', async () => {
+  it('401 invalid_client → OAuthError carrying the code (misconfigured client, not a dead token)', async () => {
     const body = '{"error":"invalid_client","error_description":"The OAuth client was not found."}';
     fetchMock.mockResolvedValue(errorResponse(401, body));
 
@@ -264,8 +273,29 @@ describe('refreshAccessToken — terminal auth failures', () => {
 
     expect(err).toBeInstanceOf(OAuthError);
     expect(err.code).toBe('TOKEN_REFRESH_FAILED');
-    expect(err.detail).toBe(body);
-    expect(err.message).toContain('invalid_client');
+    expect(err.detail).toBe('invalid_client');
+    expect(err.message).toBe('Token refresh failed (401): invalid_client');
+    expect(err.message).not.toContain('not found');
+  });
+
+  // Breaks: an `error` that is not an OAuth error code (prose, an object, a
+  // token-shaped string with spaces) is copied into the message, or a body
+  // with no code reads as if it had one.
+  it('names only a well-formed OAuth error code, and says when there is none', async () => {
+    for (const [body, tail] of [
+      ['{"error":"invalid grant because the user changed their password"}', 'no error code'],
+      ['{"error":{"code":"invalid_grant"}}', 'no error code'],
+      ['{"detail":"Refresh token reuse detected."}', 'no error code'],
+      ['["invalid_grant"]', 'no error code'],
+      ['invalid_grant', 'no error code'],
+    ] as const) {
+      fetchMock.mockResolvedValue(errorResponse(400, body));
+      const err = await refreshAccessToken({ provider: FORM_PROVIDER, refreshToken: 'rt' }).catch((e) => e);
+      expect(err.message, body).toBe(`Token refresh failed (400): ${tail}`);
+      expect(err.detail, body).toBeUndefined();
+      expect(err.oauthError, body).toBeUndefined();
+      expect(err.httpStatus, body).toBe(400);
+    }
   });
 
   // An unreadable error body must not turn into a confusing "Token refresh
@@ -284,7 +314,8 @@ describe('refreshAccessToken — terminal auth failures', () => {
 
     expect(err).toBeInstanceOf(OAuthError);
     expect(err.message).toBe('Token refresh failed (400): no body');
-    expect(err.detail).toBe('');
+    // Changed deliberately (CASA 6.5.1): `detail` holds the OAuth error code, and there is none.
+    expect(err.detail).toBeUndefined();
   });
 
   it('an empty error body also reports "no body" rather than an empty tail', async () => {
@@ -300,6 +331,8 @@ describe('refreshAccessToken — retryable vs terminal', () => {
   // A 5xx is the provider being unwell. It arrives as TOKEN_REFRESH_FAILED with
   // the status in the message, so a caller CAN retry it — but it must never be
   // reported with the network code, and never as invalid_grant.
+  // Changed deliberately (CASA 6.5.1): the message no longer quotes the body
+  // ("upstream unavailable"); the status is what classifies it.
   it('5xx surfaces the status so it is not mistaken for a dead refresh token', async () => {
     fetchMock.mockResolvedValue(errorResponse(503, 'upstream unavailable'));
 
@@ -308,8 +341,9 @@ describe('refreshAccessToken — retryable vs terminal', () => {
     expect(err).toBeInstanceOf(OAuthError);
     expect(err.code).toBe('TOKEN_REFRESH_FAILED');
     expect(err.code).not.toBe('TOKEN_REFRESH_NETWORK_ERROR');
-    expect(err.message).toContain('503');
-    expect(err.message).toContain('upstream unavailable');
+    expect(err.message).toBe('Token refresh failed (503): no error code');
+    expect(err.httpStatus).toBe(503);
+    expect(err.message).not.toContain('upstream unavailable');
     expect(err.message).not.toContain('invalid_grant');
   });
 
@@ -482,7 +516,7 @@ describe('exchangeCodeForTokens', () => {
 
   // Exchange failures must be tagged distinctly from refresh failures — the UI
   // shows "sign-in failed, try again" vs "session expired, re-authorize".
-  it('a failed exchange raises TOKEN_EXCHANGE_FAILED with the provider error in message + detail', async () => {
+  it('a failed exchange raises TOKEN_EXCHANGE_FAILED with the provider error code in message + detail', async () => {
     const body = '{"error":"redirect_uri_mismatch"}';
     fetchMock.mockResolvedValue(errorResponse(400, body));
 
@@ -495,8 +529,9 @@ describe('exchangeCodeForTokens', () => {
 
     expect(err).toBeInstanceOf(OAuthError);
     expect(err.code).toBe('TOKEN_EXCHANGE_FAILED');
-    expect(err.detail).toBe(body);
-    expect(err.message).toContain('redirect_uri_mismatch');
+    // Changed deliberately (CASA 6.5.1): the code, not the whole body.
+    expect(err.detail).toBe('redirect_uri_mismatch');
+    expect(err.message).toBe('Token exchange failed (400): redirect_uri_mismatch');
   });
 
   it('a network throw during exchange raises TOKEN_EXCHANGE_NETWORK_ERROR naming the host', async () => {
@@ -666,5 +701,139 @@ describe('refreshAccessToken — cancellation', () => {
 
     expect(err.code).toBe('TOKEN_EXCHANGE_TIMEOUT');
     expect(TOKEN_EXCHANGE_TIMEOUT_MS).toBeGreaterThan(TOKEN_REQUEST_TIMEOUT_MS);
+  });
+});
+
+/**
+ * The sign-in / refresh audit line (CASA 6.5.1: "a log excerpt from an actual
+ * login including the request and the response of the credential
+ * submission"). What breaks if this block fails: the log has no record of a
+ * credential submission and its answer; or the record (or a failure line next
+ * to it) carries the authorization code, the PKCE verifier, the client
+ * secret, a token, the provider's error_description or anything else of a
+ * body; or a release's secret scrubber mangles the record.
+ */
+describe('the token request log line', () => {
+  const SECRET_PROVIDER: OAuthProviderConfig = { ...FORM_PROVIDER, clientSecret: 'SENTINEL-CLIENT-SECRET' };
+  const SECRETS = [
+    'SENTINEL-CODE',
+    'SENTINEL-VERIFIER',
+    'SENTINEL-CLIENT-SECRET',
+    'SENTINEL-ACCESS',
+    'SENTINEL-REFRESH',
+    'SENTINEL-ID-TOKEN',
+    'SENTINEL-DESCRIPTION',
+    'SENTINEL-TRACE',
+  ];
+  const GRANTED = { access_token: 'ya29.SENTINEL-ACCESS', refresh_token: '1//SENTINEL-REFRESH', id_token: 'eyJ.SENTINEL-ID-TOKEN', expires_in: 3599, token_type: 'Bearer', scope: 'https://mail.google.com/ openid email' };
+  const REFUSED = JSON.stringify({ error: 'invalid_grant', error_description: 'Bad SENTINEL-DESCRIPTION', trace_id: 'SENTINEL-TRACE' });
+
+  let logs: ReturnType<typeof captureLogs>;
+  beforeEach(() => { logs = captureLogs({ setLogSink, setLogLevel, getLogLevel }); });
+  afterEach(() => { logs.stop(); });
+
+  const exchange = (provider = SECRET_PROVIDER) => exchangeCodeForTokens({ provider, code: 'SENTINEL-CODE', codeVerifier: 'SENTINEL-VERIFIER', redirectUri: 'http://127.0.0.1:41234/cb' });
+  const refresh = (provider = SECRET_PROVIDER) => refreshAccessToken({ provider, refreshToken: '1//SENTINEL-REFRESH' });
+  const records = () => logs.lines.filter((line) => line.includes('[OAuth] Token request '));
+
+  // THE excerpt: a successful sign-in writes one line naming the request and the answer.
+  it('writes one info line for a successful code exchange, with the request and the answer', async () => {
+    fetchMock.mockResolvedValue(okJson(GRANTED));
+    await exchange();
+    expect(records()).toEqual([
+      '[INFO] [OAuth] [OAuth] Token request provider=gmail endpoint=https://oauth2.googleapis.com grant_type=authorization_code answered status=200 expires_in=3599 scope="https://mail.google.com/ openid email" token_type=Bearer',
+    ]);
+  });
+
+  it('writes one info line for a successful refresh', async () => {
+    fetchMock.mockResolvedValue(okJson({ access_token: 'SENTINEL-ACCESS', expires_in: '900', token_type: 'Bearer' }));
+    await refresh({ ...JSON_PROVIDER, clientSecret: 'SENTINEL-CLIENT-SECRET' });
+    expect(records()).toEqual([
+      '[INFO] [OAuth] [OAuth] Token request provider=sarv endpoint=https://oauth.sarv.com grant_type=refresh_token answered status=200 expires_in=900 scope=(not stated) token_type=Bearer',
+    ]);
+  });
+
+  // A refusal: the same one line with the OAuth error code, and an error line
+  // with the status and code only.
+  it.each([
+    ['exchange', 'authorization_code', 'Token exchange', exchange],
+    ['refresh', 'refresh_token', 'Token refresh', refresh],
+  ] as const)('writes the status and the OAuth error code of a refused %s, and nothing else of the body', async (_name, grantType, what, run) => {
+    fetchMock.mockResolvedValue(errorResponse(400, REFUSED));
+    await expect(run()).rejects.toMatchObject({ httpStatus: 400, oauthError: 'invalid_grant' });
+    expect(records()).toEqual([
+      `[INFO] [OAuth] [OAuth] Token request provider=gmail endpoint=https://oauth2.googleapis.com grant_type=${grantType} answered status=400 error=invalid_grant`,
+    ]);
+    expect(logs.containing(`[OAuth] ${what} failed: status=400 error=invalid_grant`)).toHaveLength(1);
+  });
+
+  // The sentinel test: nothing secret, on any outcome of either grant.
+  it('never writes a code, verifier, client secret, token or error_description, on success or failure', async () => {
+    const answers = [
+      okJson(GRANTED),
+      errorResponse(400, REFUSED),
+      errorResponse(401, JSON.stringify({ error: 'invalid_client', error_description: 'SENTINEL-DESCRIPTION' })),
+      errorResponse(503, 'SENTINEL-DESCRIPTION upstream down'),
+      errorResponse(400, JSON.stringify({ error: 'SENTINEL-DESCRIPTION with spaces' })),
+      okJson({ access_token: '', refresh_token: 'SENTINEL-REFRESH', token_type: 'SENTINEL-ACCESS token' }),
+      okJson({ ...GRANTED, token_type: 'SENTINEL-ACCESS bearer', scope: 'openid SENTINEL-DESCRIPTION" x', expires_in: 'SENTINEL-TRACE' }),
+    ];
+    for (const run of [exchange, refresh]) {
+      for (const answer of answers) {
+        fetchMock.mockResolvedValueOnce(answer);
+        await run().catch(() => {});
+      }
+    }
+    expect(records()).toHaveLength(answers.length * 2);
+    for (const secret of SECRETS) expect(logs.containing(secret), secret).toEqual([]);
+    expect(logs.containing('error_description')).toEqual([]);
+  });
+
+  // Breaks: a hostile or broken answer floods the line, or a value with a
+  // quote or a space breaks out of its field.
+  it('writes only well-formed fields, and at most 32 scope names', async () => {
+    const many = Array.from({ length: 40 }, (_, i) => `scope${i}`).join(' ');
+    fetchMock.mockResolvedValueOnce(okJson({ access_token: 'a', expires_in: -5, token_type: 'Bearer token', scope: `${many} bad"name` }));
+    await refresh();
+    const [line] = records();
+    expect(line).toContain('expires_in=(not stated) scope="scope0 ');
+    expect(line).toContain('scope31" (+9 not shown) token_type=(not stated)');
+    expect(line).not.toContain('scope32');
+    expect(line).not.toContain('bad"name');
+  });
+
+  // Breaks: a release build's scrubber (secret names, addresses, account ids)
+  // rewrites the record, so the excerpt in a user's app.log reads differently.
+  it('survives the release scrubber unchanged', async () => {
+    fetchMock.mockResolvedValueOnce(okJson(GRANTED));
+    await exchange();
+    fetchMock.mockResolvedValueOnce(errorResponse(400, REFUSED));
+    await refresh().catch(() => {});
+    fetchMock.mockResolvedValueOnce(okJson({ access_token: '' }));
+    await refresh().catch(() => {});
+    expect(records()).toHaveLength(3);
+    for (const line of logs.lines) expect(scrubText(line)).toBe(line);
+  });
+
+  // Breaks: an endpoint configured with credentials, a path or a query writes them.
+  it('names the endpoint by its origin only', async () => {
+    fetchMock.mockResolvedValueOnce(okJson(GRANTED));
+    await refresh({ ...FORM_PROVIDER, tokenEndpoint: 'https://user:SENTINEL-CLIENT-SECRET@login.example:8443/tenant/SENTINEL-TRACE/token?key=SENTINEL-CODE' });
+    expect(records()[0]).toContain('endpoint=https://login.example:8443 grant_type=refresh_token');
+    for (const secret of SECRETS) expect(logs.containing(secret), secret).toEqual([]);
+  });
+});
+
+describe('oauthErrorCodeOf', () => {
+  // Breaks: something other than the RFC 6749 error token is taken from a refusal body.
+  it('reads only a well-formed `error` from a JSON object', () => {
+    expect(oauthErrorCodeOf('{"error":"invalid_grant","error_description":"x"}')).toBe('invalid_grant');
+    expect(oauthErrorCodeOf('{"error":"interaction_required"}')).toBe('interaction_required');
+    expect(oauthErrorCodeOf('{"error":"has spaces"}')).toBeUndefined();
+    expect(oauthErrorCodeOf(`{"error":"${'x'.repeat(65)}"}`)).toBeUndefined();
+    expect(oauthErrorCodeOf('{"error":42}')).toBeUndefined();
+    expect(oauthErrorCodeOf('[{"error":"invalid_grant"}]')).toBeUndefined();
+    expect(oauthErrorCodeOf('not json')).toBeUndefined();
+    expect(oauthErrorCodeOf('')).toBeUndefined();
   });
 });

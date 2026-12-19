@@ -1,4 +1,4 @@
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, statSync, symlinkSync, truncateSync, writeFileSync } from 'fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, truncateSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join, sep } from 'path';
 
@@ -701,5 +701,71 @@ describe('flushFileLogger', () => {
     logger.initFileLogger();
     stream().flushThrows = true;
     expect(() => logger.flushFileLogger()).not.toThrow();
+  });
+});
+
+describe('appendLogLineNow (a line from a process that ends before the logger starts)', () => {
+  const path = () => join(h.userData, 'app.log');
+  const read = () => (existsSync(path()) ? readFileSync(path(), 'utf8') : '');
+
+  // THE 1.5.3 review finding. Breaks: a release that refuses to start (or
+  // restarts without a debug variable) leaves no trace in app.log, because
+  // the async sink opens the file only after the process has exited.
+  it('writes one stamped line to userData/app.log synchronously, with no stream', async () => {
+    const logger = await load();
+    logger.appendLogLineNow('ERROR', 'release-guard', 'Refusing to start: (--remote-debugging-port).');
+    expect(h.streams).toHaveLength(0);
+    expect(read()).toMatch(/^\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3}\] \[ERROR\] \[release-guard\] Refusing to start: \(--remote-debugging-port\)\.\n$/);
+    logger.appendLogLineNow('WARN', 'release-guard', 'second');
+    expect(read().split('\n').filter(Boolean)).toHaveLength(2);
+  });
+
+  // Breaks: the line skips the release redaction every other line gets.
+  it('redacts secrets, the home folder and, when asked, addresses and account ids', async () => {
+    const { homedir } = await import('os');
+    const { accountLogLabel } = await import('@sarvinbox/core');
+    const logger = await load();
+    const id = 'acct-jane-doe-example-com--imap-example-com';
+    logger.appendLogLineNow('WARN', 'g', `password=hunter2 for jane@example.com ${id} at ${join(homedir(), 'x.log')}`, { redactAddresses: true });
+    expect(read()).not.toMatch(/hunter2|jane@example\.com|jane-doe/);
+    expect(read()).not.toContain(homedir());
+    expect(read()).toContain(accountLogLabel(id));
+    expect(read()).toContain(`~${sep}x.log`);
+  });
+
+  // Breaks: the dev log loses the address a developer debugs with.
+  it('keeps addresses without redactAddresses (dev)', async () => {
+    const logger = await load();
+    logger.appendLogLineNow('INFO', 'g', 'for jane@example.com');
+    expect(read()).toContain('jane@example.com');
+  });
+
+  // Breaks: a line forges a second record in the file (it is one line), or
+  // creates app.log readable by every local account.
+  it('writes one line, owner-only, creating the folder when needed', async () => {
+    rmSync(h.userData, { recursive: true, force: true });
+    const logger = await load();
+    logger.appendLogLineNow('ERROR', 'g', 'a\n[2026-01-01 00:00:00.000] [INFO] [forged] b');
+    expect(read().split('\n').filter(Boolean)).toHaveLength(1);
+    if (process.platform !== 'win32') expect(modeOf(path())).toBe(0o600); // POSIX modes only (NTFS: ACLs)
+  });
+
+  // Breaks: an app.log left 0644 by an older version stays world-readable
+  // after a line is appended to it.
+  posixOnly('tightens an existing 0644 file it appends to', async () => {
+    writeFileSync(path(), 'old\n');
+    chmodSync(path(), 0o644);
+    const logger = await load();
+    logger.appendLogLineNow('ERROR', 'g', 'new');
+    expect(modeOf(path())).toBe(0o600);
+    expect(read()).toMatch(/^old\n.*new\n$/s);
+  });
+
+  // Breaks: a refused launch cannot exit because writing its line threw
+  // (a directory squatting on app.log, an unreadable userData path).
+  it('never throws', async () => {
+    mkdirSync(path());
+    const logger = await load();
+    expect(() => logger.appendLogLineNow('ERROR', 'g', 'x')).not.toThrow();
   });
 });

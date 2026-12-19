@@ -16,6 +16,18 @@
  * References. Keep the two apart.
  */
 export function messageIdKey(id: string | null | undefined): string {
+  return messageIdSearchValue(id).toLowerCase();
+}
+
+/**
+ * The value an IMAP `SEARCH HEADER Message-ID` is given: brackets stripped,
+ * case kept. `messageIdKey` is the same with the case folded — keep them one
+ * rule so a search and the lookup that confirms its hit agree.
+ *
+ * SEARCH HEADER is a SUBSTRING match, so a hit is a candidate, not proof: a
+ * caller that acts on the hit compares its envelope's `messageIdKey`.
+ */
+export function messageIdSearchValue(id: string | null | undefined): string {
   if (!id) return '';
-  return id.replace(/[<>]/g, '').trim().toLowerCase();
+  return id.replace(/[<>]/g, '').trim();
 }

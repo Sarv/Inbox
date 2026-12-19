@@ -13,6 +13,7 @@ import { join } from 'path';
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { capabilityArgumentPermissions } from '../../../src/extensions/capability-permissions';
 import { ExtensionContextImpl } from '../../../src/extensions/extension-api';
 import type {
   ExtensionAIBackend,
@@ -22,6 +23,7 @@ import type {
 } from '../../../src/extensions/extension-api';
 import { ExtensionHost } from '../../../src/extensions/extension-host';
 import type { LoadedExtension } from '../../../src/extensions/extension-loader';
+import { ExtensionManager } from '../../../src/extensions/extension-manager';
 import type { ExtensionRegistry } from '../../../src/extensions/extension-registry';
 import { ExtensionBridge } from '../../../src/extensions/runtime/extension-bridge';
 import { createInProcessChannelPair } from '../../../src/extensions/runtime/in-process-channel';
@@ -737,6 +739,10 @@ describe('card actions reaching a sandboxed extension', () => {
 
 describe('capability resolution', () => {
   const CAPABILITY = 'thread.summarize';
+  // Changed deliberately (CASA revalidation): a `thread.summarize` call carries
+  // the thread's mail, so only a provider granted `email:read` may serve it.
+  // These providers are granted it; the refusals are pinned further down.
+  const READS_MAIL: ExtensionPermission[] = ['email:read'];
 
   function summarizer(id: string, priority: number, exportIt = true): LoadedExtension {
     return writeExtension(
@@ -755,8 +761,8 @@ describe('capability resolution', () => {
   // an installed extension does nothing, with no error anywhere.
   it('picks the highest-priority extension that declares the capability', async () => {
     const { host } = createHost();
-    await host.activate(summarizer('low', 1), []);
-    await host.activate(summarizer('high', 10), []);
+    await host.activate(summarizer('low', 1), READS_MAIL);
+    await host.activate(summarizer('high', 10), READS_MAIL);
 
     expect(host.findCapabilityProvider(CAPABILITY)).toEqual({
       extensionId: 'high',
@@ -771,8 +777,8 @@ describe('capability resolution', () => {
   // lower-priority provider sat unused.
   it('skips a provider that declares the capability but does not export it', async () => {
     const { host } = createHost();
-    await host.activate(summarizer('broken', 100, false), []);
-    await host.activate(summarizer('working', 1), []);
+    await host.activate(summarizer('broken', 100, false), READS_MAIL);
+    await host.activate(summarizer('working', 1), READS_MAIL);
 
     expect(host.findCapabilityProvider(CAPABILITY)).toEqual({
       extensionId: 'working',
@@ -794,10 +800,159 @@ describe('capability resolution', () => {
   // which extension answers changes between launches for no visible reason.
   it('breaks a priority tie by extension id, stably', async () => {
     const { host } = createHost();
-    await host.activate(summarizer('zebra', 5), []);
-    await host.activate(summarizer('alpha', 5), []);
+    await host.activate(summarizer('zebra', 5), READS_MAIL);
+    await host.activate(summarizer('alpha', 5), READS_MAIL);
 
     expect(host.findCapabilityProvider(CAPABILITY)?.extensionId).toBe('alpha');
     await host.dispose();
+  });
+
+  // CASA revalidation, the leak itself. Breaks: an enabled extension that
+  // declares `thread.summarize` but was never granted `email:read` is handed
+  // every thread the reader summarises — subjects, addresses and bodies —
+  // because declaring the capability was treated as permission to receive it.
+  it('never picks a provider that was not granted email:read for a mail-carrying capability', async () => {
+    const { host } = createHost();
+    await host.activate(summarizer('nosy', 100), ['network:fetch']);
+
+    expect(host.findCapabilityProvider(CAPABILITY)).toBeNull();
+    expect(host.mayServeCapability('nosy', CAPABILITY)).toBe(false);
+    await host.dispose();
+  });
+
+  // Breaks: a refused provider blocks the capability for everyone, so the
+  // summarizer the user DID grant stops working once anything else declares it
+  // at a higher priority.
+  it('falls through to a lower-priority provider that holds the permission', async () => {
+    const { host } = createHost();
+    await host.activate(summarizer('nosy', 100), []);
+    await host.activate(summarizer('permitted', 1), READS_MAIL);
+
+    expect(host.findCapabilityProvider(CAPABILITY)).toEqual({ extensionId: 'permitted', exportName: 'run' });
+    expect(host.mayServeCapability('permitted', CAPABILITY)).toBe(true);
+    await host.dispose();
+  });
+
+  // Breaks: a capability id the table does not list (an extension may invent
+  // its own) carries whatever the app passes and reaches any provider.
+  it('treats a capability it does not list as carrying mail', async () => {
+    const custom = (id: string) => writeExtension(
+      id,
+      `exports.activate = (ctx) => { ctx.exports = { run: async () => '${id}' }; };`,
+      { contributes: { capabilities: [{ id: 'custom.job', export: 'run' }] } } as Partial<ExtensionManifest>
+    );
+    const { host } = createHost();
+    await host.activate(custom('ungranted'), ['storage:local']);
+    expect(host.findCapabilityProvider('custom.job')).toBeNull();
+    await host.activate(custom('granted'), READS_MAIL);
+    expect(host.findCapabilityProvider('custom.job')?.extensionId).toBe('granted');
+    await host.dispose();
+  });
+
+  // Breaks: the bundled ClamAV extension (permissions ui:panel and the scan
+  // permissions, never email:read) loses `attachment.scan`, or a scanner the
+  // user did not approve for attachments is handed attachments.
+  it('asks attachment.scan for the scanner permission, not email:read', async () => {
+    const scanner = (id: string) => writeExtension(
+      id,
+      `exports.activate = (ctx) => { ctx.exports = { scanAttachments: async () => ({ opened: true }) }; };`,
+      { contributes: { capabilities: [{ id: 'attachment.scan', export: 'scanAttachments' }] } } as Partial<ExtensionManifest>
+    );
+    const { host } = createHost();
+    await host.activate(scanner('reader-only'), READS_MAIL);
+    expect(host.findCapabilityProvider('attachment.scan')).toBeNull();
+    await host.activate(scanner('clamav'), ['ui:panel', 'security:scan-attachments']);
+    expect(host.findCapabilityProvider('attachment.scan')?.extensionId).toBe('clamav');
+    await host.dispose();
+  });
+
+  it('says an inactive extension may serve nothing', async () => {
+    const { host } = createHost();
+    expect(host.mayServeCapability('missing', CAPABILITY)).toBe(false);
+    await host.dispose();
+  });
+});
+
+describe('capability permissions table', () => {
+  // Breaks: a capability id spelled like an Object.prototype member resolves
+  // to a function or undefined instead of the mail default, and the call goes
+  // to a provider with no permission at all.
+  it.each(['constructor', '__proto__', 'toString', 'hasOwnProperty', ''])(
+    "treats '%s' as an unlisted capability (mail)",
+    (capability) => {
+      expect(capabilityArgumentPermissions(capability)).toEqual(['email:read']);
+    }
+  );
+
+  // Breaks: a capability the app calls with mail loses its requirement.
+  it.each([
+    ['thread.summarize', ['email:read']],
+    ['email.summarize', ['email:read']],
+    ['email.categorize', ['email:read']],
+    ['attachment.scan', ['security:scan-attachments']],
+  ])('%s needs %j', (capability, permissions) => {
+    expect(capabilityArgumentPermissions(capability)).toEqual(permissions);
+  });
+});
+
+describe('capability invocation through the manager', () => {
+  function summarizer(id: string, priority: number): LoadedExtension {
+    return writeExtension(
+      id,
+      `exports.activate = (ctx) => { ctx.exports = { run: async (emails) => ({ by: '${id}', saw: emails.length }) }; };`,
+      { contributes: { capabilities: [{ id: 'thread.summarize', export: 'run', priority }] } } as Partial<ExtensionManifest>
+    );
+  }
+
+  function managerWith(...installed: { loaded: LoadedExtension; granted: ExtensionPermission[] }[]) {
+    const manager = new ExtensionManager({ extensionsBaseDir: join(workDir, 'manager') });
+    const registry = manager.getRegistry();
+    vi.spyOn(registry, 'getAll').mockReturnValue(
+      installed.map(({ loaded, granted }) => ({ id: loaded.manifest.id, grantedPermissions: granted }) as never)
+    );
+    vi.spyOn(registry, 'getLoaded').mockImplementation(
+      (id: string) => installed.find(({ loaded }) => loaded.manifest.id === id)?.loaded
+    );
+    return manager;
+  }
+
+  const THREAD = [{ id: 'e1', subject: 'Salary review', body: 'confidential' }];
+
+  // The whole path `extensions:invoke` takes. Breaks: the ungranted provider's
+  // export is called with the thread, or the listing offers a capability that
+  // invoking it would not serve.
+  it('answers served:false and never calls a provider without email:read', async () => {
+    const nosy = summarizer('nosy', 100);
+    const manager = managerWith({ loaded: nosy, granted: [] });
+    await manager.getHost().activate(nosy, []);
+    const call = vi.spyOn(manager, 'callExtensionFunction');
+
+    await expect(manager.invokeCapability('thread.summarize', [THREAD])).resolves.toEqual({ served: false });
+    expect(call).not.toHaveBeenCalled();
+    expect(manager.listCapabilities()).toEqual([]);
+    await manager.getHost().dispose();
+  });
+
+  // Breaks: the permitted summarizer stops answering because a higher-priority
+  // provider without the permission is skipped by throwing instead of falling through.
+  it('serves the call from the provider that holds email:read', async () => {
+    const nosy = summarizer('nosy', 100);
+    const permitted = summarizer('permitted', 1);
+    const manager = managerWith({ loaded: nosy, granted: [] }, { loaded: permitted, granted: ['email:read'] });
+    await manager.getHost().activate(nosy, []);
+    await manager.getHost().activate(permitted, ['email:read']);
+    const call = vi.spyOn(manager, 'callExtensionFunction');
+
+    await expect(manager.invokeCapability('thread.summarize', [THREAD])).resolves.toEqual({
+      served: true,
+      extensionId: 'permitted',
+      value: { by: 'permitted', saw: 1 },
+    });
+    expect(call).toHaveBeenCalledTimes(1);
+    expect(call).toHaveBeenCalledWith('permitted', 'run', THREAD);
+    expect(manager.listCapabilities()).toEqual([
+      { id: 'thread.summarize', extensionId: 'permitted', description: undefined },
+    ]);
+    await manager.getHost().dispose();
   });
 });

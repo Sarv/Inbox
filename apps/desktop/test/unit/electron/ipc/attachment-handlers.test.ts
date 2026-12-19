@@ -226,7 +226,7 @@ beforeEach(() => {
   h.scanAssertCurrent.mockReset().mockResolvedValue(undefined);
   h.scanDispose.mockReset(); h.openScannerSetup.mockReset().mockResolvedValue(undefined);
   h.scanDownload.mockReset().mockImplementation(async (_id, _email, _account, _name, options) => {
-    const content = Buffer.from('scanner verified bytes');
+    const content = Buffer.from('%PDF-1.7 scanner verified bytes');
     options.onProgress('scanning');
     return { content, assertCurrent: h.scanAssertCurrent, dispose: () => { content.fill(0); h.scanDispose(); } };
   });
@@ -690,7 +690,7 @@ describe('trusted attachment preview scan handlers', () => {
 
   it('writes and opens exact clean bytes instead of the legacy cache, using the owning account', async () => {
     enableScanner(); let opened = '';
-    h.openPath.mockImplementation(async file => { opened = file; expect(readFileSync(file, 'utf8')).toBe('scanner verified bytes'); return ''; });
+    h.openPath.mockImplementation(async file => { opened = file; expect(readFileSync(file, 'utf8')).toBe('%PDF-1.7 scanner verified bytes'); return ''; });
     expect(await preview()(downloadEvent(), EMAIL_ID, FILENAME, 'acct-2', 'open-request')).toEqual({ success: true });
     expect(opened.startsWith(join(h.userData, 'attachment-previews'))).toBe(true);
     expect(h.scanDownload).toHaveBeenCalledWith('clamav-scan', EMAIL_ID, 'acct-2', FILENAME, expect.any(Object));
@@ -1016,7 +1016,7 @@ describe('emails:downloadAttachment', () => {
     enableScanner(); const target = join(h.userData, 'scanned.txt'); h.saveDialog = { canceled: false, filePath: target };
     expect(await download()(downloadEvent(), EMAIL_ID, FILENAME, 'acct-2', 'request-scanned')).toMatchObject({ success: true, filePath: target });
     expect(h.scanDownload).toHaveBeenCalledWith('clamav-scan', EMAIL_ID, 'acct-2', FILENAME, expect.objectContaining({ signal: expect.any(AbortSignal) }));
-    expect(readFileSync(target, 'utf8')).toBe('scanner verified bytes');
+    expect(readFileSync(target, 'utf8')).toBe('%PDF-1.7 scanner verified bytes');
     expect(h.syncEngine.fetchAttachmentPart).not.toHaveBeenCalled(); expect(h.otherStorage.getEmail).not.toHaveBeenCalled();
     expect(h.scanDispose).toHaveBeenCalledOnce();
     expect(h.webContents.send.mock.calls).toEqual([
@@ -1031,7 +1031,7 @@ describe('emails:downloadAttachment', () => {
     const automatic = h.handlers.get('emails:downloadAttachmentToDownloads')!;
     const result = await automatic(downloadEvent(), EMAIL_ID, FILENAME, 'acct-1', 'request-automatic');
     expect(result).toMatchObject({ success: true, filePath: join(h.userData, FILENAME), savedFileId: expect.any(String), canOpenSavedFile: true });
-    expect(readFileSync(result.filePath, 'utf8')).toBe('scanner verified bytes');
+    expect(readFileSync(result.filePath, 'utf8')).toBe('%PDF-1.7 scanner verified bytes');
     expect(await h.handlers.get('emails:openSavedAttachment')!(downloadEvent(), result.savedFileId)).toEqual({ success: true });
     expect(h.openPath).toHaveBeenLastCalledWith(result.filePath);
     expect(await h.handlers.get('emails:revealSavedAttachment')!(downloadEvent(), result.savedFileId)).toEqual({ success: true });

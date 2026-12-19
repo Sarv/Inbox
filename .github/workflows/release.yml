@@ -98,6 +98,17 @@ jobs:
     name: ${{ matrix.name }}
     needs: [verify, verify-extension-sandbox]
     runs-on: ${{ matrix.os }}
+    # Every secret this job reads (Apple signing and notarization, the OAuth
+    # client values, the Sentry DSN and upload token) lives in the `release`
+    # Environment, which admits only `v*` tags (CASA 6.7.1): a branch, a pull
+    # request or another workflow cannot read them. The verify jobs read none
+    # and stay outside it. One-time setup, and the secret list, in
+    # docs/RELEASING.md "1. Release secrets". The environment changes the
+    # OIDC `sub` claim to `repo:Sarv/Inbox:environment:release`; Windows
+    # signing does not read `sub` (its Workload Identity condition checks
+    # ref, ref_type, event_name and workflow_ref, which an environment leaves
+    # as they are), so KMS signing keeps working -- see docs/WINDOWS_SIGNING.md.
+    environment: release
     # notarization alone can take 20+ minutes, and macOS notarizes three apps
     # (universal, arm64, x64)
     timeout-minutes: 150
@@ -572,6 +583,16 @@ jobs:
         shell: bash
         run: node scripts/verify-asar-requires.mjs apps/desktop/release
 
+      # A source map is the app's readable source (CASA 6.2.1: no debug
+      # material in a release). Renderer maps are written only for the Sentry
+      # upload and deleted after it (vite.config.ts), but a failed upload or a
+      # changed build setting would leave them in app.asar with no build error.
+      # This reads every packed app -- app.asar and the files beside it -- and
+      # fails on any *.map or inline map.
+      - name: Verify the packed app ships no source maps
+        shell: bash
+        run: node scripts/verify-no-source-maps.mjs apps/desktop/release
+
       # glibc is backward compatible and never forward, so a binary linked on a
       # newer distribution than the user's refuses to load there -- and the
       # build machine can never notice, because its own glibc is always new
@@ -625,7 +646,9 @@ jobs:
       # you it runs: v1.2.2 was signed, verified, uploaded and dead on launch.
       # This starts the packaged app for real -- SARV_SMOKE_TEST makes it boot,
       # prove better-sqlite3 loads, print a marker and exit 0 without touching a
-      # database. Windows arm64 is not covered: an x64 runner cannot execute it,
+      # database. Then it starts it again with --remote-debugging-port, which a
+      # release must refuse (exit 78, release-debug-boot.ts; CASA 6.2.1).
+      # Windows arm64 is not covered: an x64 runner cannot execute it,
       # which is what "Verify Windows native addon architecture" is for.
       - name: Smoke-launch the packaged app
         shell: bash
@@ -658,6 +681,9 @@ jobs:
     name: Publish release
     needs: build
     runs-on: ubuntu-latest
+    # The update-manifest and GPG signing keys live in the `release`
+    # Environment, tags `v*` only (CASA 6.7.1; docs/RELEASING.md).
+    environment: release
     permissions:
       contents: write # the only job that can write to the repo
     steps:

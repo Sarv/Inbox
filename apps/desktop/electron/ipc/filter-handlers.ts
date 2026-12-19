@@ -52,10 +52,12 @@ async function applyRuleToExistingEmails(rule: FilterRule): Promise<number> {
             switch (action.type) {
               case 'markRead': syncEngine.markAsRead(srcPath, email.uid).catch(() => {}); break;
               case 'star': syncEngine.star(srcPath, email.uid).catch(() => {}); break;
-              case 'archive': syncEngine.archive(srcPath, email.uid).catch(() => {}); break;
-              case 'moveToSpam': syncEngine.moveToSpam(srcPath, email.uid).catch(() => {}); break;
-              case 'delete': syncEngine.moveToTrash(srcPath, email.uid).catch(() => {}); break;
-              case 'moveToFolder': if (action.value) syncEngine.move(srcPath, email.uid, action.value).catch(() => {}); break;
+              // Moves carry the row's id: it has just been re-filed above, so its
+              // UID is cleared and the id is how the queue knows the message.
+              case 'archive': syncEngine.archive(srcPath, email.uid, email.id).catch(() => {}); break;
+              case 'moveToSpam': syncEngine.moveToSpam(srcPath, email.uid, email.id).catch(() => {}); break;
+              case 'delete': syncEngine.moveToTrash(srcPath, email.uid, email.id).catch(() => {}); break;
+              case 'moveToFolder': if (action.value) syncEngine.move(srcPath, email.uid, action.value, email.id).catch(() => {}); break;
               // applyLabel has no simple IMAP equivalent here — local tag only.
             }
           } catch { /* non-fatal */ }

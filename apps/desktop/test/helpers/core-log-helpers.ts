@@ -13,3 +13,4 @@
 export * from '../../../../packages/core/src/utils/error-diagnostic';
 export * from '../../../../packages/core/src/utils/log-labels';
 export * from '../../../../packages/core/src/utils/log-paths';
+export { hostForLog, toOneLine } from '../../../../packages/core/src/utils/log-text';

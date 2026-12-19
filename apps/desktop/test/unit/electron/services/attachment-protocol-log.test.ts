@@ -1,4 +1,4 @@
-import { getLogLevel, setLogLevel, setLogSink } from '@sarvinbox/core';
+import { ATTACHMENT_CONTENT_MISMATCH_MESSAGE, getLogLevel, setLogLevel, setLogSink } from '@sarvinbox/core';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 /**
@@ -41,7 +41,8 @@ const url = `sarv-attachment://attachment/email-1/${encodeURIComponent(NAME)}?ac
 
 let logs: CapturedLogs;
 beforeEach(() => {
-  h.preview = async () => Buffer.from('0123456789abcdefghij');
+  // Twenty bytes that are a PDF (the content check, CASA 5.2.1), ending 'fghij'.
+  h.preview = async () => Buffer.from('%PDF-1.4\n abcdefghij');
   h.resolve = null;
   logs = captureLogs({ setLogSink, setLogLevel, getLogLevel });
 });
@@ -68,6 +69,21 @@ describe('handleAttachmentRequest — what reaches the log', () => {
     expect((await handleAttachmentRequest(new Request(url, { headers: { Range: 'bytes=20-' } }))).status).toBe(416);
 
     expect(logs.lines).toEqual([]);
+  });
+
+  // Breaks (CASA 5.2.1): a disguised file is served, or its refusal logs the
+  // file's name or content instead of the two kinds.
+  it('refuses bytes that are not the named type with 415, logging kinds only', async () => {
+    h.preview = async () => Buffer.from('<!DOCTYPE html><html><body>SENTINEL-body</body></html>');
+
+    const res = await handleAttachmentRequest(new Request(url));
+
+    expect(res.status).toBe(415);
+    expect(await res.text()).toBe(ATTACHMENT_CONTENT_MISMATCH_MESSAGE);
+    expect(logs.containing('SENTINEL')).toEqual([]);
+    expect(logs.lines).toEqual([
+      '[WARN] [attachment-content] [attachment-content] view refused: content is text, the name says pdf',
+    ]);
   });
 
   // Breaks (failure path): the whole-message fallback's 'Attachment "<name>"

@@ -11,7 +11,7 @@
 // unit-testable with no Electron/SMTP dependency.
 
 import type { SendEmailOptions, SendResult } from '../types/smtp';
-import type { IEmailStorage } from '../types/storage';
+import type { IEmailStorage, PendingSendRecord } from '../types/storage';
 import { failureCause } from '../utils/error-diagnostic';
 import { logger } from '../utils/logger';
 
@@ -33,6 +33,13 @@ export interface SendQueueConfig {
   maxRetryDelayMs: number;
 }
 
+/**
+ * How many sent ids a queue remembers for {@link SendQueue.commitHeld}. A
+ * commit follows its send within the undo window (seconds), so this only has
+ * to outlast the sends of one busy window; the cap keeps a long session flat.
+ */
+const SENT_IDS_KEPT = 256;
+
 const DEFAULT_CONFIG: SendQueueConfig = {
   maxRetries: 5,
   baseRetryDelayMs: 15_000, // 15s, doubling each attempt
@@ -47,18 +54,69 @@ export interface SendQueueResult {
   error?: string;
 }
 
+/**
+ * What became of ONE held send after {@link SendQueue.commitHeld}:
+ *   * `sent`      — SMTP took it (the row is gone, or only its Sent copy is
+ *                   owed) — whether this commit sent it or an earlier drain of
+ *                   this queue did (the hold ran out before the commit came);
+ *   * `queued`    — still in the outbox, due: offline, retrying, or being sent now;
+ *   * `failed`    — refused for good; it waits in the Outbox as failed;
+ *   * `deferred`  — in the outbox, but releasing the hold failed: the hold runs
+ *                   out on its own and the next drain sends it;
+ *   * `not-found` — no such send in this outbox, and none this queue sent:
+ *                   nothing was released (it was discarded, or never existed).
+ */
+export type HeldCommitOutcome = 'sent' | 'queued' | 'failed' | 'deferred' | 'not-found';
+
+export interface HeldCommitResult {
+  outcome: HeldCommitOutcome;
+  /** The stored reason, for `failed`. Shown to the user, never logged: it can quote recipients. */
+  error?: string;
+  /** The whole drain this commit ran (every due send, not just this one). */
+  sent: number;
+  queued: number;
+  failed: number;
+}
+
 export class SendQueue {
   private config: SendQueueConfig;
   private storage: IEmailStorage | null = null;
   private sendFn: SendFn | null = null;
   private appendSentFn: AppendSentFn | null = null;
   private isConnected: () => boolean = () => false;
+  /** This queue's drain lock: one drain of its outbox at a time. */
   private processing = false;
+  /** Sends this queue is attempting right now (claimed, not yet settled). */
+  private readonly inFlight = new Set<number>();
+  /** Crash recovery has run for this outbox (once per queue — see loadFromStorage). */
+  private recovered = false;
+  /**
+   * The ids of sends SMTP accepted through this queue, oldest first, capped at
+   * {@link SENT_IDS_KEPT}. A held send whose hold runs out before the window's
+   * commit arrives is sent by the drain and its row deleted, so the row alone
+   * cannot tell "sent a moment ago" from "discarded": this can. Row ids are
+   * AUTOINCREMENT (never reused), and there is one queue per outbox for the
+   * life of the process, so an id here is that send and no other.
+   */
+  private readonly sentIds = new Set<number>();
 
   constructor(config: Partial<SendQueueConfig> = {}) {
     this.config = { ...DEFAULT_CONFIG, ...config };
   }
 
+  /** Whether {@link initialize} has wired this queue to an account's storage and send path. */
+  isInitialized(): boolean {
+    return !!this.storage && !!this.sendFn;
+  }
+
+  /**
+   * Wire this queue to ONE account's outbox. It can be wired again (a new send
+   * path, a new connectivity probe) but never to a different database: the
+   * drain lock and the in-flight set describe the rows of the outbox it was
+   * created for, and a queue moved to another database mid-drain would write
+   * one account's row ids into the other's. One queue per database, always —
+   * the main process keeps exactly one per account's storage.
+   */
   initialize(deps: {
     storage: IEmailStorage;
     sendFn: SendFn;
@@ -67,6 +125,9 @@ export class SendQueue {
      *  submitted as before with no Sent APPEND. */
     appendSentFn?: AppendSentFn;
   }): void {
+    if (this.storage && this.storage !== deps.storage) {
+      throw new Error('A send queue belongs to one outbox; it cannot be re-pointed at another');
+    }
     this.storage = deps.storage;
     this.sendFn = deps.sendFn;
     this.appendSentFn = deps.appendSentFn ?? null;
@@ -113,7 +174,12 @@ export class SendQueue {
    */
   async enqueueHeld(payload: SendEmailOptions, holdMs: number): Promise<{ id: number }> {
     if (!this.storage) throw new Error('SendQueue not initialized');
-    const nextRetryAt = Math.floor(Date.now() / 1000) + Math.ceil(holdMs / 1000);
+    // The second the hold ENDS, rounded up: never before now + holdMs. Rounding
+    // the start down instead (floor(now) + ceil(hold)) ended the hold up to a
+    // second early, so the drain sent the mail while Undo was still on screen.
+    // No hold at all is due at once.
+    const endsAtMs = Date.now() + holdMs;
+    const nextRetryAt = holdMs > 0 ? Math.ceil(endsAtMs / 1000) : Math.floor(endsAtMs / 1000);
     const id = await this.storage.savePendingSend(payload, nextRetryAt);
     logger.info(`[Outbox] Send ${id} persisted, held ${holdMs}ms for undo`);
     return { id };
@@ -123,11 +189,53 @@ export class SendQueue {
    * The undo window elapsed: release the hold and drain now so the held send is
    * transmitted immediately. Reuses the normal drain (attempt + Sent-append +
    * dead-letter), so held sends get every crash-safety guarantee.
+   *
+   * Reports what became of THIS send ({@link HeldCommitOutcome}), read back
+   * from the outbox — an id that names no send is `not-found`, never a success,
+   * unless this queue itself saw SMTP accept it: the hold can run out a beat
+   * before the window's commit timer fires, and then the drain has already
+   * sent it and deleted its row. A failure to read the outbox at all throws:
+   * then nothing true can be said.
    */
-  async commitHeld(id: number): Promise<{ sent: number; queued: number; failed: number }> {
+  async commitHeld(id: number): Promise<HeldCommitResult> {
     if (!this.storage) throw new Error('SendQueue not initialized');
-    await this.storage.clearSendHold(id);
-    return this.processQueue();
+    const counts = { sent: 0, queued: 0, failed: 0 };
+    if (!(await this.findSend(id))) {
+      if (this.sentIds.has(id)) {
+        logger.info(`[Outbox] Commit of send ${id}: already sent by an earlier drain`);
+        return { outcome: 'sent', ...counts };
+      }
+      logger.warn(`[Outbox] Commit of send ${id} ignored: no such send`);
+      return { outcome: 'not-found', ...counts };
+    }
+    let after: PendingSendRecord | undefined;
+    try {
+      await this.storage.clearSendHold(id);
+      Object.assign(counts, await this.processQueue());
+      after = await this.findSend(id);
+    } catch (error) {
+      // The send is in the outbox, and its hold runs out on its own: the next
+      // drain sends it. The kind of failure only — never its message.
+      logger.warn(`[Outbox] Commit of send ${id} deferred (${failureCause(error)})`);
+      return { outcome: 'deferred', ...counts };
+    }
+    if (!after || after.smtpAccepted || after.status === 'append_pending') return { outcome: 'sent', ...counts };
+    if (after.status === 'failed') return { outcome: 'failed', error: after.lastError ?? undefined, ...counts };
+    return { outcome: 'queued', ...counts };
+  }
+
+  /** Remember that SMTP accepted send `id` (see {@link sentIds}); the oldest is forgotten past the cap. */
+  private noteSent(id: number): void {
+    this.sentIds.add(id);
+    if (this.sentIds.size > SENT_IDS_KEPT) {
+      const oldest = this.sentIds.values().next().value;
+      if (oldest !== undefined) this.sentIds.delete(oldest);
+    }
+  }
+
+  /** One send of this outbox by id, or undefined. Throws when the outbox cannot be read. */
+  private async findSend(id: number): Promise<PendingSendRecord | undefined> {
+    return (await this.storage!.getAllSends()).find((send) => send.id === id);
   }
 
   /**
@@ -176,14 +284,58 @@ export class SendQueue {
   }
 
   /**
+   * Claim a send for one attempt (see IEmailStorage.claimPendingSend): true
+   * only for the ONE caller that moved it from due 'pending' to 'executing'.
+   * A store without the compare-and-set (a test stand-in) is claimed by a
+   * plain status write, as before.
+   */
+  private async claim(id: number): Promise<boolean> {
+    if (typeof this.storage!.claimPendingSend === 'function') {
+      return this.storage!.claimPendingSend(id, Math.floor(Date.now() / 1000));
+    }
+    await this.storage!.updatePendingSendStatus(id, 'executing');
+    return true;
+  }
+
+  /**
    * Execute one attempt for a persisted send and update its row accordingly.
+   * Only after claiming it: a send another drain (or an immediate send) has
+   * already claimed, or one cancelled or moved since it was read, is left
+   * alone and reported as still queued — never transmitted a second time.
    */
   private async attempt(id: number, payload: SendEmailOptions, attemptsMade: number): Promise<SendQueueResult> {
+    // In flight from BEFORE the claim, so there is no moment at which this
+    // process holds the row 'executing' and crash recovery could mistake it
+    // for a crash leftover.
+    if (this.inFlight.has(id)) return { status: 'queued' };
+    this.inFlight.add(id);
     try {
-      await this.storage!.updatePendingSendStatus(id, 'executing');
+      let claimed: boolean;
+      try {
+        claimed = await this.claim(id);
+      } catch (error) {
+        // Nothing was claimed, so nothing was sent: retried on the next drain.
+        logger.warn(`[Outbox] Could not claim send ${id} (${failureCause(error)}); it stays queued`);
+        return { status: 'queued' };
+      }
+      if (!claimed) {
+        logger.info(`[Outbox] Send ${id} not attempted: it is no longer waiting (another attempt has it, or it was cancelled or moved)`);
+        return { status: 'queued' };
+      }
+      return await this.attemptClaimed(id, payload, attemptsMade);
+    } finally {
+      this.inFlight.delete(id);
+    }
+  }
+
+  /** One attempt of a send this queue has claimed ('executing'). */
+  private async attemptClaimed(id: number, payload: SendEmailOptions, attemptsMade: number): Promise<SendQueueResult> {
+    try {
       const result = await this.sendFn!(payload);
 
       if (result.success) {
+        // SMTP has it, whatever happens to the row from here.
+        this.noteSent(id);
         // Durable Sent-folder APPEND. SMTP has accepted the message, so we must
         // NOT re-send it — only upload the Sent copy. Persist the raw MIME + a
         // marker BEFORE deleting the row: a crash between here and the APPEND
@@ -362,17 +514,28 @@ export class SendQueue {
    * actually reached the server just before a crash could be re-sent. Matches
    * the IMAP OperationQueue's crash-recovery choice (losing a send is worse than
    * a rare duplicate).
+   *
+   * The reset runs ONCE per queue, i.e. once per outbox per process: only then
+   * is an 'executing' row a crash. Later calls (an account switch back, every
+   * SMTP reconnect) would otherwise put back to 'pending' a send THIS process
+   * is transmitting right now, for the next drain to transmit again. A send
+   * this queue has in flight is never reset either way.
    */
   async loadFromStorage(): Promise<void> {
     if (!this.storage) return;
     try {
       const all = await this.storage.getAllSends();
       let reset = 0;
-      for (const s of all) {
-        if (s.status === 'executing') {
-          await this.storage.updatePendingSendStatus(s.id, 'pending');
-          reset++;
+      if (!this.recovered) {
+        for (const s of all) {
+          if (s.status === 'executing' && !this.inFlight.has(s.id)) {
+            await this.storage.updatePendingSendStatus(s.id, 'pending');
+            reset++;
+          }
         }
+        // Only once every leftover is back: a pass that failed half-way is
+        // tried again by the next load (the in-flight check keeps it safe).
+        this.recovered = true;
       }
       const pending = all.filter(s => s.status !== 'failed').length;
       if (pending > 0) {

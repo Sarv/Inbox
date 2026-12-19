@@ -35,7 +35,7 @@ import { ReplyActionsBar } from './ReplyActionsBar';
 import { SecurityIndicator } from './SecurityIndicator';
 import { SenderAvatar } from './SenderAvatar';
 import type { EmailDetailContext } from './types';
-import { formatRelativeDate, hasLoadedBody, stripQuotedContent, stripSignatureFromHtml, parseAttachments } from './utils';
+import { formatRelativeDate, hasLoadedBody, stripQuotedContentOf, stripSignatureFromHtmlOf, parseAttachments } from './utils';
 import { VerifiedBadge } from './VerifiedBadge';
 
 
@@ -160,6 +160,7 @@ export function ThreadList({ ctx }: ThreadListProps) {
                         <span className="truncate">{email.fromName || email.fromAddress}</span>
                         <VerifiedBadge email={email.fromAddress} authStatus={email.authStatus} />
                         <SecurityIndicator
+                          emailId={email.id}
                           accountId={messageAccountOf(email, paneAccountId)}
                           fromName={email.fromName}
                           fromAddress={email.fromAddress}
@@ -260,14 +261,15 @@ export function ThreadList({ ctx }: ThreadListProps) {
 
                 const isHtml = email.contentType === 'html';
                 const fullBody = isHtml ? (email.rawBody || email.cleanBody) : (email.cleanBody || email.rawBody);
-                const { newContent: contentWithoutQuotes, hasQuoted } = stripQuotedContent(fullBody, isHtml);
+                // Once per body, not once per render: see stripQuotedContentOf.
+                const { newContent: contentWithoutQuotes, hasQuoted } = stripQuotedContentOf(email.id, fullBody, isHtml);
                 const showFull = showFullContent.has(email.id);
                 const showingSig = showSignatures.has(email.id);
 
                 const signatureEnabled = isSignatureDetectionEnabled();
                 const baseContent = showFull ? fullBody : contentWithoutQuotes;
                 const { newContent: contentWithoutSig, hasSignature } = (signatureEnabled && isHtml)
-                  ? stripSignatureFromHtml(baseContent || '')
+                  ? stripSignatureFromHtmlOf(email.id, baseContent || '')
                   : { newContent: baseContent || '', hasSignature: false };
 
                 const displayContent = (hasSignature && !showingSig) ? contentWithoutSig : baseContent;

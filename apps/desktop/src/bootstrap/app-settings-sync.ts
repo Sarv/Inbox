@@ -28,6 +28,7 @@ import { senderIdentityPolicyFromSettings } from '@sarvinbox/core/sender-identit
 
 import { defaultSettings } from '../components/settings/types';
 import { SETTINGS_WRITTEN_EVENT } from '../config/inbox-types';
+import { warnIfNotStored } from '../utils/durable-mirror';
 
 // localStorage keys whose values are durable app settings. Deliberately EXCLUDED:
 //   - secrets: 'sarvinbox-credentials', 'sarvinbox-smtp-credentials' (→ vault)
@@ -87,12 +88,12 @@ function initAppSettingsSync(): void {
       try { nativeSet(key, dbVal); } catch { /* ignore */ }
     } else if (lsVal != null && dbVal == null) {
       // MIGRATE: existing user's localStorage value → durable DB.
-      void api.set(key, lsVal);
+      warnIfNotStored('A setting', api.set(key, lsVal));
     } else if (lsVal != null && dbVal != null && lsVal !== dbVal) {
       // Both present but diverged (e.g. a DB write failed on a prior run).
       // localStorage is what the user last saw at runtime — treat it as
       // authoritative and re-push so the DB catches up.
-      void api.set(key, lsVal);
+      warnIfNotStored('A setting', api.set(key, lsVal));
     }
   }
 
@@ -102,7 +103,7 @@ function initAppSettingsSync(): void {
     try {
       const raw = JSON.stringify(defaultSettings);
       nativeSet('sarvinbox-settings', raw);
-      void api.set('sarvinbox-settings', raw);
+      warnIfNotStored('A setting', api.set('sarvinbox-settings', raw));
     } catch { /* ignore */ }
   }
 
@@ -110,7 +111,9 @@ function initAppSettingsSync(): void {
   // point covers all writers (Settings tabs, EmailList, onboarding, …).
   localStorage.setItem = function patchedSetItem(key: string, value: string): void {
     nativeSet(key, value);
-    if (MANAGED.has(key)) { try { void api.set(key, value); } catch { /* ignore */ } }
+    // A write main did not store is logged; the next boot pushes the value
+    // again (it then differs from the DB's copy).
+    if (MANAGED.has(key)) { try { warnIfNotStored('A setting', api.set(key, value)); } catch { /* ignore */ } }
     if (key === 'sarvinbox-settings') {
       pushBacklogCap(value); pushSenderIdentityPolicy(value);
       // Readers holding a parsed copy (the remote-image mode) re-read it.
@@ -119,7 +122,7 @@ function initAppSettingsSync(): void {
   };
   localStorage.removeItem = function patchedRemoveItem(key: string): void {
     nativeRemove(key);
-    if (MANAGED.has(key)) { try { void api.delete(key); } catch { /* ignore */ } }
+    if (MANAGED.has(key)) { try { warnIfNotStored('A setting deletion', api.delete(key)); } catch { /* ignore */ } }
   };
 }
 

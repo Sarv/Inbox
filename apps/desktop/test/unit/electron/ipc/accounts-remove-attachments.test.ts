@@ -31,7 +31,9 @@ const h = vi.hoisted(() => ({
 vi.mock('electron', () => ({
   ipcMain: { handle: (name: string, fn: (...a: unknown[]) => unknown) => h.handlers.set(name, fn), on: () => {} },
 }));
-vi.mock('@sarvinbox/core', () => ({
+vi.mock('@sarvinbox/core', async () => ({
+  // The real log helpers (see the helper): the removal's log lines go through them.
+  ...(await import('../../../helpers/core-log-helpers')),
   createLogger: () => ({ info: () => {}, warn: () => {}, error: () => {}, debug: () => {} }),
 }));
 vi.mock('../../../../electron/services/accounts-registry', () => ({

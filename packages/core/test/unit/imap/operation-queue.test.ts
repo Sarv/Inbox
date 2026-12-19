@@ -1,8 +1,9 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { OperationQueue } from '../../../src/imap/operation-queue';
+import { messageIdOperationKey, OperationQueue } from '../../../src/imap/operation-queue';
 import { FakeImapServer, type FakeImapServerOptions } from '../../../src/test-support/fake-imap-server';
-import { setLogLevel } from '../../../src/utils/logger';
+import { captureLogs } from '../../../src/test-support/log-capture';
+import { getLogLevel, setLogLevel, setLogSink } from '../../../src/utils/logger';
 
 
 // The operation queue is the at-least-once pipeline behind EVERY user action
@@ -50,9 +51,13 @@ interface OpRow {
   attemptedCommand: string | null;
   serverResponse: string | null;
   createdAt: number;
+  /** As the real column (v107): the folder's UIDVALIDITY when queued, 0 = none, null = not recorded. */
+  uidValidity: number | null;
+  /** v107: the message's Message-ID when queued. */
+  messageId: string | null;
 }
 
-interface EmailRow { id: string; folderId: string; uid: number | null; messageId: string | null; manualCategories?: string[] | null; serverCategories?: string[] | null; gmailCategoriesPending?: boolean; gmailImportant?: boolean | null; manualImportant?: boolean | null; tags?: string; spamUserVerdict?: 'spam' | 'ham' | null }
+interface EmailRow { id: string; folderId: string; uid: number | null; messageId: string | null; createdAt?: number; manualCategories?: string[] | null; serverCategories?: string[] | null; gmailCategoriesPending?: boolean; gmailImportant?: boolean | null; manualImportant?: boolean | null; tags?: string; spamUserVerdict?: 'spam' | 'ham' | null }
 
 /**
  * In-memory stand-in for the pending_operations / folders / emails methods the
@@ -65,7 +70,7 @@ interface EmailRow { id: string; folderId: string; uid: number | null; messageId
  */
 function makeFakeStorage() {
   const ops = new Map<number, OpRow>();
-  const folders = new Map<string, { id: string; path: string; specialUse?: string }>();
+  const folders = new Map<string, { id: string; path: string; specialUse?: string; uidValidity?: number | null; rekeyedAt?: number | null }>();
   const emails: EmailRow[] = [];
   let seq = 0;
   let createdSeq = 0;
@@ -73,7 +78,7 @@ function makeFakeStorage() {
   const uniqueKey = (o: { type: string; folderPath: string; uid: number }) =>
     `${o.type}|${o.folderPath}|${o.uid}`;
 
-  const insertOrReplace = (op: { type: string; folderPath: string; uid: number; data?: unknown; retryCount: number }) => {
+  const insertOrReplace = (op: { type: string; folderPath: string; uid: number; data?: unknown; retryCount: number; uidValidity?: number | null; messageId?: string | null }) => {
     for (const [id, row] of ops) if (uniqueKey(row) === uniqueKey(op)) ops.delete(id);
     const id = ++seq;
     ops.set(id, {
@@ -88,6 +93,8 @@ function makeFakeStorage() {
       attemptedCommand: null,
       serverResponse: null,
       createdAt: ++createdSeq,
+      uidValidity: op.uidValidity ?? null,
+      messageId: op.messageId ?? null,
     });
     return id;
   };
@@ -98,8 +105,8 @@ function makeFakeStorage() {
     emails,
 
     // ---- test-side helpers
-    addFolder(path: string) {
-      folders.set(path, { id: `f-${path}`, path });
+    addFolder(path: string, init: { uidValidity?: number | null; rekeyedAt?: number | null } = {}) {
+      folders.set(path, { id: `f-${path}`, path, ...init });
       return `f-${path}`;
     },
     addEmail(row: EmailRow) {
@@ -115,11 +122,20 @@ function makeFakeStorage() {
     },
 
     // ---- IEmailStorage subset
-    async savePendingOperation(op: { type: string; folderPath: string; uid: number; data?: unknown; retryCount: number }) {
+    async savePendingOperation(op: { type: string; folderPath: string; uid: number; data?: unknown; retryCount: number; uidValidity?: number | null; messageId?: string | null }) {
       return insertOrReplace(op);
     },
-    async savePendingOperationsBatch(list: Array<{ type: string; folderPath: string; uid: number; data?: unknown; retryCount: number }>) {
+    async savePendingOperationsBatch(list: Array<{ type: string; folderPath: string; uid: number; data?: unknown; retryCount: number; uidValidity?: number | null; messageId?: string | null }>) {
       return list.map((op) => insertOrReplace(op));
+    },
+    /** Compare-and-set, as the real UPDATE … WHERE status = 'pending'. */
+    async claimPendingOperations(ids: number[]) {
+      return ids.filter((id) => {
+        const row = ops.get(id);
+        if (!row || row.status !== 'pending') return false;
+        row.status = 'executing';
+        return true;
+      });
     },
     async getPendingOperations() {
       return [...ops.values()]
@@ -127,13 +143,19 @@ function makeFakeStorage() {
         .sort((a, b) => a.createdAt - b.createdAt)
         .map((r) => ({ ...r }));
     },
-    getPendingOperationUidsByFolder: vi.fn(async (folderPath: string) => [
-      ...new Set(
-        [...ops.values()]
-          .filter((r) => r.folderPath === folderPath && r.uid > 0 && (r.status === 'pending' || r.status === 'executing'))
-          .map((r) => r.uid),
-      ),
-    ]),
+    // As the real SQL: only rows from the folder's CURRENT UID space (or with
+    // none recorded) protect a UID.
+    getPendingOperationUidsByFolder: vi.fn(async (folderPath: string) => {
+      const current = (folders.get(folderPath) as { uidValidity?: number | null } | undefined)?.uidValidity ?? null;
+      return [
+        ...new Set(
+          [...ops.values()]
+            .filter((r) => r.folderPath === folderPath && r.uid > 0 && (r.status === 'pending' || r.status === 'executing'))
+            .filter((r) => !r.uidValidity || current === null || r.uidValidity === current)
+            .map((r) => r.uid),
+        ),
+      ];
+    }),
     async updatePendingOperationStatus(id: number, status: string) {
       const row = ops.get(id);
       if (row) row.status = status;
@@ -179,6 +201,13 @@ function makeFakeStorage() {
     },
     async getEmail(id: string) {
       return emails.find((e) => e.id === id) ?? null;
+    },
+    /** As the real light lookup: id, folder, uid and Message-ID of rows. */
+    async getRowIdentities(query: { ids: string[] } | { messageIds: string[] } | { folderId: string; uids: number[] }) {
+      const match = 'ids' in query ? (e: EmailRow) => query.ids.includes(e.id)
+        : 'messageIds' in query ? (e: EmailRow) => !!e.messageId && query.messageIds.includes(e.messageId)
+          : (e: EmailRow) => e.folderId === query.folderId && e.uid !== null && query.uids.includes(e.uid);
+      return emails.filter(match).filter((e) => e.messageId).map((e) => ({ id: e.id, folderId: e.folderId, uid: e.uid, messageId: e.messageId! }));
     },
     updateEmail: vi.fn(async (id: string, updates: { uid?: number }) => {
       const row = emails.find((e) => e.id === id);
@@ -1234,7 +1263,14 @@ describe('OperationQueue — destination UID remap after a move', () => {
   it('a storage error during the UID writeback never rolls back the move', async () => {
     const h = await makeHarness();
     h.storage.addFolder('Trash');
-    (h.storage as any).getFolderByPath = async () => { throw new Error('db locked'); };
+    // CHANGED (UIDVALIDITY fix): the queue now also reads the SOURCE folder to
+    // record and check its UID space, so only the writeback's lookup of the
+    // destination fails here — which is what this test is about.
+    const realGetFolderByPath = h.storage.getFolderByPath.bind(h.storage);
+    (h.storage as any).getFolderByPath = async (path: string) => {
+      if (path === 'Trash') throw new Error('db locked');
+      return realGetFolderByPath(path);
+    };
 
     expect(await h.queue.moveToTrash('INBOX', 1)).toBe('success');
     expect(h.storage.rows()).toHaveLength(0);
@@ -2084,5 +2120,1008 @@ describe('native Gmail assignments retire obsolete app mirrors', () => {
       if (phase === 'unsupported') Object.assign(h.server, { removeGmailLabels: undefined });
       await expect(h.queue.applyCategoryLabels('INBOX', 1, { categories: [{ slug: 'promotions', name: 'Promotions' }], host: 'imap.gmail.com', mode: 'copy' })).rejects.toMatchObject({ code: phase === 'missing' ? 'MESSAGE_NOT_FOUND' : phase === 'reset' ? 'UIDVALIDITY_MISMATCH' : 'GMAIL_LABELS_NOT_SUPPORTED' });
     }
+  });
+});
+
+
+// ══════════════════════════════════════════════════════════════════════════
+// UID space (UIDVALIDITY) safety
+// ══════════════════════════════════════════════════════════════════════════
+//
+// A queued operation names its messages by UID, and a UID names a message only
+// under its folder's UIDVALIDITY. When a server resets a folder, the same
+// numbers go to OTHER messages — and the queue replays right after connect,
+// before the folder sync notices. Each scenario below is built so the old UID
+// lands on a DIFFERENT message in the new space: message `a` is expunged, then
+// the space is re-issued, so `b` moves from UID 2 to 1 and `c` from 3 to 2.
+// Replaying "UID 2" blindly would hit `c` instead of `b`.
+
+const A = '<a@uidv.test>';
+const B = '<b@uidv.test>';
+const C = '<c@uidv.test>';
+
+/** INBOX = a(1) b(2) c(3) under UIDVALIDITY 1, plus the special folders. */
+async function makeResetServer(options: FakeImapServerOptions = {}) {
+  const server = new FakeImapServer(options);
+  await server.connect();
+  server.addFolder('INBOX', { uidValidity: 1 });
+  server.addFolder('Trash', { specialUse: '\\Trash', uidValidity: 1 });
+  server.addFolder('Archive', { specialUse: '\\Archive', uidValidity: 1 });
+  server.addMessage('INBOX', { messageId: A });
+  server.addMessage('INBOX', { messageId: B });
+  server.addMessage('INBOX', { messageId: C });
+  server.addMessages('Trash', 4); // a moved message gets a DIFFERENT dest UID
+  return server;
+}
+
+/** The server rebuilt INBOX: `a` gone, b → UID 1, c → UID 2. */
+function resetInbox(server: FakeImapServer, validity = 2): void {
+  server.expungeOnServer('INBOX', 1);
+  server.bumpUidValidity('INBOX', validity);
+}
+
+/** The server's UID for a Message-ID in a folder (test-side lookup). */
+async function uidOf(server: FakeImapServer, path: string, messageId: string): Promise<number | undefined> {
+  await server.selectFolder(path);
+  const map = await server.fetchMessageIdToUidMap(path);
+  return map.get(messageId.replace(/[<>]/g, '').toLowerCase());
+}
+
+/** A harness whose local rows mirror INBOX in UID space 1 (rows a/b/c). */
+async function makeResetHarness(options: FakeImapServerOptions = {}) {
+  const h = await makeHarness({ server: await makeResetServer(options) });
+  h.storage.addEmail({ id: 'a', folderId: 'f-INBOX', uid: 1, messageId: A, createdAt: 0 });
+  h.storage.addEmail({ id: 'b', folderId: 'f-INBOX', uid: 2, messageId: B, createdAt: 0 });
+  h.storage.addEmail({ id: 'c', folderId: 'f-INBOX', uid: 3, messageId: C, createdAt: 0 });
+  return h;
+}
+
+describe('OperationQueue — UID space: queued operations across a UIDVALIDITY change', () => {
+  // Regression: an offline mark-read replayed by bare UID after the server
+  // reset flagged a DIFFERENT message (c) and left the intended one (b) unread.
+  it('a queued mark-read lands on the message it was queued for, found by Message-ID', async () => {
+    const h = await makeResetHarness();
+    h.state.connected = false;
+    expect(await h.queue.markAsRead('INBOX', 2)).toBe('queued');
+    expect(h.storage.rows()[0].uidValidity).toBe(1); // the space is recorded with the row
+
+    resetInbox(h.server);
+    h.state.connected = true;
+    expect(await h.queue.processQueue()).toEqual({ success: 1, failed: 0 });
+
+    expect(h.server.flagsOf('INBOX', (await uidOf(h.server, 'INBOX', B))!)).toEqual(['\\Seen']);
+    expect(h.server.flagsOf('INBOX', (await uidOf(h.server, 'INBOX', C))!)).toEqual([]); // never touched
+    expect(h.storage.rows()).toHaveLength(0);
+  });
+
+  // Regression (data loss): a queued permanent delete replayed by bare UID
+  // expunged a different message after the reset.
+  it('a queued delete expunges the intended message only', async () => {
+    const h = await makeResetHarness();
+    h.state.connected = false;
+    await h.queue.delete('INBOX', 2);
+
+    resetInbox(h.server);
+    h.state.connected = true;
+    await h.queue.processQueue();
+
+    expect(await uidOf(h.server, 'INBOX', B)).toBeUndefined(); // b deleted
+    expect(await uidOf(h.server, 'INBOX', C)).toBe(2);           // c survived
+  });
+
+  // Regression: a queued move-to-Trash replayed by bare UID trashed another
+  // message; with the row id it carries it must move the right one and write
+  // the destination UID back onto the right row.
+  it('a queued move that carries its row ids moves the intended message and remaps that row', async () => {
+    const h = await makeResetHarness();
+    h.storage.addFolder('Trash');
+    const row = h.storage.emails.find((e) => e.id === 'b')!;
+    row.folderId = 'f-Trash'; row.uid = null; // the IPC moves the row first, uid cleared
+    h.state.connected = false;
+    await h.queue.bulkMoveToTrash('INBOX', [2], ['b']);
+
+    resetInbox(h.server);
+    h.state.connected = true;
+    expect(await h.queue.processQueue()).toEqual({ success: 1, failed: 0 });
+
+    expect(await uidOf(h.server, 'INBOX', B)).toBeUndefined();
+    expect(await uidOf(h.server, 'INBOX', C)).toBe(2);           // c stayed in INBOX
+    const trashUid = await uidOf(h.server, 'Trash', B);
+    expect(trashUid).toBeDefined();
+    expect(row.uid).toBe(trashUid);                              // b's row, b's new UID
+    expect(h.storage.emails.find((e) => e.id === 'c')!.uid).toBe(3); // c's row untouched
+  });
+
+  // A caller that re-files the row (clearing its uid) and does NOT pass its id
+  // leaves nothing to search for. Safe outcome: nothing moves, the row is
+  // dropped with a log line, and the next sync shows the message where the
+  // server has it. (Every caller in the app passes the id; this is the net.)
+  it('a queued archive with no way to identify its message is dropped, never sent by bare UID', async () => {
+    const h = await makeResetHarness();
+    const row = h.storage.emails.find((e) => e.id === 'b')!;
+    row.folderId = 'f-Archive'; row.uid = null; // re-filed locally: the storage clears the uid
+    h.state.connected = false;
+    await h.queue.bulkArchive('INBOX', [2]);
+
+    resetInbox(h.server);
+    h.state.connected = true;
+    const logs = captureLogs({ setLogSink, setLogLevel, getLogLevel });
+    try {
+      expect(await h.queue.processQueue()).toEqual({ success: 1, failed: 0 });
+      expect(logs.containing('UIDVALIDITY changed (1 -> 2)')).toHaveLength(1);
+      expect(logs.containing('0 of 1 message(s) found again by Message-ID, 1 dropped')).toHaveLength(1);
+    } finally {
+      logs.stop();
+    }
+    expect(h.server.callCount('moveMessages')).toBe(0);
+    expect(h.server.uidsIn('Archive')).toEqual([]);
+    expect(await uidOf(h.server, 'INBOX', C)).toBe(2);
+    expect(h.storage.rows()).toHaveLength(0); // dropped, not left to retry forever
+  });
+
+  // Once the folder has been re-keyed locally, the local row at the old number
+  // belongs to the NEW space (here: c). The Message-ID recorded at queue time
+  // still finds b; the re-keyed rows are never consulted.
+  it('after the local re-key, the recorded Message-ID still finds the message; the re-keyed rows are not trusted', async () => {
+    const h = await makeResetHarness();
+    h.state.connected = false;
+    await h.queue.markAsRead('INBOX', 2);
+    expect(h.storage.rows()[0].messageId).toBe(B); // recorded from the row at queue time
+
+    resetInbox(h.server);
+    // The folder sync ran first: stored space 2, rows re-keyed (c now holds UID 2).
+    (h.storage.folders.get('INBOX') as unknown as { uidValidity: number }).uidValidity = 2;
+    h.storage.emails.splice(0, h.storage.emails.length,
+      { id: 'b2', folderId: 'f-INBOX', uid: 1, messageId: B, createdAt: 0 },
+      { id: 'c2', folderId: 'f-INBOX', uid: 2, messageId: C, createdAt: 0 });
+    h.state.connected = true;
+    await h.queue.processQueue();
+
+    expect(h.server.flagsOf('INBOX', 1)).toEqual(['\\Seen']); // b
+    expect(h.server.flagsOf('INBOX', 2)).toEqual([]);         // c NOT flagged
+    expect(h.storage.rows()).toHaveLength(0);
+  });
+
+  // The same, for an op with no recorded Message-ID (its row had none): the
+  // re-keyed row at the old number must be refused, never trusted.
+  it('after the local re-key, an op with nothing recorded is not resolved through the re-keyed rows', async () => {
+    const h = await makeResetHarness();
+    h.storage.emails.find((e) => e.id === 'b')!.messageId = null;
+    h.state.connected = false;
+    await h.queue.markAsRead('INBOX', 2);
+    expect(h.storage.rows()[0].messageId).toBeNull();
+
+    resetInbox(h.server);
+    (h.storage.folders.get('INBOX') as unknown as { uidValidity: number }).uidValidity = 2;
+    h.storage.emails.splice(0, h.storage.emails.length,
+      { id: 'b2', folderId: 'f-INBOX', uid: 1, messageId: B, createdAt: 0 },
+      { id: 'c2', folderId: 'f-INBOX', uid: 2, messageId: C, createdAt: 0 });
+    h.state.connected = true;
+    await h.queue.processQueue();
+
+    expect(h.server.flagsOf('INBOX', 1)).toEqual([]);
+    expect(h.server.flagsOf('INBOX', 2)).toEqual([]); // c NOT flagged
+    expect(h.storage.rows()).toHaveLength(0);
+  });
+
+  // SEARCH HEADER is a substring match. A hit whose envelope carries another
+  // Message-ID (here one containing ours) must not be acted on.
+  it('a search hit whose Message-ID only CONTAINS the wanted one is not acted on', async () => {
+    const server = new FakeImapServer();
+    await server.connect();
+    server.addFolder('INBOX', { uidValidity: 1 });
+    server.addMessage('INBOX', { messageId: '<x-b@uidv.test>' });
+    const h = await makeHarness({ server });
+    h.storage.addEmail({ id: 'b', folderId: 'f-INBOX', uid: 7, messageId: '<b@uidv.test>', createdAt: 0 });
+    h.state.connected = false;
+    await h.queue.markAsRead('INBOX', 7);
+    server.bumpUidValidity('INBOX', 2);
+    h.state.connected = true;
+    await h.queue.processQueue();
+
+    expect(server.flagsOf('INBOX', 1)).toEqual([]);
+    expect(server.callCount('search')).toBe(1);
+  });
+
+  it('two messages carrying the same Message-ID are ambiguous: neither is touched', async () => {
+    const h = await makeResetHarness();
+    h.state.connected = false;
+    await h.queue.markAsRead('INBOX', 2);
+    resetInbox(h.server);
+    h.server.addMessage('INBOX', { messageId: B }); // a duplicate copy
+    h.state.connected = true;
+    await h.queue.processQueue();
+
+    for (const uid of h.server.uidsIn('INBOX')) expect(h.server.flagsOf('INBOX', uid)).toEqual([]);
+  });
+
+  // The common case must cost nothing extra: same space → no SEARCH, no FETCH.
+  it('when the UID space is unchanged the UIDs are used as they are (no lookup)', async () => {
+    const h = await makeResetHarness();
+    h.state.connected = false;
+    await h.queue.markAsRead('INBOX', 2);
+    h.state.connected = true;
+    await h.queue.processQueue();
+
+    expect(h.server.flagsOf('INBOX', 2)).toEqual(['\\Seen']);
+    expect(h.server.callCount('search')).toBe(0);
+    expect(h.server.callCount('fetchMessagesByUID')).toBe(0);
+  });
+
+  // An immediate (online) action whose folder the server reset since the last
+  // sync is checked the same way as a replay.
+  it('an immediate action is checked too: online mark-read after an unseen reset', async () => {
+    const h = await makeResetHarness();
+    resetInbox(h.server);
+    expect(await h.queue.markAsRead('INBOX', 2)).toBe('success');
+    expect(h.server.flagsOf('INBOX', (await uidOf(h.server, 'INBOX', B))!)).toEqual(['\\Seen']);
+    expect(h.server.flagsOf('INBOX', (await uidOf(h.server, 'INBOX', C))!)).toEqual([]);
+  });
+
+  it('a pooled (leased) flag op is checked on its own connection', async () => {
+    const h = await makeResetHarness();
+    resetInbox(h.server);
+    const pooled = { client: h.server, release: vi.fn(), poison: vi.fn() };
+    const q = new OperationQueue();
+    q.initialize({ client: h.server as any, storage: h.storage as any, isConnected: () => true, isSyncing: () => true, acquireConnection: async () => pooled });
+
+    expect(await q.markAsRead('INBOX', 2)).toBe('success');
+    expect(h.server.flagsOf('INBOX', (await uidOf(h.server, 'INBOX', B))!)).toEqual(['\\Seen']);
+    expect(h.server.flagsOf('INBOX', (await uidOf(h.server, 'INBOX', C))!)).toEqual([]);
+    expect(pooled.release).toHaveBeenCalledOnce();
+  });
+
+  // Transient vs permanent: a connection blip while looking the message up must
+  // re-queue the op (no retry burned, nothing dropped), not lose it.
+  it('a connection error during the lookup re-queues the op; the next drain applies it once', async () => {
+    const h = await makeResetHarness();
+    h.state.connected = false;
+    await h.queue.markAsRead('INBOX', 2);
+    resetInbox(h.server);
+    h.state.connected = true;
+    failFirst(h.server, 'search', connErr(), 1);
+
+    expect(await h.queue.processQueue()).toEqual({ success: 0, failed: 1 });
+    expect(h.storage.rows()[0]).toMatchObject({ status: 'pending', retryCount: 0 });
+    expect(h.server.flagsOf('INBOX', 1)).toEqual([]);
+
+    expect(await h.queue.processQueue()).toEqual({ success: 1, failed: 0 });
+    expect(h.server.flagsOf('INBOX', (await uidOf(h.server, 'INBOX', B))!)).toEqual(['\\Seen']);
+    expect(h.server.flagsOf('INBOX', (await uidOf(h.server, 'INBOX', C))!)).toEqual([]);
+  });
+
+  it('a permanent lookup failure takes the retry ladder and dead-letters, still touching nothing', async () => {
+    const h = await makeHarness({ server: await makeResetServer(), maxRetries: 2 });
+    h.storage.addEmail({ id: 'b', folderId: 'f-INBOX', uid: 2, messageId: B, createdAt: 0 });
+    h.state.connected = false;
+    await h.queue.markAsRead('INBOX', 2);
+    resetInbox(h.server);
+    h.state.connected = true;
+    failFirst(h.server, 'search', permErr('NO SEARCH not allowed'));
+
+    await h.queue.processQueue();
+    await h.queue.processQueue();
+    expect(h.storage.rows()[0].status).toBe('failed');
+    for (const uid of h.server.uidsIn('INBOX')) expect(h.server.flagsOf('INBOX', uid)).toEqual([]);
+  });
+
+  // Partial run: one op of a batch can be identified, the other cannot.
+  it('a batch applies what it can identify and drops only the rest', async () => {
+    const h = await makeResetHarness();
+    h.storage.emails.find((e) => e.id === 'c')!.messageId = null; // nothing to identify c by
+    h.state.connected = false;
+    await h.queue.bulkMarkAsRead('INBOX', [2, 3]);
+    resetInbox(h.server);
+    h.state.connected = true;
+    await h.queue.processQueue();
+
+    expect(h.server.flagsOf('INBOX', (await uidOf(h.server, 'INBOX', B))!)).toEqual(['\\Seen']);
+    expect(h.server.flagsOf('INBOX', (await uidOf(h.server, 'INBOX', C))!)).toEqual([]);
+    expect(h.storage.rows()).toHaveLength(0);
+  });
+
+  // Crash mid-replay: the row was claimed ('executing') when the app died. The
+  // restart resets it, re-checks the UID space and applies it ONCE; a second
+  // drain is a no-op.
+  it('a crash mid-replay resumes after restart, checked, exactly once', async () => {
+    const h = await makeResetHarness();
+    h.state.connected = false;
+    await h.queue.delete('INBOX', 2);
+    h.storage.rows()[0].status = 'executing'; // claimed, then the process died
+    resetInbox(h.server);
+
+    const restarted = new OperationQueue();
+    restarted.initialize({ client: h.server as any, storage: h.storage as any, isConnected: () => true, isSyncing: () => false });
+    await restarted.loadFromStorage();
+    expect(h.storage.rows()[0].status).toBe('pending');
+    expect(await restarted.processQueue()).toEqual({ success: 1, failed: 0 });
+    expect(await restarted.processQueue()).toEqual({ success: 0, failed: 0 });
+
+    expect(await uidOf(h.server, 'INBOX', B)).toBeUndefined();
+    expect(await uidOf(h.server, 'INBOX', C)).toBe(2);
+  });
+
+  // Lost ACK: the server applied the delete but the row survived (cleanup
+  // failed). The re-run after the reset finds no such message and must not
+  // pick another one.
+  it('an idempotent re-run of an already-applied delete touches nothing else', async () => {
+    const h = await makeResetHarness();
+    h.state.connected = false;
+    await h.queue.delete('INBOX', 2);
+    h.state.connected = true;
+    failFirst(h.storage, 'deletePendingOperationsBatch', new Error('database is locked'), 1);
+    await h.queue.processQueue();          // b expunged under space 1, row retained
+    expect(h.storage.rows()).toHaveLength(1);
+    resetInbox(h.server);                    // a gone too; c → UID 1
+
+    const restarted = new OperationQueue();
+    restarted.initialize({ client: h.server as any, storage: h.storage as any, isConnected: () => true, isSyncing: () => false });
+    await restarted.loadFromStorage();
+    await restarted.processQueue();
+
+    expect(await uidOf(h.server, 'INBOX', C)).toBe(1); // still there
+    expect(h.storage.rows()).toHaveLength(0);
+  });
+
+  // Multi-account: each queue checks against its OWN account's store and server.
+  it('a reset on one account does not change how another account replays', async () => {
+    const one = await makeResetHarness();
+    const two = await makeResetHarness();
+    one.state.connected = false; two.state.connected = false;
+    await one.queue.markAsRead('INBOX', 2);
+    await two.queue.markAsRead('INBOX', 2);
+    resetInbox(one.server);                // only account one's server reset
+    one.state.connected = true; two.state.connected = true;
+    await one.queue.processQueue();
+    await two.queue.processQueue();
+
+    expect(one.server.flagsOf('INBOX', (await uidOf(one.server, 'INBOX', B))!)).toEqual(['\\Seen']);
+    expect(two.server.flagsOf('INBOX', 2)).toEqual(['\\Seen']); // B at its unchanged UID
+    expect(two.server.callCount('search')).toBe(0);
+  });
+
+  // An unreadable store at queue time must neither refuse the action nor pass
+  // for "nothing to check": the op is matched by Message-ID before it runs.
+  it('an unreadable folder record at queue time is matched by Message-ID before anything runs', async () => {
+    const h = await makeResetHarness();
+    const real = h.storage.getFolderByPath.bind(h.storage);
+    let failures = 1;
+    (h.storage as any).getFolderByPath = async (path: string) => {
+      if (failures-- > 0) throw new Error('database is locked');
+      return real(path);
+    };
+    h.state.connected = false;
+    expect(await h.queue.markAsRead('INBOX', 2)).toBe('queued');
+    expect(h.storage.rows()[0].uidValidity).toBeNull();
+    resetInbox(h.server);
+    h.state.connected = true;
+    await h.queue.processQueue();
+
+    expect(h.server.flagsOf('INBOX', (await uidOf(h.server, 'INBOX', B))!)).toEqual(['\\Seen']);
+    expect(h.server.flagsOf('INBOX', (await uidOf(h.server, 'INBOX', C))!)).toEqual([]);
+  });
+
+  // Never log mail text: the lookup line carries counts and UIDVALIDITYs only.
+  it('the lookup never writes a Message-ID to the log', async () => {
+    const h = await makeResetHarness();
+    h.state.connected = false;
+    await h.queue.markAsRead('INBOX', 2);
+    resetInbox(h.server);
+    h.state.connected = true;
+    const logs = captureLogs({ setLogSink, setLogLevel, getLogLevel });
+    try {
+      await h.queue.processQueue();
+      expect(logs.lines.length).toBeGreaterThan(0);
+      expect(logs.containing('uidv.test')).toEqual([]);
+    } finally {
+      logs.stop();
+    }
+  });
+});
+
+describe('OperationQueue — UID space: moves carry the row they are for', () => {
+  // Every UI path re-files the local row BEFORE queuing the server move, and
+  // the storage clears the row's uid when its folder changes. The row's id is
+  // then the only way to know which message the move is for; the queue turns
+  // it into the Message-ID it records, so after a reset the move finds the
+  // message again instead of being dropped (or, before the fix, moving
+  // whatever the old number names).
+  const refile = (h: Harness, id: string, folderId: string) => {
+    const row = h.storage.emails.find((e) => e.id === id)!;
+    row.folderId = folderId; row.uid = null;
+  };
+
+  const cases: Array<{ name: string; dest: string; queue: (h: Harness) => Promise<unknown> }> = [
+    { name: 'archive', dest: 'Archive', queue: (h) => h.queue.archive('INBOX', 2, 'b') },
+    { name: 'bulk archive', dest: 'Archive', queue: (h) => h.queue.bulkArchive('INBOX', [2], ['b']) },
+    { name: 'spam', dest: 'Junk', queue: (h) => h.queue.moveToSpam('INBOX', 2, 'b') },
+    { name: 'bulk spam', dest: 'Junk', queue: (h) => h.queue.bulkMoveToSpam('INBOX', [2], ['b']) },
+    { name: 'trash', dest: 'Trash', queue: (h) => h.queue.moveToTrash('INBOX', 2, 'b') },
+    { name: 'move to a folder', dest: 'Work', queue: (h) => h.queue.move('INBOX', 2, 'Work', 'b') },
+    { name: 'bulk move (not spam)', dest: 'Work', queue: (h) => h.queue.bulkMove('INBOX', [2], 'Work', ['b']) },
+  ];
+
+  it.each(cases)('a $name queued offline lands on the right message after a reset', async ({ dest, queue }) => {
+    const h = await makeResetHarness();
+    h.server.addFolder('Junk', { specialUse: '\\Junk', uidValidity: 1 });
+    h.server.addFolder('Work', { uidValidity: 1 });
+    h.storage.addFolder(dest);
+    refile(h, 'b', `f-${dest}`);
+    h.state.connected = false;
+    await queue(h);
+    expect(h.storage.rows()[0].messageId).toBe(B);
+
+    resetInbox(h.server);
+    h.state.connected = true;
+    expect(await h.queue.processQueue()).toEqual({ success: 1, failed: 0 });
+
+    expect(await uidOf(h.server, 'INBOX', B)).toBeUndefined();
+    expect(await uidOf(h.server, 'INBOX', C)).toBe(2);           // c stayed
+    const destUid = await uidOf(h.server, dest, B);
+    expect(destUid).toBeDefined();
+    expect(h.storage.emails.find((e) => e.id === 'b')!.uid).toBe(destUid); // written back onto b
+    expect(h.storage.emails.find((e) => e.id === 'c')!.uid).toBe(3);       // c's row untouched
+  });
+
+  it('a copy queued offline copies the right message after a reset', async () => {
+    const h = await makeResetHarness();
+    h.server.addFolder('Work', { uidValidity: 1 });
+    h.state.connected = false;
+    await h.queue.copy('INBOX', 2, 'Work', 'b');
+    resetInbox(h.server);
+    h.state.connected = true;
+    await h.queue.processQueue();
+    expect(await uidOf(h.server, 'Work', B)).toBeDefined();
+    expect(await uidOf(h.server, 'Work', C)).toBeUndefined();
+  });
+
+  // A discarded draft: its local row is gone before the delete is queued, so
+  // the handler passes the Message-ID itself.
+  it('a delete queued with its Message-ID (row already gone) expunges the right message after a reset', async () => {
+    const h = await makeResetHarness();
+    h.storage.emails.splice(h.storage.emails.findIndex((e) => e.id === 'b'), 1);
+    h.state.connected = false;
+    await h.queue.delete('INBOX', 2, B);
+    resetInbox(h.server);
+    h.state.connected = true;
+    await h.queue.processQueue();
+    expect(await uidOf(h.server, 'INBOX', B)).toBeUndefined();
+    expect(await uidOf(h.server, 'INBOX', C)).toBe(2);
+  });
+
+  // A row id names the message; the queue must never swap it for whatever row
+  // holds the number (the caller's uid can come from a live search).
+  it('a named row wins over the row that holds the number locally', async () => {
+    const h = await makeResetHarness();
+    h.state.connected = false;
+    await h.queue.move('INBOX', 3, 'Trash', 'b'); // uid 3 is c's locally, but b is meant
+    expect(h.storage.rows()[0].messageId).toBe(B);
+  });
+
+  // Rows still in place need no id from the caller: the queue reads theirs.
+  it('records the Message-ID of a row still at its UID, without the caller naming it', async () => {
+    const h = await makeResetHarness();
+    h.state.connected = false;
+    await h.queue.bulkMarkAsRead('INBOX', [1, 3]);
+    expect(h.storage.rows().map((r) => r.messageId)).toEqual([A, C]);
+  });
+
+  // Recording identity must not cost the batching: single archives queued
+  // offline still go out as ONE command.
+  it('single moves carrying ids still replay as one batched command', async () => {
+    const h = await makeResetHarness();
+    h.storage.addFolder('Archive');
+    refile(h, 'a', 'f-Archive'); refile(h, 'b', 'f-Archive');
+    h.state.connected = false;
+    await h.queue.archive('INBOX', 1, 'a');
+    await h.queue.archive('INBOX', 2, 'b');
+    h.state.connected = true;
+    await h.queue.processQueue();
+    expect(h.server.callCount('moveMessages')).toBe(1);
+    expect(h.server.uidsIn('INBOX')).toEqual([3]);
+  });
+
+  // An unreadable store while recording must not refuse the user's action.
+  it('a failed identity read still queues the action (with nothing recorded)', async () => {
+    const h = await makeResetHarness();
+    (h.storage as any).getRowIdentities = async () => { throw new Error('database is locked'); };
+    h.state.connected = false;
+    expect(await h.queue.archive('INBOX', 2, 'b')).toBe('queued');
+    expect(h.storage.rows()[0].messageId).toBeNull();
+  });
+});
+
+describe('OperationQueue — UID space: operations queued before the space was recorded', () => {
+  /** A row as v1.5.2 wrote it: no uid_validity, a created_at, reloaded on restart. */
+  async function legacyQueue(h: Harness, type: string, uid: number, queuedAt: number, data: unknown = null, folderPath = 'INBOX') {
+    return (await legacyQueueAll(h, [{ type, folderPath, uid, data }], queuedAt)).q;
+  }
+
+  /** Several such rows, then a restart that loads them (as the first 1.5.3 launch). */
+  async function legacyQueueAll(h: Harness, ops: Array<{ type: string; folderPath: string; uid: number; data?: unknown }>, queuedAt: number) {
+    for (const op of ops) {
+      const id = await h.storage.savePendingOperation({ ...op, data: op.data ?? null, retryCount: 0 });
+      h.storage.ops.get(id)!.createdAt = queuedAt;
+    }
+    const q = new OperationQueue();
+    q.initialize({ client: h.server as any, storage: h.storage as any, isConnected: () => true, isSyncing: () => false });
+    await q.loadFromStorage();
+    return { q };
+  }
+
+  /** The folder sync's re-key: the stored space becomes the server's, stamped `at`. */
+  function rekey(h: Harness, path: string, uidValidity: number, at: number) {
+    Object.assign(h.storage.folders.get(path)!, { uidValidity, rekeyedAt: at });
+  }
+
+  // Regression: an offline action queued by the previous version, replayed after
+  // a reset, must still reach the message it was queued for.
+  it('is re-resolved by Message-ID through the local row it was queued against', async () => {
+    const h = await makeResetHarness();
+    const q = await legacyQueue(h, 'markRead', 2, 100);
+    resetInbox(h.server);
+    await q.processQueue();
+
+    expect(h.server.flagsOf('INBOX', (await uidOf(h.server, 'INBOX', B))!)).toEqual(['\\Seen']);
+    expect(h.server.flagsOf('INBOX', (await uidOf(h.server, 'INBOX', C))!)).toEqual([]);
+  });
+
+  // CHANGED: the re-key is now known from the folder's recorded `rekeyedAt`,
+  // not inferred from the age of its rows. The folder was re-keyed (space 2)
+  // after the op was queued: its number names another message now (c), so the
+  // op is dropped, never sent by UID or resolved through the re-synced row.
+  it('is dropped when the folder was re-keyed after it was queued', async () => {
+    const h = await makeResetHarness();
+    const q = await legacyQueue(h, 'delete', 2, 100);
+    resetInbox(h.server);
+    rekey(h, 'INBOX', 2, 500);
+    h.storage.emails.splice(0, h.storage.emails.length,
+      { id: 'b2', folderId: 'f-INBOX', uid: 1, messageId: B, createdAt: 500 },
+      { id: 'c2', folderId: 'f-INBOX', uid: 2, messageId: C, createdAt: 500 });
+    await q.processQueue();
+
+    expect(await uidOf(h.server, 'INBOX', B)).toBe(1);
+    expect(await uidOf(h.server, 'INBOX', C)).toBe(2); // the message now at UID 2 survived
+    expect(h.storage.rows()).toHaveLength(0);
+  });
+
+  // No reset pending and no re-key recorded since the op (an earlier one is
+  // fine): the UID means what it meant, so the op runs by UID as 1.5.2 would
+  // have — no lookup.
+  it('runs by UID when the folder has not been re-keyed since', async () => {
+    const h = await makeResetHarness();
+    h.storage.folders.get('INBOX')!.rekeyedAt = 50; // before the op
+    const q = await legacyQueue(h, 'markStarred', 3, 100);
+    await q.processQueue();
+    expect(h.server.flagsOf('INBOX', 3)).toEqual(['\\Flagged']);
+    expect(h.server.callCount('search')).toBe(0);
+  });
+
+  // THE upgrade case: an offline archive queued by 1.5.2, whose row the
+  // handler had already re-filed (uid cleared, no row id recorded). With no
+  // reset and the folder unchanged since, it must still run — not be dropped
+  // for want of a Message-ID.
+  it('an offline archive from 1.5.2 with its row already re-filed still archives the right message', async () => {
+    const h = await makeResetHarness();
+    const b = h.storage.emails.find((e) => e.id === 'b')!;
+    b.folderId = 'f-Archive'; b.uid = null;
+    const q = await legacyQueue(h, 'archive', 2, 100);
+    expect(await q.processQueue()).toEqual({ success: 1, failed: 0 });
+
+    expect(await uidOf(h.server, 'INBOX', B)).toBeUndefined();
+    expect(await uidOf(h.server, 'Archive', B)).toBeDefined();
+    expect(await uidOf(h.server, 'INBOX', C)).toBe(3);
+  });
+
+  // Regression (the user's offline actions silently undone by the upgrade):
+  // 1.5.2 re-filed or deleted EVERY local row these actions were about, so the
+  // source folder holds no row older than them. That proves nothing about a
+  // re-key: they must still run by UID, not be dropped and the mail come back.
+  it('inbox zero: archiving everything offline in 1.5.2 still archives it all after the upgrade', async () => {
+    const h = await makeResetHarness();
+    for (const row of h.storage.emails) { row.folderId = 'f-Archive'; row.uid = null; }
+    const { q } = await legacyQueueAll(h, [1, 2, 3].map((uid) => ({ type: 'archive', folderPath: 'INBOX', uid })), 100);
+
+    expect(await q.processQueue()).toEqual({ success: 3, failed: 0 });
+    expect(h.server.uidsIn('INBOX')).toEqual([]);
+    for (const id of [A, B, C]) expect(await uidOf(h.server, 'Archive', id)).toBeDefined();
+    expect(h.storage.rows()).toHaveLength(0);
+  });
+
+  it('Not spam on the whole Spam folder offline in 1.5.2 still moves it all to the Inbox', async () => {
+    const h = await makeResetHarness();
+    h.server.addFolder('Junk', { specialUse: '\\Junk', uidValidity: 7 });
+    const d = h.server.addMessage('Junk', { messageId: '<d@uidv.test>' });
+    const e = h.server.addMessage('Junk', { messageId: '<e@uidv.test>' });
+    h.storage.addFolder('Junk', { uidValidity: 7 });
+    // 1.5.2 re-filed both rows to INBOX (uid cleared) before queuing the moves.
+    h.storage.addEmail({ id: 'd', folderId: 'f-INBOX', uid: null, messageId: '<d@uidv.test>', createdAt: 0 });
+    h.storage.addEmail({ id: 'e', folderId: 'f-INBOX', uid: null, messageId: '<e@uidv.test>', createdAt: 0 });
+    const { q } = await legacyQueueAll(h, [d, e].map((uid) => ({ type: 'move', folderPath: 'Junk', uid, data: { destPath: 'INBOX' } })), 100);
+
+    expect(await q.processQueue()).toEqual({ success: 2, failed: 0 });
+    expect(h.server.uidsIn('Junk')).toEqual([]);
+    expect(await uidOf(h.server, 'INBOX', '<d@uidv.test>')).toBeDefined();
+    expect(await uidOf(h.server, 'INBOX', '<e@uidv.test>')).toBeDefined();
+    // The op names no row: the INBOX rows that happen to hold the Junk numbers
+    // (a = 1, b = 2) are other messages and get no destination UID written.
+    expect(h.storage.emails.find((r) => r.id === 'a')!.uid).toBe(1);
+    expect(h.storage.emails.find((r) => r.id === 'b')!.uid).toBe(2);
+    expect(h.storage.updateEmail).not.toHaveBeenCalled();
+  });
+
+  it('emptying Trash offline in 1.5.2 still deletes it all after the upgrade', async () => {
+    const h = await makeResetHarness(); // Trash holds UIDs 1..4, space 1
+    h.storage.addFolder('Trash', { uidValidity: 1 }); // 1.5.2 deleted the rows themselves
+    const { q } = await legacyQueueAll(h, [1, 2, 3, 4].map((uid) => ({ type: 'delete', folderPath: 'Trash', uid })), 100);
+
+    expect(await q.processQueue()).toEqual({ success: 4, failed: 0 });
+    expect(h.server.uidsIn('Trash')).toEqual([]);
+    expect(h.server.uidsIn('INBOX')).toEqual([1, 2, 3]); // nothing else touched
+  });
+
+  // Regression (the reverse): a re-key KEEPS a row that had no UID (here k, a
+  // message moved into INBOX whose UID had not been written back), and the
+  // re-sync gives it a UID in the NEW space while it keeps its old created_at.
+  // The first drain after the upgrade fails on a connection blip; the sync then
+  // re-keys; the second drain must not run the old op by bare UID — 3 named c
+  // when it was queued and names k now — nor resolve it through k's row.
+  it('a re-key between two drains: the old op is never sent by bare UID into the new space', async () => {
+    const h = await makeResetHarness();
+    const K = '<k@uidv.test>';
+    h.storage.addEmail({ id: 'k', folderId: 'f-INBOX', uid: null, messageId: K, createdAt: 0 });
+    const q = await legacyQueue(h, 'archive', 3, 100);
+    failFirst(h.server, 'moveMessages', connErr(), 1);
+    expect(await q.processQueue()).toEqual({ success: 0, failed: 1 }); // re-queued
+    expect(h.storage.rows()[0]).toMatchObject({ status: 'pending', retryCount: 0 });
+
+    // The server rebuilt INBOX (a gone, b → 1, c → 2) and k arrived as 3; the
+    // folder sync re-keyed: c's old row went, k was kept and re-linked at 3.
+    resetInbox(h.server);
+    expect(h.server.addMessage('INBOX', { messageId: K })).toBe(3);
+    rekey(h, 'INBOX', 2, 500);
+    h.storage.emails.splice(h.storage.emails.findIndex((e) => e.id === 'c'), 1);
+    h.storage.emails.find((e) => e.id === 'k')!.uid = 3;
+
+    await q.processQueue();
+
+    expect(h.server.uidsIn('Archive')).toEqual([]);           // nothing archived
+    expect(await uidOf(h.server, 'INBOX', K)).toBe(3);         // k untouched
+    expect(await uidOf(h.server, 'INBOX', C)).toBe(2);
+    expect(h.storage.rows()).toHaveLength(0);                  // dropped, not retried forever
+  });
+
+  // What remains: the same op when the server HAS reset the folder. Nothing
+  // records which message it was, the old number names another one now, and
+  // the row no longer carries a UID — so it is dropped, never guessed.
+  it('the same archive after a reset is dropped (nothing identifies it), never sent by bare UID', async () => {
+    const h = await makeResetHarness();
+    const b = h.storage.emails.find((e) => e.id === 'b')!;
+    b.folderId = 'f-Archive'; b.uid = null;
+    const q = await legacyQueue(h, 'archive', 2, 100);
+    resetInbox(h.server);
+    await q.processQueue();
+
+    expect(h.server.callCount('moveMessages')).toBe(0);
+    expect(await uidOf(h.server, 'INBOX', C)).toBe(2);
+    expect(h.storage.rows()).toHaveLength(0);
+  });
+
+  // A row that does not say when it was queued cannot be checked against the
+  // folder's re-key time: it is never trusted by UID (and, with nothing else
+  // to identify it, dropped).
+  it('a row with no queue time is never trusted by UID', async () => {
+    const h = await makeResetHarness();
+    const id = await h.storage.savePendingOperation({ type: 'delete', folderPath: 'INBOX', uid: 2, data: null, retryCount: 0 });
+    (h.storage.ops.get(id) as { createdAt?: number }).createdAt = undefined;
+    const q = new OperationQueue();
+    q.initialize({ client: h.server as any, storage: h.storage as any, isConnected: () => true, isSyncing: () => false });
+    await q.loadFromStorage();
+    await q.processQueue();
+    expect(h.server.uidsIn('INBOX')).toEqual([1, 2, 3]);
+    expect(h.server.callCount('expunge')).toBe(0);
+  });
+
+  // CHANGED (setup only): the unreadable read is now the folder record the
+  // re-key time comes from. A failed read is not proof: verify instead.
+  it('an unreadable store is not proof the folder is unchanged', async () => {
+    const h = await makeResetHarness();
+    const real = h.storage.getFolderByPath.bind(h.storage);
+    let failures = 1;
+    (h.storage as any).getFolderByPath = async (path: string) => {
+      if (failures-- > 0) throw new Error('database is locked');
+      return real(path);
+    };
+    const q = await legacyQueue(h, 'markStarred', 3, 100);
+    await q.processQueue();
+    expect(h.server.callCount('search')).toBe(1);               // looked it up instead
+    expect(h.server.flagsOf('INBOX', 3)).toEqual(['\\Flagged']); // and found it
+  });
+});
+
+describe('OperationQueue — a delete addressed by Message-ID alone (no UID known)', () => {
+  // A Gmail draft filed under All Mail has no Drafts UID locally; an offline
+  // discard of it queued nothing, so its server copy re-synced: "the draft
+  // came back". It is now queued by its Message-ID and found in Drafts when it
+  // runs.
+  const G = '<gmail-draft@uidv.test>';
+  const H = '<other-draft@uidv.test>';
+
+  async function draftsHarness() {
+    const h = await makeResetHarness();
+    h.server.addFolder('Drafts', { specialUse: '\\Drafts', uidValidity: 4 });
+    h.server.addMessage('Drafts', { messageId: H }); // 1: another draft
+    h.server.addMessage('Drafts', { messageId: G }); // 2: the discarded one
+    h.storage.addFolder('Drafts', { uidValidity: 4 });
+    return h;
+  }
+
+  it('an offline discard queues a delete that finds the draft by its Message-ID and removes only it', async () => {
+    const h = await draftsHarness();
+    h.state.connected = false;
+    expect(await h.queue.delete('Drafts', 0, G)).toBe('queued');
+    const [row] = h.storage.rows();
+    expect(row.uid).toBeLessThan(0);              // never a server UID
+    expect(row.messageId).toBe(G);
+    expect([...await h.queue.getPendingUids('Drafts')]).toEqual([]); // protects no real UID
+
+    h.state.connected = true;
+    expect(await h.queue.processQueue()).toEqual({ success: 1, failed: 0 });
+    expect(await uidOf(h.server, 'Drafts', G)).toBeUndefined();
+    expect(await uidOf(h.server, 'Drafts', H)).toBe(1);
+    expect(h.storage.rows()).toHaveLength(0);
+  });
+
+  // Each discarded draft is its own operation (the table is unique on
+  // type + folder + uid: a shared "uid 0" made the second replace the first),
+  // and discarding the same draft twice is one.
+  it('two drafts queue two deletes; the same draft twice queues one', async () => {
+    const h = await draftsHarness();
+    h.state.connected = false;
+    await h.queue.delete('Drafts', 0, G);
+    await h.queue.delete('Drafts', 0, H);
+    await h.queue.delete('Drafts', 0, G);
+    expect(h.storage.rows().map((r) => r.messageId).sort()).toEqual([H, G].sort());
+
+    h.state.connected = true;
+    await h.queue.processQueue();
+    expect(h.server.uidsIn('Drafts')).toEqual([]);
+  });
+
+  // Online, and batched with a delete by UID in the same folder.
+  it('runs at once when online, alongside deletes by UID', async () => {
+    const h = await draftsHarness();
+    h.server.addMessage('Drafts', { messageId: '<third@uidv.test>' }); // 3
+    expect(await h.queue.delete('Drafts', 0, G)).toBe('success');
+    expect(await h.queue.delete('Drafts', 3)).toBe('success');
+    expect(h.server.uidsIn('Drafts')).toEqual([1]);
+  });
+
+  // Still the right draft after Drafts was renumbered before it ran.
+  it('finds the draft after a UIDVALIDITY reset of Drafts', async () => {
+    const h = await draftsHarness();
+    h.state.connected = false;
+    await h.queue.delete('Drafts', 0, G);
+    h.server.bumpUidValidity('Drafts', 9); // H → 1, G → 2 again, new space
+    h.state.connected = true;
+    await h.queue.processQueue();
+    expect(await uidOf(h.server, 'Drafts', G)).toBeUndefined();
+    expect(await uidOf(h.server, 'Drafts', H)).toBe(1);
+  });
+
+  // A draft that never reached the server: nothing to find, nothing deleted,
+  // and the op is done — never dead-lettered, never retried forever.
+  it('a Message-ID the folder does not hold deletes nothing and is not retried', async () => {
+    const h = await draftsHarness();
+    h.state.connected = false;
+    await h.queue.delete('Drafts', 0, '<never-uploaded@uidv.test>');
+    h.state.connected = true;
+    expect(await h.queue.processQueue()).toEqual({ success: 1, failed: 0 });
+    expect(h.server.uidsIn('Drafts')).toEqual([1, 2]);
+    expect(h.storage.rows()).toHaveLength(0);
+  });
+
+  // Transient: the lookup's connection drops; the op is kept (no retry burned)
+  // and the next drain deletes the draft once.
+  it('a connection error during the lookup re-queues it; the next drain deletes it once', async () => {
+    const h = await draftsHarness();
+    h.state.connected = false;
+    await h.queue.delete('Drafts', 0, G);
+    h.state.connected = true;
+    failFirst(h.server, 'search', connErr(), 1);
+    expect(await h.queue.processQueue()).toEqual({ success: 0, failed: 1 });
+    expect(h.storage.rows()[0]).toMatchObject({ status: 'pending', retryCount: 0 });
+    expect(await h.queue.processQueue()).toEqual({ success: 1, failed: 0 });
+    expect(h.server.uidsIn('Drafts')).toEqual([1]);
+  });
+
+  // Never mail text in the log: not the Message-ID, not the key derived from it.
+  it('logs neither the Message-ID nor its key', async () => {
+    const h = await draftsHarness();
+    const logs = captureLogs({ setLogSink, setLogLevel, getLogLevel });
+    try {
+      await h.queue.delete('Drafts', 0, G);
+      expect(logs.containing('gmail-draft')).toEqual([]);
+      expect(logs.containing(String(messageIdOperationKey(G)))).toEqual([]);
+      expect(logs.containing('queued by Message-ID').length).toBeGreaterThan(0);
+    } finally {
+      logs.stop();
+    }
+  });
+
+  // Neither a UID nor a Message-ID: nothing identifies the message, so
+  // nothing is sent — never "UID 0" (or any non-UID number) to the server.
+  it('a delete with neither a UID nor a Message-ID sends nothing', async () => {
+    const h = await draftsHarness();
+    h.server.setFlagsOnServer('Drafts', 1, ['\\Deleted']); // another app's, kept
+    expect(await h.queue.delete('Drafts', 0)).toBe('success');
+    expect(h.server.callCount('deleteMessages')).toBe(0);
+    expect(h.server.callCount('expunge')).toBe(0);
+    expect(h.server.uidsIn('Drafts')).toEqual([1, 2]);
+  });
+
+  it('the key is negative, stable, and the same for any spelling of the Message-ID', () => {
+    const key = messageIdOperationKey(G);
+    expect(key).toBeLessThan(0);
+    expect(Number.isSafeInteger(key)).toBe(true);
+    expect(messageIdOperationKey('GMAIL-DRAFT@uidv.test')).toBe(key);
+    expect(messageIdOperationKey(H)).not.toBe(key);
+  });
+});
+
+describe('OperationQueue — permanent delete expunges only its own messages', () => {
+  // Regression (data loss): the delete op sent STORE \Deleted then a plain
+  // EXPUNGE, which removes EVERY \Deleted message in the folder — including
+  // mail another client marked deleted and kept.
+  it('with UIDPLUS: UID EXPUNGE of exactly the target; other \\Deleted mail stays', async () => {
+    const h = await makeHarness({ server: await makeServer({ capabilities: ['IMAP4rev1', 'UIDPLUS'] }) });
+    h.server.setFlagsOnServer('INBOX', 3, ['\\Deleted']); // another client's, kept
+    expect(await h.queue.delete('INBOX', 1)).toBe('success');
+
+    expect(h.server.uidsIn('INBOX')).toEqual([2, 3]);
+    expect(h.server.callCount('expungeUids')).toBe(1);
+    expect(h.server.callCount('expunge')).toBe(0);
+  });
+
+  // Without UIDPLUS the only EXPUNGE is mailbox-wide: other \Deleted mail is
+  // unmarked for it and marked again, so only the target goes.
+  it('without UIDPLUS: other \\Deleted mail is kept out of the EXPUNGE and marked deleted again', async () => {
+    const h = await makeHarness(); // the default fake has no UIDPLUS
+    h.server.setFlagsOnServer('INBOX', 3, ['\\Deleted']);
+    expect(await h.queue.delete('INBOX', 1)).toBe('success');
+
+    expect(h.server.uidsIn('INBOX')).toEqual([2, 3]);
+    expect(h.server.flagsOf('INBOX', 3)).toEqual(['\\Deleted']); // still marked, as its client left it
+    expect(h.server.callCount('expunge')).toBe(1);
+    expect(h.storage.rows()).toHaveLength(0);
+  });
+
+  // Interrupted run: the EXPUNGE fails mid-way. The other mail is marked again,
+  // nothing is lost, and the op stays queued for the next drain.
+  it('without UIDPLUS: a failed EXPUNGE still re-marks the other mail and re-queues the delete', async () => {
+    const h = await makeHarness();
+    h.server.setFlagsOnServer('INBOX', 3, ['\\Deleted']);
+    failFirst(h.server, 'expunge', connErr(), 1);
+    expect(await h.queue.delete('INBOX', 1)).toBe('queued');
+    expect(h.server.uidsIn('INBOX')).toEqual([1, 2, 3]);
+    expect(h.server.flagsOf('INBOX', 3)).toEqual(['\\Deleted']);
+
+    await h.queue.processQueue();
+    expect(h.server.uidsIn('INBOX')).toEqual([2, 3]);
+    expect(h.server.flagsOf('INBOX', 3)).toEqual(['\\Deleted']);
+  });
+
+  // The delete went through; a failure to re-mark the others must not report
+  // the user's delete as failed (it would show as a failed action that happened).
+  it('without UIDPLUS: a failure to re-mark the other mail does not fail the delete', async () => {
+    const h = await makeHarness();
+    h.server.setFlagsOnServer('INBOX', 3, ['\\Deleted']);
+    const realAdd = h.server.addFlags.bind(h.server);
+    let adds = 0;
+    (h.server as any).addFlags = async (uids: number[], flags: string[]) => {
+      if (adds++ === 1) throw connErr(); // the 1st is the target's \Deleted, the 2nd the re-mark
+      return realAdd(uids, flags);
+    };
+    expect(await h.queue.delete('INBOX', 1)).toBe('success');
+    expect(h.server.uidsIn('INBOX')).toEqual([2, 3]);
+    expect(h.storage.rows()).toHaveLength(0);
+  });
+
+  // Regression (data loss): another client marks a message deleted while ours
+  // is being set up. The plain EXPUNGE would take it; the check before it
+  // stops instead, nothing is reported done, and the retry deletes only ours.
+  it('without UIDPLUS: mail marked deleted by someone else meanwhile stops the EXPUNGE; the retry deletes only ours', async () => {
+    const h = await makeHarness();
+    h.server.setFlagsOnServer('INBOX', 3, ['\\Deleted']);
+    const realRemove = h.server.removeFlags.bind(h.server);
+    let raced = false;
+    (h.server as any).removeFlags = async (uids: number[], flags: string[]) => {
+      await realRemove(uids, flags);
+      if (!raced) { raced = true; h.server.setFlagsOnServer('INBOX', 2, ['\\Deleted']); } // another app, right now
+    };
+    h.state.connected = false;
+    await h.queue.delete('INBOX', 1);
+    h.state.connected = true;
+
+    expect(await h.queue.processQueue()).toEqual({ success: 0, failed: 1 });
+    expect(h.server.uidsIn('INBOX')).toEqual([1, 2, 3]);           // nothing purged
+    expect(h.server.callCount('expunge')).toBe(0);
+    expect(h.server.flagsOf('INBOX', 3)).toEqual(['\\Deleted']);  // marked again
+    expect(h.storage.rows()[0]).toMatchObject({ status: 'pending', retryCount: 1 });
+
+    await h.queue.processQueue();
+    expect(h.server.uidsIn('INBOX')).toEqual([2, 3]);              // only ours went
+    expect(h.server.flagsOf('INBOX', 2)).toEqual(['\\Deleted']);
+    expect(h.server.flagsOf('INBOX', 3)).toEqual(['\\Deleted']);
+    expect(h.storage.rows()).toHaveLength(0);
+  });
+
+  it('without UIDPLUS: a plain EXPUNGE when the targets are the only \\Deleted mail', async () => {
+    const h = await makeHarness();
+    expect(await h.queue.bulkDelete('INBOX', [1, 2])).toBe('success');
+    expect(h.server.uidsIn('INBOX')).toEqual([3]);
+    expect(h.server.callCount('expunge')).toBe(1);
+  });
+});
+
+describe('OperationQueue — claim before execution (compare-and-set)', () => {
+  // Regression: an op discarded from the Outbox (row deleted) while still in the
+  // in-memory queue was executed anyway on the next drain.
+  it('an op whose row was discarded is not executed', async () => {
+    const h = await makeHarness();
+    h.state.connected = false;
+    await h.queue.markAsRead('INBOX', 1);
+    await h.storage.deletePendingOperation(h.storage.rows()[0].id);
+    h.state.connected = true;
+
+    expect(await h.queue.processQueue()).toEqual({ success: 0, failed: 0 });
+    expect(h.server.flagsOf('INBOX', 1)).toEqual([]);
+    expect(h.server.callCount('addFlags')).toBe(0);
+  });
+
+  it('only the claimed ops of a batch run; the rest of the batch still does', async () => {
+    const h = await makeHarness();
+    h.state.connected = false;
+    await h.queue.bulkMarkAsRead('INBOX', [1, 2]);
+    await h.storage.markPendingOperationFailed(h.storage.rows()[0].id, 'discarded elsewhere');
+    h.state.connected = true;
+
+    expect(await h.queue.processQueue()).toEqual({ success: 1, failed: 0 });
+    expect(h.server.flagsOf('INBOX', 1)).toEqual([]);
+    expect(h.server.flagsOf('INBOX', 2)).toEqual(['\\Seen']);
+  });
+
+  it('an immediate op replaced before its claim reports queued and sends nothing', async () => {
+    const h = await makeHarness();
+    const realClaim = h.storage.claimPendingOperations.bind(h.storage);
+    (h.storage as any).claimPendingOperations = async (ids: number[]) => {
+      for (const id of ids) await h.storage.deletePendingOperation(id); // replaced meanwhile
+      return realClaim(ids);
+    };
+    expect(await h.queue.markAsRead('INBOX', 1)).toBe('queued');
+    expect(await h.queue.bulkMarkAsRead('INBOX', [2])).toBe('queued');
+    expect(h.server.callCount('addFlags')).toBe(0);
+  });
+});
+
+describe('OperationQueue — pending-UID guard across a UID space change', () => {
+  // Regression: after the re-key, an old-space op kept "protecting" its number,
+  // so the sync held back the server flags of the different message holding it.
+  it('an op from an older UID space no longer protects its number', async () => {
+    const h = await makeHarness();
+    h.state.connected = false;
+    await h.queue.markAsRead('INBOX', 2);
+    expect([...await h.queue.getPendingUids('INBOX')]).toEqual([2]);
+
+    (h.storage.folders.get('INBOX') as unknown as { uidValidity: number }).uidValidity = 9; // re-keyed
+    expect([...await h.queue.getPendingUids('INBOX')]).toEqual([]);
+  });
+
+  it('an unreadable store keeps protecting (never reverts the user\'s change on a guess)', async () => {
+    const h = await makeHarness();
+    h.state.connected = false;
+    await h.queue.markAsRead('INBOX', 2);
+    (h.storage as any).getFolderByPath = async () => { throw new Error('database is locked'); };
+    expect([...await h.queue.getPendingUids('INBOX')]).toContain(2);
   });
 });

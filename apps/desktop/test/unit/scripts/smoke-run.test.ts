@@ -1,13 +1,17 @@
 import { describe, expect, it } from 'vitest';
 
 import {
+  RELEASE_DEBUG_REFUSED_EXIT_CODE,
   SMOKE_TEST_OK_MARKER,
+  debugRefusalLaunchArgs,
+  evaluateDebugRefusalRun,
   evaluateSmokeRun,
   expectedElectronVersion,
   reportedElectronVersion,
   smokeLaunchArgs,
 } from '../../../../../scripts/lib/smoke-run.mjs';
 import { SMOKE_TEST_OK_MARKER as APP_MARKER, smokeTestReport } from '../../../electron/services/smoke-test';
+import { RELEASE_DEBUG_REFUSED_EXIT_CODE as APP_REFUSED_CODE, RELEASE_REFUSED_SWITCHES } from '../../../electron/utils/release-debug-guard';
 import desktopPackageJson from '../../../package.json';
 
 /**
@@ -152,5 +156,59 @@ describe('the marker the app prints and the one the launcher looks for', () => {
   // release fails (or, with a looser parser, passes without checking).
   it('carry the Electron version in a form the launcher reads back', () => {
     expect(reportedElectronVersion(`[Main] ${smokeTestReport('44.5.1')} — booted`)).toBe('44.5.1');
+  });
+});
+
+// CASA 6.2.1: the second launch proves each packaged release refuses to start
+// with a debugger port. What breaks if these go red: a release whose debug
+// guard is not running (or crashes instead of refusing) is published.
+describe('the debug-refusal launch', () => {
+  const refusedRun = {
+    code: RELEASE_DEBUG_REFUSED_EXIT_CODE,
+    signal: null,
+    timedOut: false,
+    output: '[ERROR] [release-guard] Refusing to start: … (--remote-debugging-port).',
+    markerText: null,
+    timeoutMs: 120_000,
+  };
+
+  it('passes a release that exited with the refusal code', () => {
+    expect(evaluateDebugRefusalRun(refusedRun)).toEqual({ ok: true, reason: expect.stringContaining('refused') });
+  });
+
+  // THE case: the guard did not run, the app started with the port open and
+  // only the smoke gate stopped it.
+  it('fails a release that started anyway', () => {
+    const result = evaluateDebugRefusalRun({ ...refusedRun, code: 0, markerText: `${SMOKE_TEST_OK_MARKER} electron=44.5.1` });
+    expect(result.ok).toBe(false);
+    expect(result.reason).toContain('STARTED');
+  });
+
+  // Breaks: a crash on launch (any other code, or a signal) is taken as a
+  // refusal and proves nothing about the guard.
+  it('fails a crash, a signal or a hang, naming what happened', () => {
+    expect(evaluateDebugRefusalRun({ ...refusedRun, code: 1 })).toEqual({ ok: false, reason: expect.stringContaining('with code 1') });
+    expect(evaluateDebugRefusalRun({ ...refusedRun, code: null, signal: 'SIGSEGV' })).toEqual({ ok: false, reason: expect.stringContaining('SIGSEGV') });
+    expect(evaluateDebugRefusalRun({ ...refusedRun, code: null, signal: 'SIGKILL', timedOut: true }).ok).toBe(false);
+  });
+
+  // Breaks: a non-zero exit that still printed the smoke marker (the app ran
+  // past the guard) passes.
+  it('fails a run that reached the smoke gate whatever its exit code', () => {
+    expect(evaluateDebugRefusalRun({ ...refusedRun, code: 3, output: `${SMOKE_TEST_OK_MARKER} electron=44.5.1` }).ok).toBe(false);
+  });
+
+  // Breaks: the launch stops passing the switch the guard refuses, or drops
+  // the smoke arguments (Linux then aborts in the sandbox for another reason).
+  it('adds a refused debugging switch to the smoke arguments', () => {
+    for (const platform of ['linux', 'darwin', 'win32']) {
+      expect(debugRefusalLaunchArgs(platform)).toEqual([...smokeLaunchArgs(platform), '--remote-debugging-port=0']);
+    }
+    expect(Object.keys(RELEASE_REFUSED_SWITCHES)).toContain('remote-debugging-port');
+  });
+
+  // Written twice, like the marker: the app's exit code and the launcher's.
+  it('expects exactly the code the app exits with', () => {
+    expect(RELEASE_DEBUG_REFUSED_EXIT_CODE).toBe(APP_REFUSED_CODE);
   });
 });

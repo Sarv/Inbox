@@ -26,6 +26,9 @@ import type {
   FirstSplitSaveRequest,
   FirstSplitSaveResult,
   SpamReason,
+  PendingOperationInput,
+  RowIdentity,
+  RowIdentityQuery,
 } from '@sarvinbox/core';
 import {
   bareSenderAddress,
@@ -900,7 +903,9 @@ export class SQLiteStorage implements IEmailStorage {
    * UIDVALIDITY change on a mirror folder wiped mail out of every folder it
    * belonged to. Unlink-or-delete keeps rows that survive elsewhere (dropping
    * only this folder's tag, repointing the primary) and hard-deletes only rows
-   * that belong to no other folder.
+   * that belong to no other folder. Rows with no server UID (local drafts, sent
+   * copies not yet on the server) are never touched — see
+   * `FolderRepository.invalidateFolderMembership`.
    */
   async deleteEmailsByFolder(folderId: string): Promise<number> {
     this.ensureInitialized();
@@ -1265,7 +1270,7 @@ export class SQLiteStorage implements IEmailStorage {
     return this.folderRepo.unlinkOrDeleteFromFolder(emailIds, folderId);
   }
 
-  async invalidateFolderMembership(folderId: string): Promise<{ unlinked: number; deleted: number }> {
+  async invalidateFolderMembership(folderId: string): Promise<{ unlinked: number; deleted: number; kept: number }> {
     this.ensureInitialized();
     return this.folderRepo.invalidateFolderMembership(folderId);
   }
@@ -2984,25 +2989,25 @@ export class SQLiteStorage implements IEmailStorage {
 
   // ========== Pending Operations ==========
 
-  async savePendingOperation(op: { type: string; folderPath: string; uid: number; data?: any; retryCount: number }): Promise<number> {
+  async savePendingOperation(op: PendingOperationInput): Promise<number> {
     this.ensureInitialized();
     const result = this.db!.prepare(`
-      INSERT OR REPLACE INTO pending_operations (type, folder_path, uid, data, status, retry_count)
-      VALUES (?, ?, ?, ?, 'pending', ?)
-    `).run(op.type, op.folderPath, op.uid, op.data ? JSON.stringify(op.data) : null, op.retryCount);
+      INSERT OR REPLACE INTO pending_operations (type, folder_path, uid, data, status, retry_count, uid_validity, message_id)
+      VALUES (?, ?, ?, ?, 'pending', ?, ?, ?)
+    `).run(op.type, op.folderPath, op.uid, op.data ? JSON.stringify(op.data) : null, op.retryCount, op.uidValidity ?? null, op.messageId ?? null);
     return Number(result.lastInsertRowid);
   }
 
-  async savePendingOperationsBatch(ops: Array<{ type: string; folderPath: string; uid: number; data?: any; retryCount: number }>): Promise<number[]> {
+  async savePendingOperationsBatch(ops: PendingOperationInput[]): Promise<number[]> {
     this.ensureInitialized();
     const ids: number[] = [];
     const insert = this.db!.prepare(`
-      INSERT OR REPLACE INTO pending_operations (type, folder_path, uid, data, status, retry_count)
-      VALUES (?, ?, ?, ?, 'pending', ?)
+      INSERT OR REPLACE INTO pending_operations (type, folder_path, uid, data, status, retry_count, uid_validity, message_id)
+      VALUES (?, ?, ?, ?, 'pending', ?, ?, ?)
     `);
-    const transaction = this.db!.transaction((items: Array<{ type: string; folderPath: string; uid: number; data?: any; retryCount: number }>) => {
+    const transaction = this.db!.transaction((items: PendingOperationInput[]) => {
       for (const op of items) {
-        const result = insert.run(op.type, op.folderPath, op.uid, op.data ? JSON.stringify(op.data) : null, op.retryCount);
+        const result = insert.run(op.type, op.folderPath, op.uid, op.data ? JSON.stringify(op.data) : null, op.retryCount, op.uidValidity ?? null, op.messageId ?? null);
         ids.push(Number(result.lastInsertRowid));
       }
     });
@@ -3010,7 +3015,7 @@ export class SQLiteStorage implements IEmailStorage {
     return ids;
   }
 
-  async getPendingOperations(): Promise<Array<{ id: number; type: string; folderPath: string; uid: number; data: any; status: string; retryCount: number; createdAt: number }>> {
+  async getPendingOperations(): Promise<Array<{ id: number; type: string; folderPath: string; uid: number; data: any; status: string; retryCount: number; createdAt: number; uidValidity: number | null; messageId: string | null }>> {
     this.ensureInitialized();
     // Exclude dead-lettered ('failed') rows — those are surfaced/retried
     // explicitly and must not be auto-reloaded into the live queue on startup.
@@ -3024,6 +3029,8 @@ export class SQLiteStorage implements IEmailStorage {
       status: row.status || 'pending',
       retryCount: row.retry_count,
       createdAt: row.created_at,
+      uidValidity: row.uid_validity ?? null,
+      messageId: row.message_id ?? null,
     }));
   }
 
@@ -3033,19 +3040,66 @@ export class SQLiteStorage implements IEmailStorage {
     // classification operation retains the user's explicit choice until they
     // retry or discard it; otherwise a refresh could erase their choice and
     // send the message back to AI while the failed action remains in the queue.
+    //
+    // Only operations from the folder's CURRENT UID space protect a UID: once a
+    // UIDVALIDITY change has been re-keyed, an older row's number belongs to a
+    // different message, whose server flags it must not hold back. A row with
+    // no recorded space (NULL, pre-v107) or none to record (0) still counts.
     const rows = this.db!.prepare(
       `SELECT DISTINCT uid FROM pending_operations WHERE folder_path = ? AND uid > 0 AND (
         status IN ('pending','executing') OR (status = 'failed' AND type IN (
           'setImportance','setCategorySelection','applyCategoryLabel','removeCategoryLabel'
         ))
+      ) AND (
+        COALESCE(uid_validity, 0) = 0
+        OR uid_validity = COALESCE((SELECT f.uid_validity FROM folders f WHERE f.path = ?), uid_validity)
       )`
-    ).all(folderPath) as Array<{ uid: number }>;
+    ).all(folderPath, folderPath) as Array<{ uid: number }>;
     return rows.map(row => row.uid);
   }
 
   async updatePendingOperationStatus(id: number, status: string): Promise<void> {
     this.ensureInitialized();
     this.db!.prepare('UPDATE pending_operations SET status = ? WHERE id = ?').run(status, id);
+  }
+
+  async getRowIdentities(query: RowIdentityQuery): Promise<RowIdentity[]> {
+    this.ensureInitialized();
+    // Three small columns, never the bodies: the queue reads this for every
+    // action it persists, a bulk one included.
+    const found: RowIdentity[] = [];
+    const run = (where: string, params: unknown[]) => {
+      const rows = this.db!.prepare(`SELECT id, folder_id, uid, message_id FROM emails WHERE ${where}`).all(...params) as Array<{ id: string; folder_id: string; uid: number | null; message_id: string }>;
+      for (const r of rows) found.push({ id: r.id, folderId: r.folder_id, uid: r.uid, messageId: r.message_id });
+    };
+    const chunks = <T>(list: T[]): T[][] => {
+      const out: T[][] = [];
+      for (let i = 0; i < list.length; i += 500) out.push(list.slice(i, i + 500));
+      return out;
+    };
+    if ('ids' in query) {
+      for (const c of chunks(query.ids)) run(`id IN (${c.map(() => '?').join(',')})`, c);
+    } else if ('messageIds' in query) {
+      for (const c of chunks(query.messageIds)) run(`message_id IN (${c.map(() => '?').join(',')})`, c);
+    } else {
+      for (const c of chunks(query.uids)) run(`folder_id = ? AND uid IN (${c.map(() => '?').join(',')})`, [query.folderId, ...c]);
+    }
+    return found;
+  }
+
+  async claimPendingOperations(ids: number[]): Promise<number[]> {
+    this.ensureInitialized();
+    if (ids.length === 0) return [];
+    // Compare-and-set, as claimPendingSend: only a row STILL waiting moves to
+    // 'executing'. A row discarded from the Outbox, dead-lettered, or replaced
+    // by a newer identical action since the queue read it changes nothing, and
+    // the queue must not send its command.
+    const claim = this.db!.prepare("UPDATE pending_operations SET status = 'executing' WHERE id = ? AND status = 'pending'");
+    const claimed: number[] = [];
+    this.db!.transaction((list: number[]) => {
+      for (const id of list) if (claim.run(id).changes > 0) claimed.push(id);
+    })(ids);
+    return claimed;
   }
 
   async updatePendingOperationRetry(id: number, retryCount: number): Promise<void> {
@@ -3096,7 +3150,7 @@ export class SQLiteStorage implements IEmailStorage {
 
   // Cap the dead-letter list so a pathological pile-up can't bloat the settings
   // pane / IPC payload. The true total is available via getQueueStats().failed.
-  async getFailedOperations(limit = 200): Promise<Array<{ id: number; type: string; folderPath: string; uid: number; data: any; status: string; retryCount: number; lastError: string | null; attemptedCommand: string | null; serverResponse: string | null; nextRetryAt: number | null; createdAt: number }>> {
+  async getFailedOperations(limit = 200): Promise<Array<{ id: number; type: string; folderPath: string; uid: number; data: any; status: string; retryCount: number; lastError: string | null; attemptedCommand: string | null; serverResponse: string | null; nextRetryAt: number | null; createdAt: number; uidValidity: number | null; messageId: string | null }>> {
     this.ensureInitialized();
     const rows = this.db!.prepare("SELECT * FROM pending_operations WHERE status = 'failed' ORDER BY created_at DESC LIMIT ?").all(limit) as any[];
     return rows.map(row => ({
@@ -3112,6 +3166,8 @@ export class SQLiteStorage implements IEmailStorage {
       serverResponse: row.server_response ?? null,
       nextRetryAt: row.next_retry_at ?? null,
       createdAt: row.created_at,
+      uidValidity: row.uid_validity ?? null,
+      messageId: row.message_id ?? null,
     }));
   }
 
@@ -3303,6 +3359,19 @@ export class SQLiteStorage implements IEmailStorage {
   async updatePendingSendStatus(id: number, status: string): Promise<void> {
     this.ensureInitialized();
     this.db!.prepare('UPDATE pending_sends SET status = ?, updated_at = unixepoch() WHERE id = ?').run(status, id);
+  }
+
+  async claimPendingSend(id: number, now: number): Promise<boolean> {
+    this.ensureInitialized();
+    // ONE statement, so the check and the claim cannot be split by another
+    // drain: only a send still waiting AND due moves to 'executing'. A second
+    // claimant (another drain, an immediate send racing the timer) changes
+    // nothing and is told so — it must not transmit.
+    const res = this.db!.prepare(`
+      UPDATE pending_sends SET status = 'executing', updated_at = unixepoch()
+       WHERE id = ? AND status = 'pending' AND (next_retry_at IS NULL OR next_retry_at <= ?)
+    `).run(id, now);
+    return res.changes > 0;
   }
 
   async markPendingSendFailed(id: number, lastError: string): Promise<void> {

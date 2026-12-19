@@ -11,6 +11,7 @@ vi.mock('../../../../../src/components/email-list/CategoryBadges', () => ({
 }));
 
 import { createComposeSlice } from '../../../../../src/store/slices/compose-slice';
+import { AttachmentNotSentError } from '../../../../../src/utils/send-failure';
 
 import { sliceOver } from './slice-over';
 
@@ -162,5 +163,48 @@ describe('any other refusal', () => {
     await expect(slice.sendEmail({ ...OPTIONS, sendAt: SEND_AT })).rejects.toThrow(PGP_FAILURE_MESSAGE);
     expect(getState().restoreDraft).toBeNull();
     expect(getState().compose).toMatchObject({ isOpen: false });
+  });
+});
+
+// CASA 5.2.1, outgoing. Breaks: the user said Cancel to main's question about
+// an attachment (a program, or a file whose contents don't match its type) and
+// nothing was queued, but the composer stays closed (the message gone from
+// view), main's note never reaches the user or reaches them as a failure, or
+// something claims a send happened.
+// Changed (2026-12): main no longer refuses a mismatch without asking, so the
+// note here is the declined question's, not the old refusal.
+const ATTACHMENT_REFUSED = { success: false, error: 'Not sent: you chose not to send "report.xls", whose contents don\'t match its file type.', code: 'attachment' as const };
+
+describe('a send main refused over an attachment', () => {
+  it('reopens the composer with its content and reports why', async () => {
+    smtp.sendWithUndo.mockResolvedValueOnce(ATTACHMENT_REFUSED);
+    const { slice, getState } = makeSlice();
+    await expect(slice.sendEmail(OPTIONS)).rejects.toThrow(ATTACHMENT_REFUSED.error);
+    // Main's note, as a note: the caller shows it as written, not as "Failed to send email".
+    smtp.sendWithUndo.mockResolvedValueOnce(ATTACHMENT_REFUSED);
+    await expect(slice.sendEmail(OPTIONS)).rejects.toBeInstanceOf(AttachmentNotSentError);
+
+    expect(getState().restoreDraft).toEqual(popupDraft);
+    expect(getState().compose).toMatchObject({ isOpen: true, mode: 'new' });
+    expect(getState().threadEmails).toEqual([]);
+    expect(getState().pendingSend).toBeNull();
+    expect(getState().sendingStatus).toBe('idle');
+    expect(drafts.delete).not.toHaveBeenCalled();
+  });
+
+  it('does the same for a scheduled send and an inline reply', async () => {
+    smtp.scheduleSend.mockResolvedValueOnce(ATTACHMENT_REFUSED);
+    const { slice, getState } = makeSlice();
+    await expect(slice.sendEmail({ ...OPTIONS, draft: inlineDraft, sendAt: SEND_AT })).rejects.toThrow(new AttachmentNotSentError(ATTACHMENT_REFUSED.error));
+    expect(getState().restoreDraft).toEqual(inlineDraft);
+    expect(getState().compose).toMatchObject({ isOpen: false });
+    expect(drafts.delete).not.toHaveBeenCalled();
+  });
+
+  it('is an ordinary failure when there is no composer to reopen', async () => {
+    smtp.sendWithUndo.mockResolvedValueOnce(ATTACHMENT_REFUSED);
+    const { slice, getState } = makeSlice();
+    await expect(slice.sendEmail({ ...OPTIONS, draft: undefined })).rejects.toThrow(ATTACHMENT_REFUSED.error);
+    expect(getState().restoreDraft).toBeNull();
   });
 });

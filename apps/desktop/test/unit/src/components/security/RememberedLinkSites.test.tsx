@@ -51,6 +51,18 @@ describe('RememberedLinkSites', () => {
     expect(forgetButton(view).disabled).toBe(false);
   });
 
+  // Breaks: the page says every link to a remembered site skips the warning,
+  // when only its https links on the usual port do (CASA 5.1.2 review), or
+  // stops saying that shorteners, http links and unusual ports always ask.
+  it('says only secure links of a remembered site skip the warning', async () => {
+    mount();
+    const view = render(<RememberedLinkSites />);
+    await settle();
+    expect(status(view)).toContain('Their secure (https) links open in your browser without asking.');
+    expect(view.container.textContent).toContain('link-shortening service');
+    expect(view.container.textContent).toContain('and so do links that are not secure (http) or go to an unusual port.');
+  });
+
   // Breaks: singular/plural wording, or "Forget all" offered with nothing to forget.
   it('words one site and none correctly, and disables Forget all at none', async () => {
     mount({ count: { success: true, data: { count: 1 } } });

@@ -91,6 +91,15 @@ function makeFakeStorage() {
     },
     async getAllSends() { return [...rows.values()].map(toRecord); },
     async updatePendingSendStatus(id: number, status: string) { const r = rows.get(id); if (r) r.status = status; },
+    // Mirrors the real SQL compare-and-set: only a send still 'pending' and due
+    // is claimed, and only once (the check and the write are one step here, as
+    // they are one UPDATE there).
+    async claimPendingSend(id: number, nowSec: number) {
+      const r = rows.get(id);
+      if (!r || r.status !== 'pending' || (r.next_retry_at != null && r.next_retry_at > nowSec)) return false;
+      r.status = 'executing';
+      return true;
+    },
     async updatePendingSendAttempt(id: number, retryCount: number, err: string, nextRetryAt: number) {
       const r = rows.get(id); if (r) { r.status = 'pending'; r.retry_count = retryCount; r.next_retry_at = nextRetryAt; r.last_error = err; }
     },
@@ -145,6 +154,30 @@ describe('SendQueue undo-send hold — persist-first, crash-safe', () => {
     expect(storage.rows.has(id)).toBe(true);          // durable immediately
     expect(storage.rows.get(id)!.next_retry_at).toBeGreaterThan(Math.floor(Date.now() / 1000)); // held
     expect(sendFn).not.toHaveBeenCalled();            // not sent yet
+  });
+
+  // Breaks: the mail leaves while Undo is still on screen. The hold used to
+  // end at floor(now) + ceil(hold) — up to a second before now + hold — so a
+  // send made at x.9 s with a 5 s window was due at x+5, and the wake-up drain
+  // at x+5.5 sent it 0.4 s before the window's own timer.
+  it('never ends the hold before the undo window does', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      const sentAt = Date.parse('2026-12-05T09:00:00.900Z');
+      vi.setSystemTime(sentAt);
+      const { id } = await queue.enqueueHeld(PAYLOAD, 5000);
+      expect(storage.rows.get(id)!.next_retry_at! * 1000).toBeGreaterThanOrEqual(sentAt + 5000);
+
+      vi.setSystemTime(sentAt + 4600);                     // the wake-up drain, 0.5 s after x+5
+      await queue.processQueue();
+      expect(sendFn).not.toHaveBeenCalled();               // Undo is still on screen
+
+      vi.setSystemTime(sentAt + 5600);                     // the hold is over
+      await queue.processQueue();
+      expect(sendFn).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('a drain during the hold window (a crash-and-restart) does NOT send early, and does NOT lose it', async () => {
@@ -205,6 +238,165 @@ describe('SendQueue undo-send hold — persist-first, crash-safe', () => {
     await expect(bare.commitHeld(1)).rejects.toThrow(/not initialized/);
     await expect(bare.cancelHeld(1)).rejects.toThrow(/not initialized/);
     await expect(bare.enqueueAndSend(PAYLOAD)).rejects.toThrow(/not initialized/);
+  });
+});
+
+// commitHeld answers for THE send it released. smtp:commitSend passes that
+// answer to the window, which shows "Sent" (or "Message sent.") from it: a
+// commit of an id that names no send used to answer success, and a commit
+// whose message failed for good looked the same as one that went out.
+describe('SendQueue.commitHeld — what became of that send', () => {
+  let storage: ReturnType<typeof makeFakeStorage>;
+  let sendFn: Mock<any[], any>;
+  let connected: boolean;
+  let queue: SendQueue;
+
+  beforeEach(() => {
+    storage = makeFakeStorage();
+    sendFn = vi.fn(async () => ({ success: true, messageId: '<m@x>', needsSentAppend: false }));
+    connected = true;
+    queue = new SendQueue();
+    queue.initialize({ storage: storage as any, sendFn: sendFn as any, isConnected: () => connected });
+  });
+
+  // Breaks: an undo-window commit reports anything but `sent` for mail that went out.
+  it('reports sent for a held send it transmitted', async () => {
+    const { id } = await queue.enqueueHeld(PAYLOAD, 60_000);
+    expect(await queue.commitHeld(id)).toMatchObject({ outcome: 'sent', sent: 1 });
+  });
+
+  // Breaks: THE regression — an id that names no send (never existed, or
+  // already gone) is answered as committed, and nothing else is sent for it.
+  it('reports not-found for an id that names no send, and sends nothing', async () => {
+    expect(await queue.commitHeld(4242)).toEqual({ outcome: 'not-found', sent: 0, queued: 0, failed: 0 });
+    expect(sendFn).not.toHaveBeenCalled();
+  });
+
+  // Breaks: the second commit of a double-fired timer claims a send of its own.
+  // The mail went with the first; the second finds nothing to release.
+  // Changed deliberately (1.5.3): the second commit now answers `sent` — it
+  // is, and this queue saw it go — where it used to answer `not-found`. What
+  // matters is unchanged: nothing is transmitted a second time.
+  it('reports sent on a second commit of the same send, and sends nothing more', async () => {
+    const { id } = await queue.enqueueHeld(PAYLOAD, 60_000);
+    await queue.commitHeld(id);
+    expect(await queue.commitHeld(id)).toEqual({ outcome: 'sent', sent: 0, queued: 0, failed: 0 });
+    expect(sendFn).toHaveBeenCalledTimes(1);
+  });
+
+  // Breaks: THE regression (1.5.3 review). The hold ran out a beat before the
+  // window's commit timer, the wake-up drain sent the mail and deleted its row,
+  // and the commit then found no row: the composer showed nothing for a mail
+  // the recipient already had. A send this queue saw SMTP accept is `sent`.
+  it('reports sent when the drain already sent the held send before the commit came', async () => {
+    const { id } = await queue.enqueueHeld(PAYLOAD, 0);      // the hold has run out
+    await queue.processQueue();                              // the wake-up drain sends it
+    expect(storage.rows.has(id)).toBe(false);
+
+    expect(await queue.commitHeld(id)).toEqual({ outcome: 'sent', sent: 0, queued: 0, failed: 0 });
+    expect(sendFn).toHaveBeenCalledTimes(1);
+  });
+
+  // Breaks: a send that never went — discarded from the Outbox, or a row this
+  // queue never sent — is claimed as sent because its row is gone.
+  it('reports not-found for a held send that was discarded, never sent', async () => {
+    const { id } = await queue.enqueueHeld(PAYLOAD, 60_000);
+    await storage.deletePendingSend(id);                     // Outbox → Discard
+
+    expect((await queue.commitHeld(id)).outcome).toBe('not-found');
+    expect(sendFn).not.toHaveBeenCalled();
+  });
+
+  // Breaks: a send that failed for good before the commit came is not `sent`:
+  // its row stays in the outbox as failed, and the commit reports that.
+  it('reports failed when the drain already refused the held send for good', async () => {
+    sendFn.mockResolvedValueOnce({ success: false, error: '550 no such user', transient: false });
+    const { id } = await queue.enqueueHeld(PAYLOAD, 0);
+    await queue.processQueue();
+
+    expect(await queue.commitHeld(id)).toMatchObject({ outcome: 'failed', error: '550 no such user' });
+    expect(sendFn).toHaveBeenCalledTimes(1);
+  });
+
+  // Multi-account: the record is per queue, and there is one queue per outbox.
+  // Row 1 of another account's outbox is not "sent" because this one's row 1 was.
+  it('answers only for its own outbox: another queue\'s sent id is not-found here', async () => {
+    const other = new SendQueue();
+    other.initialize({ storage: makeFakeStorage() as any, sendFn: sendFn as any, isConnected: () => true });
+    const { id } = await queue.enqueueHeld(PAYLOAD, 0);
+    await queue.processQueue();
+
+    expect((await other.commitHeld(id)).outcome).toBe('not-found');
+  });
+
+  // Breaks: a long session grows the record without bound. Only the newest
+  // sends are kept — a commit follows its send within seconds.
+  it('remembers only the newest sends', async () => {
+    const first = await queue.enqueueAndSend(PAYLOAD);
+    expect(first.status).toBe('success');
+    for (let i = 0; i < 256; i++) await queue.enqueueAndSend(PAYLOAD);
+
+    expect((await queue.commitHeld(1)).outcome).toBe('not-found');
+    expect((await queue.commitHeld(257)).outcome).toBe('sent');
+  });
+
+  // Transient: offline, the send stays durable in the outbox — queued, not sent.
+  it('reports queued while offline, leaving the send in the outbox', async () => {
+    connected = false;
+    const { id } = await queue.enqueueHeld(PAYLOAD, 60_000);
+    expect((await queue.commitHeld(id)).outcome).toBe('queued');
+    expect(storage.rows.get(id)).toMatchObject({ status: 'pending', next_retry_at: null });
+    expect(sendFn).not.toHaveBeenCalled();
+  });
+
+  // Transient: a connection blip on the attempt re-queues it with a backoff.
+  it('reports queued after a transient failure', async () => {
+    sendFn.mockResolvedValueOnce({ success: false, error: '451 later', transient: true });
+    const { id } = await queue.enqueueHeld(PAYLOAD, 60_000);
+    expect((await queue.commitHeld(id)).outcome).toBe('queued');
+  });
+
+  // Permanent: refused for good, with the stored reason for the window.
+  it('reports failed with the reason when the server refuses it for good', async () => {
+    sendFn.mockResolvedValueOnce({ success: false, error: '550 no such user', transient: false });
+    const { id } = await queue.enqueueHeld(PAYLOAD, 60_000);
+    expect(await queue.commitHeld(id)).toMatchObject({ outcome: 'failed', error: '550 no such user', failed: 1 });
+    expect(storage.rows.get(id)!.status).toBe('failed');
+  });
+
+  // A send SMTP accepted whose Sent copy could not be appended yet is delivered.
+  it('reports sent when only the Sent copy is still owed', async () => {
+    sendFn.mockResolvedValueOnce({ success: true, messageId: '<m@x>', needsSentAppend: true, rawMessage: 'raw' });
+    const appendSentFn = vi.fn(async () => { throw new Error('IMAP offline'); });
+    queue.initialize({ storage: storage as any, sendFn: sendFn as any, isConnected: () => true, appendSentFn });
+    const { id } = await queue.enqueueHeld(PAYLOAD, 60_000);
+    expect((await queue.commitHeld(id)).outcome).toBe('sent');
+    expect(storage.rows.get(id)!.status).toBe('append_pending');
+  });
+
+  // Partial run: the release itself fails. The send is still in the outbox and
+  // its hold runs out on its own, so the next drain sends it — deferred, not lost.
+  it('reports deferred when releasing the hold fails, keeping the send', async () => {
+    const { id } = await queue.enqueueHeld(PAYLOAD, 60_000);
+    storage.clearSendHold = async () => { throw new Error('SQLITE_BUSY: database is locked'); };
+    expect((await queue.commitHeld(id)).outcome).toBe('deferred');
+    expect(storage.rows.has(id)).toBe(true);
+    expect(sendFn).not.toHaveBeenCalled();
+  });
+
+  // Breaks: an unreadable outbox is answered with a guess. Nothing true can
+  // be said about the send then, so the caller gets the failure.
+  it('throws when the outbox cannot be read', async () => {
+    storage.getAllSends = async () => { throw new Error('database disk image is malformed'); };
+    await expect(queue.commitHeld(1)).rejects.toThrow(/malformed/);
+    expect(sendFn).not.toHaveBeenCalled();
+  });
+
+  // Breaks: smtp:commitSend cannot tell an account whose outbox is not open
+  // (nothing it could release) from one that is.
+  it('says whether it is wired to an account', () => {
+    expect(new SendQueue().isInitialized()).toBe(false);
+    expect(queue.isInitialized()).toBe(true);
   });
 });
 
@@ -921,5 +1113,199 @@ describe('SendQueue scheduled send', () => {
   it('refuses to schedule before initialize rather than dropping the mail silently', async () => {
     await expect(new SendQueue().scheduleSend(PAYLOAD, inAnHour())).rejects.toThrow('not initialized');
     await expect(new SendQueue().rescheduleSend(1, inAnHour())).rejects.toThrow('not initialized');
+  });
+});
+
+// What breaks if this suite goes red: one message delivered twice. Two drains
+// of one outbox (two queue instances on one database, or an immediate send
+// racing the drain timer) both read the same row as due, both marked it
+// 'executing' with a plain write, and both handed it to SMTP. A send is now
+// CLAIMED with a compare-and-set before it is attempted, so exactly one
+// attempt transmits it; and crash recovery only ever resets a send this
+// process is not transmitting, so no mail is lost and none is doubled.
+describe('SendQueue — one transmission per send', () => {
+  let storage: ReturnType<typeof makeFakeStorage>;
+  /** Every message SMTP was handed, in order. */
+  let transmitted: unknown[];
+  /** Holds each transmission open until released, so attempts overlap. */
+  let release: () => void;
+  let gate: Promise<void>;
+  const slowSend = vi.fn(async (payload: unknown) => {
+    transmitted.push(payload);
+    await gate;
+    return { success: true, messageId: '<m@x>', needsSentAppend: false };
+  });
+  const queueOver = (store = storage) => {
+    const q = new SendQueue();
+    q.initialize({ storage: store as any, sendFn: slowSend as any, isConnected: () => true });
+    return q;
+  };
+
+  beforeEach(() => {
+    storage = makeFakeStorage();
+    transmitted = [];
+    gate = new Promise((resolve) => { release = resolve; });
+    slowSend.mockClear();
+  });
+
+  // Breaks: THE regression — two queues draining one outbox at once.
+  it('sends each row exactly once when two queues drain one outbox at the same time', async () => {
+    const ids = [await storage.savePendingSend({ ...PAYLOAD, subject: 'one' }), await storage.savePendingSend({ ...PAYLOAD, subject: 'two' })];
+    const first = queueOver();
+    const second = queueOver();
+
+    const drains = Promise.all([first.processQueue(), second.processQueue()]);
+    await new Promise((resolve) => setImmediate(resolve));
+    release();
+    const [a, b] = await drains;
+
+    expect(transmitted).toHaveLength(2);
+    expect(new Set(transmitted.map((p: any) => p.subject))).toEqual(new Set(['one', 'two']));
+    expect(a.sent + b.sent).toBe(2);
+    for (const id of ids) expect(storage.rows.has(id)).toBe(false);
+  });
+
+  /**
+   * Hold the FIRST attempt to mark a send 'executing' until a drain has read
+   * the due rows — the overlap an immediate send and the drain timer can have:
+   * the drain reads the new row as due before the immediate send has marked it.
+   */
+  function markAfterTheDrainReads(store: ReturnType<typeof makeFakeStorage>): void {
+    let dueRead!: () => void;
+    const read = new Promise<void>((resolve) => { dueRead = resolve; });
+    let first = true;
+    const holdFirst = async () => { if (first) { first = false; await read; } };
+    const due = store.getDueSends.bind(store);
+    store.getDueSends = async (now: number) => { const rows = await due(now); dueRead(); return rows; };
+    const claim = store.claimPendingSend.bind(store);
+    store.claimPendingSend = async (id: number, now: number) => { await holdFirst(); return claim(id, now); };
+    const mark = store.updatePendingSendStatus.bind(store);
+    store.updatePendingSendStatus = async (id: number, status: string) => { if (status === 'executing') await holdFirst(); return mark(id, status); };
+  }
+
+  // Breaks: an immediate send (smtp:send, an unsubscribe mail, an RSVP) and
+  // the drain timer both pick up the new row — it is due the moment it is saved.
+  it('sends an immediate send once when a drain runs at the same moment', async () => {
+    markAfterTheDrainReads(storage);
+    const queue = queueOver();
+    const sent = queue.enqueueAndSend(PAYLOAD);
+    const drained = queue.processQueue();
+    await new Promise((resolve) => setImmediate(resolve));
+    release();
+    await Promise.all([sent, drained]);
+
+    expect(transmitted).toHaveLength(1);
+    expect(storage.rows.size).toBe(0);
+  });
+
+  // Same, across two queues: the claim alone decides.
+  it('sends an immediate send once when another queue drains the outbox meanwhile', async () => {
+    markAfterTheDrainReads(storage);
+    const sent = queueOver().enqueueAndSend(PAYLOAD);
+    const drained = queueOver().processQueue();
+    await new Promise((resolve) => setImmediate(resolve));
+    release();
+    await Promise.all([sent, drained]);
+
+    expect(transmitted).toHaveLength(1);
+  });
+
+  // A send cancelled (Undo) or moved after the drain read it is not claimed.
+  it('does not transmit a send that stopped waiting after it was read', async () => {
+    const id = await storage.savePendingSend(PAYLOAD);
+    const realDue = storage.getDueSends.bind(storage);
+    storage.getDueSends = async (now: number) => {
+      const due = await realDue(now);
+      storage.rows.get(id)!.next_retry_at = Math.floor(Date.now() / 1000) + 3600; // moved to later
+      return due;
+    };
+    release();
+
+    const result = await queueOver().processQueue();
+
+    expect(transmitted).toHaveLength(0);
+    expect(result).toEqual({ sent: 0, queued: 1, failed: 0 });
+    expect(storage.rows.get(id)!.status).toBe('pending');
+  });
+
+  // Breaks: reconnecting (drainOutboxForAccount) or switching back to an
+  // account re-ran the crash reset WHILE a send of this process was being
+  // transmitted: the row went back to 'pending' and the next drain sent it again.
+  it('never resets a send it is transmitting, however often the outbox is reloaded', async () => {
+    const queue = queueOver();
+    await queue.loadFromStorage();                       // start-up recovery
+    const id = await storage.savePendingSend(PAYLOAD);
+    const drained = queue.processQueue();
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(storage.rows.get(id)!.status).toBe('executing');
+
+    await queue.loadFromStorage();                       // a reconnect, mid-send
+    expect(storage.rows.get(id)!.status).toBe('executing');
+    release();
+    await drained;
+    await queue.processQueue();                          // the next drain finds nothing
+
+    expect(transmitted).toHaveLength(1);
+  });
+
+  // Even the first load of a queue leaves its own in-flight send alone.
+  it('leaves an in-flight send alone even on the queue\'s first load', async () => {
+    const queue = queueOver();
+    const id = await storage.savePendingSend(PAYLOAD);
+    const drained = queue.processQueue();
+    await new Promise((resolve) => setImmediate(resolve));
+
+    await queue.loadFromStorage();
+    expect(storage.rows.get(id)!.status).toBe('executing');
+    release();
+    await drained;
+    expect(transmitted).toHaveLength(1);
+  });
+
+  // No lost mail: a send the app died in the middle of (still 'executing' in
+  // the database at start-up) is reset once and transmitted.
+  it('still retries a send left executing by a crash', async () => {
+    const id = await storage.savePendingSend(PAYLOAD);
+    storage.rows.get(id)!.status = 'executing';
+    release();
+    const queue = queueOver();
+
+    await queue.loadFromStorage();
+    await queue.processQueue();
+
+    expect(transmitted).toHaveLength(1);
+    expect(storage.rows.has(id)).toBe(false);
+  });
+
+  // A failure to claim is a failure to start, not to send: retried later.
+  it('leaves a send queued when the claim itself fails', async () => {
+    const id = await storage.savePendingSend(PAYLOAD);
+    storage.claimPendingSend = async () => { throw new Error('SQLITE_BUSY'); };
+    release();
+
+    expect(await queueOver().processQueue()).toEqual({ sent: 0, queued: 1, failed: 0 });
+    expect(transmitted).toHaveLength(0);
+    expect(storage.rows.get(id)!.status).toBe('pending');
+  });
+
+  // A store without the compare-and-set (an older stand-in) still sends.
+  it('claims by a plain status write on a store without the compare-and-set', async () => {
+    const { claimPendingSend: _omit, ...plain } = storage;
+    const id = await storage.savePendingSend(PAYLOAD);
+    release();
+
+    await queueOver(plain as typeof storage).processQueue();
+
+    expect(transmitted).toHaveLength(1);
+    expect(storage.rows.has(id)).toBe(false);
+  });
+
+  // Breaks: a queue moved to another account's database — its lock and its
+  // in-flight sends then describe the wrong outbox.
+  it('refuses to be re-pointed at another outbox, and may be re-wired to its own', () => {
+    const queue = queueOver();
+    expect(() => queue.initialize({ storage: storage as any, sendFn: slowSend as any, isConnected: () => false })).not.toThrow();
+    expect(() => queue.initialize({ storage: makeFakeStorage() as any, sendFn: slowSend as any, isConnected: () => true }))
+      .toThrow(/cannot be re-pointed/);
   });
 });

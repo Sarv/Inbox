@@ -1,4 +1,5 @@
 // @vitest-environment happy-dom
+import { ATTACHMENT_CONTENT_MISMATCH_MESSAGE } from '@sarvinbox/core/attachment-kind';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { AttachmentDownloadProgress } from '../../../../../electron/preload';
@@ -23,7 +24,7 @@ const downloadAttachmentToDownloads = vi.fn<HostOperation>();
 const previewAttachment = vi.fn<HostOperation>();
 const cancelAttachmentDownload = vi.fn<(id: string) => Promise<{ success: boolean }>>();
 const releaseAttachmentPreview = vi.fn<(url: string) => Promise<{ success: boolean }>>();
-const openSavedAttachment = vi.fn<(id: string) => Promise<{ success: boolean }>>();
+const openSavedAttachment = vi.fn<(id: string) => Promise<{ success: boolean; error?: string }>>();
 const revealSavedAttachment = vi.fn<(id: string) => Promise<{ success: boolean }>>();
 let listeners: Set<(progress: AttachmentDownloadProgress) => void>;
 let shared: AttachmentActions;
@@ -533,5 +534,38 @@ describe('Dismissed attachment transfers', () => {
     fire(mounted.byLabel('Open report.pdf'), 'click');
     expect(mounted.byLabel('Attachment: report.pdf')).not.toBeNull();
     expect(mounted.all('.attachment-transfer').map(row => row.getAttribute('data-status'))).toEqual(['ready']);
+  });
+});
+
+// CASA 5.2.1. Breaks: main refuses a preview because the file's contents are
+// not its type, and the panel shows a generic failure with a retry that fails
+// the same way; or it opens a viewer anyway; or a refused saved-file open is
+// reported as a vanished file.
+describe('attachments whose contents are not their type', () => {
+  it('says why in the panel and saves a copy from there instead of retrying', async () => {
+    prepareAttachmentPreview.mockResolvedValueOnce({ success: false, error: ATTACHMENT_CONTENT_MISMATCH_MESSAGE });
+    const mounted = render(screen());
+    fire(mounted.byLabel('Open report.pdf'), 'click');
+    await settle();
+    expect(mounted.find('[role="alert"]')?.textContent).toBe(ATTACHMENT_CONTENT_MISMATCH_MESSAGE);
+    expect(mounted.byLabel('Attachment: report.pdf')).toBeNull();
+    expect(openButton('Try again')).toBeNull();
+    fire(openButton('Save a copy'), 'click');
+    await settle();
+    expect(downloadAttachmentToDownloads).toHaveBeenCalledExactlyOnceWith('email-1', 'report.pdf', 'account-1', expect.any(String));
+    expect(prepareAttachmentPreview).toHaveBeenCalledOnce();
+  });
+
+  it('reports a refused saved-file open as a type mismatch and withdraws Open file', async () => {
+    downloadAttachmentToDownloads.mockResolvedValueOnce({ success: true, filePath: '/Users/me/Downloads/report.pdf', savedFileId: 'saved-1', canOpenSavedFile: true });
+    openSavedAttachment.mockResolvedValueOnce({ success: false, error: ATTACHMENT_CONTENT_MISMATCH_MESSAGE });
+    const mounted = render(screen());
+    fire(mounted.byLabel('Save a copy of report.pdf'), 'click');
+    await settle();
+    fire(openButton('Open file'), 'click');
+    await settle();
+    expect(mounted.find('[role="alert"]')?.textContent).toBe(ATTACHMENT_CONTENT_MISMATCH_MESSAGE);
+    expect(openButton('Open file')).toBeNull();
+    expect(openButton('Show in folder')).not.toBeNull();
   });
 });

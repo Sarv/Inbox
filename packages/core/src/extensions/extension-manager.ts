@@ -589,7 +589,12 @@ export class ExtensionManager {
     return { served: true, extensionId: provider.extensionId, value };
   }
 
-  /** Every capability an active extension currently serves. */
+  /**
+   * Every capability an active extension currently serves. A declared
+   * capability its extension may not be called for (it lacks the permission
+   * for what the call carries, see `capabilityArgumentPermissions`) is not
+   * listed, since `invokeCapability` would not call it.
+   */
   listCapabilities(): { id: string; extensionId: string; description?: string }[] {
     const seen: { id: string; extensionId: string; description?: string }[] = [];
     for (const installed of this.registry.getAll()) {
@@ -597,6 +602,7 @@ export class ExtensionManager {
       const manifest = this.registry.getLoaded(installed.id)?.manifest;
       for (const contribution of manifest?.contributes?.capabilities ?? []) {
         if (!contribution?.id) continue;
+        if (!this.host.mayServeCapability(installed.id, contribution.id)) continue;
         seen.push({
           id: contribution.id,
           extensionId: installed.id,

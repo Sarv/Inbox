@@ -1,7 +1,7 @@
 // @vitest-environment happy-dom
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { stripSignatureFromHtml } from '../../../../../src/components/email-detail/utils';
+import { stripSignatureFromHtml, stripSignatureFromHtmlOf } from '../../../../../src/components/email-detail/utils';
 
 /**
  * `stripSignatureFromHtml` runs while the thread and the email card RENDER, for
@@ -63,5 +63,30 @@ describe('stripSignatureFromHtml', () => {
     expect(result).toEqual({ newContent: '<p>SENTINEL mail text</p>', hasSignature: false });
     expect(lines.join('\n')).not.toContain('SENTINEL');
     expect(lines.some((line) => line.includes('[EmailDetail] failed to strip signatures {"name":"TypeError"}'))).toBe(true);
+  });
+});
+
+describe('stripSignatureFromHtmlOf — once per message body', () => {
+  const SIGNED = '<p>Hello</p><div class="gmail_signature">Ann</div>';
+  const QUOTED = '<p>Hello</p><div class="gmail_signature">Ann</div><blockquote>older</blockquote>';
+
+  // Breaks: the card and the thread list re-parse each shown body on every
+  // render (see stripQuotedContentOf).
+  it('parses each body of a message once, keeping both the stripped and the full one', () => {
+    const parse = vi.spyOn(DOMParser.prototype, 'parseFromString');
+
+    for (let i = 0; i < 3; i += 1) {
+      // "Show quoted content" flips between the two bodies of one message.
+      stripSignatureFromHtmlOf('sig-once', SIGNED);
+      stripSignatureFromHtmlOf('sig-once', QUOTED);
+    }
+
+    expect(parse).toHaveBeenCalledTimes(2);
+  });
+
+  // Breaks: the memo changes what the reader sees.
+  it('gives exactly what stripSignatureFromHtml gives', () => {
+    expect(stripSignatureFromHtmlOf('sig-same', SIGNED)).toEqual(stripSignatureFromHtml(SIGNED));
+    expect(stripSignatureFromHtmlOf('sig-same', '<p>plain</p>')).toEqual(stripSignatureFromHtml('<p>plain</p>'));
   });
 });

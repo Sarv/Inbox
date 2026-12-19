@@ -66,8 +66,16 @@ import {
 
 const logger = createLogger('sender-identity-fetch');
 
-/** Lines for refusals that are routine rather than suspicious, such as an icon on a CDN. */
-const DEBUG_SENDER_IDENTITY = process.env.SARV_DEBUG_SENDER_IDENTITY === '1';
+/**
+ * Lines for refusals that are routine rather than suspicious, such as an icon
+ * on a CDN. Read on first use, never while the module loads: a release clears
+ * every SARV_DEBUG_* variable at startup (release-debug-boot.ts), and a
+ * bundler may load this module before that runs.
+ */
+let debugSenderIdentity: boolean | undefined;
+function senderIdentityDebugOn(): boolean {
+  return (debugSenderIdentity ??= process.env.SARV_DEBUG_SENDER_IDENTITY === '1');
+}
 
 /** Redirects followed per fetch. A homepage that bounces more than this has no icon worth it. */
 export const MAX_REDIRECTS = 3;
@@ -179,7 +187,7 @@ function logRefusal(url: string, reason: SenderIdentityRefusal, at: RefusedAt): 
     logger.warn(PRIVATE_ADDRESS_REFUSED[at]);
     return;
   }
-  if (!DEBUG_SENDER_IDENTITY) return;
+  if (!senderIdentityDebugOn()) return;
   let host = url;
   try { host = new URL(url).host; } catch { /* not a URL: say what it was */ }
   logger.debug(`[SenderIdentity] refused a fetch to ${host}: ${reason}`);

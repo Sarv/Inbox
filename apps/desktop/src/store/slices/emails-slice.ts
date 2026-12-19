@@ -16,7 +16,7 @@ import { noteAccountFolders } from '../../utils/remote-images';
 import { buildThreads, threadRowCount, threadRowKey } from '../../utils/thread-utils';
 import { isRetryableBodyFetchError, looksGoneFromServer, withFailedBody } from '../body-fetch-failures';
 import { categoryViewQuery, countCategoryView, pageCategoryView } from '../category-view-query';
-import { getEmailsPerPage, getPageSizeForView, getPageSizeForState, isThreadPagedView, mergePageWindow, SECTION_FULL_PAGE_SIZE, fetchAICategoryTotal, fetchVirtualFolderTotal, computeSectionFetchLimit, sectionDataUnchanged } from '../helpers';
+import { getEmailsPerPage, getPageSizeForView, getPageSizeForState, isThreadPagedView, isSecurityRefusal, mergePageWindow, SECTION_FULL_PAGE_SIZE, fetchAICategoryTotal, fetchVirtualFolderTotal, computeSectionFetchLimit, sectionDataUnchanged } from '../helpers';
 import type { EmailsSlice, EmailStore, SliceCreator } from '../types';
 
 // Monotonic sequence for loadAllSections. Concurrent reloads of the SAME
@@ -283,6 +283,7 @@ export const createEmailsSlice: SliceCreator<EmailsSlice> = (set, get) => ({
   viewingSnoozed: false,
   manuallyMarkedUnreadId: null,
   accountUnread: {},
+  backgroundSecurityRefusals: {},
   viewAccountId: null,
 
   sectionData: {},
@@ -1399,6 +1400,28 @@ export const createEmailsSlice: SliceCreator<EmailsSlice> = (set, get) => ({
   },
 
   runBackgroundSyncCycle: async () => {
+    /**
+     * Mark or unmark an account from its background sync's result: a refusal
+     * made before any credential was sent (CASA M-5 / 4.1.2) marks it with why,
+     * any other attempt that ran unmarks it (it connected, or now fails for
+     * another reason), and a skipped one (asleep, backing off, on screen)
+     * changes nothing. Without the mark, an account set to None for a remote
+     * server just stopped receiving mail, its badge frozen, with nothing on
+     * screen saying why until the user switched to it. An account the user
+     * switched to while its sync ran is left alone: its own connect speaks
+     * for it now (followActiveAccount dropped its mark).
+     */
+    const markBackgroundSecurity = (accountId: string, res: Awaited<ReturnType<typeof window.electronAPI.accounts.backgroundSync>> | undefined) => {
+      if (accountId === get().activeAccountId) return;
+      const marks = get().backgroundSecurityRefusals ?? {};
+      if (res && !res.success && isSecurityRefusal(res.code)) {
+        if (marks[accountId] !== res.code) set({ backgroundSecurityRefusals: { ...marks, [accountId]: res.code } });
+        return;
+      }
+      if (!res || res.data?.skipped || !(accountId in marks)) return;
+      const { [accountId]: _cleared, ...rest } = marks;
+      set({ backgroundSecurityRefusals: rest });
+    };
     if (bgSyncRunning) return; // don't overlap with a still-running cycle
     const { accounts, activeAccountId } = get();
     // Opted-in, non-active accounts only — the active one drives its own IDLE.
@@ -1406,19 +1429,21 @@ export const createEmailsSlice: SliceCreator<EmailsSlice> = (set, get) => ({
     if (targets.length === 0) return;
 
     bgSyncRunning = true;
-    console.log('[TierB] cycle start — targets:', targets.map((a) => accountLogLabel(a.id)));
+    log.info('[TierB] cycle start — targets:', targets.map((a) => accountLogLabel(a.id)));
     try {
       // Serial: one account at a time to avoid a connection storm (up to 10
       // accounts). Each is isolated so one failure never stops the rest.
       for (const acct of targets) {
         try {
           const res = await window.electronAPI.accounts.backgroundSync({ accountId: acct.id, config: acct.imapConfig });
-          console.log('[TierB] backgroundSync result for', accountLogLabel(acct.id), '→', res);
+          // The outcome's shape only: an error's text can name the server.
+          log.info('[TierB] backgroundSync for', accountLogLabel(acct.id), '→', { success: !!res?.success, skipped: !!res?.data?.skipped, code: res?.code ?? null });
           if (res?.success && res.data) {
             set({ accountUnread: { ...get().accountUnread, [acct.id]: res.data.unread } });
           }
+          markBackgroundSecurity(acct.id, res);
         } catch (e) {
-          console.warn('[TierB] backgroundSync failed for', accountLogLabel(acct.id), (e as Error)?.message);
+          log.warn('[TierB] backgroundSync failed for', accountLogLabel(acct.id), errorDiagnostic(e));
         }
       }
       // If the merged view is open, refresh it so newly-synced mail appears.

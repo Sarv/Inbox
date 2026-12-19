@@ -47,6 +47,17 @@ export function effectiveAIBaseUrl(provider: { type: string; baseUrl?: string })
   return provider.baseUrl || AI_DEFAULT_BASE_URLS[provider.type];
 }
 
+/**
+ * The origin of a provider type's published endpoint (`AI_DEFAULT_BASE_URLS`),
+ * or null for a type that has none (Sarv, Custom, anything unknown). The one
+ * address a saved key with no recorded address may still be bound to: it is
+ * the vendor's own, never one a request can choose.
+ */
+export function defaultAIEndpointOrigin(type: string | undefined | null): string | null {
+  if (typeof type !== 'string' || !Object.prototype.hasOwnProperty.call(AI_DEFAULT_BASE_URLS, type)) return null;
+  return aiEndpointOrigin(AI_DEFAULT_BASE_URLS[type]);
+}
+
 /** Why an AI provider address was refused. */
 export type AIEndpointRefusal = 'invalid' | 'insecure' | 'credentials';
 
@@ -56,6 +67,14 @@ export const AI_ENDPOINT_REFUSALS: Readonly<Record<AIEndpointRefusal, string>> =
   insecure: 'AI provider address must use HTTPS. Plain HTTP is allowed only for a model server on this computer.',
   credentials: 'AI provider address must not include a username or password.',
 };
+
+/**
+ * What the user is told when main refuses a saved API key that was stored
+ * before keys were bound to one address, at an address other than its
+ * provider's own published endpoint (`defaultAIEndpointOrigin`).
+ */
+export const AI_KEY_REENTRY_MESSAGE =
+  'Your saved API key for this AI provider was stored before keys were tied to one address. Enter it again in Settings → AI.';
 
 export type AIEndpointCheck =
   | { ok: true; url: URL; origin: string }

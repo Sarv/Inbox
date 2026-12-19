@@ -3,7 +3,8 @@ import path from 'path';
 
 import { describe, it, expect } from 'vitest';
 
-import { resolveWithinDir, safeFilename } from '../../../src/utils/safe-path';
+import { attachmentExtension } from '../../../src/utils/attachment-kind';
+import { resolveWithinDir, safeAttachmentFilename, safeFilename } from '../../../src/utils/safe-path';
 
 // SECURITY BOUNDARY. Attachment filenames come straight off MIME headers, i.e.
 // they are chosen by whoever sent the mail. A name like
@@ -154,6 +155,94 @@ describe('safeFilename + resolveWithinDir together (the documented usage)', () =
     for (const name of hostile) {
       const full = resolveWithinDir(BASE, safeFilename(name));
       expect(full.startsWith(path.resolve(BASE) + path.sep)).toBe(true);
+      expect(path.dirname(full)).toBe(path.resolve(BASE));
+    }
+  });
+});
+
+/** UTF-8 bytes of a name: what the file system's 255 limit counts. */
+const bytes = (name: string) => Buffer.byteLength(name, 'utf8');
+
+describe('safeAttachmentFilename — the name a file handed to the OS gets', () => {
+  // 83 CJK characters (249 bytes) and `ab.bat.txt`: 259 bytes, over the 255
+  // a file name may have. Cut at its end it becomes `….bat`.
+  const LONG_BAT_TXT = `${'文'.repeat(83)}ab.bat.txt`;
+
+  // THE regression (CASA re-validation): the open path checked the bytes as
+  // the `.txt` the name said, then wrote the copy under the end-cut name, and
+  // the OS ran a batch script as `….bat`. A cut must come out of the stem.
+  it('cuts a name too long for the file system in its stem, never its extension', () => {
+    expect(safeFilename(LONG_BAT_TXT).endsWith('ab.bat')).toBe(true); // why this exists
+    const name = safeAttachmentFilename(LONG_BAT_TXT);
+    expect(attachmentExtension(name)).toBe('txt');
+    expect(name.endsWith('ab.bat.txt')).toBe(false);
+    expect(name.endsWith('.txt')).toBe(true);
+    expect(bytes(name)).toBeLessThanOrEqual(255);
+    expect(name.startsWith('文'.repeat(80))).toBe(true);
+  });
+
+  // Breaks: names that fit change, so files land under new names and the
+  // legacy cache's own names (safeFilename) stop matching what a save writes.
+  it('leaves every name that fits exactly as safeFilename does', () => {
+    for (const name of ['Quarterly Report 2026.pdf', 'rapport-financiér.xlsx', 'archive.tar.gz', '.bashrc', 'no extension',
+      'evil\u0000.txt', 'CON', 'CON.txt', 'report.pdf.', `${'x'.repeat(251)}.pdf`]) {
+      expect(safeAttachmentFilename(name, 'unnamed')).toBe(safeFilename(name));
+    }
+  });
+
+  // Breaks: a backslash path from a Windows sender is not a folder on macOS
+  // or Linux, and its directories end up in the file name.
+  it('takes both separators as a directory, on every OS', () => {
+    expect(safeAttachmentFilename('..\\..\\Windows\\evil.pdf')).toBe('evil.pdf');
+    expect(safeAttachmentFilename('../../etc/report.pdf')).toBe('report.pdf');
+  });
+
+  // Breaks: a name with nothing usable becomes an empty or dot file name.
+  it('falls back when nothing usable is left', () => {
+    expect(safeAttachmentFilename('')).toBe('attachment');
+    expect(safeAttachmentFilename(null)).toBe('attachment');
+    expect(safeAttachmentFilename('..')).toBe('attachment');
+    expect(safeAttachmentFilename('???', 'download')).toBe('download');
+  });
+
+  // Breaks: a second copy's ` (1)` pushes a long name past the limit (the save
+  // fails with ENAMETOOLONG), or is put after the extension.
+  it('puts a suffix before the extension, within the same limit', () => {
+    expect(safeAttachmentFilename('report.pdf', 'attachment', ' (2)')).toBe('report (2).pdf');
+    expect(safeAttachmentFilename('README', 'attachment', ' (2)')).toBe('README (2)');
+    expect(safeAttachmentFilename('CON.txt', 'attachment', ' (1)')).toBe('attachment (1)');
+    const long = safeAttachmentFilename(LONG_BAT_TXT, 'attachment', ' (12)');
+    expect(long.endsWith(' (12).txt')).toBe(true);
+    expect(bytes(long)).toBeLessThanOrEqual(255);
+  });
+
+  // Breaks: a cut splits a character in two, leaving a broken name the file
+  // system refuses or shows as garbage.
+  it('never cuts a character in two', () => {
+    for (const unit of ['é', '文', '😀']) {
+      for (let pad = 0; pad < 4; pad += 1) {
+        const name = safeAttachmentFilename(`${'a'.repeat(pad)}${unit.repeat(200)}.docx`);
+        expect(name.endsWith('.docx')).toBe(true);
+        expect(bytes(name)).toBeLessThanOrEqual(255);
+        expect(Buffer.from(name, 'utf8').toString('utf8')).toBe(name);
+        expect(name).not.toMatch(/[\uD800-\uDFFF](?![\uDC00-\uDFFF])/u);
+      }
+    }
+  });
+
+  // Breaks: a name that is one long "extension" makes the helper loop, throw or
+  // write past the limit. It cannot keep that extension, and its callers
+  // refuse to open what changed extension.
+  it('cuts a name whose extension alone is too long as safeFilename does', () => {
+    const name = `a.${'x'.repeat(300)}`;
+    expect(safeAttachmentFilename(name)).toBe(safeFilename(name));
+    expect(attachmentExtension(safeAttachmentFilename(name))).not.toBe(attachmentExtension(name));
+  });
+
+  // Breaks: the result can be joined onto a folder and escape it.
+  it('always stays inside the folder it is joined to', () => {
+    for (const name of ['../../../x.pdf', '..\\..\\x.pdf', '/etc/shadow', LONG_BAT_TXT, '', '.']) {
+      const full = resolveWithinDir(BASE, safeAttachmentFilename(name));
       expect(path.dirname(full)).toBe(path.resolve(BASE));
     }
   });

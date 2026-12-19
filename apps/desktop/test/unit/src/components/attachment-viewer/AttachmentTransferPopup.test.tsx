@@ -1,4 +1,5 @@
 // @vitest-environment happy-dom
+import { ATTACHMENT_CONTENT_MISMATCH_MESSAGE } from '@sarvinbox/core/attachment-kind';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import type { AttachmentTransfer } from '../../../../../src/components/attachment-viewer/attachment-transfer-types';
@@ -14,7 +15,7 @@ const transfer = (overrides: Partial<AttachmentTransfer> = {}): AttachmentTransf
 function props(transfers: AttachmentTransfer[] = [transfer()]): AttachmentTransferPopupProps {
   return {
     transfers, onCancel: vi.fn(), onDismiss: vi.fn(), onPreview: vi.fn(),
-    onOpenFile: vi.fn(), onShowFolder: vi.fn(), onRetry: vi.fn(), onMinimize: vi.fn(),
+    onOpenFile: vi.fn(), onShowFolder: vi.fn(), onRetry: vi.fn(), onSaveCopy: vi.fn(), onMinimize: vi.fn(),
   };
 }
 
@@ -137,6 +138,26 @@ describe('completion notifications', () => {
     expect(button('Open file')).toBeNull();
     fire(button('Try again'), 'click');
     expect(callbacks.onRetry).toHaveBeenCalledExactlyOnceWith('request-1');
+  });
+
+  // CASA 5.2.1. Breaks: a preview or open refused because the file's contents
+  // are not its type offers "Try again" (which can only fail the same way)
+  // instead of the one thing that works, saving a copy.
+  it('offers Save a copy, not Try again, when the contents do not match the type', () => {
+    const callbacks = props([transfer({ status: 'failed', operation: 'preview', error: ATTACHMENT_CONTENT_MISMATCH_MESSAGE })]);
+    const mounted = render(<AttachmentTransferPopup {...callbacks} />);
+    expect(mounted.find('[role="alert"]')?.textContent).toBe(ATTACHMENT_CONTENT_MISMATCH_MESSAGE);
+    expect(button('Try again')).toBeNull();
+    fire(button('Save a copy'), 'click');
+    expect(callbacks.onSaveCopy).toHaveBeenCalledExactlyOnceWith('request-1');
+    expect(callbacks.onRetry).not.toHaveBeenCalled();
+  });
+
+  it('keeps Try again for other failures, and where no save handler is given', () => {
+    const { onSaveCopy: _unused, ...withoutSave } = props([transfer({ status: 'failed', operation: 'open', error: ATTACHMENT_CONTENT_MISMATCH_MESSAGE })]);
+    render(<AttachmentTransferPopup {...withoutSave} />);
+    expect(button('Save a copy')).toBeNull();
+    expect(button('Try again')).not.toBeNull();
   });
 
   it('keeps the unscanned warning visible even when a file is ready', () => {

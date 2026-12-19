@@ -1,5 +1,5 @@
 import type { EmailRecord } from '@sarvinbox/core';
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 
 import {
   collapseDuplicateMessages,
@@ -165,6 +165,19 @@ describe('collapseDuplicateMessages — what must NEVER be collapsed', () => {
     expect(groups).toHaveLength(2);
   });
 
+  // Breaks if a body is ever matched by its length alone. The key no longer
+  // hashes the body, so two copies of one Message-ID whose bodies are the same
+  // length but different bytes reach the same bucket, and only the exact
+  // comparison keeps the second message from vanishing.
+  it('keeps a same-length but different body separate', () => {
+    const groups = collapseDuplicateMessages([
+      email({ id: 'a', rawBody: '<p>approved</p>' }),
+      email({ id: 'b', date: 2_000, rawBody: '<p>rejected</p>' }),
+    ]);
+
+    expect(groups).toHaveLength(2);
+  });
+
   // Sender case is not identity — the same mail re-fetched with a differently
   // cased header is still the same mail.
   it('IGNORES sender casing', () => {
@@ -234,6 +247,29 @@ describe('collapseDuplicateMessages — the pinned (open) message', () => {
     const groups = collapseDuplicateMessages(sevenCopies(), 'not-here');
 
     expect(groups[0].email.id).toBe('copy1');
+  });
+});
+
+describe('collapseDuplicateMessages — cost', () => {
+  // Breaks: opening a 56-message reply chain whose bodies each quote the whole
+  // conversation (2.7 MB of HTML in the newest) froze the reader for seconds,
+  // because grouping hashed every character of every body on each render.
+  // Grouping must decide from the Message-ID, the other fields and the body's
+  // length, and compare bodies only between real candidates.
+  it('never reads a body character by character', () => {
+    const big = '<div>' + 'x'.repeat(200_000) + '</div>';
+    const thread = Array.from({ length: 56 }, (_, i) =>
+      email({ id: `m${i}`, messageId: `<m${i}@x>`, date: 1_000 + i, rawBody: big + i }),
+    );
+    // Throws on the first call: recording millions of calls would itself hang.
+    const charCodeAt = vi.spyOn(String.prototype, 'charCodeAt').mockImplementation(() => {
+      throw new Error('a body was read character by character');
+    });
+    try {
+      expect(collapseDuplicateMessages(thread)).toHaveLength(56);
+    } finally {
+      charCodeAt.mockRestore();
+    }
   });
 });
 

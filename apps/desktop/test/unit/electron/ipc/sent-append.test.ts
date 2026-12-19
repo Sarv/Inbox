@@ -51,6 +51,7 @@ vi.mock('../../../../electron/services/account-target', () => ({ resolveNamedOrA
 
 import { appendSentCopy } from '../../../../electron/ipc/smtp-handlers';
 import { getStorage, getSyncEngine } from '../../../../electron/shared';
+import { appendClient } from '../../../helpers/append-client';
 
 const RAW = 'Message-ID: <m@x>\r\n\r\nbody';
 const MESSAGE_ID = '<m@x>';
@@ -179,5 +180,43 @@ describe('appendSentCopy — the dedupe scan ahead of the upload', () => {
 
     await expect(appendSentCopy(RAW, MESSAGE_ID, PAYLOAD)).resolves.toBeUndefined();
     expect(conn.appendMessage).not.toHaveBeenCalled();
+  });
+});
+
+// What breaks if this fails: the APPEND of the Sent copy did not happen (the
+// session ended under it), the real client answered "done", and the outbox
+// cleared the copy's retry marker — the sent message never reached Sent on the
+// server. The throw is what keeps the marker: the outbox then retries the COPY
+// on its backoff and never re-sends the mail (send-queue.test.ts, "reports
+// success when the append fails, keeps the marker, and completes it later
+// WITHOUT re-sending").
+describe('appendSentCopy — an APPEND that did not happen', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it('throws (a connection error) when the APPEND was lost with the connection', async () => {
+    const real = appendClient('lost');
+    const conn = makeConnection({ appendMessage: vi.fn((path: string, raw: string, flags: string[]) => real.client.appendMessage(path, raw, flags)) });
+    wire(conn);
+
+    await expect(appendSentCopy(RAW, MESSAGE_ID, PAYLOAD)).rejects.toMatchObject({ code: 'NOT_CONNECTED' });
+    expect(real.inner.append).toHaveBeenCalledTimes(1);
+  });
+
+  it('throws when the APPEND was not sent on a live connection', async () => {
+    const real = appendClient('refused');
+    const conn = makeConnection({ appendMessage: vi.fn((path: string, raw: string, flags: string[]) => real.client.appendMessage(path, raw, flags)) });
+    wire(conn);
+
+    await expect(appendSentCopy(RAW, MESSAGE_ID, PAYLOAD)).rejects.toMatchObject({ code: 'APPEND_FAILED' });
+  });
+
+  it('resolves when the APPEND went through', async () => {
+    const real = appendClient('ok');
+    const conn = makeConnection({ appendMessage: vi.fn((path: string, raw: string, flags: string[]) => real.client.appendMessage(path, raw, flags)) });
+    wire(conn);
+
+    await expect(appendSentCopy(RAW, MESSAGE_ID, PAYLOAD)).resolves.toBeUndefined();
   });
 });

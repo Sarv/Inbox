@@ -8,6 +8,8 @@ import { Headers } from '@zone-eu/mailsplit';
 import MimeNode from 'nodemailer/lib/mime-node';
 import * as openpgp from 'openpgp';
 
+import { NO_EXTERNAL_CONTENT } from '../smtp/outgoing-mime';
+
 import {
   decodeTransferEncoding,
   detectInlinePgp,
@@ -246,7 +248,8 @@ export async function encryptOutgoingMime(raw: Buffer, options: EncryptOptions):
     signingKeys: options.signingKeys?.length ? options.signingKeys : undefined,
     format: 'armored',
   });
-  const wrapper = new MimeNode('multipart/encrypted; protocol="application/pgp-encrypted"');
+  // Only strings this function made go in; the switches keep it that way.
+  const wrapper = new MimeNode('multipart/encrypted; protocol="application/pgp-encrypted"', { ...NO_EXTERNAL_CONTENT });
   wrapper
     .createChild('application/pgp-encrypted')
     .setHeader('Content-Description', 'PGP/MIME version identification')
@@ -274,6 +277,7 @@ export async function signOutgoingMime(raw: Buffer, signingKeys: openpgp.Private
   const hash = await signatureHashName(armoredSignature);
   const wrapper = new MimeNode(
     `multipart/signed; protocol="application/pgp-signature"; micalg=pgp-${hash}`,
+    { ...NO_EXTERNAL_CONTENT },
   );
   // setRaw replaces the child's whole output, headers included, so the
   // placeholder type never reaches the wire.

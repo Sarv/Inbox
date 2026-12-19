@@ -260,25 +260,41 @@ export interface IIMAPClient {
     options?: { recent?: number },
   ): Promise<Map<string, number>>;
 
-  /** Atomically \Deleted + expunge the given UIDs (no flag-then-purge race). */
+  /**
+   * \Deleted + expunge exactly the given UIDs, back to back (no lasting
+   * flag-then-purge window). Never mailbox-wide: other \Deleted mail stays
+   * (see `expungeExactly`). Throws when the server refuses.
+   */
   deleteAndExpunge?(uids: number[]): Promise<void>;
+
+  /**
+   * STORE +FLAGS \Deleted and `UID EXPUNGE` exactly these UIDs (RFC 4315,
+   * UIDPLUS) in the selected mailbox. Unlike `deleteAndExpunge` it never falls
+   * back to a plain EXPUNGE, which removes EVERY \Deleted message in the
+   * mailbox, including ones another client flagged and kept: it throws
+   * `UIDPLUS_REQUIRED` when the server lacks UIDPLUS, and throws when the
+   * server refuses either command.
+   */
+  expungeUids?(uids: number[]): Promise<void>;
 
   // ========== Append Message ==========
 
   /**
-   * Append a raw RFC822 message to a folder
+   * Append a raw RFC822 message to a folder. Resolves to the new UID, or
+   * undefined when the server gave none (no UIDPLUS); THROWS when the APPEND
+   * did not happen — never resolves for one that did not.
    */
   appendMessage(folderPath: string, rawMessage: string | Buffer, flags?: string[]): Promise<number | undefined>;
 
   // ========== Message Flags ==========
 
   /**
-   * Add flags to messages
+   * Add flags to messages. Throws when the STORE was refused or not sent.
    */
   addFlags(uids: number[], flags: string[]): Promise<void>;
 
   /**
-   * Remove flags from messages
+   * Remove flags from messages. Throws when the STORE was refused or not sent.
    */
   removeFlags(uids: number[], flags: string[]): Promise<void>;
 

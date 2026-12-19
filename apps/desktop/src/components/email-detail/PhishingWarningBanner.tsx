@@ -9,7 +9,11 @@ import { trustSender } from '../../utils/trusted-senders';
 import { useEmailSecurity } from '../../utils/use-email-security';
 
 interface PhishingWarningBannerProps {
-  /** The message, for "Trust this sender". Without it the button is not offered. */
+  /**
+   * The message, for "Trust this sender" (without it the button is not
+   * offered), and so its verdict is shared with the shield and the thread's
+   * banner decision rather than decided again.
+   */
   emailId?: string;
   /** The message's account (pane-account.ts `messageAccountOf`): whose trusted
    *  senders the warning checks, and where "Trust this sender" is saved. */
@@ -70,7 +74,7 @@ export function PhishingWarningBanner({
   spamScore,
   spamReasons,
 }: PhishingWarningBannerProps) {
-  const assessment = useEmailSecurity({ fromName, fromAddress, html, authStatus, spamScore, spamReasons, accountId });
+  const assessment = useEmailSecurity({ emailId, fromName, fromAddress, html, authStatus, spamScore, spamReasons, accountId });
   const [busy, setBusy] = useState<string | null>(null);
   const [trustError, setTrustError] = useState<string | null>(null);
 

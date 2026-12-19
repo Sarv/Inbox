@@ -1390,3 +1390,104 @@ describe('selectEmail — the view log line', () => {
     for (const text of lines) expect(text).not.toContain('Sentinel');
   });
 });
+
+describe('runBackgroundSyncCycle — an account that cannot connect securely', () => {
+  type SyncResult = { success: boolean; data?: Record<string, unknown>; error?: string; retryable?: boolean; code?: string };
+  const makeCycle = (results: Record<string, SyncResult | Error>, over: Record<string, any> = {}) => {
+    const state: Record<string, any> = {
+      accounts: [{ id: 'acct-a' }, { id: 'acct-b' }, { id: 'acct-c' }],
+      activeAccountId: 'acct-a',
+      selectedVirtualFolder: null,
+      accountUnread: {},
+      backgroundSecurityRefusals: {},
+      refreshUnreadSummary: vi.fn(async () => {}),
+      ...over,
+    };
+    const backgroundSync = vi.fn(async ({ accountId }: { accountId: string }) => {
+      const result = results[accountId];
+      if (result instanceof Error) throw result;
+      return result;
+    });
+    (globalThis as any).window = { electronAPI: { accounts: { backgroundSync } } };
+    const set = (patch: Record<string, any>) => { Object.assign(state, patch); };
+    const slice = sliceOver(createEmailsSlice, set, () => ({ ...slice, ...state }));
+    return { state, slice, backgroundSync };
+  };
+  const PLAIN = "Sarv Inbox connects to remote mail servers only over SSL/TLS or STARTTLS. Choose one of those in the account's server settings.";
+  afterEach(() => { delete (globalThis as any).window; });
+
+  // THE 1.5.3 review finding. Breaks: a background account set to None for a
+  // remote server (or refused over STARTTLS or its certificate) is only
+  // logged: its badge freezes and nothing on screen says why it stopped
+  // receiving mail.
+  it('marks each refused account with why, and leaves the others unmarked', async () => {
+    const h = makeCycle({
+      'acct-b': { success: false, error: PLAIN, retryable: false, code: 'PLAINTEXT_NOT_ALLOWED' },
+      'acct-c': { success: false, error: 'not trusted', retryable: false, code: 'CERTIFICATE_UNTRUSTED' },
+    });
+    await h.slice.runBackgroundSyncCycle();
+    expect(h.state.backgroundSecurityRefusals).toEqual({ 'acct-b': 'PLAINTEXT_NOT_ALLOWED', 'acct-c': 'CERTIFICATE_UNTRUSTED' });
+    expect(h.backgroundSync).not.toHaveBeenCalledWith(expect.objectContaining({ accountId: 'acct-a' }));
+  });
+
+  // Breaks: the mark stays after the account connects again (fixed settings,
+  // a new certificate approved), or after it fails for a different reason.
+  it('unmarks an account once a sync runs without a security refusal', async () => {
+    const h = makeCycle({
+      'acct-b': { success: true, data: { unread: 3 } },
+      'acct-c': { success: false, error: 'read ECONNRESET' },
+    }, { backgroundSecurityRefusals: { 'acct-b': 'STARTTLS_UNAVAILABLE', 'acct-c': 'PLAINTEXT_NOT_ALLOWED' } });
+    await h.slice.runBackgroundSyncCycle();
+    expect(h.state.backgroundSecurityRefusals).toEqual({});
+    expect(h.state.accountUnread).toEqual({ 'acct-b': 3 });
+  });
+
+  // Breaks: a cycle that did not try (asleep, backing off, an IPC failure)
+  // reads as "fixed" and drops the mark.
+  it('keeps the mark when a sync was skipped or never answered', async () => {
+    const h = makeCycle({
+      'acct-b': { success: true, data: { skipped: true, suspended: true } },
+      'acct-c': new Error('IPC gone'),
+    }, { backgroundSecurityRefusals: { 'acct-b': 'PLAINTEXT_NOT_ALLOWED', 'acct-c': 'CERTIFICATE_UNTRUSTED' } });
+    await h.slice.runBackgroundSyncCycle();
+    expect(h.state.backgroundSecurityRefusals).toEqual({ 'acct-b': 'PLAINTEXT_NOT_ALLOWED', 'acct-c': 'CERTIFICATE_UNTRUSTED' });
+  });
+
+  // Breaks: a refusal of a new kind keeps the old reason (the user is sent to
+  // the wrong setting), or an unknown code marks a healthy account.
+  it('follows the latest kind of refusal and ignores a code that is not one', async () => {
+    const h = makeCycle({
+      'acct-b': { success: false, error: 'would not encrypt', retryable: false, code: 'STARTTLS_UNAVAILABLE' },
+      'acct-c': { success: false, error: 'x', code: 'SOMETHING_ELSE' },
+    }, { backgroundSecurityRefusals: { 'acct-b': 'PLAINTEXT_NOT_ALLOWED' } });
+    await h.slice.runBackgroundSyncCycle();
+    expect(h.state.backgroundSecurityRefusals).toEqual({ 'acct-b': 'STARTTLS_UNAVAILABLE' });
+  });
+
+  // Breaks: the user switched to the account while its background sync ran,
+  // and the late refusal marks the account now on screen — a mark that comes
+  // back stale once they switch away after fixing it.
+  it('does not mark an account that came on screen while its sync ran', async () => {
+    const h = makeCycle({});
+    h.backgroundSync.mockImplementation(async ({ accountId }: { accountId: string }) => {
+      if (accountId === 'acct-b') h.state.activeAccountId = 'acct-b';
+      return { success: false, error: 'x', retryable: false, code: 'PLAINTEXT_NOT_ALLOWED' };
+    });
+    await h.slice.runBackgroundSyncCycle();
+    expect(h.state.backgroundSecurityRefusals).toEqual({ 'acct-c': 'PLAINTEXT_NOT_ALLOWED' });
+  });
+
+  // Breaks: an app.log a user attaches carries the server's error text (it
+  // can name the server) for every background account, every cycle.
+  it('logs the outcome without the error text', async () => {
+    const logs = captureLogs({ setLogSink, setLogLevel, getLogLevel });
+    try {
+      const h = makeCycle({ 'acct-b': { success: false, error: 'SENTINEL-mail.private.example', retryable: false, code: 'CERTIFICATE_UNTRUSTED' }, 'acct-c': new Error('SENTINEL-ipc') });
+      await h.slice.runBackgroundSyncCycle();
+      expect(logs.containing('SENTINEL')).toEqual([]);
+      expect(logs.containing('CERTIFICATE_UNTRUSTED')).not.toEqual([]);
+    } finally {
+      logs.stop();
+    }
+  });
+});

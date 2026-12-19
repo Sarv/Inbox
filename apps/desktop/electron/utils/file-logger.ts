@@ -19,7 +19,7 @@
  * which also gives release logs. In dev the file is gitignored via `*.log`.
  */
 
-import { chmodSync, existsSync, lstatSync, mkdirSync, renameSync, statSync, unlinkSync } from 'fs';
+import { appendFileSync, chmodSync, existsSync, lstatSync, mkdirSync, renameSync, statSync, unlinkSync } from 'fs';
 import { homedir } from 'os';
 import { dirname, join } from 'path';
 import { inspect } from 'util';
@@ -117,9 +117,29 @@ function render(arg: unknown): string {
 
 /** The redaction every line gets before it is written: secrets and the home
  *  folder always, email addresses and account ids too in a release run. */
+function scrubWith(text: string, rules: { redactAddresses: boolean; home: string | undefined }): string {
+  const safe = redactHomeDir(redactSecrets(text), rules.home);
+  return rules.redactAddresses ? redactAccountIds(redactEmailAddresses(safe)) : safe;
+}
+
+/** {@link scrubWith} under the rules initFileLogger set. */
 function scrub(text: string): string {
-  const safe = redactHomeDir(redactSecrets(text), home);
-  return redactAddresses ? redactAccountIds(redactEmailAddresses(safe)) : safe;
+  return scrubWith(text, { redactAddresses, home });
+}
+
+/** The user's home folder, or undefined where it cannot be read. */
+function readHome(): string | undefined {
+  try { return homedir(); } catch { return undefined; }
+}
+
+/** Where app.log lives: beside the databases in the userData folder. */
+function appLogPath(): string {
+  return join(app.getPath('userData'), 'app.log');
+}
+
+/** One line of app.log: `[time] [LEVEL] [name] message`, the name left out when there is none. */
+function logLine(level: string, name: string | undefined, message: string): string {
+  return `[${timestamp()}] [${level}] ${name ? `[${name}] ` : ''}${message}\n`;
 }
 
 /**
@@ -131,10 +151,10 @@ function scrub(text: string): string {
  * Best-effort: a missing file or a filesystem without POSIX modes is not an
  * error worth surfacing.
  */
-function restrictLogFileModes(): void {
-  for (const path of [logPath, `${logPath}.1`]) {
+function restrictLogFileModes(path = logPath): void {
+  for (const file of [path, `${path}.1`]) {
     try {
-      if (lstatSync(path).isFile()) chmodSync(path, LOG_FILE_MODE);
+      if (lstatSync(file).isFile()) chmodSync(file, LOG_FILE_MODE);
     } catch { /* missing, or no POSIX modes here — best-effort */ }
   }
 }
@@ -193,7 +213,7 @@ function write(method: string, args: unknown[]): void {
     // file, and a legacy file name is built from the account's address.
     const name = prefix?.[2] ? scrub(prefix[2]) : undefined;
     const message = scrub(raw.replace(LOGGER_PREFIX, ''));
-    const line = `[${timestamp()}] [${level}] ${name ? `[${name}] ` : ''}${message}\n`;
+    const line = logLine(level, name, message);
     stream.write(line);
     bytesWritten += Buffer.byteLength(line);
     if (bytesWritten >= MAX_BYTES) trimIfNeeded();
@@ -231,7 +251,7 @@ export function appendExternalLog(source: string, level: unknown, name: unknown,
       ? `[record of ${text.length} characters not written: over the ${MAX_EXTERNAL_RECORD / 1024} KB limit]`
       : capLength(toOneLine(scrub(text)), MAX_EXTERNAL_TEXT);
     const tag = safeName ? `[${source}] [${safeName}] ` : `[${source}] `;
-    const line = `[${timestamp()}] [${label}] ${tag}${message}\n`;
+    const line = logLine(label, undefined, `${tag}${message}`);
     stream.write(line);
     bytesWritten += Buffer.byteLength(line);
     if (bytesWritten >= MAX_BYTES) trimIfNeeded();
@@ -258,8 +278,8 @@ export function initFileLogger(options: FileLoggerOptions = {}): string | null {
   if (active) return logPath;
 
   redactAddresses = options.redactAddresses === true;
-  try { home = homedir(); } catch { home = undefined; }
-  logPath = join(app.getPath('userData'), 'app.log');
+  home = readHome();
+  logPath = appLogPath();
   try { mkdirSync(dirname(logPath), { recursive: true }); } catch { /* dir exists */ }
   bytesWritten = existsSync(logPath) ? statSync(logPath).size : 0;
   restrictLogFileModes();
@@ -296,4 +316,25 @@ export function initFileLogger(options: FileLoggerOptions = {}): string | null {
   // than depending on the 1s timer / a later burst.
   flushFileLogger();
   return logPath;
+}
+
+/**
+ * Write one line to app.log NOW, synchronously, from a process that ends
+ * before initFileLogger would run: a release refusing to start, or restarting
+ * without a debug variable (release-debug-boot.ts). The async destination
+ * cannot do this — it opens the file after the process has gone. The same
+ * file, mode, line format and redaction as every other line (pass the
+ * `redactAddresses` main.ts would). Best-effort: never throws.
+ */
+export function appendLogLineNow(level: 'INFO' | 'WARN' | 'ERROR', name: string, text: string, options: FileLoggerOptions = {}): void {
+  try {
+    const path = appLogPath();
+    mkdirSync(dirname(path), { recursive: true });
+    const rules = { redactAddresses: options.redactAddresses === true, home: readHome() };
+    appendFileSync(path, logLine(level, scrubWith(name, rules), toOneLine(scrubWith(text, rules))), { mode: LOG_FILE_MODE });
+    // An existing 0644 file keeps its mode on append, as on a rename.
+    restrictLogFileModes(path);
+  } catch {
+    // ignore: the line also went to the terminal
+  }
 }

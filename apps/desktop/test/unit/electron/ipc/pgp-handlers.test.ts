@@ -472,6 +472,16 @@ describe('reading', () => {
     expect(safeDefaultName('/tmp/', 'attachment')).toBe('tmp');
     expect(safeDefaultName('report.txt', 'attachment')).toBe('report.txt');
   });
+
+  // Breaks: a name too long for the file system is offered (and then saved)
+  // cut at its end, `….bat.txt` as `….bat`; or keeps characters no file
+  // system takes. It is cleaned as every file written from mail is.
+  it('offers a long or unclean name cut in its stem and cleaned', () => {
+    const name = safeDefaultName(`${'文'.repeat(83)}ab.bat.txt`, 'attachment');
+    expect(name.endsWith('.txt')).toBe(true);
+    expect(Buffer.byteLength(name, 'utf8')).toBeLessThanOrEqual(255);
+    expect(safeDefaultName('re:port?.pdf', 'attachment')).toBe('report.pdf');
+  });
 });
 
 describe('storedSourceFor', () => {

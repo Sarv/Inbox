@@ -31,6 +31,8 @@ const h = vi.hoisted(() => {
     state,
     smtpClient: null as unknown,
     smtpClients: new Map<string, unknown>(),
+    /** Main's account registry. */
+    registry: [] as Array<Record<string, unknown>>,
     engine: {
       isConnected: vi.fn(() => state.connected),
       // The engine's connect is the REAL client's: the handshake, the pin
@@ -78,7 +80,7 @@ vi.mock('electron', () => ({
   dialog: {},
 }));
 vi.mock('../../../../electron/services/core-db', async () => await import('../../../../electron/services/__testing__/fake-core-db'));
-vi.mock('../../../../electron/services/accounts-registry', () => ({ readRegistryAccounts: () => [], registryAccountEmail: () => null }));
+vi.mock('../../../../electron/services/accounts-registry', () => ({ readRegistryAccounts: () => h.registry, registryAccountEmail: () => null }));
 vi.mock('../../../../electron/services/quota-backoff', () => ({
   createQuotaBackoff: () => ({ remainingMs: () => 0, park: vi.fn(), clear: vi.fn(), parkOnError: () => ({ reason: null }) }),
 }));
@@ -178,6 +180,10 @@ const smtpConfig = (extra: Record<string, unknown> = {}) => ({
   host: HOST, port: smtpServer.port, secure: false, security: 'starttls', username: USER, password: PASSWORD, authMethod: 'password', ...extra,
 });
 const imapId = () => accountIdFor(USER, HOST);
+/** A configured account on the test servers, as main's registry records it. */
+const rowOf = (id: string, user: string) => ({
+  id, email: user, imapConfig: { host: HOST, port: 993, username: user }, smtpConfig: { host: HOST, port: 587, username: user }, smtpConfigured: true,
+});
 
 beforeEach(async () => {
   resetFakeCoreDb();
@@ -185,6 +191,7 @@ beforeEach(async () => {
   h.handlers.clear();
   h.state.connected = false;
   h.state.current = 'acct-active';
+  h.registry = [];
   h.smtpClient = null;
   h.smtpClients.clear();
   h.engine.connect.mockClear();
@@ -267,8 +274,17 @@ describe('adding an account on a self-signed IMAP server (the probe)', () => {
   });
 });
 
+// Changed deliberately (CASA 3.1.4, connect-owner.ts): these connects used to
+// name 'acct-a' while main's active account was 'acct-active', with nothing in
+// the registry, and acct-a's password was used because the window named it.
+// A saved password now goes only to the account whose engine or sending slot
+// the connect fills, for its own user name and server as the registry records
+// them, so acct-a is the active, registered account (background sync names it
+// while another account is active).
 describe('a saved IMAP account (imap:connect, the pool, background sync)', () => {
   beforeEach(async () => {
+    h.state.current = 'acct-a';
+    h.registry = [rowOf('acct-a', USER), rowOf('acct-b', 'other@office.lan')];
     await setAccountSecrets('acct-a', { imap: { password: PASSWORD, host: HOST } });
   });
   const saved = (server: TestMailServer, extra: Record<string, unknown> = {}) => {
@@ -288,6 +304,7 @@ describe('a saved IMAP account (imap:connect, the pool, background sync)', () =>
   // Breaks: background sync raises the dialog (unprompted, and an unanswered
   // dialog would hold the cycle) — even when the user just armed that account.
   it('never asks from background sync, even with an arm waiting', async () => {
+    h.state.current = 'acct-active';
     await arm('acct-a', 'imap');
     const config = saved(imapServer);
     for (let i = 0; i < 2; i++) {
@@ -372,6 +389,7 @@ describe('a saved IMAP account (imap:connect, the pool, background sync)', () =>
     await h.handlers.get('imap:connect')!({}, saved(imapServer), 'acct-a');
     await setAccountSecrets('acct-b', { imap: { password: PASSWORD, host: HOST } });
     h.state.connected = false;
+    h.state.current = 'acct-b';
     const res = await h.handlers.get('imap:connect')!({}, { ...saved(imapServer), username: 'other@office.lan' }, 'acct-b');
     expect(res).toMatchObject({ success: false, code: 'CERTIFICATE_UNTRUSTED' });
     expect(showMessageBox).toHaveBeenCalledTimes(1);
@@ -395,6 +413,8 @@ describe('a saved IMAP account (imap:connect, the pool, background sync)', () =>
 
 describe('SMTP on a self-signed sending server (STARTTLS)', () => {
   beforeEach(async () => {
+    h.state.current = 'acct-a';
+    h.registry = [rowOf('acct-a', USER)];
     await setAccountSecrets('acct-a', { smtp: { password: PASSWORD, host: HOST } });
   });
   const saved = (extra: Record<string, unknown> = {}) => {

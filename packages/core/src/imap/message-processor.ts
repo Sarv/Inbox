@@ -9,7 +9,7 @@ import {
   type SpamAssessment,
 } from '@sarv-in/mailguard';
 import libmime from 'libmime';
-import { simpleParser, type ParsedMail } from 'mailparser';
+import type { ParsedMail } from 'mailparser';
 
 import { classifyFolder, findFolderByType, isOwnMailFolder, type ClassifiableFolder } from '../config/folder-mapping';
 import { LARGE_MAILBOX_THRESHOLD, STALE_FLAG_VERIFY_MAX, SYNC_RECENT_WINDOW_DAYS, recentWindowCutoffDate } from '../config/sync';
@@ -31,7 +31,7 @@ import { htmlToPlainText } from '../utils/html-text';
 import { emailContentHash, generateId, generateThreadId, synthesizedMessageId } from '../utils/id';
 import { folderLogLabel } from '../utils/log-labels';
 import { logger } from '../utils/logger';
-import { SIMPLE_PARSER_OPTIONS } from '../utils/mail-parse';
+import { parseMail } from '../utils/parse-mail';
 import {
   isStarredSourceFolder,
 } from '../utils/provider';
@@ -255,10 +255,12 @@ export interface ProcessResult {
 export interface IngestServerActions {
   markRead(folderPath: string, uid: number): Promise<unknown>;
   star(folderPath: string, uid: number): Promise<unknown>;
-  moveToSpam(folderPath: string, uid: number): Promise<unknown>;
-  archive(folderPath: string, uid: number): Promise<unknown>;
-  moveToTrash(folderPath: string, uid: number): Promise<unknown>;
-  move(sourcePath: string, uid: number, destPath: string): Promise<unknown>;
+  // Moves also take the row's id: ingest re-files the row (clearing its UID)
+  // before queuing, so the queue can only learn which message it is from the id.
+  moveToSpam(folderPath: string, uid: number, emailId?: string): Promise<unknown>;
+  archive(folderPath: string, uid: number, emailId?: string): Promise<unknown>;
+  moveToTrash(folderPath: string, uid: number, emailId?: string): Promise<unknown>;
+  move(sourcePath: string, uid: number, destPath: string, emailId?: string): Promise<unknown>;
 }
 
 /**
@@ -694,7 +696,7 @@ export class MessageProcessor {
               await storage.updateEmail(email.id, { folderId: moved.folderId, tags: moved.tags });
               // Mirror the move on the server — see queueServerAction. The uid
               // still names the message in the folder the server has it in.
-              this.queueServerAction('moveToSpam', email.uid, [folder.path, email.uid]);
+              this.queueServerAction('moveToSpam', email.uid, [folder.path, email.uid, email.id]);
               // Keep the in-memory record current: the filter rules and the
               // email:synced event below read it, and must see the re-file.
               email.folderId = moved.folderId;
@@ -752,10 +754,10 @@ export class MessageProcessor {
               if (folderId !== before.folderId) {
                 const target = folders.find((f) => f.id === folderId);
                 const kind = target ? classifyFolder(target) : null;
-                if (kind === 'spam') this.queueServerAction('moveToSpam', uid, [folder.path, uid]);
-                else if (kind === 'trash') this.queueServerAction('moveToTrash', uid, [folder.path, uid]);
-                else if (kind === 'archive') this.queueServerAction('archive', uid, [folder.path, uid]);
-                else if (target) this.queueServerAction('move', uid, [folder.path, uid, target.path]);
+                if (kind === 'spam') this.queueServerAction('moveToSpam', uid, [folder.path, uid, email.id]);
+                else if (kind === 'trash') this.queueServerAction('moveToTrash', uid, [folder.path, uid, email.id]);
+                else if (kind === 'archive') this.queueServerAction('archive', uid, [folder.path, uid, email.id]);
+                else if (target) this.queueServerAction('move', uid, [folder.path, uid, target.path, email.id]);
               }
               // Keep the in-memory record current for the email:synced event.
               email.tags = tags;
@@ -1285,7 +1287,7 @@ export class MessageProcessor {
       // snippets and every AI prompt). The reader decrypts from the source.
       const pgpMime = pgpMimeShape(bytes);
       if (pgpMime === 'encrypted') return encryptedPlaceholder();
-      const parsed = await simpleParser(bytes, SIMPLE_PARSER_OPTIONS);
+      const parsed = await parseMail(bytes);
       const repaired = await this.repairMisdeclaredCharset(bytes, this.shapeParsedBody(parsed, body));
       // Inline ("traditional") PGP lives inside an ordinary text part, and IS
       // that part: the armor opens the body. One merely quoted further down
@@ -1460,7 +1462,7 @@ export class MessageProcessor {
 
     const before = countReplacementChars(primary.rawBody) + countReplacementChars(primary.cleanBody);
     try {
-      const reparsed = await simpleParser(transcoded.bytes, SIMPLE_PARSER_OPTIONS);
+      const reparsed = await parseMail(transcoded.bytes);
       const candidate = this.shapeParsedBody(reparsed, '');
       const after = countReplacementChars(candidate.rawBody) + countReplacementChars(candidate.cleanBody);
       if (after >= before) return primary;

@@ -13,6 +13,7 @@ import { AssistantWorkspace } from './components/assistant/AssistantWorkspace';
 import { InboxAssistant } from './components/assistant/InboxAssistant';
 import { AttachmentViewer } from './components/attachment-viewer/AttachmentViewer';
 import { useAttachmentActions } from './components/attachment-viewer/useAttachmentActions';
+import { BackgroundSecurityBanner } from './components/BackgroundSecurityBanner';
 import { Calendar } from './components/calendar/Calendar';
 import { ComposeEmail } from './components/ComposeEmail';
 import { ConnectionDialog } from './components/ConnectionDialog';
@@ -1017,6 +1018,11 @@ function App() {
         {/* The server would not encrypt a STARTTLS account (CASA M-5): the
             remedy is the account's connection security, not a password. */}
         <ConnectionSecurityBanner
+          onFix={() => { setSettingsInitialTab('accounts'); setActiveSection('settings'); }}
+        />
+        {/* The same for an account NOT on screen, from its background sync:
+            otherwise it just stops receiving mail with nothing saying why. */}
+        <BackgroundSecurityBanner
           onFix={() => { setSettingsInitialTab('accounts'); setActiveSection('settings'); }}
         />
         {/* An OAuth session that could not be refreshed. Separate from the

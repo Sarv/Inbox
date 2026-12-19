@@ -55,16 +55,6 @@ function comparableBody(email: EmailRecord): string | null {
   return raw ? raw : null;
 }
 
-/** FNV-1a. Only a bucket key — an exact `===` on the body confirms every match. */
-function cheapHash(value: string): string {
-  let hash = 0x811c9dc5;
-  for (let i = 0; i < value.length; i++) {
-    hash ^= value.charCodeAt(i);
-    hash = Math.imul(hash, 0x01000193);
-  }
-  return (hash >>> 0).toString(36);
-}
-
 /**
  * The Message-ID to compare on, or null when there is none we can trust.
  *
@@ -86,6 +76,14 @@ function comparableMessageId(email: EmailRecord): string | null {
  * Deliberately EXCLUDES the date and the UID: the two copies are the same mail
  * seen by two accounts and land seconds or minutes apart, so keying on arrival
  * time would never group them.
+ *
+ * And deliberately NO hash of the body. The exact `===` in
+ * {@link collapseDuplicateMessages} confirms every match anyway, so a hash only
+ * narrowed buckets that the Message-ID (unique within an account) and the body
+ * length already narrow — while reading every character of every body on each
+ * render. A 56-message reply chain whose bodies each quote the whole
+ * conversation is tens of megabytes of HTML: hashing it all froze the reader
+ * for seconds before anything was compared.
  */
 function identityKey(email: EmailRecord, messageId: string, body: string): string {
   const attachments = parseAttachments(email.attachmentNames, email.attachmentSizes)
@@ -100,7 +98,6 @@ function identityKey(email: EmailRecord, messageId: string, body: string): strin
     email.attachmentCount ?? 0,
     attachments,
     body.length,
-    cheapHash(body),
   ].join('\u0000');
 }
 

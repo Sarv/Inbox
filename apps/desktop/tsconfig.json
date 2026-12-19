@@ -29,6 +29,7 @@
       // Same: the one dot-anchored "host is or is under domain" rule, shared
       // with core's provider detection.
       "@sarvinbox/core/host-match": ["../../packages/core/src/utils/host-match.ts"],
+      "@sarvinbox/core/smtp-config": ["../../packages/core/src/utils/smtp-config.ts"],
       // Same: the pages the app's own buttons link to, which main's external-link
       // gate opens without a warning — one list, so a button cannot drift off it.
       "@sarvinbox/core/app-links": ["../../packages/core/src/utils/app-links.ts"],
@@ -106,7 +107,9 @@
       // Same: what a log line may say about text that is not ours (field names, sizes, a URL's scheme).
       "@sarvinbox/core/log-text": ["../../packages/core/src/utils/log-text.ts"],
       // Same: the stand-ins for the account, a user-named folder, label or AI category in a log line.
-      "@sarvinbox/core/log-labels": ["../../packages/core/src/utils/log-labels.ts"]
+      "@sarvinbox/core/log-labels": ["../../packages/core/src/utils/log-labels.ts"],
+      // Same: whether an image's src is a known tracking pixel, in linear time.
+      "@sarvinbox/core/tracker-image": ["../../packages/core/src/utils/tracker-image.ts"]
     }
   },
   "include": ["src", "electron", "test", "../../packages/core/src/contact-enrichment"],

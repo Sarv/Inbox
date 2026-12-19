@@ -25,7 +25,7 @@
 import { existsSync, copyFileSync } from 'fs';
 import { join } from 'path';
 
-import { createLogger } from '@sarvinbox/core';
+import { createLogger, errorDiagnostic } from '@sarvinbox/core';
 import { applyDbKey } from '@sarvinbox/storage-node/db-encryption';
 import Database from 'better-sqlite3';
 import { app } from 'electron';
@@ -112,26 +112,45 @@ export function backupCoreDb(): void {
 
 // ===== registry_meta (small internal key/values) ===========================
 
+/**
+ * One internal value, or null when none is stored. THROWS when the store cannot
+ * be read, where `getMeta` answers null: for a reader that decides where data
+ * lives or what to move (an account-id change reads the primary pointer).
+ */
+export function readMeta(key: string): string | null {
+  const row = getCoreDb().prepare('SELECT value FROM registry_meta WHERE key = ?').get(key) as any;
+  return row?.value ?? null;
+}
+
 export function getMeta(key: string): string | null {
   try {
-    const row = getCoreDb().prepare('SELECT value FROM registry_meta WHERE key = ?').get(key) as any;
-    return row?.value ?? null;
+    return readMeta(key);
   } catch {
     return null;
   }
 }
 
+/**
+ * Store (or, for null, delete) one internal value. THROWS when the store cannot
+ * be written, which `setMeta` only logs: a writer whose caller is told the value
+ * was saved (the window's active-account pointer) writes with this.
+ */
+export function writeMeta(key: string, value: string | null): void {
+  if (!key) throw new Error('A stored value needs a key');
+  if (value == null) {
+    getCoreDb().prepare('DELETE FROM registry_meta WHERE key = ?').run(key);
+    return;
+  }
+  getCoreDb()
+    .prepare('INSERT INTO registry_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value')
+    .run(key, value);
+}
+
 export function setMeta(key: string, value: string | null): void {
   try {
-    if (value == null) {
-      getCoreDb().prepare('DELETE FROM registry_meta WHERE key = ?').run(key);
-      return;
-    }
-    getCoreDb()
-      .prepare('INSERT INTO registry_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value')
-      .run(key, value);
+    writeMeta(key, value);
   } catch (e) {
-    logger.error('[CoreDB] setMeta failed:', key, e);
+    logger.error('[CoreDB] setMeta failed:', key, errorDiagnostic(e));
   }
 }
 
@@ -175,26 +194,41 @@ export function readAppSetting(key: string): string | null {
   return row?.value ?? null;
 }
 
+/**
+ * Store one setting, or delete it for null. THROWS when the store cannot be
+ * written (or the key is empty), which `setAppSetting` / `deleteAppSetting` only
+ * log: the window's settings mirror (appSettings:set / appSettings:delete) is
+ * answered with this, so a failed write is reported, not believed.
+ */
+export function writeAppSetting(key: string, value: string | null): void {
+  if (!key) throw new Error('A setting needs a key');
+  if (value == null) {
+    getCoreDb().prepare('DELETE FROM app_settings WHERE key = ?').run(key);
+    return;
+  }
+  getCoreDb()
+    .prepare(
+      `INSERT INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+    )
+    .run(key, value, Date.now());
+}
+
 export function setAppSetting(key: string, value: string): void {
   if (!key) return;
   try {
-    getCoreDb()
-      .prepare(
-        `INSERT INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)
-         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
-      )
-      .run(key, value, Date.now());
+    writeAppSetting(key, value);
   } catch (e) {
-    logger.error('[CoreDB] setAppSetting failed:', key, e);
+    logger.error('[CoreDB] setAppSetting failed:', key, errorDiagnostic(e));
   }
 }
 
 export function deleteAppSetting(key: string): void {
   if (!key) return;
   try {
-    getCoreDb().prepare('DELETE FROM app_settings WHERE key = ?').run(key);
+    writeAppSetting(key, null);
   } catch (e) {
-    logger.error('[CoreDB] deleteAppSetting failed:', key, e);
+    logger.error('[CoreDB] deleteAppSetting failed:', key, errorDiagnostic(e));
   }
 }
 

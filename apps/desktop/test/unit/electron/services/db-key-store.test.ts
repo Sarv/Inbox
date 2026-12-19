@@ -13,7 +13,7 @@ import { asPlatform } from '../../../helpers/as-platform';
  * key file by minting a new one — it throws instead.
  */
 
-const h = vi.hoisted(() => ({ userData: '', encAvailable: true, backend: 'gnome_libsecret', badRoundTrip: false, version: '' }));
+const h = vi.hoisted(() => ({ userData: '', encAvailable: true, backend: 'gnome_libsecret', badRoundTrip: false, version: '', logs: [] as string[] }));
 
 vi.mock('electron', () => ({
   app: { getPath: () => h.userData, getName: () => 'Sarv Inbox Test', isPackaged: false },
@@ -32,7 +32,9 @@ vi.mock('electron', () => ({
 
 vi.mock('@sarvinbox/core', () => ({
   createLogger: () => ({
-    info: () => {}, warn: () => {}, error: () => {}, debug: () => {}, trace: () => {},
+    info: (message: string) => { h.logs.push(`INFO ${message}`); },
+    warn: (message: string) => { h.logs.push(`WARN ${message}`); },
+    error: () => {}, debug: () => {}, trace: () => {},
   }),
 }));
 
@@ -53,6 +55,7 @@ beforeEach(() => {
   h.backend = 'gnome_libsecret';
   h.badRoundTrip = false;
   h.version = '';
+  h.logs.length = 0;
   rmSync(h.userData, { recursive: true, force: true });
   mkdirSync(h.userData, { recursive: true });
 });
@@ -219,5 +222,48 @@ describe('isDbKeyEncryptionAvailable', () => {
       h.backend = 'basic_text';
       expect(store.isDbKeyEncryptionAvailable()).toBe(true);
     });
+  });
+});
+
+/**
+ * CASA 6.7.1 (independent review, 2026-12): unsealing the database key left no
+ * trace in app.log. Breaks if a run that opens the key does not say so once,
+ * says so on every call, names the wrong protection, or writes the key.
+ */
+describe('what opening the key writes to the log', () => {
+  const unsealLines = () => h.logs.filter((line) => line.includes('[SecretAccess]'));
+
+  it('records the first unseal of a run once, with its protection, never the key', async () => {
+    const key = (await load()).getDbEncryptionKey();
+    h.logs.length = 0;
+    const store = await load();
+    for (let i = 0; i < 5; i++) expect(store.getDbEncryptionKey()).toBe(key);
+    expect(unsealLines()).toEqual(['INFO [SecretAccess] Opened the database key (first time this run): protection=os-key-store']);
+    expect(h.logs.join('\n')).not.toContain(key);
+  });
+
+  // The fallback is named for what it is, not as the OS key store.
+  it('names a marked-plaintext key as such', async () => {
+    h.encAvailable = false;
+    writeFileSync(join(h.userData, FILE), `PLAIN1:${'ab'.repeat(32)}`);
+    expect((await load()).getDbEncryptionKey()).toBe('ab'.repeat(32));
+    expect(unsealLines()).toEqual(['INFO [SecretAccess] Opened the database key (first time this run): protection=marked-plaintext']);
+    expect(h.logs.join('\n')).not.toContain('ab'.repeat(32));
+  });
+
+  // A key minted in this run was never unsealed; the line that created it says how it is kept.
+  it('says how a newly minted key is kept, and records no unseal', async () => {
+    const key = (await load()).getDbEncryptionKey();
+    expect(unsealLines()).toEqual([]);
+    expect(h.logs).toContain('INFO [DbKeyStore] Generated new database encryption key: protection=os-key-store');
+    expect(h.logs.join('\n')).not.toContain(key);
+  });
+
+  // A key that cannot be opened (locked keychain) is refused, not recorded as opened.
+  it('records nothing when the key cannot be opened', async () => {
+    writeFileSync(join(h.userData, FILE), 'ENC1:enc(not-a-key)');
+    const store = await load();
+    expect(() => store.getDbEncryptionKey()).toThrow();
+    expect(unsealLines()).toEqual([]);
   });
 });

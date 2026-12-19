@@ -40,13 +40,19 @@ function definesFor(target: DefineTarget, mode: string): Record<string, string> 
   return buildDefines(target, { env: loadBuildEnv(mode, REPO_ROOT), mode, appVersion: APP_VERSION });
 }
 
+// Whether this build uploads renderer source maps to Sentry: only when
+// SENTRY_AUTH_TOKEN is set (release builds / CI) — a plain local build with no
+// token is a no-op, so contributors aren't forced to configure Sentry. Requires
+// SENTRY_ORG and SENTRY_PROJECT alongside the token.
+const uploadsSourceMaps = Boolean(process.env.SENTRY_AUTH_TOKEN);
+
 // Upload renderer source maps to Sentry so minified stack traces symbolicate.
-// Only runs when SENTRY_AUTH_TOKEN is set (release builds / CI) — a plain local
-// build with no token is a no-op, so contributors aren't forced to configure
-// Sentry. Requires SENTRY_ORG and SENTRY_PROJECT alongside the token. The maps
-// are deleted after upload so they never ship inside the app.
+// The maps are deleted after upload so they never ship inside the app; with no
+// upload, none are written at all (build.sourcemap below). The release
+// workflow refuses a packaged app that carries any .map
+// (scripts/verify-no-source-maps.mjs), whichever way one got there.
 function sentrySourceMapPlugins(): PluginOption[] {
-  if (!process.env.SENTRY_AUTH_TOKEN) return [];
+  if (!uploadsSourceMaps) return [];
   return [
     sentryVitePlugin({
       org: process.env.SENTRY_ORG,
@@ -231,10 +237,14 @@ export default defineConfig(({ mode }) => ({
   build: {
     outDir: 'dist',
     emptyOutDir: true,
-    // Emit renderer source maps so Sentry can symbolicate minified stack
-    // traces. sentrySourceMapPlugins() deletes them after upload, so they only
-    // ship when no upload happens (local builds without a token).
-    sourcemap: true,
+    // Renderer source maps exist only to be uploaded to Sentry, which
+    // symbolicates minified stack traces with them; sentrySourceMapPlugins()
+    // deletes them after the upload. 'hidden': the shipped bundles carry no
+    // `sourceMappingURL` pointing at a file that is gone (Sentry matches by the
+    // debug ID its plugin injects). Without an upload there is no reason to
+    // write them, and a build that wrote them used to ship them in app.asar.
+    // `vite` (dev) serves its own inline maps and is unaffected.
+    sourcemap: uploadsSourceMaps ? 'hidden' : false,
     // This is a desktop app — bundles load from local disk, not the network —
     // so the default 500 kB "large chunk" hint is noise. Raise it to keep the
     // build output clean.

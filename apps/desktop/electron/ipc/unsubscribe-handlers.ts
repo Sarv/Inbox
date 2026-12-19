@@ -20,10 +20,11 @@
 import { createLogger, resolveUnsubscribeAction, type UnsubscribeRoute } from '@sarvinbox/core';
 import { ipcMain } from 'electron';
 
+import { requireNamedOrActiveStorage } from '../services/account-target';
 import { openExternalUrl, windowOfSender } from '../services/external-link-gate';
 import { getOutboxQueue, getOutboxQueueForAccount, notifyOutboxChanged } from '../services/outbox-service';
 import { postOneClick } from '../services/unsubscribe-service';
-import { getCurrentAccountId, getStorageFor, requireStorage } from '../shared';
+import { getCurrentAccountId } from '../shared';
 
 const logger = createLogger('unsubscribe-handlers');
 
@@ -50,7 +51,10 @@ export function registerUnsubscribeHandlers(): void {
       try {
         // The account that OWNS the message, so an All-Inboxes mail from a
         // non-active account is read from its own DB rather than missing.
-        const storage = (accountId ? getStorageFor(accountId) : null) ?? requireStorage();
+        // STRICT: a named account is that account or an error — never the
+        // active mailbox, whose message would then be unsubscribed (a POST,
+        // a page, a mail) under another account's name.
+        const storage = await requireNamedOrActiveStorage(accountId);
         const email = await storage.getEmail(emailId);
         if (!email) return { success: false, error: 'Email not found' };
 

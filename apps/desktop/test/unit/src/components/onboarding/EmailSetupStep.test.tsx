@@ -282,16 +282,45 @@ describe('provider-first onboarding email', () => {
   // CASA M-5: sending can be set to None too, and the choice is sent as such.
   // Breaks: None collapses to `secure: false`, which now means STARTTLS
   // required, so a server without encryption can never be used for sending.
+  // Changed deliberately (CASA 4.1.2, 1.5.3): None is offered only for a
+  // server on this computer, so this sends it to a local bridge.
   it('offers None for sending and sends it as the choice, on port 25', async () => {
     const view = render(<Wizard />);
     await choose(view, 'Other email');
     enterManual(view);
     typeInto(view.byLabel('IMAP server'), 'imap.private.example');
-    typeInto(view.byLabel('SMTP server'), 'smtp.private.example');
+    typeInto(view.byLabel('SMTP server'), '127.0.0.1');
     setSelect(view.byLabel('SMTP security'), 'none');
     submit(view);
     await settle();
-    expect(connectSmtp.mock.calls[0][0]).toMatchObject({ port: 25, secure: false, security: 'none' });
+    expect(connectSmtp.mock.calls[0][0]).toMatchObject({ host: '127.0.0.1', port: 25, secure: false, security: 'none' });
+  });
+
+  // CASA 4.1.2 (1.5.3). Breaks: None can be picked for a remote server (main
+  // then refuses the connect), a local bridge cannot pick it, or a None left
+  // over after the server changed says nothing until the connect fails.
+  it('offers None only for a server on this computer, for both servers', async () => {
+    const view = render(<Wizard />);
+    await choose(view, 'Other email');
+    enterManual(view);
+    const noneOf = (label: string) => view.byLabel(label)!.querySelector('option[value="none"]') as HTMLOptionElement;
+    typeInto(view.byLabel('IMAP server'), 'imap.private.example');
+    typeInto(view.byLabel('SMTP server'), 'smtp.private.example');
+    expect(noneOf('IMAP security').disabled).toBe(true);
+    expect(noneOf('SMTP security').disabled).toBe(true);
+    expect(noneOf('IMAP security').textContent).toBe('None (this computer only)');
+
+    typeInto(view.byLabel('IMAP server'), '127.0.0.1');
+    typeInto(view.byLabel('SMTP server'), 'localhost');
+    expect(noneOf('IMAP security').disabled).toBe(false);
+    expect(noneOf('SMTP security').disabled).toBe(false);
+    setSelect(view.byLabel('IMAP security'), 'none');
+    expect(view.find('[role="alert"]')).toBeNull();
+
+    typeInto(view.byLabel('IMAP server'), 'imap.private.example');
+    expect(view.find('[role="alert"]')?.textContent).toBe(
+      "Sarv Inbox connects to remote mail servers only over SSL/TLS or STARTTLS. Choose one of those in the account's server settings.",
+    );
   });
 
   // Regression: returning to a connected account must not duplicate the account or erase its sync.

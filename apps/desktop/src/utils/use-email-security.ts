@@ -1,6 +1,6 @@
 import { useMemo } from 'react';
 
-import { assessEmailSecurity, type SecurityAssessment } from './email-security';
+import { assessEmailSecurity, assessMessageSecurity, type SecurityAssessment } from './email-security';
 import { useLinkRules } from './security-rules';
 import { useTrustedSenders } from './trusted-senders';
 
@@ -13,6 +13,14 @@ type AssessmentInput = Omit<Parameters<typeof assessEmailSecurity>[0], 'rules' |
    * message's own account.
    */
   accountId?: string | null;
+  /**
+   * The stored message's id. With it the verdict is decided once per message
+   * and inputs and shared by every view and every mount that asks
+   * (`assessMessageSecurity`), instead of once per component instance — a
+   * chat bubble that remounts, the shield beside the sender and the thread's
+   * banner all reuse it. Without it, it is decided per instance as before.
+   */
+  emailId?: string | null;
 };
 
 /**
@@ -25,16 +33,18 @@ type AssessmentInput = Omit<Parameters<typeof assessEmailSecurity>[0], 'rules' |
 export function useEmailSecurity(input: AssessmentInput): SecurityAssessment {
   const { sets } = useLinkRules();
   const trustedSender = useTrustedSenders(input.accountId).isTrusted(input.fromAddress);
-  const { fromName, fromAddress, html, bodyLoaded, authStatus, spamScore, spamReasons, bimi } = input;
+  const { emailId, fromName, fromAddress, html, bodyLoaded, authStatus, spamScore, spamReasons, bimi } = input;
   const hasBimi = 'bimi' in input;
   return useMemo(
-    () =>
-      assessEmailSecurity({
+    () => {
+      const asked = {
         fromName, fromAddress, html, bodyLoaded, authStatus, spamScore, spamReasons, rules: sets, trustedSender,
         // Passing `bimi: undefined` is not the same as omitting it — the
         // library reads a present key as "the brand lookup has answered".
         ...(hasBimi ? { bimi } : {}),
-      }),
-    [fromName, fromAddress, html, bodyLoaded, authStatus, spamScore, spamReasons, bimi, hasBimi, sets, trustedSender],
+      };
+      return emailId ? assessMessageSecurity(emailId, asked) : assessEmailSecurity(asked);
+    },
+    [emailId, fromName, fromAddress, html, bodyLoaded, authStatus, spamScore, spamReasons, bimi, hasBimi, sets, trustedSender],
   );
 }

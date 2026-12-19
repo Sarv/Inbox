@@ -136,6 +136,9 @@ export {
   type WorkflowOutcome,
 } from './workflow-effects';
 
+// Capability call -> the permission a provider needs to be handed its arguments
+export { capabilityArgumentPermissions } from './capability-permissions';
+
 // Extension Loader
 export {
   loadExtension,

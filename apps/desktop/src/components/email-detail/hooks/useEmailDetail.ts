@@ -21,7 +21,7 @@ import {
   getDefaultProvider,
   type SignatureDetectionResult,
 } from '../../../services/ai-service';
-import { populateCacheFromHtml } from '../../../services/image-cache';
+import { populateCacheFromBody } from '../../../services/image-cache';
 import { useEmailStore } from '../../../store/email-store';
 import type { LocalCalendarAvailability } from '../../../types/local-calendar';
 import { needsAttachmentMetadata } from '../../../utils/attachment-metadata';
@@ -474,10 +474,12 @@ export function useEmailDetail(options: EmailReaderOptions = {}): EmailDetailCon
   // rawBody in DB is durable, so re-populating from rawBody here makes
   // `sarv-image:HASH` refs in a cached first-email split resolve correctly
   // even after restart. Hashes are deterministic (FNV-1a of the data URL).
+  // Per message: a body already walked is skipped, so a body landing costs a
+  // walk of that one body, not of the whole thread again.
   useEffect(() => {
     if (!chatViewEnabled) return;
     for (const email of threadEmails) {
-      if (email.rawBody) populateCacheFromHtml(email.rawBody);
+      populateCacheFromBody(email.id, email.rawBody);
     }
   }, [threadEmails, chatViewEnabled]);
 

@@ -1,6 +1,8 @@
 import type { SMTPConfig } from '@sarvinbox/core';
+import { getLogLevel, setLogLevel, setLogSink } from '@sarvinbox/core/logger';
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 
+import { captureLogs } from '../../../../../../packages/core/src/test-support/log-capture';
 import { applyEmailCategories, clearCategoryBadgeCache } from '../../../../src/components/email-list/CategoryBadges';
 import { DEFAULT_SECTIONS } from '../../../../src/config/inbox-types';
 import { DEFAULT_AGENT_SETTINGS, saveAgentSettings } from '../../../../src/services/agent-settings';
@@ -16,6 +18,9 @@ import {
   accountDisplayLabel,
   accountHost,
   accountIdFor,
+  accountMailboxChangeRefusal,
+  SERVER_CHANGE_REFUSAL,
+  USER_CHANGE_REFUSAL,
   canonicalizeAccountIds,
   clearCredentials,
   clearSmtpCredentials,
@@ -1168,6 +1173,40 @@ describe('findAccountByEmailHost', () => {
   });
 });
 
+// What breaks if this block fails (1.5.3): editing an account (Settings →
+// Accounts, the reconnect dialog) with another server or user sends it — and
+// the window saved the result under a NEW account id while the open mailbox
+// stayed on the old one (a second account with an empty database after a
+// restart). Or the account's own settings — another port, security, a
+// re-entered password, its server spelled another way — are refused.
+describe('accountMailboxChangeRefusal', () => {
+  const me = account({ id: 'acct-me', email: 'Me@X.com', imapConfig: { host: 'imap.x.com', username: 'me-login', port: 993 } });
+
+  it('allows the account\'s own user and server, in any case or spelling, with any port or security', () => {
+    expect(accountMailboxChangeRefusal(me, { username: 'me-login', host: 'imap.x.com', port: 143, security: 'starttls' } as never)).toBeNull();
+    expect(accountMailboxChangeRefusal(me, { username: ' ME@x.com ', host: 'IMAP.X.COM.' })).toBeNull();
+  });
+
+  it('refuses another incoming server, saying to add the account again', () => {
+    expect(accountMailboxChangeRefusal(me, { username: 'me-login', host: 'imap.new.example' })).toBe(SERVER_CHANGE_REFUSAL);
+    expect(accountMailboxChangeRefusal(me, { username: 'me-login', host: '' })).toBe(SERVER_CHANGE_REFUSAL);
+    expect(SERVER_CHANGE_REFUSAL).toContain('add the account again with the new server');
+  });
+
+  it('refuses another user', () => {
+    expect(accountMailboxChangeRefusal(me, { username: 'someone@x.com', host: 'imap.x.com' })).toBe(USER_CHANGE_REFUSAL);
+    expect(accountMailboxChangeRefusal(me, { host: 'imap.x.com' })).toBe(USER_CHANGE_REFUSAL);
+  });
+
+  // Nothing recorded to keep: an account with no config, or none at all (the
+  // caller decides what no account means).
+  it('has nothing to compare without an account or a recorded config', () => {
+    expect(accountMailboxChangeRefusal(undefined, { username: 'x', host: 'y' })).toBeNull();
+    expect(accountMailboxChangeRefusal(account({ imapConfig: null }), { username: 'x', host: 'y' })).toBeNull();
+    expect(accountMailboxChangeRefusal(account({ email: '', imapConfig: { port: 993 } }), { username: 'x', host: 'y' })).toBeNull();
+  });
+});
+
 describe('loadAccounts / saveAccounts', () => {
   it('round-trips the registry', () => {
     saveAccounts([account({ id: 'a1' })]);
@@ -1208,6 +1247,26 @@ describe('loadAccounts / saveAccounts', () => {
     expect(() => saveAccounts([account()])).not.toThrow();
     expect(loadAccounts()).toHaveLength(1); // the localStorage write still happened
   });
+
+  // CASA 3.1.4. Breaks: main answers `success: false` (a failed write, or an
+  // account it never saw sign in) and the window drops the answer unread — or a
+  // rejected call becomes an unhandled rejection. The local copy stays either way.
+  it.each([
+    ['an answer of success: false', () => Promise.resolve({ success: false, error: 'An account that has not signed in was not saved.' }), 'was not stored'],
+    ['a rejected call', () => Promise.reject(new Error('no handler')), 'could not be sent'],
+  ])('logs %s, naming no account, and keeps the local copy', async (_label, answer, wording) => {
+    installElectronAPI({ accounts: { save: vi.fn(answer) } });
+    const logs = captureLogs({ setLogSink, setLogLevel, getLogLevel });
+    try {
+      saveAccounts([account()]);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(loadAccounts()).toHaveLength(1);
+      expect(logs.containing(`The account list ${wording}`)).toHaveLength(1);
+      expect(logs.containing('a@x.com')).toEqual([]);
+    } finally {
+      logs.stop();
+    }
+  });
 });
 
 describe('active account pointer', () => {
@@ -1227,6 +1286,22 @@ describe('active account pointer', () => {
 
   it('returns null when nothing is stored', () => {
     expect(loadActiveAccountId()).toBeNull();
+  });
+
+  // CASA 3.1.4 (a failed write answers false). Breaks: main's refusal to store
+  // the pointer is dropped unread, or a failed call becomes an unhandled rejection.
+  it('logs a pointer main did not store, keeping the local one', async () => {
+    installElectronAPI({ accounts: { setActivePointer: vi.fn(async () => ({ success: false, error: 'The active account could not be saved.' })) } });
+    const logs = captureLogs({ setLogSink, setLogLevel, getLogLevel });
+    try {
+      saveActiveAccountId('acct-a-x-com--imap-x-com');
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(loadActiveAccountId()).toBe('acct-a-x-com--imap-x-com');
+      expect(logs.containing('The active account was not stored')).toHaveLength(1);
+      expect(logs.containing('acct-a-x-com')).toEqual([]);
+    } finally {
+      logs.stop();
+    }
   });
 });
 
@@ -1496,6 +1571,25 @@ describe('canonicalizeAccountIds', () => {
 
     // The second account still canonicalized, so the batch reports a change.
     expect(result?.accounts.map((a) => a.id)).toEqual(['acct-a-x-com', accountIdFor('b@x.com', 'imap.x.com')]);
+  });
+
+  // CASA 3.1.4: main now refuses an id change that is not this account's own
+  // canonical id (or whose id is already another account's). Breaks: the
+  // refusal locks the account out, or its log line spells out the address.
+  it('keeps the legacy id when main refuses the id change, and logs no address', async () => {
+    const rekey = vi.fn().mockResolvedValue({ success: false, error: 'That id already belongs to another account.' });
+    installElectronAPI({ accounts: { rekey } });
+    saveAccounts([account({ id: 'acct-a-x-com', email: 'a@x.com', imapConfig: { host: 'imap.x.com', username: 'a@x.com' } })]);
+    const logs = captureLogs({ setLogSink, setLogLevel, getLogLevel });
+    try {
+      await expect(canonicalizeAccountIds()).resolves.toBeNull();
+      expect(loadAccounts()[0].id).toBe('acct-a-x-com');
+      expect(logs.containing('[AccountMigration] rekey refused or failed')).toHaveLength(1);
+      expect(logs.containing('a-x-com')).toEqual([]);
+      expect(logs.containing('a@x.com')).toEqual([]);
+    } finally {
+      logs.stop();
+    }
   });
 
   it('treats a THROWING rekey the same as a failure', async () => {
