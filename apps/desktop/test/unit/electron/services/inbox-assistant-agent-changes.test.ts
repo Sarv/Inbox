@@ -1,6 +1,7 @@
 import type { FolderRecord } from '@sarvinbox/core';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { heavyTestTimeout } from '../../../../../../packages/core/src/test-support/heavy-test-timeout';
 import { INBOX_AGENT_CHANGE_LIMITS } from '../../../../electron/services/inbox-assistant-change-sets';
 import { InboxAssistantService } from '../../../../electron/services/inbox-assistant-service';
 import type { InboxAssistantExchange } from '../../../../src/types/inbox-assistant';
@@ -244,7 +245,7 @@ describe('"Approve for me"', () => {
     const exchange = await ask('Mark everything read');
     expect(exchange.changeSets!.map(set => [set.status, set.items.length])).toEqual([['applied', 150], ['pending', 60]]);
     expect(exchange.diagnostics?.agent?.changes).toEqual({ sets: 2, messages: 210, autoApplied: 150 });
-  });
+  }, heavyTestTimeout(1_210)); // heavy by design: see heavy-test-timeout.ts
 
   // Breaks: "Approve for me" applies a security code or bank alert because nothing else was in the set.
   it('never applies a set made only of protected mail', async () => {
@@ -2251,7 +2252,7 @@ describe('undo follows the approval rules', () => {
     // The diagnostics count what change_mail applied, not what undo_change put back.
     expect(exchange.diagnostics?.agent?.changes).toEqual({ sets: 2, messages: 200, autoApplied: 60 });
     expect(exchange.activities?.find(activity => activity.message === 'Undo: Star 1 email: done')).toMatchObject({ status: 'done', detail: '1 put back.' });
-  });
+  }, heavyTestTimeout(380)); // heavy by design: see heavy-test-timeout.ts
 
   // Breaks: an early undo moves only the local copy and sync moves it back, or
   // the user loses the Undo for a change the agent could not put back yet.
