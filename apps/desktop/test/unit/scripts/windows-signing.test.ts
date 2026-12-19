@@ -44,6 +44,7 @@ import {
   previousConfigProblems,
   previousReleaseProblems,
   publicKeySha256,
+  skippedReleaseProblems,
   publisherFromCertificate,
   queryAuthenticode,
   readFileCertificateTable,
@@ -2591,5 +2592,173 @@ describe('command-line entry points', () => {
       })
     ).toBe(1);
     expect(latched.err[0]).toMatch(/certificate chain is missing/);
+  });
+});
+
+describe('a release without Windows and the cross-release latch', () => {
+  const pinned = (publisherNames: string[]): PreviousRelease => ({
+    kind: 'config',
+    tag: 'v1.5.2',
+    publisherNames,
+  });
+  const io = () => {
+    const out: string[] = [];
+    const err: string[] = [];
+    return { out, err, log: (m: string) => out.push(m), error: (m: string) => err.push(m) };
+  };
+  const platforms = (skipWindows: boolean): string => {
+    const file = join(mkdtempSync(join(scratch, 'platforms-')), 'release-platforms.json');
+    writeFileSync(
+      file,
+      JSON.stringify({ skip: skipWindows ? { windows: 'signing is moving' } : {} })
+    );
+    return file;
+  };
+  // The tree of a release that skips Windows: the names stay committed, the
+  // chain does not have to load (no Windows build reads it).
+  const skippedTree = (publisherNames: unknown) => writeConfig({ publisherNames });
+  const skippedStatus = (
+    configPath: string,
+    answers: Record<string, GhAnswer>,
+    skipWindows = true
+  ) => {
+    const sink = io();
+    return windowsSigningCli(['status', '--previous-release', GH_REPO, '--windows-skipped'], {
+      ...sink,
+      configPath,
+      releasePlatformsPath: platforms(skipWindows),
+      now: NOW,
+      run: fakeGh(answers).run,
+    }).then((code) => ({ code, ...sink }));
+  };
+
+  // Breaks: a release without Windows changes what installs pin -- emptied
+  // (the next release could ship unsigned), extended (a name no Windows
+  // install ever received), replaced or reordered -- and becomes Latest.
+  it('must carry the pinned publisher names forward exactly', () => {
+    expect(skippedReleaseProblems(pinned([REAL_CN]), [REAL_CN])).toEqual([]);
+    for (const names of [[], [REAL_CN, 'New Name Ltd'], ['New Name Ltd'], ['B', REAL_CN]]) {
+      expect(skippedReleaseProblems(pinned([REAL_CN]), names), JSON.stringify(names)).toEqual([
+        expect.stringMatching(/builds no Windows installer, so it must carry forward exactly/),
+      ]);
+    }
+    expect(skippedReleaseProblems(pinned(['A', 'B']), ['B', 'A'])).toHaveLength(1);
+  });
+
+  // Breaks: nothing pinned yet is treated as a constraint, refusing a
+  // release without Windows before signing ever shipped.
+  it('is unconstrained while nothing is pinned', () => {
+    for (const previous of [
+      { kind: 'none' } as const,
+      { kind: 'predates-signing', tag: 'v1.4.10' } as const,
+      pinned([]),
+    ]) {
+      expect(skippedReleaseProblems(previous, [])).toEqual([]);
+      expect(skippedReleaseProblems(previous, [REAL_CN])).toEqual([]);
+    }
+  });
+
+  // THE proof the switch cannot unpin: the release without Windows becomes
+  // Latest, and the next tag's latch reads ITS windows-signing.json -- which
+  // still pins the name, because the switch lives in another file the lookup
+  // never reads. So the next release must still be signed under that name.
+  it('a Latest that built no Windows still pins its names for the next release', async () => {
+    const skipped = await skippedStatus(
+      skippedTree([REAL_CN]),
+      latestRelease('v1.5.2', releasedConfig([REAL_CN]))
+    );
+    expect(skipped.code).toBe(0);
+
+    const { run, calls } = fakeGh(latestRelease('v1.5.3', releasedConfig([REAL_CN])));
+    const previous = await lookupPreviousRelease({ repository: GH_REPO, run });
+    expect(previous).toEqual({ kind: 'config', tag: 'v1.5.3', publisherNames: [REAL_CN] });
+    expect(calls.flat().join(' ')).not.toMatch(/release-platforms/);
+    const unsigned = loadWindowsSigningConfig(writeConfig({ workloadIdentityProvider: '' }), {
+      now: NOW,
+    });
+    expect(previousReleaseProblems(previous, unsigned)).toEqual([
+      expect.stringMatching(
+        /the last published release \(v1\.5\.3\) is signed, .*this build is UNSIGNED/
+      ),
+    ]);
+  });
+
+  // The publish job's skip-mode step: what Latest pins comes first, then the
+  // names this tree carries; the chain is never loaded, so a release whose
+  // Windows signing is broken (the reason to skip) still checks cleanly.
+  it('status --windows-skipped: passes when the names carry forward, without the chain', async () => {
+    const result = await skippedStatus(
+      skippedTree([REAL_CN]),
+      latestRelease('v1.5.2', releasedConfig([REAL_CN]))
+    );
+    expect(result.code).toBe(0);
+    expect(result.out).toEqual([
+      'Last published release v1.5.2: installed copies pin ["SARV WEBS PRIVATE LIMITED"].',
+      'Windows is not built in this release; it carries publisherNames ["SARV WEBS PRIVATE LIMITED"] forward unchanged.',
+    ]);
+    expect(result.err).toEqual([]);
+  });
+
+  // Breaks: a release without Windows that empties the names is published,
+  // and the next release's latch reads "nothing pinned".
+  it('status --windows-skipped: refuses names that do not carry forward', async () => {
+    const result = await skippedStatus(
+      skippedTree([]),
+      latestRelease('v1.5.2', releasedConfig([REAL_CN]))
+    );
+    expect(result.code).toBe(1);
+    expect(result.err[0]).toMatch(
+      /^::error::windows signing: this release builds no Windows installer/
+    );
+  });
+
+  // Breaks: the skip-mode check runs in a release that DOES build Windows,
+  // standing in for the full check (chain, key, CN) it would then skip.
+  it('status --windows-skipped: refuses when the committed switch builds Windows', async () => {
+    const result = await skippedStatus(
+      skippedTree([REAL_CN]),
+      latestRelease('v1.5.2', releasedConfig([REAL_CN])),
+      false
+    );
+    expect(result.code).toBe(1);
+    expect(result.err[0]).toBe(
+      '::error::--windows-skipped given, but .github/release-platforms.json builds Windows in this release'
+    );
+  });
+
+  // Breaks: an unreadable answer from GitHub, or a malformed tree file,
+  // passes for "nothing to carry forward".
+  it('status --windows-skipped: fails closed on a GitHub error or an invalid file', async () => {
+    const blip = await skippedStatus(skippedTree([REAL_CN]), {
+      [`repos/${GH_REPO}`]: GH_REPO,
+      [`repos/${GH_REPO}/releases/latest`]: { http: 502 },
+    });
+    expect(blip.code).toBe(1);
+    expect(blip.err[0]).toMatch(/Bad Gateway \(HTTP 502\)/);
+
+    const invalid = await skippedStatus(
+      writeConfig({ publisherNames: [REAL_CN], surprise: true }),
+      latestRelease('v1.5.2', releasedConfig([REAL_CN]))
+    );
+    expect(invalid.code).toBe(1);
+    expect(invalid.err[0]).toMatch(/windows-signing\.json is invalid/);
+  });
+
+  // Breaks: the flag is honoured where it means nothing -- with no Latest to
+  // compare against, or asked for signing outputs no step should read.
+  it('status --windows-skipped: needs --previous-release and writes no outputs', async () => {
+    const configPath = skippedTree([REAL_CN]);
+    const alone = io();
+    expect(await windowsSigningCli(['status', '--windows-skipped'], { ...alone, configPath })).toBe(
+      2
+    );
+    const withOutput = io();
+    expect(
+      await windowsSigningCli(
+        ['status', '--previous-release', GH_REPO, '--windows-skipped', '--github-output'],
+        { ...withOutput, configPath }
+      )
+    ).toBe(2);
+    expect(alone.err[0]).toMatch(/--windows-skipped/);
   });
 });

@@ -1,0 +1,5 @@
+{
+  "skip": {
+    "windows": "Windows code signing is moving to a new Google Cloud project. This release ships for macOS and Linux; Windows gets the same fixes in the next release."
+  }
+}

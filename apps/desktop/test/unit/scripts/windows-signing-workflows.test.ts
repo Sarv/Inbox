@@ -380,6 +380,9 @@ describe('release.yml: the publish job', () => {
   // Windows job checked. It must run unconditionally, with the token, after
   // the install (the script needs it), and IMMEDIATELY before the step that
   // runs `gh release create` -- anything between them could publish first.
+  // It also reads the plan job's `windows` output: in a release without
+  // Windows the same step runs the --windows-skipped form instead
+  // (release-plan.test.ts covers that branch).
   it('checks against the last published release immediately before gh release create', () => {
     const steps = publish.steps;
     const check = byRun(
@@ -389,7 +392,10 @@ describe('release.yml: the publish job', () => {
     const create = byRun(steps, 'gh release create');
     expect(create).toBe(check + 1);
     expect(steps[check].if).toBeUndefined();
-    expect(steps[check].env).toEqual({ GH_TOKEN: '${{ github.token }}' });
+    expect(steps[check].env).toEqual({
+      GH_TOKEN: '${{ github.token }}',
+      WINDOWS_BUILT: '${{ needs.plan.outputs.windows }}',
+    });
     expect(steps[check].run).not.toContain('--github-output');
     expect(check).toBeGreaterThan(
       indexOf(steps, (step) => step.uses === './.github/actions/setup-workspace', 'setup-workspace')

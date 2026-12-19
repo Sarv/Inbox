@@ -14,6 +14,12 @@
  *     misconfigured, or when publisherNames is set but the chain is missing --
  *     the Windows build must not go on unsigned.
  *
+ *   node scripts/windows-signing.mjs status --previous-release <owner/repo> --windows-skipped
+ *     For a release that builds no Windows installer (.github/release-platforms.json):
+ *     exit 1 unless this tree's publisherNames are exactly what the Latest
+ *     release pins, so the next release's latch still holds. Does not load
+ *     the certificate chain.
+ *
  *   node scripts/windows-signing.mjs fetch-jsign --dest <dir> [--github-output]
  *     Download the pinned jsign jar and refuse it unless its sha256 matches
  *     the committed digest. With --github-output, writes `path`.

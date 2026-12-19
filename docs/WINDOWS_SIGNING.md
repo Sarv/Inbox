@@ -369,8 +369,22 @@ built). Consequences:
 - A `workflow_dispatch` re-run of an old tag cannot sign (Google only admits a
   pushed tag), so once signing is on such a re-run fails rather than shipping
   unsigned. Cut a new tag instead.
+- A release that **leaves Windows out** (`.github/release-platforms.json`, see
+  "Releasing without Windows" in [RELEASING.md](./RELEASING.md)) is not an
+  unsigned Windows release: it builds no Windows file at all, and refuses to
+  publish one. It must still carry `publisherNames` forward unchanged, because
+  it becomes Latest and the next release's latch reads its
+  `windows-signing.json`. The publish job checks that with `status
+  --previous-release <repo> --windows-skipped`, which does not load the chain,
+  so it works while the key is out of reach. Windows copies stay on the
+  version they have and take the next signed release as a normal update; until
+  then their update check fails, because the Latest release carries no
+  `latest.yml`.
 
 ### Changing the publisher name
+
+Never in a release that leaves Windows out: a name added there reaches no
+Windows install, and the skip-mode check refuses any change.
 
 A renewal under the **same** CN needs none of this (see "Every year").
 

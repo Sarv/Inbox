@@ -31,6 +31,28 @@ env:
   TURBO_TELEMETRY_DISABLED: '1'
 
 jobs:
+  # Which platforms this tag builds: every one, unless the committed
+  # .github/release-platforms.json skips Windows (its signing key lives in a
+  # cloud HSM outside this repository, and macOS and Linux need not wait for
+  # it). The file is read from the TAG, so the choice is reviewed like any
+  # other change. Outputs the build job's matrix (the legs themselves, and why
+  # each is built where it is, are RELEASE_MATRIX in scripts/lib/release-plan.mjs)
+  # and whether Windows is built. Nothing is installed: the script uses Node
+  # alone. See docs/RELEASING.md, "Releasing without Windows".
+  plan:
+    name: Release plan
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      windows: ${{ steps.plan.outputs.windows }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+      - name: Read which platforms this release builds
+        id: plan
+        run: node scripts/release-plan.mjs plan --github-output
+
   # A release must not be cut from a red tree. CI runs this on every push, but
   # a tag can point at any commit, so it is re-verified here rather than assumed.
   verify:
@@ -96,7 +118,7 @@ jobs:
 
   build:
     name: ${{ matrix.name }}
-    needs: [verify, verify-extension-sandbox]
+    needs: [plan, verify, verify-extension-sandbox]
     runs-on: ${{ matrix.os }}
     # Every secret this job reads (Apple signing and notarization, the OAuth
     # client values, the Sentry DSN and upload token) lives in the `release`
@@ -134,92 +156,11 @@ jobs:
       HAS_APPLE_CERT: ${{ secrets.APPLE_CERTIFICATE_P12 != '' }}
     strategy:
       fail-fast: false # one platform failing must not discard the others
-      matrix:
-        include:
-          - name: macOS
-            id: mac
-            os: macos-latest
-            platform: mac
-            # Both macOS arches build on one runner: Xcode ships both SDKs, so
-            # the native addons cross-compile between arm64 and x64 fine. This
-            # is the ONLY cross-arch case that works.
-            #
-            # Two different shapes, on purpose (build.mac.target):
-            #  - the DMG is UNIVERSAL: both packs merged with lipo into one fat
-            #    binary, so a first-time download never asks which Mac you own;
-            #  - the auto-update ZIPs are PER ARCH (arm64, x64). electron-
-            #    updater only fetches the blocks that changed (.blockmap), and
-            #    in a universal binary the arm64 code signature sits mid-file,
-            #    so every release re-shipped the whole x64 half of the 168 MB
-            #    Electron Framework: 97 MB of a 258 MB zip for 1.3.2 -> 1.3.3,
-            #    against 12 MB on Windows. Per-arch, the signature is at the
-            #    end. It also fixes Intel Macs: electron-updater treats any
-            #    file with "arm64" in its name as Apple Silicon, so the
-            #    universal "...-mac-arm64-amd64.zip" was filtered out for them
-            #    and they had NO update to download.
-            # The merge is strict -- it refuses to reconcile files that differ
-            # between the two packs -- which is why build.files excludes the
-            # node-gyp intermediates (obj/, .deps/) whose contents are
-            # arch-specific. No arch flag here: every target pins its own.
-            args: --mac
-            # The binary inside the .app bundle, launched directly: `open`
-            # returns before the app has done anything. The universal app (the
-            # DMG) and the arm64 app (what auto-update ships to Apple Silicon)
-            # both run on this runner; the x64 zip is covered by the arch check.
-            smoke: apps/desktop/release/mac-universal/Sarv Inbox.app/Contents/MacOS/Sarv Inbox|apps/desktop/release/mac-arm64/Sarv Inbox.app/Contents/MacOS/Sarv Inbox
-            fuses: apps/desktop/release/mac-universal/Sarv Inbox.app|apps/desktop/release/mac-arm64/Sarv Inbox.app|apps/desktop/release/mac/Sarv Inbox.app
-          # Each Linux arch gets its OWN runner: unlike Xcode and MSVC, the
-          # stock gcc on a GitHub runner has no cross toolchain, so the arm64
-          # machine cannot compile x64 (`cc: unrecognized command-line option
-          # '-m64'`) and vice versa. The --x64/--arm64 flag below is therefore
-          # load-bearing, which is why build.linux.target pins no arch of its
-          # own -- electron-builder prefers a config arch over the CLI one and
-          # would make every runner try to build both.
-          #
-          # The runner image is ALSO load-bearing, and must stay PINNED to the
-          # oldest distro we support -- never `ubuntu-latest`. glibc is
-          # backward compatible and never forward: a native addon linked on a
-          # newer glibc binds the newest versioned symbols it can see, and then
-          # refuses to load anywhere older. `ubuntu-latest` floats forward on
-          # its own schedule, so it silently raised that floor to Ubuntu 24.04
-          # (glibc 2.39) and 1.2.2 shipped a Linux build that died on launch
-          # for every user on Ubuntu 22.04 LTS, Debian 12 or RHEL 9:
-          #   libm.so.6: version `GLIBC_2.38' not found (required by
-          #   .../better_sqlite3.node)
-          # 22.04 (glibc 2.35) resolves on every newer distro too, so building
-          # there covers 22.04 through 25.x from one artifact.
-          - name: Linux x64
-            id: linux-x64
-            os: ubuntu-22.04
-            platform: linux
-            args: --linux --x64
-            unpacked: apps/desktop/release/linux-unpacked
-            fuses: apps/desktop/release/linux-unpacked/sarv-inbox
-          - name: Linux arm64
-            id: linux-arm64
-            os: ubuntu-22.04-arm
-            platform: linux
-            args: --linux --arm64
-            unpacked: apps/desktop/release/linux-arm64-unpacked
-            fuses: apps/desktop/release/linux-arm64-unpacked/sarv-inbox
-          - name: Windows (x64 + arm64)
-            id: win-x64-arm64
-            os: windows-latest
-            platform: win
-            # Both arches in ONE invocation on purpose: NSIS then emits a
-            # SINGLE installer carrying both payloads, which is what we want
-            # users to download. Splitting them across runners would produce
-            # two installers. The arm64 native addon is cross-compiled here --
-            # windows-latest ships the MSVC ARM64 toolset
-            # (Microsoft.VisualStudio.Component.VC.Tools.ARM64) -- and the
-            # "Verify Windows native addon architecture" step below proves the
-            # cross-compile actually happened.
-            args: --win --x64 --arm64
-            # x64 only: an x64 runner cannot execute the arm64 build, whose
-            # addon CPU is verified from its PE header instead.
-            smoke: apps/desktop/release/win-unpacked/Sarv Inbox.exe
-            # '|'-separated: both arches come out of this one job.
-            fuses: apps/desktop/release/win-unpacked/Sarv Inbox.exe|apps/desktop/release/win-arm64-unpacked/Sarv Inbox.exe
+      # macOS, Linux x64, Linux arm64 and Windows (x64 + arm64), from the plan
+      # job: RELEASE_MATRIX in scripts/lib/release-plan.mjs, which also says
+      # why each is built on the runner it is. A platform skipped in
+      # .github/release-platforms.json is simply not in the list.
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
 
     # Every action in this job is pinned by full commit SHA (a tag can be
     # moved; a SHA cannot): the job holds id-token: write, so any step in it
@@ -679,7 +620,7 @@ jobs:
 
   publish:
     name: Publish release
-    needs: build
+    needs: [plan, build]
     runs-on: ubuntu-latest
     # The update-manifest and GPG signing keys live in the `release`
     # Environment, tags `v*` only (CASA 6.7.1; docs/RELEASING.md).
@@ -719,9 +660,22 @@ jobs:
       # not validity (the Windows job did that); it catches an unsigned
       # installer reaching the release that every signed install would then
       # reject. Disabled: a warning only.
-      - name: Check the Windows installer carries a signature
+      # With Windows skipped (.github/release-platforms.json) no Windows leg
+      # ran, so there must be no Windows file here at all -- one that is (an
+      # artifact name collision, a stray upload) was never signed or checked,
+      # so check-artifacts refuses it before the manifest below vouches for
+      # it. Anything but an explicit "false" from the plan job takes the
+      # signature check, which then finds no installer and fails the release.
+      - name: Check the Windows installer is signed, or absent without Windows
         shell: bash
-        run: node scripts/verify-pe-signed.mjs artifacts/*.exe
+        env:
+          WINDOWS_BUILT: ${{ needs.plan.outputs.windows }}
+        run: |
+          if [ "$WINDOWS_BUILT" = false ]; then
+            node scripts/release-plan.mjs check-artifacts artifacts
+          else
+            node scripts/verify-pe-signed.mjs artifacts/*.exe
+          fi
 
       # The update feed (latest*.yml) sits in the SAME release as the binaries
       # it vouches for, and Linux builds (and Windows builds until Authenticode
@@ -776,11 +730,24 @@ jobs:
       # marked Latest pins a publisher, this tag must be signed under one of
       # those names -- or every install that release updated refuses it.
       # Uses this tag's windows-signing.json and certificate chain.
+      # Without Windows there is nothing to sign, but this release becomes
+      # Latest and the NEXT release's latch reads its windows-signing.json, so
+      # --windows-skipped checks it pins exactly what installs pin now (an
+      # emptied list would let the next release ship unsigned; an added name
+      # never reached a Windows install). One step either way, so whichever
+      # check runs is still the one right before gh release create, and
+      # anything but an explicit "false" from the plan job takes the full one.
       - name: Check this release against the last published one
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-        run: node scripts/windows-signing.mjs status --previous-release "$GITHUB_REPOSITORY"
+          WINDOWS_BUILT: ${{ needs.plan.outputs.windows }}
+        run: |
+          if [ "$WINDOWS_BUILT" = false ]; then
+            node scripts/windows-signing.mjs status --previous-release "$GITHUB_REPOSITORY" --windows-skipped
+          else
+            node scripts/windows-signing.mjs status --previous-release "$GITHUB_REPOSITORY"
+          fi
 
       - name: Publish release
         env:

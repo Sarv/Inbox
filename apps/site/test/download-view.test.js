@@ -1,10 +1,21 @@
 import { describe, expect, it } from 'vitest';
 
-import { LATEST_RELEASE_URL, VIEW, buildDownloadView, toLink } from '../src/download-view.js';
+import {
+  LATEST_RELEASE_URL,
+  VIEW,
+  buildDownloadView,
+  desktopOsesWithoutInstaller,
+  toLink,
+} from '../src/download-view.js';
 import { ARCH, OS } from '../src/platform.js';
 import { classifyAsset } from '../src/release-assets.js';
 
-import { releaseV122, releaseV134Mac } from './fixtures.js';
+import {
+  releaseV122,
+  releaseV134Mac,
+  releaseWithWindows,
+  releaseWithoutWindows,
+} from './fixtures.js';
 
 const view = (os, arch = ARCH.UNKNOWN, release = releaseV122()) =>
   buildDownloadView({ platform: { os, arch }, release });
@@ -125,6 +136,83 @@ describe('buildDownloadView', () => {
   // Breaks if a release with no installers at all produces empty "Other platforms" sections.
   it('drops platforms that have no files', () => {
     expect(view(OS.MAC, ARCH.X64, { ...releaseV122(), assets: [] }).others).toEqual([]);
+  });
+});
+
+describe('a latest release without one desktop', () => {
+  const latest = releaseWithoutWindows();
+  const earlier = [
+    releaseWithoutWindows(),
+    releaseWithWindows({ tag: 'v1.5.2' }),
+    releaseWithWindows({ tag: 'v1.5.1', publishedAt: '2026-11-30T00:00:00Z' }),
+  ];
+  const withEarlier = (os, arch, list = earlier) =>
+    buildDownloadView({ platform: { os, arch }, release: latest, earlier: list });
+
+  // Breaks: the page stops noticing which desktops the latest release lacks,
+  // so it never asks for the older release that still has their installer.
+  it('names the desktops the release has no installer for', () => {
+    expect(desktopOsesWithoutInstaller(latest)).toEqual([OS.WINDOWS]);
+    expect(desktopOsesWithoutInstaller(releaseV122())).toEqual([]);
+    expect(desktopOsesWithoutInstaller(null)).toEqual([OS.MAC, OS.WINDOWS, OS.LINUX]);
+  });
+
+  // Breaks: a Windows visitor gets a dead end ("no Windows installer") while
+  // the previous release's installer is still there to download.
+  it('offers Windows the newest older release that has an installer, and says which', () => {
+    const built = withEarlier(OS.WINDOWS, ARCH.X64);
+    expect(built.kind).toBe(VIEW.DOWNLOAD);
+    expect(built.version).toBe('1.5.3');
+    expect(built.primary.url).toBe(
+      'https://github.com/Sarv/Inbox/releases/download/v1.5.2/Sarv.Inbox.Setup.1.5.2.exe'
+    );
+    expect(built.fromRelease).toEqual({
+      version: '1.5.2',
+      publishedAt: '2026-12-03T09:15:00Z',
+      notesUrl: 'https://github.com/Sarv/Inbox/releases/tag/v1.5.2',
+    });
+    const windows = built.platforms.find((entry) => entry.os === OS.WINDOWS);
+    expect(windows.primary.url).toContain('/v1.5.2/');
+    expect(windows.fromRelease.version).toBe('1.5.2');
+  });
+
+  // Breaks: macOS and Linux stop coming from the latest release, or get
+  // labelled as coming from an older one, once a fallback is in play.
+  it('keeps every desktop the latest release covers on the latest release', () => {
+    const built = withEarlier(OS.MAC, ARCH.ARM64);
+    expect(built.primary.url).toContain('/v1.5.3/');
+    expect(built.fromRelease).toBeUndefined();
+    for (const entry of built.platforms.filter((candidate) => candidate.os !== OS.WINDOWS)) {
+      expect(entry.primary.url, entry.osName).toContain('/v1.5.3/');
+      expect(entry.fromRelease).toBeUndefined();
+    }
+    expect(built.platforms.find((entry) => entry.os === OS.WINDOWS).fromRelease.version).toBe(
+      '1.5.2'
+    );
+  });
+
+  // Breaks: the fallback picks a release published AFTER the latest (one not
+  // marked Latest yet), or the latest itself, as the "older" one.
+  it('only ever falls back to an older release', () => {
+    const newer = releaseWithWindows({ tag: 'v1.6.0-rc', publishedAt: '2026-12-20T00:00:00Z' });
+    const built = withEarlier(OS.WINDOWS, ARCH.X64, [newer, ...earlier]);
+    expect(built.fromRelease.version).toBe('1.5.2');
+    expect(withEarlier(OS.WINDOWS, ARCH.X64, [newer]).kind).toBe(VIEW.UNAVAILABLE);
+  });
+
+  // Breaks: no older release with the installer (or the list could not be
+  // had) produces a broken button instead of the existing unavailable view.
+  it('stays unavailable when no older release has an installer', () => {
+    for (const list of [
+      [],
+      [releaseWithoutWindows({ tag: 'v1.5.2', publishedAt: '2026-12-03T00:00:00Z' })],
+    ]) {
+      const built = withEarlier(OS.WINDOWS, ARCH.X64, list);
+      expect(built.kind).toBe(VIEW.UNAVAILABLE);
+      expect(built.primary).toBeNull();
+      expect(built.fromRelease).toBeUndefined();
+      expect(built.platforms.find((entry) => entry.os === OS.WINDOWS).primary).toBeNull();
+    }
   });
 });
 

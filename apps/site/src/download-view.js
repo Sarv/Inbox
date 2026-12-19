@@ -11,6 +11,9 @@ import { ANY_ARCH, PACKAGE, classifyAssets, pickDownloads } from './release-asse
 export const LATEST_RELEASE_URL = 'https://github.com/Sarv/Inbox/releases/latest';
 export const ALL_RELEASES_URL = 'https://github.com/Sarv/Inbox/releases';
 export const LATEST_RELEASE_API = 'https://api.github.com/repos/Sarv/Inbox/releases/latest';
+// The newest few releases, for a desktop the latest release has no installer
+// for (a release published without Windows): ten reaches well past any gap.
+export const RECENT_RELEASES_API = 'https://api.github.com/repos/Sarv/Inbox/releases?per_page=10';
 
 export const VIEW = Object.freeze({
   // A desktop we have an installer for.
@@ -88,25 +91,70 @@ const platformSections = (installables, excludeOs) =>
     })
     .filter((section) => section.links.length > 0);
 
-// Keep every desktop choice available in the selector, including the detected
-// one. For another OS we cannot know the CPU, so the common x64 build leads.
-const allPlatforms = (installables, detectedPlatform) =>
-  DESKTOP_OSES.map((os) => {
-    const arch = os === detectedPlatform.os ? detectedPlatform.arch : ARCH.UNKNOWN;
-    const { primary, alternatives } = pickDownloads(installables, { os, arch });
-    return {
-      os,
-      osName: OS_NAME[os],
-      primary: primary ? toLink(primary) : null,
-      alternatives: alternatives.map(toLink),
-    };
-  });
-
 const releaseFacts = (release) => ({
   version: release.tag_name?.replace(/^v/, '') ?? null,
   publishedAt: release.published_at ?? null,
   notesUrl: release.html_url ?? LATEST_RELEASE_URL,
 });
+
+/**
+ * Desktop OSes the release has no installer for: when there are any, the
+ * page asks for the recent releases too (main.js) and offers those desktops
+ * the newest one that has an installer.
+ */
+export const desktopOsesWithoutInstaller = (release) => {
+  const installables = classifyAssets(release?.assets);
+  return DESKTOP_OSES.filter((os) => !installables.some((asset) => asset.os === os));
+};
+
+// For an OS the latest release has no installer for: the newest release
+// OLDER than it that has one, as { installables, release facts }, or null.
+// Never a newer one (a release published since, not yet marked Latest).
+const fallbackFinder = (latest, earlier) => {
+  const older = earlier
+    .filter((candidate) => candidate.tag_name !== latest.tag_name)
+    .filter(
+      (candidate) =>
+        !latest.published_at ||
+        !candidate.published_at ||
+        candidate.published_at < latest.published_at
+    )
+    .map((candidate) => ({
+      installables: classifyAssets(candidate.assets),
+      facts: releaseFacts(candidate),
+    }));
+  return (os) =>
+    older.find(({ installables }) => installables.some((asset) => asset.os === os)) ?? null;
+};
+
+// The downloads for one OS: from the latest release, else from the newest
+// older release with an installer for it (`fromRelease` then says which).
+const downloadsFor = (installables, findFallback, os, arch) => {
+  const own = pickDownloads(installables, { os, arch });
+  const fallback = own.primary ? null : findFallback(os);
+  if (!fallback) return own;
+  return { ...pickDownloads(fallback.installables, { os, arch }), fromRelease: fallback.facts };
+};
+
+// Keep every desktop choice available in the selector, including the detected
+// one. For another OS we cannot know the CPU, so the common x64 build leads.
+const allPlatforms = (installables, detectedPlatform, findFallback = () => null) =>
+  DESKTOP_OSES.map((os) => {
+    const arch = os === detectedPlatform.os ? detectedPlatform.arch : ARCH.UNKNOWN;
+    const { primary, alternatives, fromRelease } = downloadsFor(
+      installables,
+      findFallback,
+      os,
+      arch
+    );
+    return {
+      os,
+      osName: OS_NAME[os],
+      primary: primary ? toLink(primary) : null,
+      alternatives: alternatives.map(toLink),
+      ...(fromRelease ? { fromRelease } : {}),
+    };
+  });
 
 const viewKindFor = (os, primary) => {
   if (os === OS.IOS || os === OS.ANDROID) return VIEW.MOBILE;
@@ -117,9 +165,11 @@ const viewKindFor = (os, primary) => {
 /**
  * The page's content. `release` is GitHub's /releases/latest payload, or null
  * when it could not be fetched; the page then points at the Releases page
- * rather than showing nothing.
+ * rather than showing nothing. `earlier` is the recent releases (newest
+ * first), fetched only when the latest lacks an installer for some desktop:
+ * that desktop is then offered the newest older release that has one.
  */
-export const buildDownloadView = ({ platform, release }) => {
+export const buildDownloadView = ({ platform, release, earlier = [] }) => {
   const osName = OS_NAME[platform.os];
   if (!release) {
     return {
@@ -133,7 +183,10 @@ export const buildDownloadView = ({ platform, release }) => {
   }
 
   const installables = classifyAssets(release.assets);
-  const { primary, alternatives } = pickDownloads(installables, platform);
+  const findFallback = fallbackFinder(release, earlier);
+  const { primary, alternatives, fromRelease } = DESKTOP_OSES.includes(platform.os)
+    ? downloadsFor(installables, findFallback, platform.os, platform.arch)
+    : pickDownloads(installables, platform);
   const kind = viewKindFor(platform.os, primary);
   const isDownload = kind === VIEW.DOWNLOAD;
 
@@ -146,7 +199,8 @@ export const buildDownloadView = ({ platform, release }) => {
     ...releaseFacts(release),
     primary: isDownload ? toLink(primary) : null,
     alternatives: isDownload ? alternatives.map(toLink) : [],
+    ...(isDownload && fromRelease ? { fromRelease } : {}),
     others: platformSections(installables, isDownload ? platform.os : null),
-    platforms: allPlatforms(installables, platform),
+    platforms: allPlatforms(installables, platform, findFallback),
   };
 };

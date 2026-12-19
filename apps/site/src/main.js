@@ -10,8 +10,8 @@ import inboxScreenshotUrl from '../../../docs/images/screenshot-inbox.png';
 import appIconSvg from '../../desktop/public/icon.svg?raw';
 
 import { showAppIcon } from './app-icon.js';
-import { buildDownloadView } from './download-view.js';
-import { fetchLatestRelease } from './latest-release.js';
+import { buildDownloadView, desktopOsesWithoutInstaller } from './download-view.js';
+import { fetchLatestRelease, fetchRecentReleases } from './latest-release.js';
 import { detectPlatform } from './platform.js';
 import { renderDownloadPage } from './render.js';
 
@@ -34,10 +34,14 @@ export const start = async (win) => {
   const productImage = win.document.querySelector('[data-product-image]');
   if (productImage) productImage.src = inboxScreenshotUrl;
   const { navigator: nav } = win;
-  const [hints, release] = await Promise.all([
-    readClientHints(nav),
-    fetchLatestRelease(win.fetch.bind(win)),
-  ]);
+  const fetchImpl = win.fetch.bind(win);
+  const [hints, release] = await Promise.all([readClientHints(nav), fetchLatestRelease(fetchImpl)]);
+  // A second request only when the latest release lacks an installer for some
+  // desktop (one published without Windows); it stays one request otherwise.
+  const earlier =
+    release && desktopOsesWithoutInstaller(release).length > 0
+      ? ((await fetchRecentReleases(fetchImpl)) ?? [])
+      : [];
   const platform = detectPlatform({
     userAgent: nav.userAgent,
     maxTouchPoints: nav.maxTouchPoints,
@@ -45,7 +49,7 @@ export const start = async (win) => {
   });
   renderDownloadPage(
     win.document.getElementById('app'),
-    buildDownloadView({ platform, release }),
+    buildDownloadView({ platform, release, earlier }),
     undefined
   );
 };
