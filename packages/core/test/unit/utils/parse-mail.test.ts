@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { MailParser, simpleParser } from 'mailparser';
 import { describe, expect, it, vi } from 'vitest';
 
+import { heavyTestTimeout } from '../../../src/test-support/heavy-test-timeout';
 import {
   HTML_MAIL_CORPUS,
   NON_HTML_MESSAGES,
@@ -48,7 +49,8 @@ function identityCorpus(): Array<[string, Buffer]> {
   return messages;
 }
 
-describe('parseMail — ordinary mail parses exactly as simpleParser parsed it', () => {
+// Heavy by design (whole bodies, corpora, builds): the CI time limit, see heavy-test-timeout.ts.
+describe('parseMail — ordinary mail parses exactly as simpleParser parsed it', { timeout: heavyTestTimeout(1_900) }, () => {
   // THE identity: every field (text, html, textAsHtml, attachments with their
   // bytes and checksums, headers, addresses) equal to simpleParser's, keys
   // present or absent alike. Breaks if the linear conversion changes one
@@ -236,7 +238,8 @@ describe('parseMail — a hostile body is read in linear work', () => {
   });
 });
 
-describe('parseMail — nesting that makes the converter multiply a body is bounded', () => {
+// Heavy by design (whole bodies, corpora, builds): the CI time limit, see heavy-test-timeout.ts.
+describe('parseMail — nesting that makes the converter multiply a body is bounded', { timeout: heavyTestTimeout(1_400) }, () => {
   // THE regression (CASA re-validation, ingest DoS): nesting under 512 deep
   // needs no normalising, yet mailparser's converter (html-to-text, wrapping
   // at 80) multiplies the body by its depth. Measured before the fix with 1.5
@@ -285,7 +288,7 @@ describe('parseMail — nesting that makes the converter multiply a body is boun
     expect(html.length).toBeLessThan(MAX_HTML_PARSE_BYTES);
     const parsed = await parseMail(htmlOnlyMessage(html));
     expect((parsed.text ?? '').match(/x/g)!.length).toBeGreaterThan(1_000_000);
-  }, 120_000); // a 5 MB message: room for a slow machine, not a limit on the work
+  }, heavyTestTimeout(6_000)); // a 5 MB message
 
   // Breaks if the shape stops showing what the guard is for: simpleParser
   // multiplied the same kind of body by its depth.

@@ -3,6 +3,7 @@ import { assessEmailSecurity as libraryAssess } from '@sarv-in/mailguard/securit
 import type { EmailRecord } from '@sarvinbox/core';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import { heavyTestTimeout } from '../../../../../../../packages/core/src/test-support/heavy-test-timeout';
 import { clearSecurityAssessments } from '../../../../../src/utils/email-security';
 import { cleanup, render } from '../../../../helpers/render';
 
@@ -317,7 +318,8 @@ describe('ThreadChatView', () => {
   });
 });
 
-describe('ThreadChatView — a long reply chain', () => {
+// Heavy by design (whole bodies, corpora, builds): the CI time limit, see heavy-test-timeout.ts.
+describe('ThreadChatView — a long reply chain', { timeout: heavyTestTimeout(250) }, () => {
   afterEach(cleanup);
 
   // Breaks: every bubble that remounts assesses its message again. The library

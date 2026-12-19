@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import { MessageProcessor } from '../../../src/imap/message-processor';
+import { heavyTestTimeout } from '../../../src/test-support/heavy-test-timeout';
 import { htmlOnlyMessage, multipartMessages } from '../../../src/test-support/html-mail-corpus';
 import { measureParserStackWork } from '../../../src/test-support/parser-stack-work';
 import { OVERLOADED_CONVERSION_DEPTH } from '../../../src/utils/html-text';
@@ -35,7 +36,8 @@ const HOSTILE_BODIES: Array<[string, (n: number) => string]> = [
   ['paragraph ends that close nothing, deep inside elements', (n) => `${'<div>word '.repeat(n)}${'</p>'.repeat(n)}`],
 ];
 
-describe('parseBody — a hostile HTML-only body is read in linear work', () => {
+// Heavy by design (whole bodies, corpora, builds): the CI time limit, see heavy-test-timeout.ts.
+describe('parseBody — a hostile HTML-only body is read in linear work', { timeout: heavyTestTimeout(750) }, () => {
   const mp = new MessageProcessor({ headersOnly: false });
 
   // THE regression (CASA re-validation, ingest DoS), per shape: doubling the

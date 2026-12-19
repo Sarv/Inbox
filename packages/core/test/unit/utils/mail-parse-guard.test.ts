@@ -88,7 +88,7 @@ function productCode(): Array<{ rel: string; code: string }> {
  */
 function codeImports(code: string): string[] {
   const found: string[] = [];
-  const names = PACKAGES.map((name) => name.replace(/[-/]/g, '\\$&')).join('|');
+  const names = PACKAGES.map((name) => name.replace(/[.*+?^${}()|[\]\\/-]/g, '\\$&')).join('|');
   const statement = new RegExp(`\\b(import|export)(\\s+type\\b)?[^;'"]*?\\bfrom\\s*['"](${names})['"]`, 'g');
   for (const match of code.matchAll(statement)) if (!match[2]) found.push(match[3] as string);
   const bare = new RegExp(`\\b(?:import\\s*\\(?|require\\s*\\()\\s*['"](${names})['"]`, 'g');

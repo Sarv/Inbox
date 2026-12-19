@@ -556,6 +556,12 @@ Established shared helpers (extend this list as you add more):
 - `captureLogs(controls)` — `packages/core/src/test-support/log-capture.ts`. Every
   logger line AND raw `console.*` call a test's code makes, as app.log would get
   it. Use it for a sentinel test that mail or typed text never reaches the log.
+- `heavyTestTimeout(localCoverageMs)` — `packages/core/src/test-support/heavy-test-timeout.ts`.
+  The time limit for a test whose work grows with its input (whole bodies, a
+  corpus, a build): its local `pnpm test:coverage` time x25, never under
+  vitest's 5 s, because CI runs such tests many times slower and a timeout there
+  is a red build with nothing wrong. Room for a slow runner, never a bound on the
+  work: prove complexity with sizes and counts, not the clock.
 - `parseLLMJsonArray(raw)` / `salvageDiagnosticsSummary(d)` —
   `packages/core/src/agent/llm-json-array.ts` (agent barrel). The categorizers' three-pass parse
   of a model's JSON array, and a log summary of how it went that quotes nothing.

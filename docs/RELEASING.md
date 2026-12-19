@@ -79,10 +79,15 @@ Every secret the release reads lives in a GitHub **Environment** named
 `release` that only `v*` tags may use (CASA 6.7.1). `release.yml` puts the two
 jobs that read secrets — `build` (signing, notarization, the inlined app
 values, the Sentry upload; also the Windows KMS token) and `publish` (the
-update-manifest and GPG signatures) — under `environment: release`. A branch,
-a pull request, `ci.yml` or any other workflow cannot read them: none of those
+update-manifest and GPG signatures) — under `environment: release`. Once the
+secrets are environment secrets (steps 2 and 3 below), a branch, a pull
+request, `ci.yml` or any other workflow cannot read them: none of those
 reference the environment, and the environment refuses every ref but a `v*`
-tag. The test-suite jobs read no secret and stay outside it.
+tag. Until then they are repository secrets, which the jobs inside the
+environment still read (a job falls back to a repository secret of the same
+name) and which any workflow could read too: the tag rule then limits only
+which refs may run the build and publish jobs. The test-suite jobs read no
+secret and stay outside it.
 `apps/desktop/test/unit/scripts/release-environment.test.ts` fails if a job that
 reads a secret is outside the environment, if any other workflow reads one, or
 if this page stops listing one the workflow reads.
@@ -111,7 +116,9 @@ with no secrets at all.
 
 2. **Re-enter every secret in the environment.** A secret's value cannot be
    read back, so each one is pasted again (the sources are in the tables
-   below). These are exactly the names `release.yml` reads — do not rename any:
+   below), which needs every original value to hand. Releases do not wait on
+   it: without it they read the repository copies as before. These are exactly
+   the names `release.yml` reads — do not rename any:
 
    | Job | Secrets |
    | --- | --- |
@@ -122,8 +129,11 @@ with no secrets at all.
    environment secret*, or `gh secret set <NAME> --env release --repo Sarv/Inbox`
    (it prompts, so the value stays out of your shell history).
 
-3. **Delete the repository-level copies**, once all fifteen are in the
-   environment: Settings → Secrets and variables → Actions → *Repository
+3. **Delete the repository-level copies**, only once all fifteen are in the
+   environment (`gh secret list --env release` shows them) and
+   `UPDATE_SIGNING_KEY` is in the offline backup: deleting a copy first leaves
+   the release without that secret, and a lost update key means no installed
+   copy accepts an update again. Settings → Secrets and variables → Actions → *Repository
    secrets*, or `gh secret delete <NAME> --repo Sarv/Inbox` for each name above.
    Until they are gone, any workflow on any branch can still read them —
    which is the whole point of the move. `gh secret list --repo Sarv/Inbox`

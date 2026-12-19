@@ -20,6 +20,7 @@ import {
 } from '../../../src/extensions/extension-manager';
 import { MAX_MESSAGE_BYTES } from '../../../src/extensions/runtime/flood-budget';
 import { createEventBus } from '../../../src/pipeline/event-bus';
+import { heavyTestTimeout } from '../../../src/test-support/heavy-test-timeout';
 
 let base: string;
 let store: ExtensionStorageBackend;
@@ -78,7 +79,7 @@ describe('extension storage limits', () => {
 
     expect(await store.get('ext', 'one-more')).toBeUndefined();
     expect((await store.get<string>('ext', 'k0'))?.length).toBe(4 * 1024 * 1024);
-  });
+  }, heavyTestTimeout(350)); // heavy by design: see heavy-test-timeout.ts
 
   // The promise made to the user: data from before there was a limit is still theirs.
   it('leaves data already over the limit readable and untouched', async () => {

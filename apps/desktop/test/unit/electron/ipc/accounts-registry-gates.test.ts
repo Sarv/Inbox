@@ -57,7 +57,10 @@ vi.mock('@sarvinbox/storage-node', async () => {
     SHARED_CONTACTS_FILE: 'sarvinbox-shared-contacts.db',
     SQLiteStorage: class {
       constructor(public opts: { dbPath: string }) {}
-      async initialize(): Promise<void> { if (!fs.existsSync(this.opts.dbPath)) fs.writeFileSync(this.opts.dbPath, 'new-empty-db'); }
+      // 'wx': create it only if absent, in one call (an existing database is left as it is).
+      async initialize(): Promise<void> {
+        try { fs.writeFileSync(this.opts.dbPath, 'new-empty-db', { flag: 'wx' }); } catch (e) { if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e; }
+      }
       setFolderCountsListener(): void {}
       async close(): Promise<void> {}
     },

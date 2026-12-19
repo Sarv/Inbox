@@ -2,6 +2,7 @@
 import { assessEmailSecurity as libraryAssess } from '@sarv-in/mailguard/security';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { heavyTestTimeout } from '../../../../../../packages/core/src/test-support/heavy-test-timeout';
 import {
   assessEmailSecurity,
   assessMessageSecurity,
@@ -249,7 +250,8 @@ describe('firstFlaggedEmailId — the thread’s banner decision', () => {
   });
 });
 
-describe('opening a long reply chain', () => {
+// Heavy by design (whole bodies, corpora, builds): the CI time limit, see heavy-test-timeout.ts.
+describe('opening a long reply chain', { timeout: heavyTestTimeout(360) }, () => {
   /**
    * What the reader does for a thread whose bodies arrive one at a time: after
    * each arrival every message's shield is asked again (a render, or a bubble

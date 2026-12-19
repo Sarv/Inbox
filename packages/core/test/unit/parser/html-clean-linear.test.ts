@@ -1,6 +1,8 @@
 import { decodeHTML } from 'entities';
 import { describe, expect, it, vi } from 'vitest';
 
+import { heavyTestTimeout } from '../../../src/test-support/heavy-test-timeout';
+
 // cleanEmailHtmlForLLM reads mail a stranger wrote on the MAIN process: the
 // background categorizer runs it on arriving mail, reply drafts, summaries and
 // the Inbox Agent on what the user opens. What breaks if this file fails
@@ -175,7 +177,8 @@ function sanitizeStage(html: string): { now: string[]; before: string[] } {
   return { now, before: [...sanitized] };
 }
 
-describe('cleanEmailHtmlForLLM — every body cleans exactly as before', () => {
+// Heavy by design (whole bodies, corpora, builds): the CI time limit, see heavy-test-timeout.ts.
+describe('cleanEmailHtmlForLLM — every body cleans exactly as before', { timeout: heavyTestTimeout(1_250) }, () => {
   // Breaks if the linear stack changes one character of what sanitize-html
   // returns (the input to every pass after it), for any corpus body — the
   // ones htmlparser2 10 and 12 read differently included.
@@ -229,7 +232,8 @@ describe('the text passes are the regexes they replaced', () => {
   });
 });
 
-describe('cleanEmailHtmlForLLM — a hostile body is cleaned in linear work', () => {
+// Heavy by design (whole bodies, corpora, builds): the CI time limit, see heavy-test-timeout.ts.
+describe('cleanEmailHtmlForLLM — a hostile body is cleaned in linear work', { timeout: heavyTestTimeout(360) }, () => {
   /**
    * Each hostile shape as the unit it repeats, at a size whose double still
    * fits the 200 000-character cap (checked below), and whether every `word`

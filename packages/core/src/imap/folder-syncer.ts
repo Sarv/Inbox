@@ -363,7 +363,7 @@ export class FolderSyncer {
       } as any);
 
       // Whether this pass fetched everything up to boxStatus.uidNext.
-      let caughtUp = true;
+      let caughtUp: boolean;
 
       // Determine sync strategy
       if (opts.flagsOnly && storedFolder.lastSyncUid) {
