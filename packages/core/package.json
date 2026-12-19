@@ -48,7 +48,7 @@
   },
   "dependencies": {
     "@peculiar/x509": "^2.1.0",
-    "@sarv-in/mailguard": "^0.4.3",
+    "@sarv-in/mailguard": "^0.4.4",
     "@zone-eu/mailsplit": "^5.4.19",
     "asn1js": "^3.0.10",
     "chardet": "^2.2.0",
