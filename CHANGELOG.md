@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.5.3] - 2026-12-19
+
 ### Security
 - **A released Sarv Inbox no longer starts with debugging switched on.** If it
   is launched with a debugging or diagnostics switch (such as
@@ -2059,7 +2061,8 @@ built. Its changes ship in 1.3.7.
   `allowInsecureTLS`.
 - `openExternal` restricted to an allowlist of URL schemes.
 
-[Unreleased]: https://github.com/Sarv/Inbox/compare/v1.5.2...HEAD
+[Unreleased]: https://github.com/Sarv/Inbox/compare/v1.5.3...HEAD
+[1.5.3]: https://github.com/Sarv/Inbox/releases/tag/v1.5.3
 [1.5.2]: https://github.com/Sarv/Inbox/releases/tag/v1.5.2
 [1.5.0]: https://github.com/Sarv/Inbox/releases/tag/v1.5.0
 [1.4.12]: https://github.com/Sarv/Inbox/releases/tag/v1.4.12
