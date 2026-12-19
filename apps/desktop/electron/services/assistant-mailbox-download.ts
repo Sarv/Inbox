@@ -9,9 +9,10 @@ import { getIsQuitting, getSystemSuspended } from '../shared';
 import { requireAccountStorage, requireTargetAccountId, resolveNamedOrActiveAccountTarget } from './account-target';
 import { readRegistryAccounts } from './accounts-registry';
 import { applyCertificatePin } from './certificate-trust';
+import { resolveConnectOwner } from './connect-owner';
 import { attachImapBearer, getAccessTokenForMailHost } from './oauth-service';
 import {
-  narrowSavedTransport, resolveVaultPassword, vaultIdCandidates, vaultRefusalMessage,
+  narrowSavedTransport, ownerVaultIds, resolveVaultPassword, vaultIdCandidates, vaultRefusalMessage,
   withSavedPassword, type VaultPasswordFound,
 } from './vault-credentials';
 
@@ -34,17 +35,24 @@ async function credentials(accountId: string, signal: AbortSignal): Promise<{ co
     throw new Error('This account needs its IMAP settings completed.');
   let config = { ...raw } as unknown as IMAPConfig;
   let saved: VaultPasswordFound | undefined;
-  if (config.authMethod === 'oauth2') {
-    if (!config.oauthProvider) throw new Error('This account needs its OAuth provider configured.');
+  const provider = config.authMethod === 'oauth2' ? config.oauthProvider : undefined;
+  if (config.authMethod === 'oauth2' && !provider) throw new Error('This account needs its OAuth provider configured.');
+  // Only this account's own saved sign-in (CASA 3.1.4, connect-owner.ts). The
+  // registry row is written by the window too (accounts:save), so the password
+  // is looked up under the account's own ids only, never ids derived from the
+  // row, and a token only for the address the account's id was made from.
+  const own = resolveConnectOwner(accountId, 'imap', provider ? 'oauth' : 'password', config);
+  if ('refusal' in own) throw new Error(own.refusal);
+  if (provider) {
     config = { ...config, accessToken: await waitForAbortableOperation(
-      getAccessTokenForMailHost(config.oauthProvider, config.username, 'imap', config.host), signal,
+      getAccessTokenForMailHost(provider, config.username, 'imap', config.host), signal,
     ) };
   } else {
     // Use the foreground connection's host and transport bindings. Merely
     // finding a password under a legacy account alias cannot authorize sending
     // it to another host or over a less secure connection.
     const vaulted = await waitForAbortableOperation(resolveVaultPassword(
-      vaultIdCandidates(accountId, config.username, config.host), 'imap', config.host,
+      ownerVaultIds(own.owner), 'imap', config.host,
     ), signal);
     if (vaulted.status !== 'found') {
       throw new Error(vaultRefusalMessage('imap', config.host, vaulted) ?? 'This account needs its password or sign-in refreshed.');

@@ -17,6 +17,22 @@ export function toOneLine(text: string): string {
   });
 }
 
+/** The longest DNS name (RFC 1035): a server name is never longer, so a longer value is cut. */
+const MAX_HOST_CHARS = 253;
+
+/**
+ * A mail or provider SERVER name the window (or a saved setting) supplied, made
+ * safe for one log line: control characters escaped as {@link toOneLine} does,
+ * and cut at 253 characters. A server name is not mail text — the app logs the
+ * hosts it connects to — but one the window sent is text from outside main, so
+ * it must not be able to start a fake line in app.log or flood it.
+ */
+export function hostForLog(host: unknown): string {
+  const text = typeof host === 'string' ? host : host == null ? '' : `(${typeof host})`;
+  const line = toOneLine(text);
+  return line.length > MAX_HOST_CHARS ? `${line.slice(0, MAX_HOST_CHARS)}…` : line;
+}
+
 const SCHEME = /^[a-z][a-z0-9+.-]{0,31}:$/;
 
 /**

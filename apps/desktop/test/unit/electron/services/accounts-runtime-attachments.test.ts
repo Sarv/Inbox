@@ -36,7 +36,16 @@ vi.mock('@sarvinbox/storage-node', () => ({
   SHARED_CONTACTS_FILE: 'sarvinbox-shared-contacts.db',
   SQLiteStorage: class {},
 }));
-vi.mock('../../../../electron/services/accounts-registry', () => ({ listRegistryAccounts: () => [] }));
+vi.mock('../../../../electron/services/accounts-registry', () => ({
+  listRegistryAccounts: () => [],
+  // The id change is allowed (its rule: accounts-registry.test.ts); this suite is about the cache.
+  rekeySourceAccount: (oldId: string) => ({
+    source: { id: oldId, email: 'me@x.com', imapConfig: null, smtpConfig: null, smtpConfigured: false },
+    target: null,
+  }),
+  registerRekeyedAccount: (_source: unknown, newId: string) => { h.calls.push(`registry-register:${newId}`); },
+  removeRegistryAccount: (id: string) => { h.calls.push(`registry-remove:${id}`); },
+}));
 vi.mock('../../../../electron/services/core-db', async () => await import('../../../../electron/services/__testing__/fake-core-db'));
 vi.mock('../../../../electron/services/db-key-store', () => ({ getDbEncryptionKey: () => 'deadbeef' }));
 vi.mock('../../../../electron/services/folder-count-broadcast', () => ({ wireFolderCountBroadcast: () => {} }));
@@ -47,7 +56,7 @@ vi.mock('../../../../electron/services/secure-credential-store', () => ({
     h.calls.push(`secrets-delete:${id}`);
     if (h.secretsDeleteThrows) throw new Error('vault locked');
   },
-  rekeyAccountSecrets: async (oldId: string, newId: string) => { h.calls.push(`secrets-rekey:${oldId}->${newId}`); },
+  copyAccountSecrets: async (oldId: string, newId: string) => { h.calls.push(`secrets-copy:${oldId}->${newId}`); return true; },
 }));
 vi.mock('../../../../electron/services/attachment-cache', () => ({
   deleteAccountAttachments: async (id: string) => {
@@ -148,18 +157,35 @@ describe('rekeyAccount', () => {
     await rekeyAccount('old', 'new');
 
     expect(h.calls).toContain('attachments-rekey:old->new');
-    expect(h.calls).toContain('secrets-rekey:old->new');
+    expect(h.calls).toContain('secrets-copy:old->new');
     expect(loadPrimaryAccountId()).toBe('new');
   });
 
+  // Changed deliberately (1.5.3 review): an account whose own database file is
+  // open is no longer re-keyed at all (its file could not move with it), so
+  // this now pins the open PRIMARY on sarvinbox.db, whose move is its pointer.
   // Breaks: the cache follows only when the DB file is renamed; an account that
   // is OPEN during the rekey (its DB keeps its name) loses its attachments.
   it('moves them even while the account is open', async () => {
+    writeFileSync(join(h.userData, 'sarvinbox.db'), 'primary');
+    savePrimaryAccountId('old');
     h.runtimes.set('old', { storage: {}, syncEngine: {} });
 
     await rekeyAccount('old', 'new');
 
     expect(h.calls).toContain('attachments-rekey:old->new');
+  });
+
+  // Breaks: an id change that stops before the mail moved carries the cache
+  // to the new id anyway, so the old id — which the window keeps — opens an
+  // unsynced draft without its attachments.
+  it('leaves the cache under the old id when the change stops before the mail moved', async () => {
+    writeFileSync(join(h.userData, dbFileForAccount('old')), 'db');
+    h.runtimes.set('old', { storage: {}, syncEngine: {} });
+
+    await expect(rekeyAccount('old', 'new')).rejects.toThrow(/open/);
+
+    expect(h.calls.some((call) => call.startsWith('attachments-'))).toBe(false);
   });
 
   // Breaks: a failing cache move (permissions, a locked file) aborts the rekey
@@ -171,7 +197,7 @@ describe('rekeyAccount', () => {
 
     await expect(rekeyAccount('old', 'new')).resolves.toBeUndefined();
 
-    expect(h.calls).toEqual(expect.arrayContaining(['secrets-rekey:old->new', 'runtime-rekey:old->new']));
+    expect(h.calls).toEqual(expect.arrayContaining(['secrets-copy:old->new', 'secrets-delete:old', 'runtime-rekey:old->new']));
     expect(loadPrimaryAccountId()).toBe('new');
   });
 

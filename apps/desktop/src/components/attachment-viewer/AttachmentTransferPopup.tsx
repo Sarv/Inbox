@@ -1,3 +1,4 @@
+import { ATTACHMENT_CONTENT_MISMATCH_MESSAGE } from '@sarvinbox/core/attachment-kind';
 import {
   ArrowDownToLine,
   ArrowUpToLine,
@@ -30,6 +31,8 @@ export interface AttachmentTransferPopupProps {
   onOpenFile: (id: string) => void;
   onShowFolder: (id: string) => void;
   onRetry: (id: string) => void;
+  /** Save the attachment a refused preview or open was for (its contents are not its type). */
+  onSaveCopy?: (id: string) => void;
   onMinimize: () => void;
 }
 
@@ -139,7 +142,7 @@ export function AttachmentTransferPopup(props: AttachmentTransferPopupProps) {
   );
 }
 
-function TransferRow({ transfer, onCancel, onDismiss, onPreview, onOpenFile, onShowFolder, onRetry }: AttachmentTransferPopupProps & { transfer: AttachmentTransfer }) {
+function TransferRow({ transfer, onCancel, onDismiss, onPreview, onOpenFile, onShowFolder, onRetry, onSaveCopy }: AttachmentTransferPopupProps & { transfer: AttachmentTransfer }) {
   const active = transfer.status === 'active';
   const bytePhase = transfer.phase === 'downloading' || transfer.phase === 'uploading';
   const measured = active && bytePhase && typeof transfer.totalBytes === 'number' &&
@@ -149,6 +152,9 @@ function TransferRow({ transfer, onCancel, onDismiss, onPreview, onOpenFile, onS
   const percent = measured ? Math.min(100, Math.floor(transferred / transfer.totalBytes! * 100)) : undefined;
   const stage = { downloading: 0, uploading: 1, scanning: 2, saving: 3 }[transfer.phase ?? 'downloading'];
   const saved = transfer.status === 'saved' && Boolean(transfer.savedFileId);
+  // Refused because the contents are not the file's type: trying again cannot
+  // help, saving a copy can (CASA 5.2.1).
+  const downloadOnly = transfer.status === 'failed' && transfer.error === ATTACHMENT_CONTENT_MISMATCH_MESSAGE && transfer.operation !== 'save' && Boolean(onSaveCopy);
 
   return (
     <article className="attachment-transfer" data-status={transfer.status} data-unscanned={Boolean(transfer.notScanned)} aria-label={transfer.filename}>
@@ -199,7 +205,8 @@ function TransferRow({ transfer, onCancel, onDismiss, onPreview, onOpenFile, onS
         {saved && transfer.canOpenSavedFile && <button type="button" className="attachment-transfer__primary" onClick={() => onOpenFile(transfer.id)}><ExternalLink aria-hidden="true" />Open file</button>}
         {saved && <button type="button" onClick={() => onShowFolder(transfer.id)}><FolderOpen aria-hidden="true" />Show in folder</button>}
         {transfer.status === 'ready' && <button type="button" className="attachment-transfer__primary" onClick={() => onPreview(transfer.id)}><ExternalLink aria-hidden="true" />Open preview</button>}
-        {(transfer.status === 'failed' || transfer.status === 'cancelled') && <button type="button" onClick={() => onRetry(transfer.id)}><RotateCcw aria-hidden="true" />Try again</button>}
+        {downloadOnly && <button type="button" className="attachment-transfer__primary" onClick={() => onSaveCopy!(transfer.id)}><ArrowDownToLine aria-hidden="true" />Save a copy</button>}
+        {(transfer.status === 'failed' || transfer.status === 'cancelled') && !downloadOnly && <button type="button" onClick={() => onRetry(transfer.id)}><RotateCcw aria-hidden="true" />Try again</button>}
       </div>}
     </article>
   );

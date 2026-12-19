@@ -16,7 +16,7 @@
 import type { EmailRecord } from '@sarvinbox/core';
 import { useEffect } from 'react';
 
-import { populateCacheFromHtml } from '../../services/image-cache';
+import { populateCacheFromBody } from '../../services/image-cache';
 
 import { bodyOf, isThreadSegmentWarm, warmThreadSegments } from './chat-message-adapter';
 
@@ -94,7 +94,7 @@ function onIdle(slice: () => void): CancelIdle {
  */
 export function warmChatChunk(chunk: readonly EmailRecord[], currentUserEmail: string): void {
   warmThreadSegments(chunk, { currentUserEmail });
-  for (const email of chunk) populateCacheFromHtml(email.rawBody);
+  for (const email of chunk) populateCacheFromBody(email.id, email.rawBody);
 }
 
 /**

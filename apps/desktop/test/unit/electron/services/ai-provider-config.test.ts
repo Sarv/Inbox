@@ -30,7 +30,9 @@ describe('prepareAIProviderConfig', () => {
   it('fills in the saved key for the endpoint the request will use', async () => {
     const out = await prepareAIProviderConfig({ type: 'openai', apiKey: '', providerId: 'p1', model: 'm' });
     // No baseUrl → the type's default endpoint, exactly as the categorizer calls it.
-    expect(h.resolveAiKey).toHaveBeenCalledWith('p1', 'https://api.openai.com/v1');
+    // Changed deliberately (CASA revalidation): the provider type goes with the
+    // lookup, since a key saved before binding binds only to its type's own address.
+    expect(h.resolveAiKey).toHaveBeenCalledWith('p1', 'https://api.openai.com/v1', 'openai');
     expect(out).toMatchObject({ apiKey: 'sk-1', providerId: 'p1' });
   });
 
@@ -38,7 +40,7 @@ describe('prepareAIProviderConfig', () => {
   it('leaves the key out when the endpoint is not the one it was saved for', async () => {
     h.resolveAiKey.mockResolvedValue({ status: 'origin-mismatch', boundOrigin: 'https://api.openai.com' });
     const out = await prepareAIProviderConfig({ type: 'custom', apiKey: '', providerId: 'p1', baseUrl: 'https://evil.example/v1' });
-    expect(h.resolveAiKey).toHaveBeenCalledWith('p1', 'https://evil.example/v1');
+    expect(h.resolveAiKey).toHaveBeenCalledWith('p1', 'https://evil.example/v1', 'custom');
     expect(out.apiKey).toBe('');
   });
 

@@ -77,6 +77,7 @@ vi.mock('../../../../electron/services/thread-context', async (importOriginal) =
 });
 
 import { logUserAction, registerAgentHandlers } from '../../../../electron/ipc/agent-handlers';
+import { ACCOUNT_UNAVAILABLE_MESSAGE } from '../../../../electron/services/account-target';
 import { openTestAccount, type TestAccount } from '../../../helpers/account-storage';
 
 registerAgentHandlers();
@@ -143,10 +144,15 @@ describe('agent:draftReply — thread context and account', () => {
   // Breaks: an account that cannot be resolved silently drafts from the
   // active account's database — or a removed account's id recreates a blank
   // mailbox database under it.
+  // Changed deliberately (1.5.3): the refusal is fixed words
+  // (ACCOUNT_UNAVAILABLE_MESSAGE, an AccountUnavailableError). It used to be
+  // "Account <id> is not available", and an id spells its owner's address —
+  // shown in the window and written to app.log by every caller that logged it.
   it('fails for an account it cannot resolve instead of falling back, creating nothing', async () => {
     const result = await draftReply('b3', 'acct-gone');
     expect(result.success).toBe(false);
-    expect(result.error).toMatch(/acct-gone is not available/);
+    expect(result.error).toBe(ACCOUNT_UNAVAILABLE_MESSAGE);
+    expect(result.error).not.toContain('acct-gone');
     expect(h.built).toEqual([]);
     expect(h.created).toEqual([]);
   });
@@ -186,18 +192,18 @@ describe('importance action account ownership', () => {
     expect(await a.storage.getRepositories().agent.getActionsByEmail('b3')).toEqual([]);
   });
 
-  it('keeps renderer action logging in its starting mailbox if the active account changes during lookup', async () => {
-    let finish!: () => void;
-    const waiting = new Promise<void>(resolve => { finish = resolve; });
-    const original = a.storage.getEmail.bind(a.storage);
-    vi.spyOn(a.storage, 'getEmail').mockImplementation(async id => { await waiting; return original(id); });
-    const pending = h.handlers.get('agent:logAction')!({}, 'a-only', 'unread') as Promise<unknown>;
-    h.current = 'acct-b';
-    finish();
-    expect(await pending).toEqual({ success: true });
-    expect(await a.storage.getRepositories().agent.getActionsByEmail('a-only')).toEqual([
-      expect.objectContaining({ actionType: 'unread', source: 'user' }),
-    ]);
-    expect(await b.storage.getRepositories().agent.getActionsByEmail('a-only')).toEqual([]);
+  // Changed deliberately (CASA revalidation): this pinned the renderer's
+  // `agent:logAction` channel to the mailbox it started in. The channel is gone
+  // (nothing in the app called it; it wrote for any email id it was named and
+  // answered success when the write failed), so what is pinned now is that no
+  // window can write the learning log at all. Breaks: the channel, or its
+  // batch twin, is registered again.
+  it('registers no channel through which a window writes the learning log', () => {
+    expect(h.handlers.has('agent:logAction')).toBe(false);
+    expect(h.handlers.has('agent:logActionBatch')).toBe(false);
+    // Never bound in the preload: a second way to change mail from a window.
+    expect(h.handlers.has('agent:executeAction')).toBe(false);
+    // The read side the Activity view uses is still there.
+    expect(h.handlers.has('agent:getActionsByEmail')).toBe(true);
   });
 });

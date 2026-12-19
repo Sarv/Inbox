@@ -30,6 +30,9 @@ function coreSubpathAliases(desktopDir: string): Record<string, string> {
     // rule the SMTP prefill and core's provider detection match hosts by,
     // instead of a substring test that lets imap.acme.com pass for me.com.
     '@sarvinbox/core/host-match': resolve(desktopDir, '../../packages/core/src/utils/host-match.ts'),
+    // Pure (host-match and types only) — which sending settings an account
+    // uses, the one rule main also connects another account's outbox with.
+    '@sarvinbox/core/smtp-config': resolve(desktopDir, '../../packages/core/src/utils/smtp-config.ts'),
     // Pure (zero imports) — the pages the app's own buttons link to, and the one
     // rule main's external-link gate opens without a warning (CASA 5.1.2), so a
     // button's URL and the allowlist cannot drift apart.
@@ -219,6 +222,11 @@ function coreSubpathAliases(desktopDir: string): Record<string, string> {
     // Pure (fnv1a only) — the stand-ins a log line uses for the account, a
     // user-named folder, label or AI category, the same hash main writes.
     '@sarvinbox/core/log-labels': resolve(desktopDir, '../../packages/core/src/utils/log-labels.ts'),
+    // Pure (zero imports) — whether an image's src is a known open-tracking
+    // pixel, in linear time: the thread summary drops images by the same test
+    // as main's LLM cleaner, instead of a copy of the regex that was quadratic
+    // on a src a sender wrote.
+    '@sarvinbox/core/tracker-image': resolve(desktopDir, '../../packages/core/src/utils/tracker-image.ts'),
   };
 }
 

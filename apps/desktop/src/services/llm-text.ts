@@ -4,6 +4,8 @@
  * Its own module (moved unchanged from the retired whole-thread extraction
  * pipeline) so the thread summary imports one function, not a pipeline.
  */
+import { isTrackerImageSrc } from '@sarvinbox/core/tracker-image';
+
 import { registerImage } from './image-cache';
 
 /**
@@ -47,7 +49,9 @@ export function compressHtmlToPlainTextForLLM(rawBody: string): string {
     const w = parseInt(el.getAttribute('width') || '0', 10);
     const h = parseInt(el.getAttribute('height') || '0', 10);
     const tinyAttr = (w > 0 && w <= 2) || (h > 0 && h <= 2);
-    const trackerSrc = /track\.|\/o\/\?|\/open\?|\/pixel|\/tracking|\/beacon|\/__track|sendclean|hs-analytics|mailchimp\.com\/track|sendgrid\.net\/wf|mailgun.*\/o\/|salesforce\.com\/servlet\/servlet\.ImageServer/i.test(src);
+    // Linear in the src a sender wrote (the regex this replaced rescanned it
+    // from every `mailgun`), and the same test main's LLM cleaner uses.
+    const trackerSrc = isTrackerImageSrc(src);
     if (tinyAttr || trackerSrc || !src) {
       el.remove();
       return;

@@ -32,6 +32,9 @@ import {
   type SecurityLevel,
 } from '@sarv-in/mailguard/security';
 
+import { createMessageMemo } from './message-memo';
+import { openMessages } from './open-messages';
+
 export { EMPTY_RULES, LEVEL_RANK, linkRuleKey, parseAuthStatus, worstLevel } from '@sarv-in/mailguard/security';
 
 export type {
@@ -91,6 +94,80 @@ export function assessEmailSecurity(input: {
     ...('bimi' in input ? { bimi: input.bimi } : {}),
   });
   return { ...assessment, checks: assessment.checks.map((check) => inboxCopy(check, input.bimi)) };
+}
+
+/** What {@link assessEmailSecurity} is asked with. */
+export type MessageSecurityInput = Parameters<typeof assessEmailSecurity>[0];
+
+/**
+ * Do two sets of inputs decide the same assessment? Every field the decision
+ * reads, compared exactly: the body by `===` (never by length or by a hash),
+ * the rule sets by identity (security-rules builds a new object whenever a rule
+ * changes), and the brand standing by value, so a lookup that lands again with
+ * the same answer is not a new question. Two readings are deliberately equal:
+ * an omitted `bodyLoaded` and `true`, which the library documents as its
+ * default; and an omitted `rules` and the empty set, likewise.
+ */
+function sameMessageSecurityInput(a: MessageSecurityInput, b: MessageSecurityInput): boolean {
+  return a.html === b.html
+    && a.fromName === b.fromName
+    && a.fromAddress === b.fromAddress
+    && (a.bodyLoaded !== false) === (b.bodyLoaded !== false)
+    && a.authStatus === b.authStatus
+    && Object.is(a.spamScore, b.spamScore)
+    && a.spamReasons === b.spamReasons
+    && (a.rules ?? EMPTY_RULES) === (b.rules ?? EMPTY_RULES)
+    && a.trustedSender === b.trustedSender
+    && ('bimi' in a) === ('bimi' in b)
+    && sameBrandIdentity(a.bimi, b.bimi);
+}
+
+/** Field by field: the cached standing is a flat record of strings and numbers. */
+function sameBrandIdentity(a: BimiIdentity | null | undefined, b: BimiIdentity | null | undefined): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  const keys = Object.keys(a) as Array<keyof BimiIdentity>;
+  return keys.length === Object.keys(b).length && keys.every((key) => Object.is(a[key], b[key]));
+}
+
+/**
+ * One assessment per message and inputs, shared by every view and every
+ * mount. See message-memo.ts for why, and for what keeps it from answering
+ * with a stale verdict.
+ */
+const assessments = createMessageMemo<MessageSecurityInput, SecurityAssessment>({
+  same: sameMessageSecurityInput,
+  // The body it was asked about; the verdict itself is small.
+  weight: (input) => input.html?.length ?? 0,
+  pins: openMessages,
+});
+
+/**
+ * {@link assessEmailSecurity} for one stored message, decided once and reused
+ * for as long as everything it reads stays the same.
+ *
+ * The decision parses the body to check its links, and a body in a long reply
+ * chain carries the whole conversation: assessing all 56 messages of one such
+ * thread on every render, on every remount of a chat bubble, and once more for
+ * the thread's banner took seconds. The verdict is a pure function of its
+ * inputs, so reusing it never changes what any view shows; a body that lands,
+ * a rescored message, a rule, a trusted sender or a brand lookup that changes
+ * is a new question and is decided afresh.
+ *
+ * @param messageId the stored message's id. It only groups the entries; equal
+ *   inputs are what reuse a verdict, so two messages can never share one
+ *   unless every input, the body included, is the same.
+ */
+export function assessMessageSecurity(messageId: string, input: MessageSecurityInput): SecurityAssessment {
+  // A copy of the brand standing: the entry must keep the values it was
+  // decided with, whatever later happens to the caller's object.
+  const asked: MessageSecurityInput = input.bimi ? { ...input, bimi: { ...input.bimi } } : { ...input };
+  return assessments.get(messageId, asked, assessEmailSecurity);
+}
+
+/** Forget every remembered assessment. For tests; nothing in the app needs it. */
+export function clearSecurityAssessments(): void {
+  assessments.clear();
 }
 
 /**
@@ -185,7 +262,9 @@ export function firstFlaggedEmailId(
 ): string | null {
   const sorted = [...emails].sort((a, b) => a.date - b.date);
   for (const e of sorted) {
-    const { level } = assessEmailSecurity({
+    // Remembered per message: this runs again for the whole thread whenever
+    // any one of its bodies lands, and only that one has anything new to say.
+    const { level } = assessMessageSecurity(e.id, {
       fromName: e.fromName, fromAddress: e.fromAddress, html: e.rawBody, authStatus: e.authStatus,
       spamScore: e.spamScore, spamReasons: e.spamReasons, rules,
       trustedSender: isTrusted(e.fromAddress),

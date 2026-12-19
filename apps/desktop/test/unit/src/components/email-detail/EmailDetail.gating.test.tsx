@@ -7,6 +7,7 @@ import { render, settle, toggle, type Mounted } from '../../../../helpers/render
 
 import { ELEVEN_AM, email } from './email-fixture';
 import { ALICE_TEXT, LOOPED_AT, LOOPED_IN_BODY } from './looped-in-fixture';
+import { readerStoreState } from './reader-store-fixture';
 
 /**
  * Whether the reading pane shows a card, a list or the chat — through the REAL
@@ -28,7 +29,9 @@ const seen = {
   prewarm: [] as boolean[],
 };
 vi.mock('../../../../../src/components/email-detail/EmailCard', () => ({
-  // The real card hides itself on `chatViewActive` (className "hidden").
+  // The real card hides itself on `chatViewActive` (className "hidden"), and
+  // behind the chat it is not mounted at all until the reader has shown it
+  // (useMountedOnceShown): "not on screen" is either.
   EmailCard: ({ ctx }: { ctx: { chatViewActive: boolean } }) => {
     seen.cardChatActive.push(ctx.chatViewActive);
     return <div data-testid="email-card" data-hidden={String(ctx.chatViewActive)} />;
@@ -80,6 +83,7 @@ vi.mock('../../../../../src/services/ai-features', () => ({
 }));
 vi.mock('../../../../../src/services/image-cache', () => ({
   populateCacheFromHtml: vi.fn(),
+  populateCacheFromBody: vi.fn(),
   resolveRefsInHtml: (html: string) => html,
   registerImage: vi.fn(),
 }));
@@ -142,50 +146,7 @@ const BULK_ALERT = email({
   ].join(''),
 });
 
-const baseState = (single: EmailRecord) => ({
-  emails: [single],
-  folders: [{ id: 'f1', path: 'INBOX', name: 'INBOX', specialUse: null }],
-  selectedFolderId: 'f1',
-  selectedEmailId: single.id as string | null,
-  selectEmail: vi.fn(),
-  threadEmails: [single] as EmailRecord[],
-  threadAccountId: 'acct-a',
-  loadingThread: false,
-  markAsRead: vi.fn(async () => {}),
-  deleteEmail: vi.fn(),
-  archiveEmail: vi.fn(),
-  bulkRemoveEmails: vi.fn(),
-  moveToSpam: vi.fn(),
-  moveFromSpam: vi.fn(),
-  clearSelectedEmail: vi.fn(),
-  manuallyMarkedUnreadId: null,
-  openCompose: vi.fn(),
-  editDraftInComposer: vi.fn(),
-  searchResults: [],
-  searchQuery: '',
-  viewingAICategory: null,
-  aiBoxActiveTab: null,
-  setEmails: vi.fn(),
-  fetchEmailBody: vi.fn(),
-  loadingBodies: new Set<string>(),
-  failedBodies: new Set<string>(),
-  snoozeEmail: vi.fn(),
-  unsnoozeEmail: vi.fn(),
-  markAsStarred: vi.fn(),
-  setEmailLabel: vi.fn(),
-  restoreDraft: null,
-  clearRestoreDraft: vi.fn(),
-  pendingSend: [],
-  viewAccountId: null,
-  selectedVirtualFolder: null,
-  accounts: [],
-  pendingThreadEmailIds: [] as string[],
-  showPendingThreadMessages: vi.fn(),
-  dismissPendingThreadMessages: vi.fn(),
-  getNavigationThreads: () => [],
-  getNavigationTotalCount: () => 0,
-  _accountIdFor: () => undefined,
-});
+const baseState = readerStoreState;
 let state = baseState(SINGLE_QUOTE);
 
 vi.mock('../../../../../src/store/email-store', () => ({
@@ -212,6 +173,8 @@ const open = async (single: EmailRecord, extra: EmailRecord[] = []) => {
   return mounted;
 };
 const card = (view: Mounted) => view.container.querySelector('[data-testid="email-card"]');
+/** The card is on screen: mounted and not hidden. */
+const cardOnScreen = (view: Mounted) => card(view)?.getAttribute('data-hidden') === 'false';
 const chat = (view: Mounted) => view.container.querySelector('[data-testid="thread-chat-view"]');
 const list = (view: Mounted) => view.container.querySelector('[data-testid="thread-list"]');
 const toggleButton = (view: Mounted, name: string) => view.container.querySelector(`[aria-label="${name}"]`);
@@ -249,7 +212,7 @@ describe('EmailDetail — which surface a single email gets', () => {
   it('opens a designed, non-bulk looped-in email quoting 2+ messages as chat, and hides the card', async () => {
     const view = await open(DESIGNED_LOOPED_IN);
     expect(chat(view)).not.toBeNull();
-    expect(card(view)!.getAttribute('data-hidden')).toBe('true');
+    expect(cardOnScreen(view)).toBe(false);
     expect(toggleButton(view, 'Chat view')!.getAttribute('aria-pressed')).toBe('true');
   });
 
@@ -260,7 +223,7 @@ describe('EmailDetail — which surface a single email gets', () => {
     expect(chat(view)).toBeNull();
     // A single email in the List view IS its card — no one-item list under it.
     expect(list(view)).toBeNull();
-    expect(card(view)!.getAttribute('data-hidden')).toBe('false');
+    expect(cardOnScreen(view)).toBe(true);
     expect(toggleButton(view, 'List view')!.getAttribute('aria-pressed')).toBe('true');
     // Offered and not showing: the chat split is warmed in the background.
     expect(seen.prewarm.at(-1)).toBe(true);
@@ -268,13 +231,13 @@ describe('EmailDetail — which surface a single email gets', () => {
     toggle(toggleButton(view, 'Chat view'));
     await settle();
     expect(chat(view)).not.toBeNull();
-    expect(card(view)!.getAttribute('data-hidden')).toBe('true');
+    expect(cardOnScreen(view)).toBe(false);
     expect(seen.prewarm.at(-1)).toBe(false);
 
     toggle(toggleButton(view, 'List view'));
     await settle();
     expect(chat(view)).toBeNull();
-    expect(card(view)!.getAttribute('data-hidden')).toBe('false');
+    expect(cardOnScreen(view)).toBe(true);
   });
 
   // Designed bulk mail that quotes itself is shown as sent: no toggle, no chat.
@@ -284,7 +247,7 @@ describe('EmailDetail — which surface a single email gets', () => {
     expect(toggleButton(view, 'Chat view')).toBeNull();
     expect(toggleButton(view, 'List view')).toBeNull();
     expect(chat(view)).toBeNull();
-    expect(card(view)!.getAttribute('data-hidden')).toBe('false');
+    expect(cardOnScreen(view)).toBe(true);
     expect(seen.prewarm.every((enabled) => !enabled)).toBe(true);
   });
 
@@ -308,7 +271,7 @@ describe('EmailDetail — while a thread loads', () => {
     state.loadingThread = true;
     mounted = render(<EmailDetail />);
     for (let i = 0; i < 3; i++) await settle();
-    expect(card(mounted)!.getAttribute('data-hidden')).toBe('true');
+    expect(cardOnScreen(mounted)).toBe(false);
     expect(mounted.container.querySelector('.animate-spin')).not.toBeNull();
     expect(chat(mounted)).toBeNull();
   });
@@ -320,7 +283,7 @@ describe('EmailDetail — while a thread loads', () => {
     state.loadingThread = true;
     mounted = render(<EmailDetail />);
     for (let i = 0; i < 3; i++) await settle();
-    expect(card(mounted)!.getAttribute('data-hidden')).toBe('false');
+    expect(cardOnScreen(mounted)).toBe(true);
     expect(mounted.container.querySelector('.animate-spin')).toBeNull();
   });
 });
@@ -341,7 +304,7 @@ describe('EmailDetail — a real thread', () => {
     const view = await open(SINGLE_QUOTE, [REPLY]);
     expect(chat(view)).not.toBeNull();
     expect(list(view)).toBeNull();
-    expect(card(view)!.getAttribute('data-hidden')).toBe('true');
+    expect(cardOnScreen(view)).toBe(false);
 
     toggle(toggleButton(view, 'List view'));
     await settle();

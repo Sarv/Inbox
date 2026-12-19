@@ -166,9 +166,10 @@ describe('drafts:delete — what reaches the log', () => {
     const res = await call('drafts:delete', { threadId: 't-1', subject: SUBJECT, to: TO, accountId: ACCOUNT });
 
     expect(res).toMatchObject({ success: true, imap: false, queued: 1 });
-    expect(deleteEmail).toHaveBeenCalledWith('Drafts', 41);
+    expect(deleteEmail).toHaveBeenCalledWith('Drafts', 41, '<d1@example.com>'); // CHANGED: + the draft's Message-ID, so the queue can find it again after a UIDVALIDITY reset
     expectNoSecrets(logs);
-    expect(logs.containing("delete:queued { reason: 'offline or no engine', uids: 1, queued: 1 }")).toHaveLength(1);
+    // CHANGED: the line also counts the deletes queued by Message-ID alone (none here).
+    expect(logs.containing("delete:queued { reason: 'offline or no engine', uids: 1, byMessageId: 0, queued: 1 }")).toHaveLength(1);
   });
 
   // Breaks (multi-account): a delete for a draft of ANOTHER account writes

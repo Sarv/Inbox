@@ -6,6 +6,11 @@ import { useEmailSecurity } from '../../utils/use-email-security';
 import { Tooltip } from '../Tooltip';
 
 interface SecurityIndicatorProps {
+  /**
+   * The stored message's id, so its verdict is decided once and shared with
+   * every other place that shows the same message (use-email-security.ts).
+   */
+  emailId?: string | null;
   fromName?: string | null;
   fromAddress?: string | null;
   html?: string | null;
@@ -72,10 +77,10 @@ const STATUS_TONE: Record<SecurityCheck['status'], string> = {
  * already been believed. A `caution` or `danger` is shown straight away even
  * so: those come from the headers, which arrived with the message.
  */
-export function SecurityIndicator({ fromName, fromAddress, html, authStatus, spamScore, spamReasons, bodyLoaded, accountId, className = '' }: SecurityIndicatorProps) {
+export function SecurityIndicator({ emailId, fromName, fromAddress, html, authStatus, spamScore, spamReasons, bodyLoaded, accountId, className = '' }: SecurityIndicatorProps) {
   const identity = useSenderIdentity(fromAddress);
   const bimi = identity ? identity.bimi : null;
-  const assessment = useEmailSecurity({ fromName, fromAddress, html, bodyLoaded, authStatus, spamScore, spamReasons, bimi, accountId });
+  const assessment = useEmailSecurity({ emailId, fromName, fromAddress, html, bodyLoaded, authStatus, spamScore, spamReasons, bimi, accountId });
   const checking = assessment.pending && LEVEL_RANK[assessment.level] < LEVEL_RANK.caution;
   const Icon = checking ? Loader2 : ICON[assessment.level];
   const copy = checking ? PENDING_COPY : LEVEL_COPY[assessment.level];

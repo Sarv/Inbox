@@ -1,9 +1,10 @@
-import { BellDot, Check, Plus } from 'lucide-react';
+import { BellDot, Check, Plus, ShieldAlert } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 
 import { useEmailStore } from '../store/email-store';
 import { accountHost, isAccountEmailDuplicated } from '../store/helpers';
+import { backgroundSecurityTooltip, refusedBackgroundAccounts } from '../utils/background-security';
 
 import { AccountSelectorTrigger } from './AccountSelectorTrigger';
 import { Tooltip } from './Tooltip';
@@ -11,12 +12,13 @@ import { Tooltip } from './Tooltip';
 /** Sidebar account switcher: shows the active account, lists the others, and
  *  offers "Add account". Hidden until at least one account exists. */
 export function AccountSwitcher() {
-  const { accounts, activeAccountId, selectAccount, accountUnread } = useEmailStore(
+  const { accounts, activeAccountId, selectAccount, accountUnread, securityMarks } = useEmailStore(
     useShallow((s) => ({
       accounts: s.accounts,
       activeAccountId: s.activeAccountId,
       selectAccount: s.selectAccount,
       accountUnread: s.accountUnread,
+      securityMarks: s.backgroundSecurityRefusals,
     })),
   );
   const [open, setOpen] = useState(false);
@@ -43,6 +45,10 @@ export function AccountSwitcher() {
   // Highlight the collapsed switcher when ANOTHER account has unread — so you
   // notice without opening the dropdown.
   const hasOtherUnread = accounts.some((a) => a.id !== activeAccountId && unreadOf(a) > 0);
+  // Another account that cannot connect securely (CASA M-5 / 4.1.2) outranks
+  // unread mail: it is not receiving any. Never the active account, whose own
+  // banner speaks for it.
+  const refused = new Map(refusedBackgroundAccounts(accounts, activeAccountId, securityMarks).map((a) => [a.id, a.code]));
 
   return (
     <div className="px-3 pt-3" ref={ref}>
@@ -59,7 +65,11 @@ export function AccountSwitcher() {
           >
             {(active?.email?.[0] || '?').toUpperCase()}
           </span>}
-          indicator={hasOtherUnread ? (
+          indicator={refused.size > 0 ? (
+            <Tooltip content="An account can't connect securely and isn't receiving mail" delayMs={40}>
+              <ShieldAlert className="h-4 w-4 text-destructive shrink-0" aria-label="An account can't connect securely" />
+            </Tooltip>
+          ) : hasOtherUnread ? (
             <Tooltip content="Unread mail in another account" delayMs={40}>
               <BellDot className="h-4 w-4 text-[#e56910] shrink-0" aria-label="Unread mail in another account" />
             </Tooltip>
@@ -83,6 +93,11 @@ export function AccountSwitcher() {
                 </span>
                 {/* Unread marker (BellDot) — NOT on the active account, since its
                     folders are already visible. Distinct from the account-color dots. */}
+                {refused.has(a.id) && (
+                  <Tooltip content={backgroundSecurityTooltip(refused.get(a.id)!)} delayMs={40}>
+                    <ShieldAlert className="h-4 w-4 text-destructive shrink-0" aria-label="Can't connect securely" />
+                  </Tooltip>
+                )}
                 {unreadOf(a) > 0 && a.id !== activeAccountId && (
                   <Tooltip content="Unread mail" delayMs={40}>
                     <BellDot className="h-4 w-4 text-[#e56910] shrink-0" aria-label="Unread mail" />

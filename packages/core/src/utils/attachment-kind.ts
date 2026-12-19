@@ -25,6 +25,13 @@ import { isDraftRow } from './conversation-membership';
  * launched by a single click. `.html`/`.htm` are also excluded (would open a
  * browser — a phishing vector); they download instead.
  *
+ * `.svg` and `.xml` are excluded for the same reason, although the in-app viewer
+ * still shows them (an SVG through `<img>`, XML as escaped text — neither runs
+ * anything there). Handed to the OS, both usually open in a BROWSER (the default
+ * for `.svg` on Windows and most Linux desktops, and often for `.xml`), which
+ * runs an SVG's scripts and renders an XML file in the XHTML namespace as a
+ * scripted page: an HTML attachment by another name.
+ *
  * Moved here from the desktop renderer so the main process shares the one list.
  */
 const PREVIEWABLE_EXTENSIONS = new Set([
@@ -39,7 +46,6 @@ const PREVIEWABLE_EXTENSIONS = new Set([
   'tsv',
   'rtf',
   'json',
-  'xml',
   'ics',
   'vcf',
   'doc',
@@ -64,7 +70,6 @@ const PREVIEWABLE_EXTENSIONS = new Set([
   'bmp',
   'tif',
   'tiff',
-  'svg',
   'heic',
   'heif',
   'ico',
@@ -89,8 +94,10 @@ export type AttachmentViewerKind = 'pdf' | 'image' | 'text' | 'audio' | 'video' 
 
 /**
  * Extensions the IN-APP viewer can render, grouped by the element that renders
- * them. This is deliberately NARROWER than `PREVIEWABLE_EXTENSIONS`: that list
- * answers "may the OS open this?", this one answers "can Chromium draw this?".
+ * them. A different question from `PREVIEWABLE_EXTENSIONS`: that list answers
+ * "may the OS open this?", this one answers "can Chromium draw this safely?".
+ * It is mostly narrower; `svg` and `xml` are the two the viewer shows (an `<img>`
+ * and escaped text) but the OS is never handed (see `PREVIEWABLE_EXTENSIONS`).
  *
  * Notable exclusions, all of which fall to the "open in system app" card rather
  * than rendering a broken box:
@@ -167,11 +174,36 @@ export function attachmentViewerKind(filename: string): AttachmentViewerKind {
  * renderer an executable, a script, an installer, or HTML. Anything else
  * reaches the user exclusively through an explicit "Save a copy" (writes to a
  * location they chose, opens nothing) or "Open in system app" (which is itself
- * gated by `isPreviewableAttachment`, the narrower launch allow-list).
+ * gated by `isPreviewableAttachment`, the launch allow-list).
+ *
+ * The name is only the first half of the gate: main also checks that the bytes
+ * are what the name says (`checkAttachmentContent`) before they are viewed or
+ * opened, and refuses with {@link ATTACHMENT_CONTENT_MISMATCH_MESSAGE}.
  */
 export function isInlineRenderableAttachment(filename: string): boolean {
   return attachmentViewerKind(filename) !== 'unsupported';
 }
+
+/**
+ * Every extension on either allow-list (the OS-open one and the in-app
+ * viewer's), sorted. Each needs a content rule in `attachment-content.ts`; its
+ * tests walk this list so an extension added here without one fails there.
+ */
+export function allowlistedAttachmentExtensions(): string[] {
+  const all = new Set(PREVIEWABLE_EXTENSIONS);
+  for (const [, extensions] of VIEWER_KINDS) for (const ext of extensions) all.add(ext);
+  return [...all].sort();
+}
+
+/**
+ * What the user is told when an attachment's bytes are not the type its name
+ * says (a `.pdf` that is HTML, a `.png` that is a program). Fixed and
+ * host-owned: main refuses with exactly this text, and the renderer recognises
+ * it to offer "Save a copy" instead of "Try again" or "Open". Saving still
+ * works; it is opening and previewing that are refused.
+ */
+export const ATTACHMENT_CONTENT_MISMATCH_MESSAGE =
+  "This file's contents don't match its file type, so Sarv Inbox won't open it. You can still save a copy.";
 
 /**
  * The `Content-Type` for each extension the viewer renders.
@@ -228,13 +260,36 @@ const CONTENT_TYPES: Readonly<Record<string, string>> = {
 };
 
 /**
+ * The image formats the viewer's `<img>` draws, by what their bytes ARE (the
+ * names `checkAttachmentContent` reports as `detected`), and the type each is
+ * served as. An image may be any raster format under any image name (a WebP
+ * saved as `.jpg`), so the type served is the one its bytes are, never the
+ * name's. TIFF and HEIF are not here: Chromium draws neither, and one of them
+ * under a `.jpg` name is not previewed (it still opens in the system's viewer).
+ * APNG is served as the PNG it also is, as a `.png` always was.
+ */
+const DRAWN_IMAGE_TYPES: Readonly<Record<string, string>> = {
+  jpg: 'image/jpeg',
+  png: 'image/png',
+  apng: 'image/png',
+  gif: 'image/gif',
+  webp: 'image/webp',
+  bmp: 'image/bmp',
+  ico: 'image/x-icon',
+  cur: 'image/x-icon',
+  avif: 'image/avif',
+  svg: 'image/svg+xml',
+};
+
+/**
  * The `Content-Type` to serve an attachment with.
  *
  * SECURITY, two rules, both load-bearing:
  *
- *  1. The type is derived from the extension ONLY — the sender's declared MIME
- *     type is never consulted. A message can declare `report.pdf` as
- *     `text/html`; honoring that would render attacker HTML in our renderer.
+ *  1. The type is derived from the extension and the bytes ONLY — the
+ *     sender's declared MIME type is never consulted. A message can declare
+ *     `report.pdf` as `text/html`; honoring that would render attacker HTML in
+ *     our renderer.
  *
  *  2. A real type is returned ONLY for extensions the viewer actually renders.
  *     Everything else is `application/octet-stream`, which no browser will
@@ -242,11 +297,19 @@ const CONTENT_TYPES: Readonly<Record<string, string>> = {
  *     for a hostile `invoice.html` — so the allow-list, not a database, has the
  *     last word here.
  *
+ * `detected`, when given, is what `checkAttachmentContent` found the bytes to
+ * be. For an image it decides the type: the bytes' own format when the viewer
+ * draws it, else `application/octet-stream`. For anything else the name
+ * decides, as the content check already held the bytes to it.
+ *
  * Served alongside `X-Content-Type-Options: nosniff`, so the browser cannot
  * second-guess the octet-stream either.
  */
-export function attachmentContentType(filename: string): string {
+export function attachmentContentType(filename: string, detected?: string): string {
   if (!isInlineRenderableAttachment(filename)) return 'application/octet-stream';
+  if (detected !== undefined && attachmentViewerKind(filename) === 'image') {
+    return Object.prototype.hasOwnProperty.call(DRAWN_IMAGE_TYPES, detected) ? DRAWN_IMAGE_TYPES[detected]! : 'application/octet-stream';
+  }
   return CONTENT_TYPES[attachmentExtension(filename)] ?? 'application/octet-stream';
 }
 

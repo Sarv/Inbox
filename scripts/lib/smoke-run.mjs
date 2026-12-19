@@ -36,6 +36,29 @@ export function smokeLaunchArgs(platform) {
 }
 
 /**
+ * The exit code of a release that refused to start because it was launched
+ * with a debugging switch (CASA 6.2.1). Must stay identical to
+ * RELEASE_DEBUG_REFUSED_EXIT_CODE in
+ * apps/desktop/electron/utils/release-debug-guard.ts; a unit test pins the two.
+ */
+export const RELEASE_DEBUG_REFUSED_EXIT_CODE = 78;
+
+/**
+ * Arguments for the second launch, which proves the packaged release refuses
+ * a debugger: the smoke arguments plus `--remote-debugging-port=0`. Port 0, so
+ * that if the switch were honoured the OS would pick a free port and nothing
+ * on the runner could collide. The launch keeps SARV_SMOKE_TEST, so a build
+ * whose guard does NOT refuse still stops at the smoke gate instead of opening
+ * databases on the runner -- and is caught by its exit code 0.
+ *
+ * @param {string} platform A `process.platform` value.
+ * @returns {string[]}
+ */
+export function debugRefusalLaunchArgs(platform) {
+  return [...smokeLaunchArgs(platform), '--remote-debugging-port=0'];
+}
+
+/**
  * The key the app reports its Electron runtime under, right after the marker:
  * `SARV_SMOKE_TEST_OK electron=44.5.1`. Must match smokeTestReport() in
  * apps/desktop/electron/services/smoke-test.ts; a unit test pins the two.
@@ -132,4 +155,31 @@ export function evaluateSmokeRun(outcome) {
     };
   }
   return { ok: true, reason: `the packaged app started on Electron ${electron} and loaded its native SQLite module.` };
+}
+
+/**
+ * Whether a packaged release launched with `--remote-debugging-port` refused
+ * to start, as release-debug-boot.ts makes it (CASA 6.2.1). Only the exact
+ * refusal code passes: a clean exit is a build that STARTED with a debugger
+ * port open (the smoke gate is all that stopped it), and any other code is a
+ * crash, which proves nothing about the guard.
+ *
+ * @param {Pick<SmokeRunOutcome, 'code' | 'signal' | 'timedOut' | 'output' | 'markerText' | 'timeoutMs'>} outcome
+ * @returns {{ ok: boolean, reason: string }}
+ */
+export function evaluateDebugRefusalRun(outcome) {
+  const { code, signal, timedOut, output, markerText, timeoutMs } = outcome;
+  if (timedOut) {
+    return { ok: false, reason: `the app launched with --remote-debugging-port did not exit within ${Math.round(timeoutMs / 1000)}s; a release must refuse it at once.` };
+  }
+  if (code === RELEASE_DEBUG_REFUSED_EXIT_CODE) {
+    return { ok: true, reason: `the packaged app refused to start with --remote-debugging-port (exit ${RELEASE_DEBUG_REFUSED_EXIT_CODE}).` };
+  }
+  if (code === 0 || markerText !== null || output.includes(SMOKE_TEST_OK_MARKER)) {
+    return { ok: false, reason: 'the app STARTED with --remote-debugging-port: the release debug guard (release-debug-boot.ts) is not running, so anyone could attach a debugger to the window.' };
+  }
+  return {
+    ok: false,
+    reason: `the app launched with --remote-debugging-port exited ${signal === null ? `with code ${code}` : `on signal ${signal}`}, not the refusal code ${RELEASE_DEBUG_REFUSED_EXIT_CODE}: it crashed instead of refusing.`,
+  };
 }

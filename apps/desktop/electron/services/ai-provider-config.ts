@@ -11,7 +11,7 @@
  * come from a provider saved by an older build, from disk, or from a renderer
  * that has been tampered with, and every one of them would send new mail there.
  */
-import { aiEndpointHost, checkAIEndpoint, createLogger, effectiveAIBaseUrl, type AIEndpointRefusal } from '@sarvinbox/core';
+import { AI_KEY_REENTRY_MESSAGE, aiEndpointHost, checkAIEndpoint, createLogger, effectiveAIBaseUrl, type AIEndpointRefusal } from '@sarvinbox/core';
 
 import { getMainWindow } from '../shared';
 
@@ -92,12 +92,15 @@ export async function prepareAIProviderConfig<C extends AIProviderConfigInput>(c
   }
   let prepared = config;
   if (config && config.authMethod !== 'oauth' && !config.apiKey && config.providerId) {
-    const saved = await resolveAiKey(config.providerId, effectiveAIBaseUrl(config)).catch((error: Error) => {
+    const saved = await resolveAiKey(config.providerId, effectiveAIBaseUrl(config), config.type).catch((error: Error) => {
       logger.warn(`[AiConfig] could not read the saved key for ${config.providerId}: ${error.message}`);
       return { status: 'none' } as const;
     });
     if (saved.status === 'found') prepared = { ...config, apiKey: saved.key };
     else logger.warn(`[AiConfig] no usable saved key for ${config.providerId} (${saved.status}); requests will be unauthenticated`);
+    // Only the user can say which address a key saved before binding belongs
+    // to: the "AI inactive / Fix" banner asks them to enter it again.
+    if (saved.status === 'reentry-required') reportAIConfigRefused(AI_KEY_REENTRY_MESSAGE);
   }
   return attachOAuthBearer(prepared as Parameters<typeof attachOAuthBearer>[0]) as C;
 }

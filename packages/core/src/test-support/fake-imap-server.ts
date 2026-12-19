@@ -30,6 +30,7 @@
 import { AsyncLocalStorage } from 'async_hooks';
 import { EventEmitter } from 'events';
 
+import { expungeExactly } from '../imap/expunge-exactly';
 import type {
   FetchOptions,
   FlagChange,
@@ -862,10 +863,29 @@ export class FakeImapServer {
     if (gone.length) folder.highestModseq += 1;
   }
 
+  /** Exact, as the real client: never removes other \\Deleted mail. */
   async deleteAndExpunge(uids: number[]): Promise<void> {
     this.note('deleteAndExpunge');
-    await this.deleteMessages(uids);
-    await this.expunge();
+    await expungeExactly(this, uids, this.requireSelected().path);
+  }
+
+  /**
+   * UID EXPUNGE of exactly these UIDs — only when the server advertises UIDPLUS
+   * (pass `capabilities: ['IMAP4rev1', 'UIDPLUS']`), as the real client refuses
+   * rather than fall back to a plain EXPUNGE. Other \Deleted messages stay.
+   */
+  async expungeUids(uids: number[]): Promise<void> {
+    this.note('expungeUids');
+    if (!this.hasCapability('UIDPLUS')) {
+      throw Object.assign(new Error('This server cannot remove single messages (no UIDPLUS)'), { code: 'UIDPLUS_REQUIRED' });
+    }
+    await this.addFlags(uids, ['\\Deleted']);
+    const folder = this.requireSelected();
+    const wanted = new Set(uids);
+    const gone = folder.messages.filter((m) => wanted.has(m.uid)).map((m) => m.uid);
+    folder.messages = folder.messages.filter((m) => !wanted.has(m.uid));
+    folder.vanished.push(...gone);
+    if (gone.length) folder.highestModseq += 1;
   }
 
   async startIdle(callback: (event: IMAPEvent) => void): Promise<void> {
@@ -888,10 +908,13 @@ export class FakeImapServer {
     const c = criteria as Record<string, unknown>;
     return folder.messages
       .filter((m) => {
+        if (Array.isArray(c.uid) && !(c.uid as number[]).includes(m.uid)) return false;
         if (typeof c.subject === 'string' && !m.subject.toLowerCase().includes(c.subject.toLowerCase())) return false;
         if (typeof c.from === 'string' && !m.from.toLowerCase().includes(c.from.toLowerCase())) return false;
         if (c.seen === true && !m.flags.has('\\Seen')) return false;
         if (c.seen === false && m.flags.has('\\Seen')) return false;
+        if (c.deleted === true && !m.flags.has('\\Deleted')) return false;
+        if (c.undeleted === true && m.flags.has('\\Deleted')) return false;
         if (c.since instanceof Date && m.date < c.since) return false;
         // HEADER <name> <value>: real servers SUBSTRING-match the raw header
         // value, which is why callers search a message-id WITHOUT its angle

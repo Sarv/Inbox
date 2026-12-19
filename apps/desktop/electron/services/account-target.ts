@@ -1,3 +1,5 @@
+import { accountLogLabel, createLogger } from '@sarvinbox/core';
+
 import {
   getAllAccountRuntimes,
   getSyncEngine,
@@ -12,6 +14,46 @@ import { ensureAccountRuntime } from './accounts-runtime';
 
 type AccountStorage = ReturnType<typeof requireStorage>;
 type AccountSyncEngine = ReturnType<typeof getSyncEngine>;
+
+const logger = createLogger('account-target');
+
+/**
+ * What a request naming an account that cannot be opened is told (an unknown
+ * or removed account, one held for maintenance, the primary not established).
+ * Fixed words: an account id spells its owner's address
+ * (`acct-<local part>-<domain>--<host>`), and this text reaches the window and
+ * the log lines of every caller that logs the error.
+ */
+export const ACCOUNT_UNAVAILABLE_MESSAGE = 'This account is not available right now.';
+
+/** The `code` of an {@link AccountUnavailableError}: what callers branch on, never the text. */
+export const ACCOUNT_UNAVAILABLE = 'ACCOUNT_UNAVAILABLE';
+
+/**
+ * A named account that cannot be resolved. Typed and coded so a caller can
+ * tell "that account is not here" from any other failure without reading the
+ * message; it carries NO account id (not even as a property — a caller that
+ * logs the error object whole would print it). A caller with a more specific
+ * sentence (the Outbox: "the account this message is sent from") passes it.
+ */
+export class AccountUnavailableError extends Error {
+  readonly code = ACCOUNT_UNAVAILABLE;
+  constructor(message: string = ACCOUNT_UNAVAILABLE_MESSAGE) {
+    super(message);
+    this.name = 'AccountUnavailableError';
+  }
+}
+
+/** Whether `error` says a named account could not be resolved ({@link AccountUnavailableError}). */
+export function isAccountUnavailableError(error: unknown): error is AccountUnavailableError {
+  return (error as { code?: unknown } | null)?.code === ACCOUNT_UNAVAILABLE;
+}
+
+/** The refusal for `accountId`: logged by its label only, thrown with fixed words. */
+function accountUnavailable(accountId: string): AccountUnavailableError {
+  logger.warn(`[Accounts] ${accountLogLabel(accountId)} is not available (not configured, removed or held)`);
+  return new AccountUnavailableError();
+}
 
 /** Resolve a download's owner once, without falling back from a named mailbox. */
 export function requireTargetAccountId(accountId?: string): string {
@@ -79,7 +121,7 @@ export async function resolveNamedOrActiveAccountTarget(
     return { storage: requireStorage(), syncEngine: getSyncEngine(), accountId: activeId };
   }
   const found = await lookupAccountRuntime(accountId);
-  if (!found) throw new Error(`Account ${accountId} is not available`);
+  if (!found) throw accountUnavailable(accountId);
   return { ...found, accountId };
 }
 
@@ -104,7 +146,7 @@ export async function requireAccountStorage(accountId: string): Promise<AccountS
   }
   if (accountId === getCurrentAccountId()) return requireStorage();
   const found = await lookupAccountRuntime(accountId);
-  if (!found) throw new Error(`Account ${accountId} is not available`);
+  if (!found) throw accountUnavailable(accountId);
   return found.storage;
 }
 

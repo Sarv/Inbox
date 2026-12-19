@@ -48,7 +48,7 @@ vi.mock('../../../../electron/shared', () => ({
 vi.mock('../../../../electron/services/oauth-service', () => ({ getValidAccessToken: vi.fn(async () => 'tok') }));
 vi.mock('../../../../electron/services/unified-pipeline-service', () => ({ getPipelineUserName: vi.fn(() => 'Me') }));
 vi.mock('../../../../electron/services/outbox-service', () => {
-  const queue = { enqueueHeld: h.enqueueHeld, scheduleSend: h.scheduleSend };
+  const queue = { enqueueHeld: h.enqueueHeld, scheduleSend: h.scheduleSend, isInitialized: () => true };
   return {
     getOutboxQueue: vi.fn(() => queue),
     drainOutbox: vi.fn(async () => {}),
@@ -58,6 +58,8 @@ vi.mock('../../../../electron/services/outbox-service', () => {
   };
 });
 vi.mock('../../../../electron/services/accounts-runtime', () => ({ ensureAccountRuntime: vi.fn(async () => {}) }));
+// The send's outbox is resolved strictly (outbox-target.ts); both accounts are open.
+vi.mock('../../../../electron/services/account-target', () => ({ requireAccountStorage: vi.fn(async () => ({})) }));
 vi.mock('../../../../electron/services/pgp-service', () => ({ sendTransformFor: vi.fn(), getPgpKeyring: () => ({ signingKeyFor: h.signingKeyFor }) }));
 vi.mock('../../../../electron/ipc/follow-up-handlers', () => ({ recordFollowUpForSend: vi.fn() }));
 
@@ -119,10 +121,11 @@ describe('a send that must be signed with a locked key', () => {
   // cause other than a locked key reaches the composer as a code.
   it('queues every other send as before, with no code', async () => {
     h.signingKeyFor.mockRejectedValueOnce(new PgpKeyringError('not-found'));
-    expect(await h.handlers.get('smtp:sendWithUndo')!(null, SIGNED, 5000)).toEqual({ success: true, id: 41 });
+    // `accountId`: whose outbox holds the row (the active account here).
+    expect(await h.handlers.get('smtp:sendWithUndo')!(null, SIGNED, 5000)).toEqual({ success: true, id: 41, accountId: 'acct-1' });
     h.enqueueHeld.mockClear();
-    expect(await h.handlers.get('smtp:sendWithUndo')!(null, SIGNED, 5000)).toEqual({ success: true, id: 41 });
-    expect(await h.handlers.get('smtp:scheduleSend')!(null, SIGNED, 1_800_000_000)).toEqual({ success: true, id: 42 });
+    expect(await h.handlers.get('smtp:sendWithUndo')!(null, SIGNED, 5000)).toEqual({ success: true, id: 41, accountId: 'acct-1' });
+    expect(await h.handlers.get('smtp:scheduleSend')!(null, SIGNED, 1_800_000_000)).toEqual({ success: true, id: 42, accountId: 'acct-1' });
     expect(h.enqueueHeld).toHaveBeenCalledOnce();
     expect(h.scheduleSend).toHaveBeenCalledOnce();
   });

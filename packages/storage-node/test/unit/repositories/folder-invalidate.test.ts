@@ -37,7 +37,8 @@ describe('invalidateFolderMembership — non-destructive UIDVALIDITY re-key', ()
 
     const res = await repo.invalidateFolderMembership('f-inbox');
 
-    expect(res).toEqual({ unlinked: 1, deleted: 1 });
+    // CHANGED: `kept` counts the rows with no server UID, left untouched (none here).
+    expect(res).toEqual({ unlinked: 1, deleted: 1, kept: 0 });
     expect(row(db, 'only')).toBeUndefined();            // single-folder → gone
     const kept = row(db, 'labeled')!;
     expect(kept).toBeDefined();                          // multi-folder → survives
@@ -58,7 +59,38 @@ describe('invalidateFolderMembership — non-destructive UIDVALIDITY re-key', ()
     expect(row(db, 'trash1')!.uid).toBe(2);
   });
 
+  // Regression (data loss): the re-key deleted every row tagged with the folder,
+  // uid or not — so a draft never uploaded, a sent copy mirrored before IMAP had
+  // it, or a message moved here whose new UID was not written back yet vanished
+  // for good on a server-side UIDVALIDITY reset. Those rows exist only locally.
+  it('keeps every row with no server UID exactly as it was, and still re-keys the server-backed ones', async () => {
+    add(db, 'server', 'f-inbox', 10, 'INBOX');             // server-backed, old UID space
+    add(db, 'draft', 'f-inbox', 0, 'INBOX|draft');          // local draft (uid 0)
+    add(db, 'inflight', 'f-inbox', null, 'INBOX|read');     // moved here, UID not written back
+    add(db, 'mirror', 'f-label', 0, 'Work|INBOX');          // local-only, primary elsewhere
+
+    const res = await repo.invalidateFolderMembership('f-inbox');
+
+    expect(res).toEqual({ unlinked: 0, deleted: 1, kept: 3 });
+    expect(row(db, 'server')).toBeUndefined();              // old-space row re-keyed away
+    expect(row(db, 'draft')).toEqual({ folderId: 'f-inbox', uid: 0, tags: '|INBOX|draft|' });
+    expect(row(db, 'inflight')).toEqual({ folderId: 'f-inbox', uid: null, tags: '|INBOX|read|' });
+    expect(row(db, 'mirror')).toEqual({ folderId: 'f-label', uid: 0, tags: '|Work|INBOX|' });
+  });
+
+  // Regression: an interrupted sync re-runs the re-key; a second pass must not
+  // take what the first one kept.
+  it('is idempotent: a re-run keeps the same local-only rows and re-keys nothing twice', async () => {
+    add(db, 'server', 'f-inbox', 10, 'INBOX|Work');
+    add(db, 'draft', 'f-inbox', 0, 'INBOX');
+
+    expect(await repo.invalidateFolderMembership('f-inbox')).toEqual({ unlinked: 1, deleted: 0, kept: 1 });
+    expect(await repo.invalidateFolderMembership('f-inbox')).toEqual({ unlinked: 0, deleted: 0, kept: 1 });
+    expect(row(db, 'draft')).toEqual({ folderId: 'f-inbox', uid: 0, tags: '|INBOX|' });
+    expect(row(db, 'server')).toEqual({ folderId: 'f-label', uid: null, tags: '|Work|' });
+  });
+
   it('no-ops on an empty folder', async () => {
-    expect(await repo.invalidateFolderMembership('f-inbox')).toEqual({ unlinked: 0, deleted: 0 });
+    expect(await repo.invalidateFolderMembership('f-inbox')).toEqual({ unlinked: 0, deleted: 0, kept: 0 });
   });
 });

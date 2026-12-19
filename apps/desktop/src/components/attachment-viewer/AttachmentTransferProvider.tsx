@@ -1,4 +1,4 @@
-import { attachmentViewerKind } from '@sarvinbox/core/attachment-kind';
+import { ATTACHMENT_CONTENT_MISMATCH_MESSAGE, attachmentViewerKind } from '@sarvinbox/core/attachment-kind';
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 
 import { AttachmentActionsContext } from './attachment-actions-context';
@@ -134,11 +134,25 @@ export function AttachmentTransferProvider({ children, resolveAccountId }: { chi
     try {
       const result = await (action === 'open' ? window.electronAPI.emails.openSavedAttachment(item.savedFileId)
         : window.electronAPI.emails.revealSavedAttachment(item.savedFileId));
-      if (!result.success) throw new Error('Saved file unavailable');
+      if (!result.success) {
+        // Refused because the file is not the type its name says: say that,
+        // rather than that it is gone.
+        if (result.error === ATTACHMENT_CONTENT_MISMATCH_MESSAGE) {
+          controller.updateTransfer(id, { error: ATTACHMENT_CONTENT_MISMATCH_MESSAGE, canOpenSavedFile: false });
+          return;
+        }
+        throw new Error('Saved file unavailable');
+      }
       controller.updateTransfer(id, { error: undefined });
     } catch {
       controller.updateTransfer(id, { error: 'This saved file is no longer available. Download it again.' });
     }
+  };
+  const saveCopyOf = (id: string) => {
+    const item = controller.transfers.find(transfer => transfer.id === id);
+    if (!item) return;
+    setDismissed(previous => new Set(previous).add(item.id));
+    void controller.saveCopy({ emailId: item.emailId, filename: item.filename, accountId: item.accountId });
   };
   const retry = (item: AttachmentTransfer) => {
     const target = { emailId: item.emailId, filename: item.filename, accountId: item.accountId };
@@ -160,6 +174,7 @@ export function AttachmentTransferProvider({ children, resolveAccountId }: { chi
       onDismiss={dismiss} onMinimize={minimize}
       onPreview={id => { const item = controller.transfers.find(transfer => transfer.id === id); if (item) viewTransfer(item); }}
       onRetry={id => { const item = controller.transfers.find(transfer => transfer.id === id); if (item) retry(item); }}
+      onSaveCopy={saveCopyOf}
       onOpenFile={id => { void savedAction(id, 'open'); }} onShowFolder={id => { void savedAction(id, 'reveal'); }} />
     {preview && expanded && <AttachmentViewer key={preview.id} emailId={preview.request.emailId}
       accountId={preview.request.accountId} attachments={preview.request.attachments} initialIndex={preview.request.initialIndex}

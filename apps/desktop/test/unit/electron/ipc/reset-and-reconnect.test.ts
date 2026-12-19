@@ -40,6 +40,8 @@ vi.mock('electron', () => ({
   ipcMain: { handle: (name: string, fn: (...a: any[]) => any) => h.handlers.set(name, fn) },
 }));
 vi.mock('@sarvinbox/core', async () => ({
+  // The real log helpers (see the helper): the handlers' log lines go through them.
+  ...(await import('../../../helpers/core-log-helpers')),
   // The real transport rules (pure): which relaxations a config asks for and may have.
   ...(await import('@sarvinbox/core/connection-security')),
   // The real certificate rules (pure): which failures are an untrusted certificate, and the pin options.
@@ -49,6 +51,8 @@ vi.mock('@sarvinbox/core', async () => ({
   ImapFlowClient: class {},
   isAuthError: () => false,
   isQuotaError: () => false,
+  // The real rule (pure): which failures were refused before any credential was sent.
+  isSecurityRefusalError: (await import('../../../../../../packages/core/src/imap/imap-errors')).isSecurityRefusalError,
   isStartTlsUnavailableError: (e: { code?: string } | undefined) => e?.code === 'STARTTLS_UNAVAILABLE',
   STARTTLS_UNAVAILABLE: 'STARTTLS_UNAVAILABLE',
   isTerminalOAuthError: () => false,

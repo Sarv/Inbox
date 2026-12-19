@@ -19,6 +19,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 // Real account databases (the built storage facade over temp files) and the
 // REAL account-target resolver; only the runtime registry, the account
 // registry and the handlers' unrelated edges are stand-ins.
+//
+// Changed deliberately (1.5.3): a refusal is fixed words now
+// (ACCOUNT_UNAVAILABLE_MESSAGE, an AccountUnavailableError). It used to be
+// "Account <id> is not available", and an id spells its owner's address —
+// shown in the window and written to app.log by callers that logged it.
 
 const h = vi.hoisted(() => ({
   handlers: new Map<string, (...args: unknown[]) => unknown>(),
@@ -79,6 +84,7 @@ import { captureLogs } from '../../../../../../packages/core/src/test-support/lo
 import { deleteDraftsForThread, registerDraftHandlers } from '../../../../electron/ipc/draft-handlers';
 import { registerLabelHandlers } from '../../../../electron/ipc/label-handlers';
 import { registerSpamHandlers } from '../../../../electron/ipc/spam-handlers';
+import { ACCOUNT_UNAVAILABLE_MESSAGE } from '../../../../electron/services/account-target';
 import { ensureAccountRuntime } from '../../../../electron/services/accounts-runtime';
 import { openTestAccount, type TestAccount } from '../../../helpers/account-storage';
 
@@ -158,7 +164,7 @@ describe('spam:trustSender / untrustSender / listTrustedSenders — the named ac
   it('refuses a removed account instead of trusting the sender in the active one', async () => {
     removeB();
     const res = await call('spam:trustSender', SENDER, 'acct-b');
-    expect(res).toMatchObject({ success: false, error: expect.stringMatching(/acct-b is not available/) });
+    expect(res).toMatchObject({ success: false, error: ACCOUNT_UNAVAILABLE_MESSAGE });
     expect(await a.getTrustedSenders()).toEqual([]);
     expect(h.created).toEqual([]);
   });
@@ -228,13 +234,42 @@ describe('what a refused or failed trust writes to app.log', () => {
   });
 });
 
+// Breaks (log privacy): an account id spells its owner's address
+// (`acct-<local part>-<domain>--<host>`). A request naming an account that
+// could not be resolved was answered "Account <id> is not available" — shown in
+// the window, and logged whole by callers. The answer is fixed words, and the
+// one log line about it names the account by its label.
+describe('a named account that cannot be resolved is never named by its id', () => {
+  const OWNER = 'acct-sentinelowner-private-example--imap-private-example';
+
+  it.each([
+    ['spam:trustSender', () => call('spam:trustSender', SENDER, OWNER)],
+    ['spam:listJudged', () => call('spam:listJudged', 50, OWNER)],
+    ['labels:create', () => call('labels:create', { name: 'Clients' }, OWNER)],
+    ['drafts:save', () => saveDraft('late', OWNER)],
+  ])('%s answers and logs without the id', async (_channel, run) => {
+    const logs = captureLogs({ setLogSink, setLogLevel, getLogLevel });
+    try {
+      const res = await run();
+      expect(res).toMatchObject({ success: false, error: ACCOUNT_UNAVAILABLE_MESSAGE });
+      expect(JSON.stringify(res)).not.toContain('sentinelowner');
+      expect(logs.containing('sentinelowner')).toEqual([]);
+      // Still attributable: the refusal is logged with the account's label.
+      expect(logs.containing('is not available (not configured, removed or held)')).toHaveLength(1);
+      expect(h.created).toEqual([]);
+    } finally {
+      logs.stop();
+    }
+  });
+});
+
 describe('spam:listJudged / setUserVerdict — strict too', () => {
   // Breaks: the Spam tab of an unavailable account shows the ACTIVE
   // account's judged mail under its name.
   it('refuses an unavailable named account rather than listing the active one', async () => {
     removeB();
-    expect(await call('spam:listJudged', 50, 'acct-b')).toMatchObject({ success: false, error: expect.stringMatching(/acct-b is not available/) });
-    expect(await call('spam:setUserVerdict', 'b1', 'spam', 'acct-b')).toMatchObject({ success: false, error: expect.stringMatching(/acct-b is not available/) });
+    expect(await call('spam:listJudged', 50, 'acct-b')).toMatchObject({ success: false, error: ACCOUNT_UNAVAILABLE_MESSAGE });
+    expect(await call('spam:setUserVerdict', 'b1', 'spam', 'acct-b')).toMatchObject({ success: false, error: ACCOUNT_UNAVAILABLE_MESSAGE });
     expect(h.created).toEqual([]);
   });
 });
@@ -254,7 +289,7 @@ describe('labels:list / labels:create / emails:setLabel — the named account on
   // account (a name both can hold), and its list showed the active account's.
   it('refuses a removed or held account instead of using the active one', async () => {
     removeB();
-    expect(await call('labels:create', { name: 'Clients' }, 'acct-b')).toMatchObject({ success: false, error: expect.stringMatching(/acct-b is not available/) });
+    expect(await call('labels:create', { name: 'Clients' }, 'acct-b')).toMatchObject({ success: false, error: ACCOUNT_UNAVAILABLE_MESSAGE });
     expect(await call('labels:list', 'acct-b')).toMatchObject({ success: false });
     expect(await a.getLabels()).toEqual([]);
     expect(h.created).toEqual([]);
@@ -290,7 +325,7 @@ describe('drafts — thread id and Message-ID keys, the named account only (F3)'
   it('drafts:save refuses an unavailable named account and writes nothing to the active one', async () => {
     removeB();
     const res = await saveDraft('reply from B', 'acct-b');
-    expect(res).toMatchObject({ success: false, error: expect.stringMatching(/acct-b is not available/) });
+    expect(res).toMatchObject({ success: false, error: ACCOUNT_UNAVAILABLE_MESSAGE });
     expect(draftRows(a)).toEqual([]);
     expect(h.created).toEqual([]);
   });
@@ -321,7 +356,7 @@ describe('drafts — thread id and Message-ID keys, the named account only (F3)'
     await saveDraft('another from B', 'acct-b');
     removeB();
     const res = await call('drafts:delete', { threadId: THREAD, accountId: 'acct-b' });
-    expect(res).toMatchObject({ success: false, error: expect.stringMatching(/acct-b is not available/) });
+    expect(res).toMatchObject({ success: false, error: ACCOUNT_UNAVAILABLE_MESSAGE });
     expect(draftRows(a).map((r) => r.subject)).toEqual(['reply from A']);
   });
 
@@ -340,7 +375,7 @@ describe('drafts — thread id and Message-ID keys, the named account only (F3)'
     removeB();
     const res = await call('drafts:cleanup', { accountId: 'acct-b' });
     expect(res.success).toBe(true);
-    expect(res.results).toEqual([{ accountId: 'acct-b', error: expect.stringMatching(/acct-b is not available/) }]);
+    expect(res.results).toEqual([{ accountId: 'acct-b', error: ACCOUNT_UNAVAILABLE_MESSAGE }]);
     expect(draftRows(a).map((r) => r.subject)).toEqual(['reply from A']);
   });
 
@@ -349,7 +384,7 @@ describe('drafts — thread id and Message-ID keys, the named account only (F3)'
   it('deleteDraftsForThread (send path) refuses an unavailable account, deleting nothing', async () => {
     await saveDraft('reply from A');
     removeB();
-    await expect(deleteDraftsForThread('acct-b', THREAD)).rejects.toThrow(/acct-b is not available/);
+    await expect(deleteDraftsForThread('acct-b', THREAD)).rejects.toThrow(ACCOUNT_UNAVAILABLE_MESSAGE);
     expect(draftRows(a).map((r) => r.subject)).toEqual(['reply from A']);
 
     // And with the account available, only its own drafts go.

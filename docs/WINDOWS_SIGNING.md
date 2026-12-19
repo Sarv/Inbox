@@ -451,7 +451,9 @@ does not end it. Only revoking the certificate does. So, in this order:
    Federation for GitHub" below).
 3. **Find the first bad signature.** The KMS audit log (the `kms-audit`
    bucket) records every `AsymmetricSign` call with its caller and time. Match
-   each one to a release you cut; the earliest call you cannot account for is
+   each one to a release you cut, by time (since the build job runs in the
+   `release` environment, every call's subject is
+   `repo:Sarv/Inbox:environment:release`, not the tag); the earliest call you cannot account for is
    the first bad signature. If you cannot pin it down, take the earliest
    moment anyone else could have reached the key.
 4. **Ask Sectigo to revoke the certificate** (reason: key compromise) with a
@@ -587,6 +589,17 @@ gcloud iam workload-identity-pools providers describe "$PROVIDER" --project="$PR
 
 Notes:
 
+- The build job runs in the `release` GitHub Environment (tags `v*` only;
+  docs/RELEASING.md, "1. Release secrets"). That changes the token's `sub`
+  claim to `repo:Sarv/Inbox:environment:release` (and so `google.subject`, the
+  caller the KMS audit log shows), but nothing above reads `sub`: the
+  condition checks `ref`, `ref_type`, `event_name` and `workflow_ref`, which
+  an environment leaves unchanged, and the binding is on
+  `attribute.repository_id`. No change is needed here. To also require the
+  environment, add `attribute.environment=assertion.environment` to the
+  mapping and `&& assertion.environment == 'release'` to the condition --
+  only after a release has run with `environment: release`, or Windows
+  signing stops.
 - New pools, providers and grants can take a few minutes to take effect.
 - The tag ruleset on the repository ("Protect release tags") already limits
   who can push a `v*` tag; this condition adds that only `release.yml` running

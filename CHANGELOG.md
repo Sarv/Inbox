@@ -7,6 +7,236 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+- **A released Sarv Inbox no longer starts with debugging switched on.** If it
+  is launched with a debugging or diagnostics switch (such as
+  `--remote-debugging-port`, Chromium's logging, network log or tracing, or a
+  TLS key log), it refuses to start, says which one, and records it in its log,
+  instead of letting another program attach to its window or write its traffic
+  and console to a file. If one of the matching environment variables is set on
+  the computer, Sarv Inbox restarts once without it instead of refusing, so
+  opening mail links and updates keep working. A setting that would turn off
+  certificate checks is ignored, a certificate authority your administrator
+  added for the whole computer is honoured like the system's own, and its log
+  stays at the normal level whatever the environment asks for.
+- **Releases no longer include source maps,** and each release is now checked
+  for them before it is published.
+- **Attachments must be what their names say before they open.** Before Sarv
+  Inbox previews an attachment or opens it in another app, it now checks that
+  the file's contents match its type — that a `.pdf` really is a PDF, a `.png`
+  an image, a `.docx` a Word document. A file that does not match (for example
+  a web page or a program named like a document) is not previewed or opened;
+  the attachment panel says why and offers **Save a copy**, which still works.
+  Some reports exported by older tools (an `.xls` that is really a web page or
+  CSV, a `.doc` that is really RTF) are among these: save them and open them
+  yourself.
+- **SVG and XML attachments no longer open in another app.** On many
+  computers they open in a web browser, which can run what is inside them.
+  They are still shown in Sarv Inbox's own viewer, and you can save a copy.
+- **Files you attach or forward are checked too.** A file whose contents do
+  not match its name (for example a report that is really a web page but is
+  named `.xls`), and a program or script (such as `.exe`, `.msi`, `.bat`,
+  `.js`, `.jar`, `.dmg`, `.sh`), is attached or sent only after you confirm
+  it: Sarv Inbox names the file and says what it really looks like, and Cancel
+  is the default. A program named like a document is called a program.
+- **Only accounts that signed in can be added.** Inbox now adds an account to
+  its list of accounts only after it has seen that account sign in while you
+  added it. The window alone can no longer list an account, which would have
+  made Inbox create an empty mailbox for it. Renaming, reordering and changing
+  the settings of your accounts work as before.
+- **Older account ids are updated only to their own new form.** The one-time
+  update of account ids from older versions now checks that the new id is the
+  one that account's own address and server give, and that no other account
+  already has it. Anything else is refused and nothing is moved, so one
+  account's saved password, cached attachments or mail can never end up under
+  another account.
+- **An account connects only with its own saved password or sign-in.** With
+  more than one mailbox set up, the settings an account connected with could
+  name one of your other mailboxes, and Sarv Inbox would use that mailbox's
+  saved password or Google, Microsoft, Yahoo or Sarv sign-in, so its mail
+  could land in the wrong account or a message could be sent from the wrong
+  one. Now each account's connection, background sync, sending and Inbox Agent
+  download uses only that account's own saved password or sign-in, for its own
+  address and server, and a password typed into an account's settings is used
+  only for that account's own user and server. Anything else is refused with a
+  message saying what to do.
+- **Sending and saving drafts take only what you wrote and attached.** A
+  message or draft whose text or attachment points at a file on your computer
+  or at a web address, instead of carrying the content itself, is refused with
+  a plain message, and the app never reads that file or opens that address to
+  fill it in.
+- **Unsubscribing acts only for the account the message belongs to.** If that
+  account is not available, the unsubscribe is refused instead of being run
+  from the account you have open.
+- **Discarding a draft can only delete drafts.** It no longer removes an
+  ordinary message that happens to share the draft's identifier.
+- **An extension gets your mail only if you let it read mail.** Summarising a
+  conversation with an extension now goes only to an extension you allowed to
+  read your email. One that offers to summarise but was never given that
+  permission is skipped: another summariser you allowed answers instead, or
+  Inbox summarises the conversation itself.
+- **A saved AI key goes only to the address it was saved for.** An API key is
+  now always saved together with the provider address you entered it for. A key
+  saved by an older version without one is used only at its provider's own
+  address (OpenAI or Gemini); for any other provider Inbox asks you to enter the
+  key again in Settings → AI.
+- **Connection security "None" now works only for a mail server on this
+  computer.** An account set to None (no encryption) connects only when its
+  server is this computer, such as a local bridge on 127.0.0.1. For any other
+  server Sarv Inbox no longer connects or sends, and says so: open
+  **Settings → Accounts**, edit the account's server settings and choose
+  **SSL/TLS** or **STARTTLS** (most providers offer SSL/TLS on port 993 for
+  incoming and 465 for sending mail). The account forms offer None only for a
+  server on this computer.
+- **Short links always ask before they open.** Links through bit.ly,
+  tinyurl.com and the other widely used link shorteners now always show the
+  warning, without "Don't ask again", since a short link can lead anywhere. A
+  shortener you chose "Don't ask again" for before asks again.
+- **"Don't ask again" now covers only secure links.** A site you chose "Don't
+  ask again" for opens without asking only for its secure (https) links on its
+  usual port. A link to it that is not secure (http), or that goes to another
+  port, shows the warning again.
+- **Sign-in errors no longer copy the provider's reply into the log.** When a
+  sign-in or a session refresh is refused, the log and the message keep only
+  the error code (such as `invalid_grant`), and every sign-in and refresh writes
+  one line saying what was asked and what the provider answered, without any
+  code, password or token.
+- **Opening saved secrets is now logged, and sign-in lines no longer write your
+  address.** The first time in a session that Sarv Inbox opens your saved
+  passwords, sign-ins, AI keys, mail settings or the key to its mail database,
+  the log notes it and whether your system's secure storage was used, without
+  anything secret. Sign-in lines for Google, Microsoft, Yahoo and Sarv
+  (refreshes, sign-out, granted permissions) no longer write your email
+  address.
+- **A crafted message can no longer stall or close the app when it
+  arrives.** An email whose HTML was built in an unusual, deeply tangled way
+  made the app spend seconds (up to most of a minute) working through it as
+  it came in, and some were then stored as unreadable source text instead of
+  their message; a few shapes used up the app's memory, so it closed. Such
+  mail is now read about as quickly as any other message of its size, and
+  its words show in the list and in search as usual. Ordinary mail reads
+  exactly as before.
+- **A crafted email can no longer hold up Sarv Inbox while it prepares mail
+  for AI sorting, reply drafts and summaries.** Malformed HTML, such as
+  thousands of unclosed elements or long runs of non-breaking spaces, is now
+  read in time proportional to its size.
+- **An attachment with a very long name is opened and saved with its own file
+  type.** Names too long for the disk are shortened in the middle, never at
+  the extension, so a file checked as a `.txt` can never be written as a
+  `.bat`.
+- **Connection and send failures no longer write your address or the server's
+  reply to the log.** The app log records only the kind of failure, and
+  messages about an account that cannot be opened no longer include the
+  account's address.
+
+### Fixed
+- **Long reply chains no longer freeze the reader.** Opening a long
+  conversation in which every reply quotes everything before it (a 56-message
+  thread was measured) could leave the window unresponsive for close to a
+  minute. The chat view now splits each message without copying the whole
+  conversation again, the link check reads each message once, and Inbox
+  checks each message for suspicious links, finds its inline images, hides its
+  quoted history and spots duplicate copies once, instead of again every time
+  the conversation redraws or a message in it finishes downloading. That now
+  holds however long the conversation is: in the very longest ones, switching
+  to the List view or starring a message used to take two to three seconds
+  every time. It also no longer prepares the List view's copy of a message
+  behind the chat until you switch to the List. What each message shows,
+  including its security shield and warnings, is unchanged.
+- **The "Something went wrong" screen no longer says the crash was reported
+  when it was not.** It says a report was sent only if you turned on crash
+  reports and one was actually sent.
+- **A setting or account change that could not be saved is no longer reported
+  as saved.** When Inbox could not store your account list, the active account
+  or a setting, it used to answer as if it had. It now reports the failure, and
+  the window logs it and keeps its own copy, which is sent again later.
+- **Editing an account's server no longer creates a second account.** Saving
+  an account's incoming settings in Settings → Accounts (or in the reconnect
+  window) with another IMAP server used to connect the open mailbox to that
+  server and save the account again as a new one: after a restart the new one
+  was empty and the old one was still listed. An account now keeps its
+  incoming server, which is shown but can no longer be typed over; to use a
+  different server, add the account again with the new server and remove the
+  old one. Its port, connection security and password can still be changed.
+- **Signing in with Google, Microsoft or Yahoo from Settings → Accounts with no
+  account set up** now adds the account properly, with its own mailbox.
+- **"Sent" and "Message sent." only appear when the message went out.** When
+  the undo-send window ends, or you press **Send now** on a scheduled message,
+  a message that went out always shows as sent, and one that could not be
+  sent, is no longer in the Outbox, or whose account is not available says so
+  and keeps its draft, instead of showing as sent. Undo send no longer lets a
+  message go out before its countdown ends. A message still waiting for the
+  connection says it will go out shortly.
+- **Retry in the Outbox never sends a message twice,** and says so when the
+  message is no longer there instead of reporting it as sent.
+- **Undo, Send now and the Outbox act on the right account's message.**
+  Switching accounts while the undo countdown runs, or using the Outbox after
+  switching, could release, cancel, move, retry or discard a message of the
+  other account instead. Each of these now acts only on the message of the
+  account it was sent from.
+- **A message is no longer sent twice.** When the Outbox of one account was
+  being worked through from two places at once — for example a meeting reply
+  going out while queued mail was being sent, or right after switching
+  accounts — the same message could reach the recipient twice. Each queued
+  message is now sent once, and a message interrupted by a crash is still sent
+  after the restart.
+- **Mail that is only on your computer survives a server renumbering a
+  folder.** When a mail server resets a folder's message numbering (a
+  rebuilt mailbox, a move to another provider), drafts not yet uploaded and
+  sent messages not yet copied to the server were deleted from the app, and
+  the folder's older mail was not downloaded again. They are kept now, and
+  the folder's history downloads again.
+- **Actions waiting to reach the server always land on the right message.**
+  If you read, starred, moved, archived or deleted mail while offline and the
+  server renumbered that folder before the app reconnected, the action could
+  be applied to a different message, including permanently deleting it. The
+  app now finds each message again before acting; one it cannot find is left
+  as the server has it.
+- **Permanently deleting a message, or discarding a draft, removes only that
+  message.** It no longer also removes other messages in the folder that
+  another email app had only marked for deletion. When the server refuses to
+  delete a discarded draft, the app now tries again later instead of treating
+  it as gone.
+- **Searching a folder that is gone finds nothing.** A search limited to a
+  folder the mailbox no longer has used to search every folder instead; it now
+  returns no results and a count of zero.
+- **Messages sent from an account that is not the one open now leave on time.**
+  Scheduled, held or retrying messages of your other accounts are sent when
+  they are due, and the Outbox shows them with the account they are from.
+- **An account that can't connect securely says so even when it isn't on
+  screen.** If another account's server presents an untrusted certificate,
+  won't use encryption, or the account is set to connect without encryption,
+  the account switcher marks it and a notice names it, with a link to
+  Settings → Accounts. Before, it simply stopped receiving mail.
+- **Actions you took offline in 1.5.2 are applied after the update.** For
+  example archiving everything in the Inbox, marking a whole Spam folder as
+  not spam, or emptying Trash, before the app could reconnect.
+- **Discarding a Gmail draft while offline removes it from the server too,** so
+  it no longer comes back, and discarding a draft right after the server
+  renumbered the Drafts folder can no longer delete a different draft.
+- **Deleting or moving mail on servers without MOVE or UIDPLUS no longer
+  removes messages another email app had marked for deletion,** and a move,
+  delete or flag change the server refused is reported as failed instead of
+  silently undone.
+- **A draft or a sent message's copy whose upload was cut off is no longer
+  treated as saved.** The draft stays on this computer and is uploaded on the
+  next save, and the Sent copy is retried until it reaches the server.
+- **Updating an older account to the current format can no longer leave it
+  with an empty mailbox** if the update is interrupted; it finishes at the next
+  start.
+- **Signing in again from Settings → Accounts for an account other than the
+  open one no longer reports a failure.**
+- **Removing an account while the app's settings database can't be read no
+  longer deletes the account's local mail and then reports a failure.**
+  Nothing is removed, and you can try again.
+- **Pictures saved under another image format's name preview and open again**
+  (a WebP named `.jpg`, a PNG named `.jpeg`), as do PDFs with a few bytes
+  before their start and Unicode text files saved without a byte-order mark.
+- **Very long reply chains no longer run words together** in their preview
+  text, search and AI features, a style sheet inside one no longer appears as
+  text, and the reader no longer keeps extra copies of their text in memory
+  after you move on.
+
 ## [1.5.2] - 2026-12-03
 
 ### Added

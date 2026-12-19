@@ -1,8 +1,13 @@
 import type { EmailRecord, SendAttachment } from '@sarvinbox/core';
+import { errorDiagnostic } from '@sarvinbox/core/error-diagnostic';
+import { createLogger } from '@sarvinbox/core/logger';
 
 import { readUndoSendDelayMs } from '../../utils/app-settings';
+import { AttachmentNotSentError, reportSendFailure } from '../../utils/send-failure';
 import { effectiveSmtpConfig } from '../helpers';
 import type { ComposeSlice, RestoreDraft, SliceCreator } from '../types';
+
+const log = createLogger('ComposeSlice');
 
 /** A Message-ID is `<...>`; a row id is `<base36>-<hex>` (see core's generateId). */
 export function looksLikeMessageId(value: string): boolean {
@@ -147,7 +152,7 @@ export const createComposeSlice: SliceCreator<ComposeSlice> = (set, get) => ({
     let cancelled = true;
     if (pendingSend.sendId != null) {
       try {
-        const r = await window.electronAPI.smtp.cancelSend(pendingSend.sendId, pendingSend.accountId);
+        const r = await window.electronAPI.smtp.cancelSend(pendingSend.sendId, pendingSend.accountId ?? null);
         cancelled = !!r?.cancelled;
       } catch (err) {
         console.warn('[Store] Undo cancelSend failed:', err);
@@ -324,10 +329,21 @@ export const createComposeSlice: SliceCreator<ComposeSlice> = (set, get) => ({
     // with what it held — the draft row was never deleted — and the unlock
     // prompt; after unlocking, the user sends again. Without a draft there is
     // no composer to reopen, and it is an ordinary failure.
-    const refusedLocked = (result: { code?: 'locked' } | undefined): boolean => {
+    const refusedLocked = (result: { code?: 'locked' | 'attachment' } | undefined): boolean => {
       if (result?.code !== 'locked' || !draft) return false;
       set({ sendingStatus: 'idle', ...reopenComposer({ ...draft, pgpUnlock: { encrypt: sendOptions.pgp?.encrypt === true, sign: true } }) });
       return true;
+    };
+    // Main did not send over an attachment (`code: 'attachment'`; nothing was
+    // queued): the user said Cancel to its question about a file — a program,
+    // or one whose contents don't match its type — or an attachment carried no
+    // file content. The composer closed on Send, so it comes back with what it
+    // held, and the caller shows main's note as written (AttachmentNotSentError:
+    // the user's own choice, not a failure).
+    const reopenAfterAttachmentRefusal = (result: { code?: 'locked' | 'attachment'; error?: string } | undefined): void => {
+      if (result?.code !== 'attachment') return;
+      if (draft) set({ sendingStatus: 'idle', ...reopenComposer({ ...draft }) });
+      throw new AttachmentNotSentError(result.error || 'Not sent.');
     };
 
     const payload = {
@@ -355,11 +371,13 @@ export const createComposeSlice: SliceCreator<ComposeSlice> = (set, get) => ({
       try {
         const res = await window.electronAPI.smtp.scheduleSend(payload, scheduledAt);
         if (refusedLocked(res)) return;
+        reopenAfterAttachmentRefusal(res);
         if (!res?.success) throw new Error(res?.error || 'Failed to schedule send');
       } catch (error) {
         // Nothing was persisted: keep the draft and surface the failure rather
         // than letting the composer close on a send that does not exist.
-        console.error('[Store] Failed to schedule send:', error);
+        // Its kind only: the error's text can name an attachment or a recipient.
+        log.error('Failed to schedule send', errorDiagnostic(error));
         set({ sendingStatus: 'idle' });
         throw error;
       }
@@ -384,21 +402,28 @@ export const createComposeSlice: SliceCreator<ComposeSlice> = (set, get) => ({
     const undoDelayMs = readUndoSendDelayMs();
 
     let sendId: number | null = null;
+    // Whose outbox holds `sendId`, as main decided when it persisted the send.
+    // A row id is a number in ONE account's outbox, so commit and Undo name this
+    // account — never "whichever account is active by then".
+    let outboxAccountId: string | null = null;
     try {
       const enq = await window.electronAPI.smtp.sendWithUndo(payload, undoDelayMs);
       if (refusedLocked(enq)) {
         set({ threadEmails: get().threadEmails.filter(e => e.id !== optimisticId) });
         return;
       }
+      reopenAfterAttachmentRefusal(enq);
       if (enq?.success && typeof enq.id === 'number') {
         sendId = enq.id;
+        outboxAccountId = enq.accountId ?? null;
       } else {
         throw new Error(enq?.error || 'Failed to persist send to outbox');
       }
     } catch (error) {
       // Could not even persist — leave the DRAFT intact (never deleted here) and
       // drop the optimistic row so nothing is silently lost.
-      console.error('[Store] Failed to persist send to outbox:', error);
+      // Its kind only: the error's text can name an attachment or a recipient.
+      log.error('Failed to persist send to outbox', errorDiagnostic(error));
       set({
         threadEmails: get().threadEmails.filter(e => e.id !== optimisticId),
         sendingStatus: 'idle',
@@ -414,19 +439,39 @@ export const createComposeSlice: SliceCreator<ComposeSlice> = (set, get) => ({
         const p = get().pendingSend;
         return !early && (!p || p.optimisticEmailId === optimisticId);
       };
+      // Main says what became of THIS send. Only a send it released (sent —
+      // by this commit or by a drain that beat it to it — or queued to go) is
+      // shown as "Sent". A refusal — failed for good, not in the Outbox and not
+      // sent, its account not open — is a send that did not go.
+      let refusal: string | null = null;
       try {
-        await window.electronAPI.smtp.commitSend(sendId!, sendAsId);
+        const res = await window.electronAPI.smtp.commitSend(sendId!, outboxAccountId);
+        if (res && res.success === false) {
+          refusal = res.error || 'The message could not be sent.';
+          log.warn(`commitSend did not send it (${res.notFound ? 'not-found' : res.unavailable ? 'unavailable' : res.outcome ?? 'refused'})`);
+        }
       } catch (error) {
         // The send stays persisted in the outbox and drains later — not a loss.
-        console.error('[Store] commitSend error (send remains queued in outbox):', error);
+        log.error('commitSend failed (the send remains queued in the outbox)', errorDiagnostic(error));
       }
-      // Mail is durably committed → now safe to remove the draft.
-      if (draftCleanup) {
-        window.electronAPI.drafts.delete(draftCleanup).catch(() => {});
-      }
-      if (owns()) {
-        set({ pendingSend: null, sendingStatus: 'sent' });
-        setTimeout(() => set({ sendingStatus: 'idle' }), 2000);
+      if (refusal === null) {
+        // Released: the mail is out or in the Outbox on its way, so the draft
+        // is redundant now.
+        if (draftCleanup) {
+          window.electronAPI.drafts.delete(draftCleanup).catch(() => {});
+        }
+        if (owns()) {
+          set({ pendingSend: null, sendingStatus: 'sent' });
+          setTimeout(() => set({ sendingStatus: 'idle' }), 2000);
+        }
+      } else {
+        // Not sent. The draft is KEPT — the user's copy to fix and send again
+        // (a failed send waits in the Outbox too, but cannot be edited there) —
+        // the optimistic row that showed it as sent leaves the thread, and the
+        // user is told, as for any other send that fails.
+        set({ threadEmails: get().threadEmails.filter(e => e.id !== optimisticId) });
+        if (owns()) set({ pendingSend: null, sendingStatus: 'idle' });
+        reportSendFailure(new Error(refusal));
       }
       get().syncEmails({ folders: ['[Gmail]/Sent Mail', 'Sent', 'Sent Items'] }).catch(() => { });
     };
@@ -444,7 +489,7 @@ export const createComposeSlice: SliceCreator<ComposeSlice> = (set, get) => ({
         timeoutId,
         optimisticEmailId: optimisticId,
         sendId,
-        accountId: sendAsId,
+        accountId: outboxAccountId ?? undefined,
         undoDelayMs,
         draftCleanup,
         // A caller without a draft (non-composer send) still gets the durable

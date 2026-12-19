@@ -4,6 +4,7 @@ import net from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
+import { accountIdFor, accountLogLabel, getLogLevel, setLogLevel, setLogSink } from '@sarvinbox/core';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 /**
@@ -103,6 +104,7 @@ vi.mock('@sarvinbox/core', async (importOriginal) => ({
   exchangeCodeForTokens: (...args: unknown[]) => h.exchange(...(args as [])),
 }));
 
+import { captureLogs } from '../../../../../../packages/core/src/test-support/log-capture';
 import { OAUTH_CALLBACK_PORTS } from '../../../../electron/services/oauth-callback-ports';
 import {
   cancelOAuthFlow,
@@ -388,6 +390,24 @@ describe('loopback callback listener', () => {
       expect.objectContaining({ code: 'auth-code', redirectUri }),
     );
     expect(h.saved).toEqual([{ provider: 'sarv', email: 'user@sarv.com' }]);
+  });
+
+  // Breaks (CLAUDE.md, Logging): the "granted scopes" line of every sign-in
+  // writes the signed-in address to app.log. It names the provider and the
+  // account's label instead (oauth-log-label.ts).
+  it('logs what the sign-in granted under the account label, never the address', async () => {
+    stubUserInfo('Sentinel.User@sarv.com');
+    const logs = captureLogs({ setLogSink, setLogLevel, getLogLevel });
+    try {
+      const flow = start();
+      const { redirectUri, state } = await nextAuthUrl();
+      await get(`${redirectUri}?code=auth-code&state=${state}`);
+      await flow;
+      expect(logs.containing(`[OAuth] sarv:${accountLogLabel(accountIdFor('Sentinel.User@sarv.com'))} granted scopes: openid email profile`)).toHaveLength(1);
+      expect(logs.lines.filter((line) => /sentinel/i.test(line))).toEqual([]);
+    } finally {
+      logs.stop();
+    }
   });
 
   // Regression: the user-info request carries the new access token, and a

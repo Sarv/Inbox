@@ -1,11 +1,15 @@
 // @vitest-environment happy-dom
+import { assessEmailSecurity as libraryAssess } from '@sarv-in/mailguard/security';
 import type { EmailRecord } from '@sarvinbox/core';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { render } from '../../../../helpers/render';
+import { heavyTestTimeout } from '../../../../../../../packages/core/src/test-support/heavy-test-timeout';
+import { clearSecurityAssessments } from '../../../../../src/utils/email-security';
+import { cleanup, render } from '../../../../helpers/render';
 
 import { chatFieldsFor, type ChatFieldsOptions } from './chat-context-fixture';
 import { ELEVEN_AM, email, TEN_AM } from './email-fixture';
+import { replyChain } from './reply-chain-fixture';
 
 /**
  * The thread's messages, in the chat view.
@@ -101,6 +105,14 @@ vi.mock('../../../../../src/store/email-store', () => ({
     { getState: () => storeState, setState: vi.fn() },
   ),
 }));
+
+// The security decision itself is real; it is only watched, for the long
+// reply chain below.
+vi.mock('@sarv-in/mailguard/security', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@sarv-in/mailguard/security')>();
+  return { ...actual, assessEmailSecurity: vi.fn(actual.assessEmailSecurity) };
+});
+const decisions = vi.mocked(libraryAssess);
 
 const { ThreadChatView } = await import('../../../../../src/components/email-detail/ThreadChatView');
 
@@ -303,5 +315,32 @@ describe('ThreadChatView', () => {
     const view = render(<ThreadChatView ctx={context([])} />);
     expect(view.find('[data-testid="chat-view"]')).not.toBeNull();
     view.unmount();
+  });
+});
+
+// Heavy by design (whole bodies, corpora, builds): the CI time limit, see heavy-test-timeout.ts.
+describe('ThreadChatView — a long reply chain', { timeout: heavyTestTimeout(250) }, () => {
+  afterEach(cleanup);
+
+  // Breaks: every bubble that remounts assesses its message again. The library
+  // remounts the whole view on a theme change and remounts bubble headers as
+  // it regroups sender runs while bodies arrive; in the measured 56-message
+  // chain those remounts alone re-parsed every body for its links (5.4 s).
+  it('does not assess a message again when its bubble remounts', () => {
+    clearSecurityAssessments();
+    decisions.mockClear();
+    const thread = replyChain(12, { idPrefix: 'chat-remount' });
+
+    const first = render(<ThreadChatView ctx={context(thread)} />);
+    const decided = decisions.mock.calls.length;
+    const shields = first.all('[data-security-level]').length;
+    expect(decided).toBeGreaterThan(0);
+    expect(shields).toBeGreaterThan(0);
+    first.unmount();
+
+    const again = render(<ThreadChatView ctx={context(thread)} />);
+    expect(decisions.mock.calls.length).toBe(decided);
+    expect(again.all('[data-security-level]')).toHaveLength(shields);
+    again.unmount();
   });
 });

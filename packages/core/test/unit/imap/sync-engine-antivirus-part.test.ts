@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 
 import { AttachmentSizeLimitError, isAttachmentSizeLimitError } from '../../../src/imap/attachment-size-limit';
 import { SyncEngine } from '../../../src/imap/sync-engine';
+import { heavyTestTimeout } from '../../../src/test-support/heavy-test-timeout';
 import type { BodyStructure } from '../../../src/types/imap';
 
 const structure = (): BodyStructure => ({ type: 'multipart', subtype: 'mixed', parts: [
@@ -60,7 +61,7 @@ describe('exact MIME attachment antivirus source', () => {
     expect(client.downloadPart.mock.calls.map(call => call[1])).toEqual(['2.MIME', '2.MIME', '2']);
     expect(client.fetchSource).not.toHaveBeenCalled(); expect(client.downloadPartRaw).not.toHaveBeenCalled();
     expect(client.fetchMessagesByUID.mock.calls.every(call => call[1].fetchBody === false)).toBe(true);
-  });
+  }, heavyTestTimeout(240)); // heavy by design: see heavy-test-timeout.ts
 
   it('rejects MIME filename changes on the next read even when BODYSTRUCTURE keeps its old name', async () => {
     const { engine, client } = fixture(); const bodyStructure = structure(); bodyStructure.parts = [bodyStructure.parts![1]];

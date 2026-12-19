@@ -64,6 +64,12 @@ const LEGACY = 'ai-secrets.json';
 
 const plainEnvelope = (value: unknown): Buffer => Buffer.from(`PLAIN1:${JSON.stringify(value)}`, 'utf8');
 
+// Changed deliberately (CASA revalidation): a key is always saved for an
+// address now (`setAiSecret` refuses one without), so the tests that save a key
+// to exercise something else give it the address the renderer would send.
+const OPENAI_URL = 'https://api.openai.com/v1';
+const GEMINI_URL = 'https://generativelanguage.googleapis.com/v1beta';
+
 beforeAll(() => { h.userData = mkdtempSync(join(tmpdir(), 'sarvinbox-aisecrets-')); });
 
 beforeEach(() => {
@@ -87,49 +93,49 @@ describe('isSecureStorageAvailable', () => {
 
 describe('setAiSecret', () => {
   it('stores a key inside the encrypted envelope', async () => {
-    await setAiSecret('openai', 'sk-123');
+    await setAiSecret('openai', 'sk-123', OPENAI_URL);
     expect(dbState.blobs.get(BLOB_KEY)!.subarray(0, 5).toString()).toBe('ENC1:');
     await expect(getAllAiSecrets()).resolves.toEqual({ openai: 'sk-123' });
   });
 
   it('replaces one provider key without touching the others', async () => {
-    await setAiSecret('openai', 'sk-1');
-    await setAiSecret('gemini', 'gm-1');
-    await setAiSecret('openai', 'sk-2');
+    await setAiSecret('openai', 'sk-1', OPENAI_URL);
+    await setAiSecret('gemini', 'gm-1', OPENAI_URL);
+    await setAiSecret('openai', 'sk-2', OPENAI_URL);
     await expect(getAllAiSecrets()).resolves.toEqual({ openai: 'sk-2', gemini: 'gm-1' });
   });
 
   it('an EMPTY key deletes the entry (never persists a blank)', async () => {
-    await setAiSecret('openai', 'sk-1');
+    await setAiSecret('openai', 'sk-1', OPENAI_URL);
     await setAiSecret('openai', '');
     await expect(getAllAiSecrets()).resolves.toEqual({});
   });
 
   it('no-ops without a provider id', async () => {
-    await setAiSecret('', 'sk-1');
+    await setAiSecret('', 'sk-1', OPENAI_URL);
     expect(dbState.blobs.has(BLOB_KEY)).toBe(false);
   });
 
   it('concurrent writes do not clobber each other', async () => {
     await Promise.all([
-      setAiSecret('openai', 'a'),
-      setAiSecret('gemini', 'b'),
-      setAiSecret('custom', 'c'),
+      setAiSecret('openai', 'a', OPENAI_URL),
+      setAiSecret('gemini', 'b', OPENAI_URL),
+      setAiSecret('custom', 'c', OPENAI_URL),
     ]);
     await expect(getAllAiSecrets()).resolves.toEqual({ openai: 'a', gemini: 'b', custom: 'c' });
   });
 
   it('refuses new persistent AI keys without an OS key store', async () => {
     h.encAvailable = false;
-    await expect(setAiSecret('openai', 'sk-1')).rejects.toThrow(/Keychain|secure storage|system keyring/);
+    await expect(setAiSecret('openai', 'sk-1', OPENAI_URL)).rejects.toThrow(/Keychain|secure storage|system keyring/);
     expect(dbState.blobs.has(BLOB_KEY)).toBe(false);
   });
 });
 
 describe('deleteAiSecret', () => {
   it('forgets one provider and keeps the rest', async () => {
-    await setAiSecret('openai', 'sk-1');
-    await setAiSecret('gemini', 'gm-1');
+    await setAiSecret('openai', 'sk-1', OPENAI_URL);
+    await setAiSecret('gemini', 'gm-1', OPENAI_URL);
     await deleteAiSecret('openai');
     await expect(getAllAiSecrets()).resolves.toEqual({ gemini: 'gm-1' });
   });
@@ -137,7 +143,7 @@ describe('deleteAiSecret', () => {
   // Changed deliberately: delete now returns the id of its write (for undo),
   // so this asserts the vault is untouched rather than an undefined result.
   it('no-ops on an empty id and on an unknown provider', async () => {
-    await setAiSecret('openai', 'sk-1');
+    await setAiSecret('openai', 'sk-1', OPENAI_URL);
     await expect(deleteAiSecret('')).resolves.toBeUndefined();
     await deleteAiSecret('nope');
     await expect(getAllAiSecrets()).resolves.toEqual({ openai: 'sk-1' });
@@ -268,8 +274,9 @@ describe('origin binding', () => {
     dbState.blobs.set(BLOB_KEY, plainEnvelope({ legacy: 'sk-old' }));
     await pinAiSecretOrigin('legacy', 'not a url');
     await pinAiSecretOrigin('legacy', 'file:///etc/passwd');
-    // Still unbound: binds on its first (allowed) use, as any older key does.
-    await expect(resolveAiKey('legacy', 'https://api.openai.com/v1')).resolves.toEqual({ status: 'found', key: 'sk-old' });
+    // Still unbound: binds on its first use at its provider's own address, as
+    // any older key does.
+    await expect(resolveAiKey('legacy', 'https://api.openai.com/v1', 'openai')).resolves.toEqual({ status: 'found', key: 'sk-old' });
   });
 
   it('is none for an unknown provider, a missing id, or a URL that is not one', async () => {
@@ -280,19 +287,62 @@ describe('origin binding', () => {
     await expect(resolveAiKey('p1', undefined)).resolves.toEqual({ status: 'none' });
   });
 
-  // Upgrade path. Breaks: every key saved before binding stops working.
-  it('binds a pre-binding (bare string) key to the first origin it is used with', async () => {
-    dbState.blobs.set(BLOB_KEY, plainEnvelope({ legacy: 'sk-old' }));
-    await expect(resolveAiKey('legacy', 'https://api.openai.com/v1/models')).resolves.toEqual({ status: 'found', key: 'sk-old' });
-    await expect(resolveAiKey('legacy', 'https://evil.example/v1')).resolves.toMatchObject({ status: 'origin-mismatch' });
-    await expect(getAllAiSecrets()).resolves.toEqual({ legacy: 'sk-old' });
+  // Upgrade path. Breaks: every OpenAI or Gemini key saved before binding
+  // stops working, though it is asked for at its provider's own address.
+  // Changed deliberately (CASA revalidation): it binds there and nowhere else.
+  it("binds a pre-binding (bare string) key on first use at its provider's own address", async () => {
+    dbState.blobs.set(BLOB_KEY, plainEnvelope({ legacy: 'sk-old', gem: 'gm-old' }));
+    await expect(resolveAiKey('legacy', 'https://api.openai.com/v1/models', 'openai')).resolves.toEqual({ status: 'found', key: 'sk-old' });
+    await expect(resolveAiKey('legacy', 'https://evil.example/v1', 'openai')).resolves.toMatchObject({ status: 'origin-mismatch' });
+    await expect(resolveAiKey('gem', `${GEMINI_URL}/models`, 'gemini')).resolves.toEqual({ status: 'found', key: 'gm-old' });
+    await expect(getAllAiSecrets()).resolves.toEqual({ legacy: 'sk-old', gem: 'gm-old' });
   });
 
-  // A key saved without an endpoint (none given) is bound on first use too.
-  it('binds a key saved without a base URL on first use', async () => {
-    await setAiSecret('p1', 'sk-1');
-    await expect(resolveAiKey('p1', 'https://generativelanguage.googleapis.com/v1beta/models')).resolves.toMatchObject({ status: 'found' });
-    await expect(resolveAiKey('p1', 'https://api.openai.com/v1')).resolves.toMatchObject({ status: 'origin-mismatch' });
+  // CASA revalidation, THE leak. Breaks: a key saved before binding goes to
+  // the first address a request names, so a compromised renderer that asks
+  // first gets the user's key sent to a server of its own.
+  it("refuses a pre-binding key at any address but its provider's own, and leaves it unbound", async () => {
+    dbState.blobs.set(BLOB_KEY, plainEnvelope({ legacy: 'sk-old', unbound: { key: 'sk-obj' } }));
+    await expect(resolveAiKey('legacy', 'https://attacker.example/v1/chat/completions', 'openai')).resolves.toEqual({ status: 'reentry-required' });
+    // A request may claim any type: it can only pick a vendor's own endpoint.
+    await expect(resolveAiKey('legacy', 'https://attacker.example/v1', 'custom')).resolves.toEqual({ status: 'reentry-required' });
+    await expect(resolveAiKey('legacy', 'https://attacker.example/v1')).resolves.toEqual({ status: 'reentry-required' });
+    await expect(resolveAiKey('legacy', 'https://attacker.example/v1', 'constructor')).resolves.toEqual({ status: 'reentry-required' });
+    // Gemini's address does not take a key asked for as OpenAI's, nor the reverse.
+    await expect(resolveAiKey('legacy', OPENAI_URL, 'gemini')).resolves.toEqual({ status: 'reentry-required' });
+    // An entry object with no origin is unbound too.
+    await expect(resolveAiKey('unbound', 'https://attacker.example/v1', 'openai')).resolves.toEqual({ status: 'reentry-required' });
+    // Not bound by any of that: its own address still takes it.
+    await expect(resolveAiKey('legacy', OPENAI_URL, 'openai')).resolves.toEqual({ status: 'found', key: 'sk-old' });
+    expect(h.logs.map((args) => format(...args)).filter((line) => line.includes('refused the unbound saved key'))).toHaveLength(6);
+  });
+
+  // Breaks: a custom or local provider whose key was saved before binding
+  // stays usable at an address nothing vouches for, or is silently dropped
+  // rather than kept for the user to re-enter.
+  it('asks for a pre-binding key of a provider with no published address to be entered again', async () => {
+    dbState.blobs.set(BLOB_KEY, plainEnvelope({ ollama: 'sk-local', groq: 'gq-old' }));
+    await expect(resolveAiKey('ollama', 'http://localhost:11434/v1/chat/completions', 'custom')).resolves.toEqual({ status: 'reentry-required' });
+    await expect(resolveAiKey('groq', 'https://api.groq.com/openai/v1', 'custom')).resolves.toEqual({ status: 'reentry-required' });
+    await expect(getAllAiSecrets()).resolves.toEqual({ ollama: 'sk-local', groq: 'gq-old' });
+    // Entering it again binds it to the address it is entered for.
+    await setAiSecret('ollama', 'sk-local', 'http://localhost:11434/v1');
+    await expect(resolveAiKey('ollama', 'http://localhost:11434/v1/chat/completions', 'custom')).resolves.toEqual({ status: 'found', key: 'sk-local' });
+  });
+
+  // CASA revalidation. Breaks: `aiSecrets:set` without an address saves the
+  // key unbound, and it binds to whichever address first asks for it.
+  it('refuses to save a key without an address it can be bound to', async () => {
+    await expect(setAiSecret('p1', 'sk-1')).rejects.toThrow(/^AI provider address is missing/);
+    await expect(setAiSecret('p1', 'sk-1', '')).rejects.toThrow(/^AI provider address is missing/);
+    await expect(setAiSecret('p1', 'sk-1', 'not a url')).rejects.toThrow(/^AI provider address is missing/);
+    await expect(getAllAiSecrets()).resolves.toEqual({});
+    // A saved key is never unbound, so it cannot be bound by use elsewhere.
+    await setAiSecret('p1', 'sk-1', GEMINI_URL);
+    await expect(resolveAiKey('p1', OPENAI_URL, 'openai')).resolves.toEqual({ status: 'origin-mismatch', boundOrigin: 'https://generativelanguage.googleapis.com' });
+    // Deleting needs no address.
+    await expect(setAiSecret('p1', '')).resolves.toEqual(expect.any(Number));
+    await expect(getAllAiSecrets()).resolves.toEqual({});
   });
 
   // The renderer saves a key and immediately pushes a config naming it.
@@ -318,7 +368,7 @@ describe('writes while the keychain is unavailable', () => {
     await setAiSecret('p1', 'sk-1', 'https://api.openai.com/v1');
     const before = dbState.blobs.get(BLOB_KEY);
     h.encAvailable = false;
-    await expect(setAiSecret('p2', 'sk-2')).rejects.toThrow(/cannot be read right now/);
+    await expect(setAiSecret('p2', 'sk-2', OPENAI_URL)).rejects.toThrow(/cannot be read right now/);
     await expect(deleteAiSecret('p1')).rejects.toThrow(/cannot be read right now/);
     expect(dbState.blobs.get(BLOB_KEY)).toEqual(before);
     h.encAvailable = true;
@@ -332,7 +382,7 @@ describe('writes while the keychain is unavailable', () => {
     const secret = 'S3CRET-42';
     dbState.blobs.set(BLOB_KEY, Buffer.from(`ENC1:enc(${secret} {"openai":"sk"})`, 'utf8'));
     await expect(getAllAiSecrets()).resolves.toEqual({});
-    const refusal = await setAiSecret('p2', 'sk-2').catch((error: Error) => error);
+    const refusal = await setAiSecret('p2', 'sk-2', OPENAI_URL).catch((error: Error) => error);
     expect(refusal).toBeInstanceOf(Error);
     expect((refusal as Error).message).toMatch(/cannot be read right now/);
     expect(`${(refusal as Error).message}\n${(refusal as Error).stack}`).not.toContain(secret);
@@ -344,7 +394,7 @@ describe('writes while the keychain is unavailable', () => {
   // An unknown format is corrupt for good; keys are re-enterable.
   it('may overwrite a blob in an unknown format', async () => {
     dbState.blobs.set(BLOB_KEY, Buffer.from('WAT:{}', 'utf8'));
-    await setAiSecret('p1', 'sk-1');
+    await setAiSecret('p1', 'sk-1', OPENAI_URL);
     await expect(getAllAiSecrets()).resolves.toEqual({ p1: 'sk-1' });
   });
 });
@@ -360,13 +410,13 @@ describe('revertAiSecret (undo one write)', () => {
     await expect(getAllAiSecrets()).resolves.toEqual({ p1: 'old' });
     await expect(resolveAiKey('p1', 'https://api.openai.com/v1')).resolves.toEqual({ status: 'found', key: 'old' });
 
-    const created = await setAiSecret('p2', 'fresh');
+    const created = await setAiSecret('p2', 'fresh', OPENAI_URL);
     await revertAiSecret('p2', created!);
     await expect(getAllAiSecrets()).resolves.toEqual({ p1: 'old' });
   });
 
   it('undoes a delete', async () => {
-    await setAiSecret('p1', 'keep-me');
+    await setAiSecret('p1', 'keep-me', OPENAI_URL);
     const removal = await deleteAiSecret('p1');
     await revertAiSecret('p1', removal!);
     await expect(getAllAiSecrets()).resolves.toEqual({ p1: 'keep-me' });
@@ -375,20 +425,20 @@ describe('revertAiSecret (undo one write)', () => {
   // THE race. Breaks: undoing a stale write overwrites a newer key the user
   // saved meanwhile with an older one.
   it('is a no-op once a newer write has landed, and when repeated', async () => {
-    await setAiSecret('p1', 'old');
-    const stale = await setAiSecret('p1', 'stale-edit');
-    await setAiSecret('p1', 'newer');
+    await setAiSecret('p1', 'old', OPENAI_URL);
+    const stale = await setAiSecret('p1', 'stale-edit', OPENAI_URL);
+    await setAiSecret('p1', 'newer', OPENAI_URL);
     await revertAiSecret('p1', stale!);
     await expect(getAllAiSecrets()).resolves.toEqual({ p1: 'newer' });
 
-    const latest = await setAiSecret('p1', 'latest');
+    const latest = await setAiSecret('p1', 'latest', OPENAI_URL);
     await revertAiSecret('p1', latest!);
     await revertAiSecret('p1', latest!);
     await expect(getAllAiSecrets()).resolves.toEqual({ p1: 'newer' });
   });
 
   it('ignores unknown providers and write ids', async () => {
-    await setAiSecret('p1', 'k');
+    await setAiSecret('p1', 'k', OPENAI_URL);
     await revertAiSecret('nope', 1);
     await revertAiSecret('p1', 999_999);
     await revertAiSecret('', 1);

@@ -15,6 +15,14 @@
  * `alreadyVerified` (email setup, Sarv sign-in) probe just before. A proof
  * names exactly one account id (`accountIdFor(username, host)`, the id the add
  * flow mints), is good for one activation, and expires.
+ *
+ * The same proof is what lets a NEW id into the registry at all
+ * (`accounts:save`, see upsertRegistryAccounts): the registry is what every
+ * other gate trusts, so a row main never saw sign in would make the id
+ * "configured" and walk it past `accounts:setActive` without a proof. The add
+ * flow writes its row after its activation used the proof, so a used proof
+ * still admits that one row, within the same window; writing the row spends it
+ * (`settleVerifiedAccount`).
  */
 import { accountIdFor } from '@sarvinbox/core';
 
@@ -25,14 +33,31 @@ const MAX_PROOFS = 16;
 
 /** account id → when its probe succeeded. Memory only: a proof never outlives the process. */
 const proofs = new Map<string, number>();
+/**
+ * account id → when the proof an add's activation used was recorded. Kept so
+ * the add's registry row, written after that activation, is admitted on it.
+ */
+const activated = new Map<string, number>();
 
-/** Record that `username` on `host` just signed in (a successful probe). */
+function remember(map: Map<string, number>, id: string, at: number): void {
+  map.delete(id); // re-insert as the newest
+  map.set(id, at);
+  while (map.size > MAX_PROOFS) map.delete(map.keys().next().value as string);
+}
+
+function fresh(at: number | undefined, now: number): boolean {
+  return at !== undefined && now - at >= 0 && now - at <= ADD_PROOF_TTL_MS;
+}
+
+/**
+ * Record that `username` on `host` just signed in (a successful probe). Not
+ * `imap:connect`: a connect fills an account that is already configured or one
+ * the add flow activated, and never moves an account to another server (whose
+ * id would then be new), so it has no id to register.
+ */
 export function noteVerifiedAccount(username: unknown, host: unknown, now: number = Date.now()): void {
   if (typeof username !== 'string' || typeof host !== 'string' || !username.trim() || !host.trim()) return;
-  const id = accountIdFor(username, host);
-  proofs.delete(id); // re-insert as the newest
-  proofs.set(id, now);
-  while (proofs.size > MAX_PROOFS) proofs.delete(proofs.keys().next().value as string);
+  remember(proofs, accountIdFor(username, host), now);
 }
 
 /**
@@ -43,10 +68,28 @@ export function takeVerifiedAccount(accountId: string, now: number = Date.now())
   const at = proofs.get(accountId);
   if (at === undefined) return false;
   proofs.delete(accountId);
-  return now - at >= 0 && now - at <= ADD_PROOF_TTL_MS;
+  if (!fresh(at, now)) return false;
+  remember(activated, accountId, at);
+  return true;
+}
+
+/**
+ * Whether main saw `accountId` sign in recently enough for a NEW registry row
+ * to be written for it: a proof not used yet, or the one an add's activation
+ * used. Spends nothing — `settleVerifiedAccount` does, once the row is written.
+ */
+export function hasVerifiedAccount(accountId: string, now: number = Date.now()): boolean {
+  return fresh(proofs.get(accountId), now) || fresh(activated.get(accountId), now);
+}
+
+/** `accountId`'s registry row is written: whatever proof it had is spent. */
+export function settleVerifiedAccount(accountId: string): void {
+  proofs.delete(accountId);
+  activated.delete(accountId);
 }
 
 /** Forget every proof. Tests only. */
 export function clearVerifiedAccounts(): void {
   proofs.clear();
+  activated.clear();
 }

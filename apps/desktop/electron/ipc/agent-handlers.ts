@@ -17,7 +17,7 @@ import { forgetAiActions, recordAiActions } from '../services/ai-action-record';
 import { refreshContactClassifications } from '../services/contact-classification-service';
 import { buildThreadMessages } from '../services/thread-context';
 import { getIntelligence, getUnifiedPipeline, setPipelineUserProfile, getPipelineAIConfig } from '../services/unified-pipeline-service';
-import { requireStorage, getSyncEngine } from '../shared';
+import { requireStorage } from '../shared';
 // Static imports (NOT require()): the app bundles into a single dist-electron/
 // main.js, so a runtime require('../services/...') has no file to resolve and
 // throws "Cannot find module" — which silently broke every agent config/enable
@@ -108,7 +108,7 @@ function runBackfillForNewAccounts(limit: number): void {
 }
 
 /**
- * Log a user action — called from email-handlers or renderer process
+ * Log a user action — called from the main process where the action happens
  * This is the central entry point for all behavior tracking.
  * It writes to user_action_log (timeline) AND updates sender_stats (aggregates)
  * via the existing upsertSenderStats — no duplicate data.
@@ -167,78 +167,12 @@ export async function logUserAction(
   }
 }
 
-/**
- * Helper: resolve sender address from email ID
- */
-async function getSenderForEmail(emailId: string, storage = requireStorage()): Promise<string | null> {
-  try {
-    const email = await storage.getEmail(emailId);
-    return email?.fromAddress?.toLowerCase() || null;
-  } catch {
-    return null;
-  }
-}
-
 export function registerAgentHandlers(): void {
-  // ========== Action Logging (from renderer) ==========
-
-  /**
-   * Log a user action from the renderer process
-   */
-  ipcMain.handle('agent:logAction', async (_event, emailId: string, actionType: UserActionType, options?: {
-    threadId?: string;
-    actionValue?: string;
-    source?: ActionSource;
-    senderAddress?: string;
-  }) => {
-    try {
-      const storage = requireStorage();
-      // Auto-resolve sender if not provided
-      let senderAddress = options?.senderAddress;
-      if (!senderAddress) {
-        senderAddress = await getSenderForEmail(emailId, storage) || undefined;
-      }
-
-      await logUserAction(emailId, actionType, {
-        ...options,
-        senderAddress,
-      }, storage);
-      return { success: true };
-    } catch (error) {
-      return { success: false, error: (error as Error).message };
-    }
-  });
-
-  /**
-   * Log batch of actions
-   */
-  ipcMain.handle('agent:logActionBatch', async (_event, actions: Array<{
-    emailId: string;
-    actionType: UserActionType;
-    threadId?: string;
-    actionValue?: string;
-    source?: ActionSource;
-    senderAddress?: string;
-  }>) => {
-    try {
-      const agentRepo = getAgentRepo();
-      const logs = actions.map(a => ({
-        id: generateId('act'),
-        emailId: a.emailId,
-        threadId: a.threadId || null,
-        actionType: a.actionType,
-        actionValue: a.actionValue || null,
-        source: (a.source || 'user') as ActionSource,
-        senderAddress: a.senderAddress?.toLowerCase() || null,
-        timestamp: Math.floor(Date.now() / 1000),
-        createdAt: Math.floor(Date.now() / 1000),
-      }));
-      await agentRepo.logActionBatch(logs);
-      return { success: true, count: logs.length };
-    } catch (error) {
-      return { success: false, error: (error as Error).message };
-    }
-  });
+  // No renderer channel writes the learning log (`agent:logAction` /
+  // `agent:logActionBatch` were removed, CASA revalidation): nothing in the
+  // app called them, and they wrote for any email id the caller named and
+  // answered success when the write failed. Actions are logged by main, where
+  // they happen (`logUserAction`).
 
   // ========== Action Queries ==========
 
@@ -985,92 +919,9 @@ export function registerAgentHandlers(): void {
     }
   });
 
-  // ========== Agent Action Execution (with testMode support) ==========
-
-  /**
-   * Execute an agent action on an email
-   * In testMode: updates local DB only, skips IMAP sync
-   * This allows re-testing the agent without permanently changing email state
-   */
-  ipcMain.handle('agent:executeAction', async (_event, emailId: string, action: string, options?: { testMode?: boolean; value?: string }) => {
-    try {
-      const storage = requireStorage();
-      const email = await storage.getEmail(emailId);
-      if (!email) return { success: false, error: 'Email not found' };
-
-      const testMode = options?.testMode || false;
-      const syncEngine = testMode ? null : getSyncEngine();
-
-      switch (action) {
-        case 'read': {
-          // Shared helper: flips the tag AND decrements the folder's unread
-          // badge, which a bare updateEmail here did not (see setEmailReadFlag).
-          await setEmailReadFlag(storage, emailId, true, 'agent execute read');
-          if (syncEngine?.isConnected() && email.uid) {
-            const folder = await storage.getFolder(email.folderId);
-            if (folder) syncEngine.markAsRead(folder.path, email.uid).catch(console.error);
-          }
-          break;
-        }
-        case 'star': {
-          const tags = email.tags || '||';
-          if (!tags.includes('|starred|')) {
-            const tagList = tags.split('|').filter((t: string) => t.length > 0);
-            tagList.push('starred');
-            await storage.updateEmail(emailId, { tags: '|' + tagList.join('|') + '|' });
-          }
-          if (syncEngine?.isConnected() && email.uid) {
-            const folder = await storage.getFolder(email.folderId);
-            if (folder) syncEngine.markAsStarred(folder.path, email.uid, true).catch(console.error);
-          }
-          break;
-        }
-        case 'archive': {
-          const folders = await storage.getFolders();
-          const archiveFolder = folders.find((f: any) =>
-            f.path === '[Gmail]/All Mail' || f.path.toLowerCase().includes('archive')
-          );
-          if (archiveFolder) {
-            await storage.updateEmail(emailId, { folderId: archiveFolder.id });
-          }
-          if (syncEngine?.isConnected() && email.uid) {
-            const folder = await storage.getFolder(email.folderId);
-            if (folder) {
-              const opQueue = (syncEngine as any).operationQueue;
-              opQueue?.archive(folder.path, email.uid).catch(console.error);
-            }
-          }
-          break;
-        }
-        case 'important': {
-          const tags = email.tags || '||';
-          if (!tags.includes('|important|')) {
-            const tagList = tags.split('|').filter((t: string) => t.length > 0);
-            tagList.push('important');
-            await storage.updateEmail(emailId, { tags: '|' + tagList.join('|') + '|' });
-          }
-          break;
-        }
-        default:
-          return { success: false, error: `Unknown action: ${action}` };
-      }
-
-      // Log the agent action
-      await logUserAction(emailId, action as any, {
-        threadId: email.threadId,
-        senderAddress: email.fromAddress,
-        source: 'agent_auto',
-      }, storage);
-
-      if (testMode) {
-        logger.info(`[Agent] TestMode: ${action} on ${emailId} (local only, no IMAP sync)`);
-      }
-
-      return { success: true, testMode };
-    } catch (error) {
-      return { success: false, error: (error as Error).message };
-    }
-  });
+  // `agent:executeAction` was removed (CASA revalidation): never bound in the
+  // preload, so no window could call it. The pipeline acts on mail through
+  // `executeAgentAction` in unified-pipeline-service.
 
   logger.info('[IPC] Agent handlers registered');
 }

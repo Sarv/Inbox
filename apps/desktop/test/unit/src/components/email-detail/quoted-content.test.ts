@@ -1,7 +1,7 @@
 // @vitest-environment happy-dom
-import { describe, it, expect } from 'vitest';
+import { afterEach, describe, it, expect, vi } from 'vitest';
 
-import { stripQuotedContent } from '../../../../../src/components/email-detail/utils';
+import { stripQuotedContent, stripQuotedContentOf } from '../../../../../src/components/email-detail/utils';
 
 const visible = (html: string) =>
   html.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
@@ -58,5 +58,42 @@ describe('stripQuotedContent (HTML)', () => {
     const { newContent, hasQuoted } = stripQuotedContent(body, true);
     expect(hasQuoted).toBe(false);
     expect(visible(newContent)).toBe('Just a normal message.');
+  });
+});
+
+describe('stripQuotedContentOf — once per message body', () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  const REPLY = `<div>My reply here.</div><div class="gmail_quote"><blockquote>old message</blockquote></div>`;
+
+  // Breaks: the thread list re-parses every expanded reply on every render —
+  // each body that lands and each spinner re-renders it — which in a long
+  // reply chain (every body the whole conversation) held the reader for seconds.
+  it('parses a body once, however often it is asked', () => {
+    const parse = vi.spyOn(DOMParser.prototype, 'parseFromString');
+
+    for (let i = 0; i < 5; i += 1) stripQuotedContentOf('strip-once', REPLY, true);
+
+    expect(parse).toHaveBeenCalledTimes(1);
+  });
+
+  // Breaks: the memo changes what the reader sees — it may only change how
+  // often the strip runs.
+  it('gives exactly what stripQuotedContent gives', () => {
+    expect(stripQuotedContentOf('strip-same', REPLY, true)).toEqual(stripQuotedContent(REPLY, true));
+    expect(stripQuotedContentOf('strip-same-text', '> quoted\nmine', false)).toEqual(stripQuotedContent('> quoted\nmine', false));
+  });
+
+  // Breaks: a body that lands or changes keeps showing the old body's strip.
+  it('strips again when the body or its kind changes', () => {
+    const parse = vi.spyOn(DOMParser.prototype, 'parseFromString');
+
+    stripQuotedContentOf('strip-changed', '', true);
+    const landed = stripQuotedContentOf('strip-changed', REPLY, true);
+    const asText = stripQuotedContentOf('strip-changed', REPLY, false);
+
+    expect(landed.hasQuoted).toBe(true);
+    expect(asText).toEqual(stripQuotedContent(REPLY, false));
+    expect(parse).toHaveBeenCalledTimes(1); // the empty body and the text one need no parse
   });
 });

@@ -102,6 +102,19 @@ export interface OAuthUserInfo {
 }
 
 export class OAuthError extends Error {
+  /**
+   * The token endpoint's HTTP status, when it answered with a refusal. Not
+   * named `status`: classifiers of AI and IMAP errors read that property, and
+   * a token endpoint's 400 is not the AI provider's.
+   */
+  declare httpStatus?: number;
+  /**
+   * The OAuth `error` code of that refusal (RFC 6749 §5.2: `invalid_grant`,
+   * `invalid_client`, …), when the body named a well-formed one. Never its
+   * `error_description`, which is prose the provider wrote.
+   */
+  declare oauthError?: string;
+
   constructor(message: string, public code: string, public detail?: string) {
     super(message);
     this.name = 'OAuthError';

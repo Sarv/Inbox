@@ -72,13 +72,16 @@ import {
   accountRegistryExists,
   cleanupMigratedLegacyFiles,
   clearAccountRemoved,
+  derivedAccountId,
   isAccountRemoved,
   isRegisteredAccountId,
   markAccountRemoved,
   getRegistryActiveAccountId,
   listRegistryAccounts,
   readRegistryAccounts,
+  registerRekeyedAccount,
   registryAccountEmail,
+  rekeySourceAccount,
   removeRegistryAccount,
   resolveAccountEmail,
   resolveAccountIdentity,
@@ -86,6 +89,7 @@ import {
   setRegistryActiveAccountId,
   upsertRegistryAccount,
   upsertRegistryAccounts,
+  writeRegistryActiveAccountId,
   type RegistryAccount,
 } from '../../../../electron/services/accounts-registry';
 
@@ -97,6 +101,14 @@ const account = (over: Partial<RegistryAccount> = {}): RegistryAccount => ({
   smtpConfigured: false,
   ...over,
 });
+
+/** An account whose id is the one main derives from its own address and server. */
+const own = (email: string, host = 'imap.x.com', over: Partial<RegistryAccount> = {}): RegistryAccount =>
+  account({ id: accountIdFor(email, host), email, imapConfig: { host, username: email }, ...over });
+
+/** `mayAdd` for a snapshot: main holds a sign-in proof for every id / for none. */
+const proven = () => true;
+const unproven = () => false;
 
 beforeAll(() => {
   h.userData = mkdtempSync(join(tmpdir(), 'sarvinbox-registry-'));
@@ -289,13 +301,14 @@ describe('removed-account tombstones', () => {
   // time after) re-adds the removed account.
   it('keeps a removed account out of every snapshot, without dropping the others', () => {
     upsertRegistryAccount(account({ id: 'acct-a', email: 'a@x.com' }));
-    markAccountRemoved('acct-gone');
-    upsertRegistryAccounts([
-      account({ id: 'acct-gone', email: 'gone@x.com' }),
-      account({ id: 'acct-a', email: 'a2@x.com' }),
-    ]);
-    expect(listRegistryAccounts().map((a) => [a.id, a.email])).toEqual([['acct-a', 'a2@x.com']]);
-    expect(isRegisteredAccountId('acct-gone')).toBe(false);
+    const gone = own('gone@x.com');
+    markAccountRemoved(gone.id);
+    // Even with a sign-in proof: only the add flow's activation clears a tombstone.
+    // (The other row's write is seen in its name: since 1.5.3 a mirror no
+    // longer changes an account's address, which this used to show it by.)
+    upsertRegistryAccounts([gone, account({ id: 'acct-a', email: 'a@x.com', name: 'Renamed' })], proven);
+    expect(listRegistryAccounts().map((a) => [a.id, a.name])).toEqual([['acct-a', 'Renamed']]);
+    expect(isRegisteredAccountId(gone.id)).toBe(false);
   });
 
   // Breaks: a single-row write (seeding from a token left on disk) re-adds it.
@@ -309,14 +322,19 @@ describe('removed-account tombstones', () => {
 
   // Breaks: adding the account again (the add flow clears its tombstone) still
   // cannot write its row — the re-added account vanishes on the next launch.
+  // Changed deliberately (CASA 3.1.4): the re-added account's row is also a NEW
+  // id now, so the snapshot carries main's sign-in proof for it (`proven`) and
+  // the row's id is the one derived from its own address and server.
   it('lets the account back once its tombstone is cleared, and only that one', () => {
-    markAccountRemoved('acct-gone');
-    markAccountRemoved('acct-other');
-    clearAccountRemoved('acct-gone');
-    expect(isAccountRemoved('acct-gone')).toBe(false);
-    expect(isAccountRemoved('acct-other')).toBe(true);
-    upsertRegistryAccounts([account({ id: 'acct-gone', email: 'gone@x.com' }), account({ id: 'acct-other', email: 'o@x.com' })]);
-    expect(listRegistryAccounts().map((a) => a.id)).toEqual(['acct-gone']);
+    const gone = own('gone@x.com');
+    const other = own('o@x.com');
+    markAccountRemoved(gone.id);
+    markAccountRemoved(other.id);
+    clearAccountRemoved(gone.id);
+    expect(isAccountRemoved(gone.id)).toBe(false);
+    expect(isAccountRemoved(other.id)).toBe(true);
+    upsertRegistryAccounts([gone, other], proven);
+    expect(listRegistryAccounts().map((a) => a.id)).toEqual([gone.id]);
   });
 
   // Breaks: tombstones lost across a restart (memory only) — the next
@@ -335,33 +353,388 @@ describe('removed-account tombstones', () => {
   // Breaks: a corrupt tombstone record blocks every write, or throws at the IPC boundary.
   it('reads a corrupt tombstone record as none', () => {
     dbState.meta.set('removed_account_ids', '{not json');
-    expect(isAccountRemoved('acct-a')).toBe(false);
-    upsertRegistryAccounts([account({ id: 'acct-a', email: 'a@x.com' })]);
-    expect(listRegistryAccounts().map((a) => a.id)).toEqual(['acct-a']);
+    const a = own('a@x.com');
+    expect(isAccountRemoved(a.id)).toBe(false);
+    upsertRegistryAccounts([a], proven);
+    expect(listRegistryAccounts().map((row) => row.id)).toEqual([a.id]);
     clearAccountRemoved('acct-a'); // nothing to clear: no throw
     markAccountRemoved('');
     expect(isAccountRemoved('')).toBe(false);
+  });
+
+  // An unreadable store and an empty one are the same value and opposite facts
+  // (CLAUDE.md). Breaks: a failed read of the list is taken for "nothing was
+  // removed" — a removed id gets back in, and the next removal WRITES a list of
+  // one over every other removal.
+  it('THROWS, writing nothing, when the list cannot be read', () => {
+    markAccountRemoved('acct-gone');
+    markAccountRemoved('acct-other');
+    dbState.fail.add('meta-read');
+    expect(() => isAccountRemoved('acct-gone')).toThrow(/meta-read/);
+    expect(() => markAccountRemoved('acct-new')).toThrow(/meta-read/);
+    expect(() => clearAccountRemoved('acct-gone')).toThrow(/meta-read/);
+    dbState.fail.delete('meta-read');
+    expect(JSON.parse(dbState.meta.get('removed_account_ids')!)).toEqual(['acct-gone', 'acct-other']);
+  });
+
+  // Breaks: a removal (or a re-add) is reported done though its tombstone was
+  // not stored — the removed account is re-added by the next snapshot or seed.
+  it('THROWS when the list cannot be written', () => {
+    markAccountRemoved('acct-gone');
+    dbState.fail.add('meta-write');
+    expect(() => markAccountRemoved('acct-new')).toThrow(/meta-write/);
+    expect(() => clearAccountRemoved('acct-gone')).toThrow(/meta-write/);
+    dbState.fail.delete('meta-write');
+    expect(JSON.parse(dbState.meta.get('removed_account_ids')!)).toEqual(['acct-gone']);
+  });
+
+  // Breaks: every gate that drops a removed id lets it through while the list
+  // cannot be read — the snapshot mirror, a single upsert (seeding) and an
+  // id change all refuse instead.
+  it('makes the writers that consult it refuse while it cannot be read', async () => {
+    upsertRegistryAccount(account({ id: 'acct-me-x-com', email: 'me@x.com', imapConfig: { host: 'imap.x.com', username: 'me@x.com' } }));
+    markAccountRemoved(own('gone@x.com').id);
+    dbState.fail.add('meta-read');
+    expect(() => upsertRegistryAccounts([own('gone@x.com')], proven)).toThrow(/meta-read/);
+    expect(() => upsertRegistryAccount(own('gone@x.com'))).toThrow(/meta-read/);
+    expect(() => rekeySourceAccount('acct-me-x-com', accountIdFor('me@x.com', 'imap.x.com'))).toThrow(/meta-read/);
+    h.imapAccount = { host: 'imap.x.com', port: 993, username: 'gone@x.com' };
+    await seedAccountRegistryFromDurableStores(); // logs and skips that source
+    dbState.fail.delete('meta-read');
+    expect(isRegisteredAccountId(own('gone@x.com').id)).toBe(false);
   });
 });
 
 describe('upsertRegistryAccounts (snapshot mirror)', () => {
   it('NEVER deletes rows the snapshot omits', () => {
     upsertRegistryAccount(account({ id: 'kept', email: 'kept@x.com' }));
-    upsertRegistryAccounts([account({ id: 'new', email: 'new@x.com' })]);
-    expect(listRegistryAccounts().map((a) => a.id)).toEqual(['kept', 'new']);
+    const added = own('new@x.com');
+    upsertRegistryAccounts([added], proven);
+    expect(listRegistryAccounts().map((a) => a.id)).toEqual(['kept', added.id]);
   });
 
   it('ignores an empty / non-array snapshot (a transiently-empty renderer)', () => {
     upsertRegistryAccount(account({ id: 'kept' }));
-    upsertRegistryAccounts([]);
-    upsertRegistryAccounts(null as unknown as RegistryAccount[]);
+    expect(upsertRegistryAccounts([], proven)).toEqual({ added: [], refused: [] });
+    upsertRegistryAccounts(null as unknown as RegistryAccount[], proven);
     expect(listRegistryAccounts()).toHaveLength(1);
   });
 
-  it('swallows a failed transaction instead of throwing at the IPC boundary', () => {
+  // Changed deliberately (CASA 3.1.4, "a failed write answers false"): this used
+  // to swallow the failure, so accounts:save answered success for a list that
+  // was never stored. It throws now, and the handler answers `success: false`.
+  it('THROWS on a failed write instead of answering "saved"', () => {
+    upsertRegistryAccount(account({ id: 'kept', email: 'kept@x.com' }));
     dbState.fail.add('transaction');
-    expect(() => upsertRegistryAccounts([account()])).not.toThrow();
-    expect(listRegistryAccounts()).toHaveLength(0);
+    expect(() => upsertRegistryAccounts([account({ id: 'kept', email: 'renamed@x.com' })], proven)).toThrow();
+    expect(listRegistryAccounts().map((a) => a.email)).toEqual(['kept@x.com']);
+  });
+
+  // Breaks (fail securely): an unreadable registry read as "no accounts" makes
+  // every row in the snapshot "new" — or, worse, as "every id is known".
+  it('THROWS, writing nothing, when the registry cannot be read', () => {
+    dbState.fail.add('select');
+    const mayAdd = vi.fn(() => true);
+    expect(() => upsertRegistryAccounts([own('a@x.com')], mayAdd)).toThrow();
+    expect(mayAdd).not.toHaveBeenCalled();
+    dbState.fail.delete('select');
+    expect(listRegistryAccounts()).toEqual([]);
+  });
+});
+
+// What breaks if this block fails (CASA 3.1.4): the window registers any id it
+// likes. Every gate that opens a mailbox database for a named account —
+// accounts:setActive, ensureAccountRuntime, the named-account resolver — trusts
+// this table, so a row written for an id main never saw sign in walks that id
+// past all of them.
+describe('upsertRegistryAccounts — a NEW id needs main\'s sign-in proof', () => {
+  // THE gap. Breaks: accounts:save then accounts:setActive creates a database
+  // for an id nobody signed in to.
+  it('leaves out a new id main has no sign-in proof for', () => {
+    const stranger = own('stranger@x.com');
+    expect(upsertRegistryAccounts([stranger], unproven)).toEqual({ added: [], refused: [stranger.id] });
+    expect(isRegisteredAccountId(stranger.id)).toBe(false);
+    expect(listRegistryAccounts()).toEqual([]);
+  });
+
+  // Breaks: adding an account — the row the add flow writes after its first
+  // connect is refused, and the new account is gone on the next launch.
+  it('writes a new id main saw sign in, and reports it as added', () => {
+    const added = own('new@x.com', 'imap.x.com', { name: 'New' });
+    const mayAdd = vi.fn((id: string) => id === added.id);
+    expect(upsertRegistryAccounts([added], mayAdd)).toEqual({ added: [added.id], refused: [] });
+    expect(mayAdd).toHaveBeenCalledWith(added.id);
+    expect(listRegistryAccounts()).toEqual([expect.objectContaining({ id: added.id, email: 'new@x.com', name: 'New' })]);
+  });
+
+  // Breaks: a proof for one account admits a row that claims another — an id
+  // with no relation to its own address and server (another account's id, a
+  // legacy form, any string).
+  it('leaves out a new row whose id is not the one derived from its own address and server', () => {
+    const forged = account({ id: accountIdFor('victim@x.com', 'imap.x.com'), email: 'me@x.com', imapConfig: { host: 'imap.x.com', username: 'me@x.com' } });
+    const noHost = account({ id: accountIdFor('me@x.com'), email: 'me@x.com', imapConfig: { username: 'me@x.com' } });
+    const result = upsertRegistryAccounts([forged, noHost, account({ id: 'anything', email: 'me@x.com' })], proven);
+    expect(result).toEqual({ added: [], refused: [forged.id, noHost.id, 'anything'] });
+    expect(listRegistryAccounts()).toEqual([]);
+  });
+
+  // Breaks: renaming an account, reordering the list, or changing its
+  // settings now needs a fresh sign-in.
+  it('updates a configured account freely, with no proof', () => {
+    upsertRegistryAccount(account({ id: 'acct-legacy', email: 'a@x.com', name: 'Old' }));
+    const mayAdd = vi.fn(() => false);
+    const result = upsertRegistryAccounts([account({ id: 'acct-legacy', email: 'a@x.com', name: 'New name', color: '#123456', notify: false })], mayAdd);
+    expect(result).toEqual({ added: [], refused: [] });
+    expect(mayAdd).not.toHaveBeenCalled();
+    expect(listRegistryAccounts()).toEqual([expect.objectContaining({ id: 'acct-legacy', name: 'New name', color: '#123456', notify: false })]);
+  });
+
+  // Breaks (multi-account): one unproven row in the snapshot blocks the
+  // update of every configured account beside it.
+  it('writes the admitted rows of a mixed snapshot and leaves out only the unproven one', () => {
+    upsertRegistryAccount(own('a@x.com'));
+    const stranger = own('stranger@x.com');
+    const result = upsertRegistryAccounts([own('a@x.com', 'imap.x.com', { name: 'Renamed' }), stranger], unproven);
+    expect(result).toEqual({ added: [], refused: [stranger.id] });
+    expect(listRegistryAccounts().map((a) => [a.id, a.name])).toEqual([[accountIdFor('a@x.com', 'imap.x.com'), 'Renamed']]);
+  });
+
+  // Breaks: the same new account listed twice is "added" twice (a proof settled
+  // twice) or refused the second time.
+  it('treats a repeated new row in one snapshot as one add', () => {
+    const added = own('new@x.com');
+    expect(upsertRegistryAccounts([added, { ...added, name: 'Again' }], proven)).toEqual({ added: [added.id], refused: [] });
+    expect(listRegistryAccounts()).toEqual([expect.objectContaining({ id: added.id, name: 'Again' })]);
+  });
+
+  // Breaks: a row without an id or address (or a junk id) reaches the write.
+  it('skips rows without an id or an address', () => {
+    const result = upsertRegistryAccounts([
+      account({ id: '', email: 'a@x.com' }),
+      account({ email: '' }),
+      { ...account(), id: 42 as unknown as string },
+      null as unknown as RegistryAccount,
+    ], proven);
+    expect(result).toEqual({ added: [], refused: [] });
+    expect(listRegistryAccounts()).toEqual([]);
+  });
+});
+
+// What breaks if this block fails (1.5.3): the window's mirror re-points an
+// existing account at another mailbox. Its database holds its own server's
+// UIDs, folder state and queued changes, and connect-owner.ts decides from
+// these three fields whose mailbox may fill it — so a window that could rewrite
+// them could then fill the account with another server's or user's mail.
+describe('upsertRegistryAccounts — an existing account keeps its mailbox', () => {
+  const ME = own('me@x.com', 'imap.x.com', { imapConfig: { host: 'imap.x.com', username: 'me@x.com', port: 993, security: 'ssl' } });
+
+  // THE rule. Breaks: a mirror moves an account to another server or user.
+  it('keeps the recorded address, user name and incoming server, and writes everything else', () => {
+    upsertRegistryAccount(ME);
+    const sent = {
+      ...ME,
+      email: 'victim@y.com',
+      name: 'Renamed',
+      imapConfig: { host: 'imap.y.com', username: 'victim@y.com', port: 143, security: 'starttls' },
+    };
+    expect(upsertRegistryAccounts([sent], unproven)).toEqual({ added: [], refused: [] });
+    expect(listRegistryAccounts()).toEqual([expect.objectContaining({
+      id: ME.id,
+      email: 'me@x.com',
+      name: 'Renamed',
+      imapConfig: { host: 'imap.x.com', username: 'me@x.com', port: 143, security: 'starttls' },
+    })]);
+  });
+
+  // Breaks: the same mailbox spelled another way (case, a trailing root dot,
+  // spaces) counts as a change, or an account's settings can no longer be saved.
+  it('takes the same mailbox in another spelling as no change', () => {
+    upsertRegistryAccount(ME);
+    const sent = { ...ME, email: 'ME@X.com', imapConfig: { host: 'IMAP.x.com.', username: ' me@x.COM ', port: 993, security: 'ssl' }, notify: false };
+    upsertRegistryAccounts([sent], unproven);
+    expect(listRegistryAccounts()).toEqual([expect.objectContaining({ email: 'ME@X.com', imapConfig: sent.imapConfig, notify: false })]);
+  });
+
+  // Breaks: a snapshot with no incoming config wipes the recorded server.
+  it('keeps the recorded incoming config when the window sends none', () => {
+    upsertRegistryAccount(ME);
+    upsertRegistryAccounts([{ ...ME, imapConfig: null }], unproven);
+    expect(listRegistryAccounts()[0].imapConfig).toEqual(ME.imapConfig);
+  });
+
+  // Breaks: an account whose record names no server or login can never get
+  // one (nothing recorded, so there is nothing to keep).
+  it('takes the window\'s server and login where none is recorded', () => {
+    upsertRegistryAccount(account({ id: 'acct-bare', email: 'b@x.com', imapConfig: { port: 993 } }));
+    upsertRegistryAccounts([account({ id: 'acct-bare', email: 'b@x.com', imapConfig: { host: 'imap.x.com', username: 'b@x.com', port: 993 } })], unproven);
+    expect(listRegistryAccounts()[0].imapConfig).toEqual({ host: 'imap.x.com', username: 'b@x.com', port: 993 });
+  });
+
+  // Multi-account. Breaks: one account's kept mailbox leaks onto another row.
+  it('keeps each account\'s own mailbox in a snapshot of several', () => {
+    const other = own('other@x.com');
+    upsertRegistryAccount(ME);
+    upsertRegistryAccount(other);
+    upsertRegistryAccounts([
+      { ...ME, imapConfig: { ...ME.imapConfig, host: 'imap.y.com' } },
+      { ...other, name: 'Other', imapConfig: { host: 'imap.z.com', username: 'other@x.com' } },
+    ], unproven);
+    expect(listRegistryAccounts().map((a) => [a.id, a.imapConfig?.host, a.name ?? null])).toEqual([
+      [ME.id, 'imap.x.com', null],
+      [other.id, 'imap.x.com', 'Other'],
+    ]);
+  });
+});
+
+describe('derivedAccountId (the id main derives from an account\'s own settings)', () => {
+  // Breaks: main and the window disagree on an account's canonical id — the
+  // window's canonicalization asks for an id change main then refuses.
+  it('is accountIdFor(login, server), the login falling back to the address', () => {
+    expect(derivedAccountId(own('a@x.com'))).toBe(accountIdFor('a@x.com', 'imap.x.com'));
+    expect(derivedAccountId(account({ email: 'a@x.com', imapConfig: { host: 'IMAP.X.com', username: 'Login@X.com' } })))
+      .toBe(accountIdFor('login@x.com', 'imap.x.com'));
+    expect(derivedAccountId(account({ email: 'a@x.com', imapConfig: { host: 'imap.x.com' } }))).toBe(accountIdFor('a@x.com', 'imap.x.com'));
+  });
+
+  // Breaks: an account with no server (or no login) gets a host-less id — the
+  // legacy form — as its "canonical" id.
+  it('is null with no server, no login and no address, or junk', () => {
+    expect(derivedAccountId(account({ imapConfig: { username: 'a@x.com' } }))).toBeNull();
+    expect(derivedAccountId(account({ imapConfig: { host: '   ', username: 'a@x.com' } }))).toBeNull();
+    expect(derivedAccountId(account({ imapConfig: null }))).toBeNull();
+    expect(derivedAccountId(account({ email: '', imapConfig: { host: 'imap.x.com' } }))).toBeNull();
+    expect(derivedAccountId(account({ email: '', imapConfig: { host: 7, username: 9 } as never }))).toBeNull();
+    expect(derivedAccountId(undefined)).toBeNull();
+  });
+});
+
+// What breaks if this block fails (CASA 3.1.4): accounts:rekey trusts both ids.
+// With `newId` another configured account, main dropped `oldId`'s saved
+// password, merged its cached attachments into the other account's, and — when
+// `oldId` was the primary — pointed the other account at `oldId`'s mail.
+describe('rekeySourceAccount (which id changes are allowed)', () => {
+  const LEGACY = 'acct-me-x-com';
+  const legacy = () => account({ id: LEGACY, email: 'me@x.com', imapConfig: { host: 'imap.x.com', username: 'me@x.com' } });
+  const CANONICAL = accountIdFor('me@x.com', 'imap.x.com');
+
+  // Breaks: the one legitimate caller — canonicalizing a legacy id.
+  it('allows exactly the id main derives from the account\'s own settings', () => {
+    upsertRegistryAccount(legacy());
+    expect(rekeySourceAccount(LEGACY, CANONICAL)).toEqual({
+      source: expect.objectContaining({ id: LEGACY, email: 'me@x.com' }),
+      target: null,
+    });
+  });
+
+  // THE gap. Breaks: `newId` is a configured row for ANOTHER mailbox — here one
+  // whose id collides with the canonical id (ids are normalised, so `me-x@com`
+  // and `me@x.com` share one), or a row recording another user or server.
+  it.each([
+    ['another address with the same id', { email: 'me-x@com', imapConfig: { host: 'imap.x.com', username: 'me-x@com' } }],
+    ['another IMAP user name', { email: 'me@x.com', imapConfig: { host: 'imap.x.com', username: 'someone-else' } }],
+    ['another incoming server', { email: 'me@x.com', imapConfig: { host: 'imap.attacker.example', username: 'me@x.com' } }],
+    ['no server at all', { email: 'me@x.com', imapConfig: { username: 'me@x.com' } }],
+  ])('refuses a new id that is already configured for %s', (_label, over) => {
+    upsertRegistryAccount(legacy());
+    upsertRegistryAccount(account({ id: CANONICAL, ...over }));
+    expect(() => rekeySourceAccount(LEGACY, CANONICAL)).toThrow(/already belongs/);
+  });
+
+  // Changed deliberately (1.5.3 review): a canonical row for the SAME mailbox
+  // used to be refused like another account's. Startup seeding writes exactly
+  // that row (from the saved sign-in) before the window canonicalizes, and the
+  // id change now registers the new id FIRST — so a refusal here left the
+  // account on its old id forever. Breaks: such an install can never
+  // canonicalize, and a change that stopped halfway can never be retried.
+  it('allows a new id already configured for the SAME mailbox, and returns that row', () => {
+    upsertRegistryAccount(legacy());
+    upsertRegistryAccount(own('ME@X.com ', 'IMAP.X.COM.', { id: CANONICAL, name: 'Seeded' }));
+    expect(rekeySourceAccount(LEGACY, CANONICAL)).toEqual({
+      source: expect.objectContaining({ id: LEGACY }),
+      target: expect.objectContaining({ id: CANONICAL, name: 'Seeded' }),
+    });
+  });
+
+  // Breaks: the IMAP user name is compared even where a row recorded none (it
+  // then signs in with its address, as the id was derived).
+  it('compares the address where a row records no IMAP user name', () => {
+    upsertRegistryAccount(account({ id: LEGACY, email: 'me@x.com', imapConfig: { host: 'imap.x.com' } }));
+    upsertRegistryAccount(own('me@x.com'));
+    expect(rekeySourceAccount(LEGACY, CANONICAL).target).toEqual(expect.objectContaining({ id: CANONICAL }));
+  });
+
+  // Breaks: `newId` is any id the window likes.
+  it.each([
+    ['another account\'s id', accountIdFor('victim@x.com', 'imap.x.com')],
+    ['the same address on another server', accountIdFor('me@x.com', 'imap.other.com')],
+    ['a host-less id', accountIdFor('me@x.com')],
+    ['junk', 'acct-whatever'],
+  ])('refuses a new id that is not the account\'s own canonical id: %s', (_label, newId) => {
+    upsertRegistryAccount(legacy());
+    expect(() => rekeySourceAccount(LEGACY, newId)).toThrow(/not the id/);
+  });
+
+  // Breaks: `oldId` is any id — an unconfigured one names nothing main may move.
+  it('refuses an old id that is not a configured account', () => {
+    expect(() => rekeySourceAccount('acct-ghost-x-com', accountIdFor('ghost@x.com', 'imap.x.com'))).toThrow(/not configured/);
+  });
+
+  // Breaks: a removed account's id comes back through an id change.
+  it('refuses a new id the user removed', () => {
+    upsertRegistryAccount(legacy());
+    markAccountRemoved(CANONICAL);
+    expect(() => rekeySourceAccount(LEGACY, CANONICAL)).toThrow(/already belongs/);
+  });
+
+  // Breaks: an account with no server has no canonical id to move to.
+  it('refuses when the account\'s settings name no server', () => {
+    upsertRegistryAccount(account({ id: LEGACY, email: 'me@x.com', imapConfig: { username: 'me@x.com' } }));
+    expect(() => rekeySourceAccount(LEGACY, CANONICAL)).toThrow(/not the id/);
+  });
+
+  // Breaks (fail securely): an unreadable registry is a guess either way.
+  it('THROWS when the registry cannot be read', () => {
+    upsertRegistryAccount(legacy());
+    dbState.fail.add('select');
+    expect(() => rekeySourceAccount(LEGACY, CANONICAL)).toThrow(/select failed/);
+  });
+
+  // Breaks: a missing or non-string id reaches the registry.
+  it.each([['', CANONICAL], [LEGACY, ''], [undefined, CANONICAL], [LEGACY, 5]])('refuses ids %j → %j', (oldId, newId) => {
+    upsertRegistryAccount(legacy());
+    expect(() => rekeySourceAccount(oldId as string, newId as string)).toThrow(/required/);
+  });
+});
+
+describe('registerRekeyedAccount', () => {
+  // Breaks: after a real id change the canonical id is not configured, so the
+  // window's next mirror (and its activation) of the account is refused.
+  it('registers the new id with the old row\'s settings and keeps the old row', () => {
+    const source = account({ id: 'acct-me-x-com', email: 'me@x.com', name: 'Me', color: '#abcdef', imapConfig: { host: 'imap.x.com', username: 'me@x.com' } });
+    upsertRegistryAccount(source);
+    registerRekeyedAccount(source, accountIdFor('me@x.com', 'imap.x.com'));
+    expect(listRegistryAccounts().map((a) => [a.id, a.name, a.color])).toEqual([
+      ['acct-me-x-com', 'Me', '#abcdef'],
+      [accountIdFor('me@x.com', 'imap.x.com'), 'Me', '#abcdef'],
+    ]);
+  });
+
+  // Breaks: a seeded row for the same mailbox keeps its own settings, so the
+  // account loses its name, colour and preferences when its id changes.
+  it('gives a row the new id already had the old row\'s settings', () => {
+    const source = account({ id: 'acct-me-x-com', email: 'me@x.com', name: 'Me', color: '#abcdef', imapConfig: { host: 'imap.x.com', username: 'me@x.com' } });
+    upsertRegistryAccount(source);
+    upsertRegistryAccount(own('me@x.com', 'imap.x.com', { name: 'Seeded' }));
+    registerRekeyedAccount(source, accountIdFor('me@x.com', 'imap.x.com'));
+    expect(listRegistryAccounts().find((a) => a.id === accountIdFor('me@x.com', 'imap.x.com'))).toEqual(
+      expect.objectContaining({ name: 'Me', color: '#abcdef' }),
+    );
+  });
+
+  // Breaks: a failed write is reported as an id change that happened.
+  it('THROWS on a failed write', () => {
+    dbState.fail.add('insert');
+    expect(() => registerRekeyedAccount(account(), accountIdFor('a@example.com', 'imap.example.com'))).toThrow();
   });
 });
 
@@ -401,6 +774,21 @@ describe('the active-account pointer', () => {
     setRegistryActiveAccountId('acct-a');
     expect(getRegistryActiveAccountId()).toBe('acct-a');
     setRegistryActiveAccountId(null);
+    expect(getRegistryActiveAccountId()).toBeNull();
+  });
+
+  // Breaks: accounts:setActivePointer answers success for a pointer it never
+  // stored — or the long-standing best-effort writer starts throwing at its
+  // callers (removal, seeding, the switch's rollback).
+  it('writeRegistryActiveAccountId THROWS on a failed write, where setRegistryActiveAccountId only logs', () => {
+    writeRegistryActiveAccountId('acct-a');
+    expect(getRegistryActiveAccountId()).toBe('acct-a');
+    dbState.fail.add('meta-write');
+    expect(() => writeRegistryActiveAccountId('acct-b')).toThrow();
+    expect(() => setRegistryActiveAccountId('acct-b')).not.toThrow();
+    expect(getRegistryActiveAccountId()).toBe('acct-a');
+    dbState.fail.delete('meta-write');
+    writeRegistryActiveAccountId(null);
     expect(getRegistryActiveAccountId()).toBeNull();
   });
 });

@@ -52,6 +52,7 @@ vi.mock('../../../../../src/services/ai-features', () => ({
 }));
 vi.mock('../../../../../src/services/image-cache', () => ({
   populateCacheFromHtml: vi.fn(),
+  populateCacheFromBody: vi.fn(),
   resolveRefsInHtml: (html: string) => html,
   registerImage: vi.fn(),
 }));

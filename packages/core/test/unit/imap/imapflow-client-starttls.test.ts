@@ -31,6 +31,7 @@ const { ImapFlowClient } = await import('../../../src/imap/imapflow-client');
 const { __resetConnectionBudgets } = await import('../../../src/imap/connection-budget');
 const { isStartTlsUnavailableError, isSecurityRefusalError, isConnectionError, isAuthError, STARTTLS_UNAVAILABLE } = await import('../../../src/imap/imap-errors');
 const { CERTIFICATE_UNTRUSTED, certificateUntrustedMessage } = await import('../../../src/utils/tls');
+const { PLAINTEXT_NOT_ALLOWED, PLAINTEXT_NOT_ALLOWED_MESSAGE } = await import('../../../src/utils/connection-security');
 
 const cfg = (over: Record<string, unknown> = {}) => ({
   host: 'mail.example.org', port: 143, secure: false,
@@ -49,7 +50,9 @@ describe('ImapFlowClient — connection security options', () => {
     ['a STARTTLS account', { security: 'starttls' }, { secure: false, doSTARTTLS: true }],
     ['a legacy secure:false account', {}, { secure: false, doSTARTTLS: true }],
     ['an SSL account', { security: 'ssl', port: 993 }, { secure: true, doSTARTTLS: undefined }],
-    ["the user's explicit None", { security: 'none' }, { secure: false, doSTARTTLS: undefined }],
+    // Changed deliberately (CASA 4.1.2, 1.5.3): None is for a server on this
+    // computer only, so this row now names one (a remote None is refused below).
+    ["the user's explicit None for a local bridge", { security: 'none', host: '127.0.0.1', port: 1143 }, { secure: false, doSTARTTLS: undefined }],
   ])('tells ImapFlow what %s needs', async (_label, over, expected) => {
     await new ImapFlowClient().connect(cfg(over) as never);
     expect(lastOptions).toMatchObject({ secure: expected.secure });
@@ -94,7 +97,8 @@ describe('ImapFlowClient — a required STARTTLS the server will not do', () => 
     const error = await new ImapFlowClient().connect(cfg() as never).catch((e: unknown) => e as Error & { code?: string; serverResponse?: string });
     expect(error.code).toBe(STARTTLS_UNAVAILABLE);
     expect(error.message).toContain('The incoming mail server mail.example.org did not agree to encrypt');
-    expect(error.message).toContain('set Connection security to None');
+    // Changed deliberately (CASA 4.1.2, 1.5.3): no longer suggests None.
+    expect(error.message).toContain('choose SSL/TLS in the account settings');
     expect(error.serverResponse).toBe('Server does not support STARTTLS');
     expect(isStartTlsUnavailableError(error)).toBe(true);
     expect(isConnectionError(error)).toBe(false);
@@ -151,4 +155,49 @@ describe('ImapFlowClient — a certificate the account does not trust', () => {
       expect(closed).toBe(1);
     },
   );
+});
+
+/**
+ * CASA 4.1.2 (1.5.3): Connection security None only for a server on this
+ * computer, refused in the client every path dials through (probe, connect,
+ * pool, background sync) before a bearer is minted or a socket opens. Breaks
+ * if a remote None reaches ImapFlow (an unencrypted session that may carry the
+ * password), if the refusal is retried as a blip or forgotten as a bad
+ * password instead of latched, or if a local bridge stops working.
+ */
+describe('ImapFlowClient — None for a remote server', () => {
+  it.each(['mail.example.org', '192.168.1.20', 'localhost.evil.example'])('refuses None for %s before any socket opens', async (host) => {
+    const resolveBearer = vi.fn(async () => 'token');
+    const error = await new ImapFlowClient().connect(cfg({ host, security: 'none', resolveBearer }) as never)
+      .catch((e: unknown) => e as Error & { code?: string });
+    expect(error.code).toBe(PLAINTEXT_NOT_ALLOWED);
+    expect(error.message).toBe(PLAINTEXT_NOT_ALLOWED_MESSAGE);
+    expect(lastOptions).toBeNull();
+    expect(resolveBearer).not.toHaveBeenCalled();
+    // Latched like a STARTTLS refusal: not a blip, not a rejected password.
+    expect(isSecurityRefusalError(error)).toBe(true);
+    expect(isConnectionError(error)).toBe(false);
+    expect(isAuthError(error)).toBe(false);
+  });
+
+  it.each(['127.0.0.1', 'localhost', '::1'])('connects a None account on %s (a local bridge)', async (host) => {
+    await new ImapFlowClient().connect(cfg({ host, port: 1143, security: 'none' }) as never);
+    expect(lastOptions).toMatchObject({ host, secure: false });
+    expect(lastOptions?.doSTARTTLS).toBeUndefined();
+  });
+
+  // An OAuth config saying None already resolves to a required STARTTLS.
+  it('does not refuse an OAuth config that says None, which requires STARTTLS instead', async () => {
+    await new ImapFlowClient().connect(cfg({ security: 'none', authMethod: 'oauth2', oauthProvider: 'microsoft', accessToken: 't' }) as never);
+    expect(lastOptions).toMatchObject({ secure: false, doSTARTTLS: true });
+  });
+
+  // An idempotent re-run: every attempt is refused the same way, none dials.
+  it('refuses every retry the same way', async () => {
+    const client = new ImapFlowClient();
+    for (let i = 0; i < 3; i++) {
+      await expect(client.connect(cfg({ security: 'none' }) as never)).rejects.toMatchObject({ code: PLAINTEXT_NOT_ALLOWED });
+    }
+    expect(lastOptions).toBeNull();
+  });
 });

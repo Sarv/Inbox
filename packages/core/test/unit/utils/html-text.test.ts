@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
+import { heavyTestTimeout } from '../../../src/test-support/heavy-test-timeout';
 import { htmlMiningWindow, htmlToPlainText, repairedCleanBody, stripHtmlTags } from '../../../src/utils/html-text';
 import { MAX_HTML_PARSE_BYTES } from '../../../src/utils/mail-parse';
 
@@ -80,7 +81,7 @@ describe('htmlToPlainText', () => {
 
     expect(text).toContain('head');
     expect(text).not.toContain('tail'); // everything past the cap was cut
-  });
+  }, heavyTestTimeout(650)); // heavy by design: see heavy-test-timeout.ts
 
   // Plain text arriving on a path that expects HTML must survive intact —
   // the local repair below feeds it raw_body, which is sometimes not HTML.
@@ -163,7 +164,7 @@ describe('stripHtmlTags', () => {
     const text = stripHtmlTags(`<p>head</p>${'x'.repeat(MAX_HTML_PARSE_BYTES)}<p>tail</p>`);
     expect(text.startsWith('head')).toBe(true);
     expect(text).not.toContain('tail');
-  });
+  }, heavyTestTimeout(320)); // heavy by design: see heavy-test-timeout.ts
 
   // KNOWN GAP, not a goal: htmlparser2 (like html-to-text, which uses it) ends
   // a comment only at `-->`, not at the `--!>` browsers also accept, so the

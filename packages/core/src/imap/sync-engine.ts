@@ -1,7 +1,6 @@
 // Sync Engine - Main orchestrator for IMAP sync
 
 import { LRUCache } from 'lru-cache';
-import { simpleParser } from 'mailparser';
 
 import { buildStandardFolderAliasMap, describeDuplicateRoles, duplicateRoleCandidates } from '../config/folder-mapping';
 import { getEventBus, createEvent } from '../pipeline/event-bus';
@@ -18,7 +17,7 @@ import {
 } from '../utils/folder-counts';
 import { folderLogLabel } from '../utils/log-labels';
 import { logger } from '../utils/logger';
-import { SIMPLE_PARSER_OPTIONS } from '../utils/mail-parse';
+import { parseMail } from '../utils/parse-mail';
 import { detectProvider, type EmailProvider } from '../utils/provider';
 import { withStallTimeout, isTimeoutError } from '../utils/timeout';
 
@@ -300,10 +299,10 @@ export class SyncEngine {
     const ingestActions: IngestServerActions = {
       markRead: (folderPath, uid) => this.operationQueue.markAsRead(folderPath, uid),
       star: (folderPath, uid) => this.operationQueue.star(folderPath, uid),
-      moveToSpam: (folderPath, uid) => this.operationQueue.moveToSpam(folderPath, uid),
-      archive: (folderPath, uid) => this.operationQueue.archive(folderPath, uid),
-      moveToTrash: (folderPath, uid) => this.operationQueue.moveToTrash(folderPath, uid),
-      move: (sourcePath, uid, destPath) => this.operationQueue.move(sourcePath, uid, destPath),
+      moveToSpam: (folderPath, uid, emailId) => this.operationQueue.moveToSpam(folderPath, uid, emailId),
+      archive: (folderPath, uid, emailId) => this.operationQueue.archive(folderPath, uid, emailId),
+      moveToTrash: (folderPath, uid, emailId) => this.operationQueue.moveToTrash(folderPath, uid, emailId),
+      move: (sourcePath, uid, destPath, emailId) => this.operationQueue.move(sourcePath, uid, destPath, emailId),
     };
     this.messageProcessor.setServerActions(ingestActions);
     this.folderSyncer.setServerActions(ingestActions);
@@ -1882,8 +1881,8 @@ export class SyncEngine {
   /**
    * Copy to folder (source copy stays; message ends up in BOTH folders).
    */
-  async copy(sourcePath: string, uid: number, destPath: string): Promise<OperationResult> {
-    return this.operationQueue.copy(sourcePath, uid, destPath);
+  async copy(sourcePath: string, uid: number, destPath: string, emailId?: string): Promise<OperationResult> {
+    return this.operationQueue.copy(sourcePath, uid, destPath, emailId);
   }
 
   /** Bulk copy many UIDs to a destination folder in one IMAP COPY. */
@@ -1894,29 +1893,29 @@ export class SyncEngine {
   /**
    * Move to trash
    */
-  async moveToTrash(folderPath: string, uid: number): Promise<OperationResult> {
-    return this.operationQueue.moveToTrash(folderPath, uid);
+  async moveToTrash(folderPath: string, uid: number, emailId?: string): Promise<OperationResult> {
+    return this.operationQueue.moveToTrash(folderPath, uid, emailId);
   }
 
   /**
    * Move to spam
    */
-  async moveToSpam(folderPath: string, uid: number): Promise<OperationResult> {
-    return this.operationQueue.moveToSpam(folderPath, uid);
+  async moveToSpam(folderPath: string, uid: number, emailId?: string): Promise<OperationResult> {
+    return this.operationQueue.moveToSpam(folderPath, uid, emailId);
   }
 
   /**
    * Archive
    */
-  async archive(folderPath: string, uid: number): Promise<OperationResult> {
-    return this.operationQueue.archive(folderPath, uid);
+  async archive(folderPath: string, uid: number, emailId?: string): Promise<OperationResult> {
+    return this.operationQueue.archive(folderPath, uid, emailId);
   }
 
   /**
    * Delete permanently
    */
-  async deleteEmail(folderPath: string, uid: number): Promise<OperationResult> {
-    return this.operationQueue.delete(folderPath, uid);
+  async deleteEmail(folderPath: string, uid: number, messageId?: string): Promise<OperationResult> {
+    return this.operationQueue.delete(folderPath, uid, messageId);
   }
 
   // ========== Bulk Operations ==========
@@ -1941,16 +1940,16 @@ export class SyncEngine {
     return this.operationQueue.bulkMoveToTrash(folderPath, uids, emailIds);
   }
 
-  async bulkMoveToSpam(folderPath: string, uids: number[]): Promise<OperationResult> {
-    return this.operationQueue.bulkMoveToSpam(folderPath, uids);
+  async bulkMoveToSpam(folderPath: string, uids: number[], emailIds?: string[]): Promise<OperationResult> {
+    return this.operationQueue.bulkMoveToSpam(folderPath, uids, emailIds);
   }
 
-  async bulkMove(sourcePath: string, uids: number[], destPath: string): Promise<OperationResult> {
-    return this.operationQueue.bulkMove(sourcePath, uids, destPath);
+  async bulkMove(sourcePath: string, uids: number[], destPath: string, emailIds?: string[]): Promise<OperationResult> {
+    return this.operationQueue.bulkMove(sourcePath, uids, destPath, emailIds);
   }
 
-  async bulkArchive(folderPath: string, uids: number[]): Promise<OperationResult> {
-    return this.operationQueue.bulkArchive(folderPath, uids);
+  async bulkArchive(folderPath: string, uids: number[], emailIds?: string[]): Promise<OperationResult> {
+    return this.operationQueue.bulkArchive(folderPath, uids, emailIds);
   }
 
   async bulkDelete(folderPath: string, uids: number[]): Promise<OperationResult> {
@@ -2464,7 +2463,7 @@ export class SyncEngine {
       // message.body is the lossless latin1 raw source — reconstruct exact bytes
       // so mailparser decodes attachments in the message's own charset/CTE.
       const source = Buffer.from(message.body, 'latin1');
-      const parsed = await simpleParser(source, SIMPLE_PARSER_OPTIONS);
+      const parsed = await parseMail(source);
 
       if (!parsed.attachments || parsed.attachments.length === 0) {
         throw new Error('No attachments found in message');

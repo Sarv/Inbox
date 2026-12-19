@@ -144,12 +144,15 @@ export interface IEmailStorage {
 
   /**
    * Re-key a whole folder after a UIDVALIDITY change without destroying rows that
-   * still live in other folders: unlink-or-delete every row tagged with this
-   * folder (multi-folder rows keep their other memberships with uid cleared;
-   * single-folder rows are deleted). Optional — folder-sync falls back to a plain
-   * per-folder wipe when a storage impl omits it.
+   * still live in other folders: unlink-or-delete every SERVER-BACKED row tagged
+   * with this folder (multi-folder rows keep their other memberships with uid
+   * cleared; single-folder rows are deleted). Rows with no server UID (a draft
+   * not yet uploaded, a sent copy mirrored before IMAP has it, a move still in
+   * flight) carry no number from the old space and exist nowhere else: they are
+   * left exactly as they are and counted in `kept`. Optional — folder-sync falls
+   * back to a plain per-folder wipe when a storage impl omits it.
    */
-  invalidateFolderMembership?(folderId: string): Promise<{ unlinked: number; deleted: number }>;
+  invalidateFolderMembership?(folderId: string): Promise<{ unlinked: number; deleted: number; kept?: number }>;
 
   /**
    * Get all folders an email belongs to (with UIDs)
@@ -443,30 +446,20 @@ export interface IEmailStorage {
 
   /**
    * Save a pending operation (INSERT OR REPLACE by type+folder+uid)
-   * Returns the numeric rowid
+   * Returns the numeric rowid. See {@link PendingOperationInput} for the
+   * identity fields.
    */
-  savePendingOperation(op: {
-    type: string;
-    folderPath: string;
-    uid: number;
-    data?: any;
-    retryCount: number;
-  }): Promise<number>;
+  savePendingOperation(op: PendingOperationInput): Promise<number>;
 
   /**
    * Save multiple pending operations in a single transaction
    * Returns array of numeric rowids
    */
-  savePendingOperationsBatch(ops: Array<{
-    type: string;
-    folderPath: string;
-    uid: number;
-    data?: any;
-    retryCount: number;
-  }>): Promise<number[]>;
+  savePendingOperationsBatch(ops: PendingOperationInput[]): Promise<number[]>;
 
   /**
-   * Get all pending operations
+   * Get all pending operations. `uidValidity` / `messageId` null = not recorded
+   * (queued before v107); `createdAt` is unix seconds.
    */
   getPendingOperations(): Promise<Array<{
     id: number;
@@ -476,13 +469,36 @@ export interface IEmailStorage {
     data?: any;
     status: string;
     retryCount: number;
+    uidValidity?: number | null;
+    messageId?: string | null;
+    createdAt?: number;
   }>>;
+
+  /**
+   * id, folder, uid and Message-ID of rows — by row id, by Message-ID, or by
+   * (folder, uid) — without reading anything else. What the operation queue
+   * records about the message an action is for. Optional: a storage without it
+   * records no Message-ID (the queue then can only drop an action it cannot
+   * place after a UIDVALIDITY change).
+   */
+  getRowIdentities?(query: RowIdentityQuery): Promise<RowIdentity[]>;
+
+  /**
+   * Compare-and-set claim before execution: move each listed operation from
+   * 'pending' to 'executing' in one transaction and answer the ids that WERE
+   * still pending. A row discarded, dead-lettered or replaced since it was
+   * queued in memory is not claimed and must not be executed. Optional — the
+   * queue falls back to plain status writes for a storage without it.
+   */
+  claimPendingOperations?(ids: number[]): Promise<number[]>;
 
   /**
    * Durable backstop for `getPendingUids`: UIDs in `folderPath` that still have
    * a persisted pending operation (status pending/executing/failed). Covers the
    * windows where the in-memory queue is empty but SQLite is not — a dead-lettered
-   * op or a mid-drain (queue cleared for the batch). Read-only; no migration.
+   * op or a mid-drain (queue cleared for the batch). Only operations queued in
+   * the folder's CURRENT UID space count: after a UIDVALIDITY re-key the same
+   * number names another message. Read-only.
    */
   getPendingOperationUidsByFolder(folderPath: string): Promise<number[]>;
 
@@ -608,6 +624,16 @@ export interface IEmailStorage {
   updatePendingSendStatus(id: number, status: string): Promise<void>;
 
   /**
+   * Claim a send for ONE attempt: move it to 'executing' only if it is still
+   * 'pending' and due at `now` (unix seconds), in a single compare-and-set.
+   * True when this caller got it. Two drains that both saw the row as due can
+   * never both claim it, so one message is never handed to SMTP twice; a send
+   * cancelled, moved or already claimed in between is not claimed.
+   * Optional for stand-ins; the SQLite store implements it.
+   */
+  claimPendingSend?(id: number, now: number): Promise<boolean>;
+
+  /**
    * Move a send to the 'failed' (dead-letter) state, recording the error.
    */
   markPendingSendFailed(id: number, lastError: string): Promise<void>;
@@ -700,6 +726,31 @@ export interface IEmailStorage {
 }
 
 /**
+ * What a pending operation is persisted with. `uidValidity` is the folder's
+ * UIDVALIDITY the `uid` was read under (0 = the folder had none); `messageId`
+ * the message's Message-ID when it was queued. Omitted = not recorded (NULL).
+ */
+export interface PendingOperationInput {
+  type: string;
+  folderPath: string;
+  uid: number;
+  data?: any;
+  retryCount: number;
+  uidValidity?: number | null;
+  messageId?: string | null;
+}
+
+/** See IEmailStorage.getRowIdentities. */
+export type RowIdentityQuery = { ids: string[] } | { messageIds: string[] } | { folderId: string; uids: number[] };
+
+export interface RowIdentity {
+  id: string;
+  folderId: string;
+  uid: number | null;
+  messageId: string;
+}
+
+/**
  * A row from the pending_operations (IMAP retry) queue.
  */
 export interface PendingOperationRecord {
@@ -717,6 +768,10 @@ export interface PendingOperationRecord {
   serverResponse?: string | null;
   nextRetryAt?: number | null;
   createdAt: number;
+  /** The folder's UIDVALIDITY when queued; 0 = none yet; null = not recorded (pre-v107). */
+  uidValidity?: number | null;
+  /** The message's Message-ID when queued; null = not recorded. */
+  messageId?: string | null;
 }
 
 /**

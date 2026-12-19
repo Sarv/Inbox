@@ -2,11 +2,14 @@
 import { act } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { AccountSwitcher } from '../../../../src/components/AccountSwitcher';
+import { BackgroundSecurityBanner } from '../../../../src/components/BackgroundSecurityBanner';
 import { ConnectionDialog } from '../../../../src/components/ConnectionDialog';
 import { ConnectionSecurityBanner } from '../../../../src/components/ConnectionSecurityBanner';
 import { ConnectionSecuritySelect } from '../../../../src/components/ConnectionSecuritySelect';
 import { SmtpConfigForm } from '../../../../src/components/SmtpConfigForm';
-import { fire, render, settle, typeInto, type Mounted } from '../../../helpers/render';
+import { SERVER_CHANGE_REFUSAL, SERVER_FIXED_HINT } from '../../../../src/store/helpers';
+import { act as actAsync, fire, render, settle, typeInto, type Mounted } from '../../../helpers/render';
 
 // The account forms for connection security (CASA M-5). STARTTLS now REQUIRES
 // encryption, so a server without it only works with an explicit None — which
@@ -52,20 +55,52 @@ describe('ConnectionSecuritySelect', () => {
   // STARTTLS), so the connect fails for a reason the user cannot see.
   it('reports the choice with the matching default port for each server', () => {
     const onChange = vi.fn();
-    mounted = render(<ConnectionSecuritySelect server="imap" value="ssl" onChange={onChange} />);
+    mounted = render(<ConnectionSecuritySelect server="imap" host="mail.x.com" value="ssl" onChange={onChange} />);
     setSelect(mounted.byLabel('Incoming connection security'), 'starttls');
     expect(onChange).toHaveBeenLastCalledWith('starttls', 143);
-    mounted.rerender(<ConnectionSecuritySelect server="smtp" value="ssl" onChange={onChange} />);
+    mounted.rerender(<ConnectionSecuritySelect server="smtp" host="127.0.0.1" value="ssl" onChange={onChange} />);
     setSelect(mounted.byLabel('Sending connection security'), 'none');
     expect(onChange).toHaveBeenLastCalledWith('none', 25);
   });
 
   // Breaks: None is picked without being told the password can go unencrypted.
   it('says what None means, and only for None', () => {
-    mounted = render(<ConnectionSecuritySelect server="imap" value="starttls" onChange={vi.fn()} />);
+    mounted = render(<ConnectionSecuritySelect server="imap" host="127.0.0.1" value="starttls" onChange={vi.fn()} />);
     expect(text()).not.toContain('sent unencrypted');
-    mounted.rerender(<ConnectionSecuritySelect server="imap" value="none" onChange={vi.fn()} />);
+    mounted.rerender(<ConnectionSecuritySelect server="imap" host="127.0.0.1" value="none" onChange={vi.fn()} />);
     expect(text()).toContain('Your password and mail are sent unencrypted unless the server offers encryption');
+    expect(text()).toContain('allowed only for a mail server on this computer');
+  });
+
+  // CASA 4.1.2 (1.5.3). Breaks: None can be chosen for a remote server (main
+  // then refuses every connect), or a local bridge cannot choose it at all.
+  it('offers None only for a server on this computer', () => {
+    const noneOption = () => mounted!.find('option[value="none"]') as HTMLOptionElement;
+    mounted = render(<ConnectionSecuritySelect server="imap" host="mail.x.com" value="ssl" onChange={vi.fn()} />);
+    expect(noneOption().disabled).toBe(true);
+    expect(noneOption().textContent).toBe('None (only for a server on this computer)');
+    for (const host of ['127.0.0.1', 'localhost', '::1', ' 127.0.0.1 ']) {
+      mounted.rerender(<ConnectionSecuritySelect server="imap" host={host} value="ssl" onChange={vi.fn()} />);
+      expect(noneOption().disabled, host).toBe(false);
+      expect(noneOption().textContent, host).toBe('None (not recommended)');
+    }
+    for (const host of ['localhost.evil.example', '127.0.0.2', '']) {
+      mounted.rerender(<ConnectionSecuritySelect server="smtp" host={host} value="ssl" onChange={vi.fn()} />);
+      expect(noneOption().disabled, host).toBe(true);
+    }
+  });
+
+  // A saved account from before 1.5.3 (or a host just changed away from this
+  // computer). Breaks: the form shows None as if it will work, so the refusal
+  // only appears after Save; or the warning for a local server is shown instead.
+  it('says why a saved None for a remote server will not connect', () => {
+    mounted = render(<ConnectionSecuritySelect server="smtp" host="smtp.x.com" value="none" onChange={vi.fn()} />);
+    expect(mounted.find('[role="alert"]')?.textContent).toBe(
+      "Sarv Inbox connects to remote mail servers only over SSL/TLS or STARTTLS. Choose one of those in the account's server settings.",
+    );
+    expect(text()).not.toContain('sent unencrypted');
+    mounted.rerender(<ConnectionSecuritySelect server="smtp" host="smtp.x.com" value="starttls" onChange={vi.fn()} />);
+    expect(mounted.find('[role="alert"]')).toBeNull();
   });
 });
 
@@ -78,18 +113,23 @@ describe('SmtpConfigForm', () => {
 
   // Breaks: a saved None reads back as STARTTLS (it was read from `secure`
   // alone) and the next save turns it into a required upgrade.
+  // CASA 4.1.2 (1.5.3): a saved None for a remote server now also says why it
+  // will not connect.
   it('shows the saved choice, None included, and a legacy secure:false as STARTTLS', () => {
     state.smtpConfig = { host: 'smtp.x.com', port: 25, secure: false, security: 'none', username: 'me@x.com' };
     mounted = render(<SmtpConfigForm onVerified={vi.fn()} />);
     expect((mounted.byLabel('Sending connection security') as HTMLSelectElement).value).toBe('none');
+    expect(text()).toContain('Sarv Inbox connects to remote mail servers only over SSL/TLS or STARTTLS.');
     mounted.unmount();
     state.smtpConfig = { host: 'smtp.x.com', port: 587, secure: false, username: 'me@x.com' };
     mounted = render(<SmtpConfigForm onVerified={vi.fn()} />);
     expect((mounted.byLabel('Sending connection security') as HTMLSelectElement).value).toBe('starttls');
   });
 
+  // Changed deliberately (CASA 4.1.2, 1.5.3): None is offered only for a
+  // server on this computer, so this sends None to a local bridge.
   it('sends the choice itself, not just `secure`', async () => {
-    state.smtpConfig = { host: 'smtp.x.com', port: 465, secure: true, username: 'me@x.com' };
+    state.smtpConfig = { host: '127.0.0.1', port: 465, secure: true, username: 'me@x.com' };
     mounted = render(<SmtpConfigForm onVerified={vi.fn()} />);
     setSelect(mounted.byLabel('Sending connection security'), 'none');
     typeInto(mounted.find('input[type="password"]'), 'pw');
@@ -180,6 +220,43 @@ describe('ConnectionDialog (re-auth)', () => {
     await submitForm();
     expect(connect).toHaveBeenCalledWith(expect.objectContaining({ security: 'ssl', secure: true }));
   });
+
+  // 1.5.3. Breaks: re-authenticating with an edited server or user connects
+  // the open mailbox to it and saves the account again under a NEW id (a
+  // second account with an empty database after restart), or the dialog no
+  // longer reconnects the account it was opened for.
+  it('keeps the active account\'s user and server, and reconnects as its own id', async () => {
+    const review = vi.fn(async () => ({ success: true, data: { armed: true } }));
+    (window.electronAPI as unknown as { certificates: unknown }).certificates = { review };
+    const me = { id: 'acct-me', email: 'me@x.com', imapConfig: { host: 'mail.x.com', port: 143, username: 'me@x.com', security: 'starttls' } };
+    Object.assign(state, { accounts: [me], activeAccountId: me.id, imapConfig: null });
+    mounted = render(<ConnectionDialog />);
+
+    expect((mounted.byLabel('IMAP Server') as HTMLInputElement).readOnly).toBe(true);
+    expect((mounted.byLabel('IMAP Server') as HTMLInputElement).value).toBe('mail.x.com');
+    expect((mounted.byLabel('Email / Username') as HTMLInputElement).readOnly).toBe(true);
+    expect(text()).toContain(SERVER_FIXED_HINT);
+
+    typeInto(mounted.find('input[type="password"]'), 'new pw');
+    await submitForm();
+    expect(connect).toHaveBeenCalledWith(
+      expect.objectContaining({ host: 'mail.x.com', port: 143, username: 'me@x.com', password: 'newpw', security: 'starttls' }),
+      { accountId: 'acct-me' },
+    );
+    expect(review).toHaveBeenCalledWith('acct-me', 'imap');
+  });
+
+  // Breaks: a live config that names another server than the account's record
+  // (a stale one) is sent anyway.
+  it('refuses, before connecting, a server that is not the active account\'s', async () => {
+    const me = { id: 'acct-me', email: 'me@x.com', imapConfig: { host: 'mail.x.com', port: 993, username: 'me@x.com' } };
+    Object.assign(state, { accounts: [me], activeAccountId: me.id, imapConfig: { host: 'imap.elsewhere.example', port: 993, username: 'me@x.com' } });
+    mounted = render(<ConnectionDialog />);
+    typeInto(mounted.find('input[type="password"]'), 'pw');
+    await submitForm();
+    expect(connect).not.toHaveBeenCalled();
+    expect(text()).toContain(SERVER_CHANGE_REFUSAL);
+  });
 });
 
 describe('ConnectionSecurityBanner', () => {
@@ -245,6 +322,22 @@ describe('ConnectionSecurityBanner', () => {
     expect(text()).toContain("Can't send: the outgoing mail server's certificate is not trusted.");
   });
 
+  // CASA 4.1.2 (1.5.3). Breaks: a refused None for a remote server is
+  // headlined as "would not use encryption" or a certificate problem — sending
+  // the user to the wrong setting.
+  it('headlines a refused None for a remote server as such, for either server', () => {
+    const PLAIN = "Sarv Inbox connects to remote mail servers only over SSL/TLS or STARTTLS. Choose one of those in the account's server settings.";
+    Object.assign(state, { connectionSecurityIssue: PLAIN, connectionSecurityCode: 'PLAINTEXT_NOT_ALLOWED', smtpSecurityIssue: null, connected: false });
+    mounted = render(<ConnectionSecurityBanner onFix={vi.fn()} />);
+    expect(text()).toContain('Not connected: this account is set to connect without encryption.');
+    expect(text()).toContain(PLAIN);
+    expect(text()).not.toContain('would not use encryption');
+    mounted.unmount();
+    Object.assign(state, { connectionSecurityIssue: null, smtpSecurityIssue: PLAIN, smtpSecurityCode: 'PLAINTEXT_NOT_ALLOWED', connected: true });
+    mounted = render(<ConnectionSecurityBanner onFix={vi.fn()} />);
+    expect(text()).toContain("Can't send: the outgoing mail server is set to connect without encryption.");
+  });
+
   // Breaks: two different refusals on the two servers read as "the same way".
   it('spells out a sending refusal of a different kind', () => {
     Object.assign(state, {
@@ -265,5 +358,80 @@ describe('ConnectionSecurityBanner', () => {
     state.smtpSecurityIssue = 'The outgoing mail server y did not agree.';
     mounted.rerender(<ConnectionSecurityBanner onFix={vi.fn()} />);
     expect(text()).toContain('Not connected');
+  });
+});
+
+describe('an account not on screen that cannot connect securely (1.5.3)', () => {
+  const accounts = [{ id: 'acct-a', email: 'a@x.com' }, { id: 'acct-b', email: 'b@y.com' }, { id: 'acct-c', email: 'c@z.com' }];
+  const show = (marks: Record<string, string>, extra: Record<string, unknown> = {}) =>
+    Object.assign(state, { accounts, activeAccountId: 'acct-a', accountUnread: {}, selectAccount: vi.fn(), backgroundSecurityRefusals: marks, ...extra });
+  const settingsButton = () => [...mounted!.container.querySelectorAll('button')].find((b) => b.textContent?.includes('Account settings'))!;
+  const dismissButton = () => [...mounted!.container.querySelectorAll('button')].find((b) => b !== settingsButton())!;
+
+  // THE review finding. Breaks: nothing on screen says why the other account
+  // stopped receiving mail until the user switches to it — or the notice
+  // cannot take them to where it is fixed.
+  it('names the account and why, and links to Settings → Accounts', () => {
+    const onFix = vi.fn();
+    show({ 'acct-b': 'PLAINTEXT_NOT_ALLOWED' });
+    mounted = render(<BackgroundSecurityBanner onFix={onFix} />);
+    expect(text()).toContain("b@y.com isn't receiving mail: it is set to connect without encryption.");
+    expect(text()).toContain('Its existing mail is still available.');
+    fire(settingsButton(), 'click');
+    expect(onFix).toHaveBeenCalledOnce();
+  });
+
+  // Breaks: the account on screen is noticed twice (ConnectionSecurityBanner
+  // already speaks for it), or a removed account's mark is shown.
+  it('says nothing for the account on screen or an account that is gone', () => {
+    show({ 'acct-a': 'CERTIFICATE_UNTRUSTED', 'acct-gone': 'PLAINTEXT_NOT_ALLOWED' });
+    mounted = render(<BackgroundSecurityBanner onFix={vi.fn()} />);
+    expect(text()).toBe('');
+  });
+
+  // Breaks: dismissing hides the notice for good, so a second account that
+  // starts failing later is never mentioned.
+  it('stays dismissed for the same accounts, and comes back when another is refused', () => {
+    show({ 'acct-b': 'STARTTLS_UNAVAILABLE' });
+    mounted = render(<BackgroundSecurityBanner onFix={vi.fn()} />);
+    fire(dismissButton(), 'click');
+    expect(text()).toBe('');
+    mounted.rerender(<BackgroundSecurityBanner onFix={vi.fn()} />);
+    expect(text()).toBe('');
+    state.backgroundSecurityRefusals = { 'acct-b': 'STARTTLS_UNAVAILABLE', 'acct-c': 'CERTIFICATE_UNTRUSTED' };
+    mounted.rerender(<BackgroundSecurityBanner onFix={vi.fn()} />);
+    expect(text()).toContain("2 accounts aren't receiving mail because they can't connect securely: b@y.com, c@z.com.");
+    expect(text()).toContain('Their existing mail is still available.');
+  });
+
+  // Breaks: the switcher shows only "unread mail" for an account that is
+  // receiving none, or its mark has no tooltip (CLAUDE.md: every icon-only
+  // control) saying why and where to fix it.
+  it('marks the account in the switcher, with a tooltip, ahead of unread mail', async () => {
+    show({ 'acct-b': 'CERTIFICATE_UNTRUSTED' }, { accountUnread: { 'acct-c': 2 } });
+    mounted = render(<AccountSwitcher />);
+    // Collapsed: the security mark outranks "unread mail in another account".
+    expect(mounted.find('[aria-label="An account can\'t connect securely"]')).not.toBeNull();
+    expect(mounted.find('[aria-label="Unread mail in another account"]')).toBeNull();
+    fire(mounted.find('button')!, 'click');
+    const mark = mounted.find('[aria-label="Can\'t connect securely"]')!;
+    expect(mark).not.toBeNull();
+    expect(mark.closest('button')!.textContent).toContain('b@y.com');
+    expect(mounted.container.querySelectorAll('[aria-label="Can\'t connect securely"]')).toHaveLength(1);
+    vi.useFakeTimers();
+    try {
+      await actAsync(async () => { mark.dispatchEvent(new MouseEvent('mouseover', { bubbles: true })); });
+      await actAsync(async () => { vi.advanceTimersByTime(100); });
+    } finally { vi.useRealTimers(); }
+    expect(document.body.textContent).toContain("Not receiving mail: its mail server's certificate is not trusted. Open Settings → Accounts to change how it connects.");
+  });
+
+  // Breaks: the account on screen carries the mark as well as its banner.
+  it('never marks the account on screen', () => {
+    show({ 'acct-a': 'PLAINTEXT_NOT_ALLOWED' });
+    mounted = render(<AccountSwitcher />);
+    expect(mounted.find('[aria-label="An account can\'t connect securely"]')).toBeNull();
+    fire(mounted.find('button')!, 'click');
+    expect(mounted.find('[aria-label="Can\'t connect securely"]')).toBeNull();
   });
 });

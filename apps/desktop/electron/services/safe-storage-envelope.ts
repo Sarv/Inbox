@@ -14,7 +14,7 @@
  * before. Callers keep their own failure semantics (some throw on an
  * unreadable blob, some degrade) and their own error wording, passed in here.
  */
-import { errorClassName } from '@sarvinbox/core';
+import { errorClassName, type Logger } from '@sarvinbox/core';
 import { safeStorage } from 'electron';
 
 import { isOsBackedEncryption, storedEncryptionProtection } from './os-encryption';
@@ -107,4 +107,54 @@ export function isPlaintextEnvelope(buf: Buffer): boolean {
 /** Whether a sealed buffer is the safeStorage-encrypted form. */
 export function isEncryptedEnvelope(buf: Buffer): boolean {
   return startsWith(buf, MAGIC_ENC);
+}
+
+/**
+ * How a sealed buffer is protected, for a log line (never what it holds):
+ *  - `os-key-store`            ENC1 sealed by the OS key store: Keychain,
+ *                              DPAPI, or a Linux Secret Service / KWallet key (v11)
+ *  - `os-key-store-basic-text` ENC1 sealed by Linux `basic_text` (v10), whose
+ *                              key is public: NOT protected at rest
+ *  - `os-key-store-unverified` ENC1 whose Linux sealing cannot be told
+ *  - `marked-plaintext`        the PLAIN1 fallback, kept readable for recovery
+ *  - `unknown`                 neither envelope
+ */
+export type EnvelopeProtection =
+  | 'os-key-store'
+  | 'os-key-store-basic-text'
+  | 'os-key-store-unverified'
+  | 'marked-plaintext'
+  | 'unknown';
+
+export function envelopeProtection(buf: Buffer): EnvelopeProtection {
+  if (isPlaintextEnvelope(buf)) return 'marked-plaintext';
+  if (!isEncryptedEnvelope(buf)) return 'unknown';
+  const verdict = storedEncryptionProtection(buf.subarray(MAGIC_ENC.length, MAGIC_ENC.length + 3).toString('ascii'));
+  if (verdict === 'encrypted') return 'os-key-store';
+  return verdict === 'unprotected' ? 'os-key-store-basic-text' : 'os-key-store-unverified';
+}
+
+/** The secret stores whose first opening in a run is logged. */
+export type AuditedSecretStore =
+  | 'credential vault'
+  | 'database key'
+  | 'OAuth token store'
+  | 'AI key store'
+  | 'saved IMAP sign-in';
+
+const openedThisRun = new Set<AuditedSecretStore>();
+
+/**
+ * Write ONE line the first time in this process that `store` is opened
+ * (unsealed), naming the store and how it was protected — the OS key store or
+ * the marked plaintext fallback (`envelopeProtection`). CASA 6.7.1: access to
+ * the OS key store is recorded. Never the secret, never a path. Later opens in
+ * the same run write nothing: the credential vault is opened on every connect,
+ * and a line per read would be noise in app.log. Call it only after the
+ * envelope opened; a store that cannot be opened logs its own refusal.
+ */
+export function noteFirstUnseal(log: Pick<Logger, 'info'>, store: AuditedSecretStore, sealed: Buffer): void {
+  if (openedThisRun.has(store)) return;
+  openedThisRun.add(store);
+  log.info(`[SecretAccess] Opened the ${store} (first time this run): protection=${envelopeProtection(sealed)}`);
 }

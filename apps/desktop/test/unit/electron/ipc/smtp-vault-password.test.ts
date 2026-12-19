@@ -11,8 +11,14 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const h = vi.hoisted(() => ({
   handlers: new Map<string, (...a: any[]) => any>(),
+  /** False: main's account registry cannot be read. */
+  registryReadable: true,
   connect: vi.fn(async (_cfg: Record<string, unknown>) => {}),
   smtpClient: null as unknown,
+  /** The account whose sending slot smtp:connect fills (main's active account). */
+  current: 'acct-a',
+  /** Main's account registry. */
+  registry: [] as Array<Record<string, unknown>>,
 }));
 
 vi.mock('electron', () => ({
@@ -35,7 +41,13 @@ vi.mock('@sarvinbox/core', async (orig) => ({
   createLogger: () => ({ info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() }),
 }));
 vi.mock('../../../../electron/services/core-db', async () => await import('../../../../electron/services/__testing__/fake-core-db'));
-vi.mock('../../../../electron/services/accounts-registry', () => ({ readRegistryAccounts: () => [] }));
+vi.mock('../../../../electron/services/accounts-registry', () => ({
+  readRegistryAccounts: () => {
+    if (!h.registryReadable) throw new Error('SQLITE_CANTOPEN');
+    return h.registry;
+  },
+  registryAccountEmail: () => '',
+}));
 vi.mock('../../../../electron/shared', () => ({
   getStorage: vi.fn(() => null),
   getStorageFor: vi.fn(),
@@ -46,9 +58,12 @@ vi.mock('../../../../electron/shared', () => ({
   setSmtpClient: vi.fn(),
   setSmtpClientFor: vi.fn(),
   getMainWindow: vi.fn(),
-  getCurrentAccountId: vi.fn(() => 'acct-1'),
+  getCurrentAccountId: vi.fn(() => h.current),
 }));
-vi.mock('../../../../electron/services/oauth-service', () => ({ getValidAccessToken: vi.fn(async () => 'tok') }));
+vi.mock('../../../../electron/services/oauth-service', () => ({
+  getValidAccessToken: vi.fn(async () => 'tok'),
+  getAccessTokenForMailHost: vi.fn(async () => 'oauth-token'),
+}));
 vi.mock('../../../../electron/services/unified-pipeline-service', () => ({ getPipelineUserName: vi.fn(() => 'Me') }));
 vi.mock('../../../../electron/services/outbox-service', () => ({
   getOutboxQueue: vi.fn(),
@@ -66,16 +81,31 @@ vi.mock('../../../../electron/services/accounts-runtime', () => ({
 vi.mock('../../../../electron/services/pgp-service', () => ({ sendTransformFor: vi.fn() }));
 vi.mock('../../../../electron/ipc/follow-up-handlers', () => ({ recordFollowUpForSend: vi.fn() }));
 
-import { registerSmtpHandlers } from '../../../../electron/ipc/smtp-handlers';
+import { connectSavedSendingAccount, registerSmtpHandlers, SEND_ACCOUNT_UNAVAILABLE_MESSAGE } from '../../../../electron/ipc/smtp-handlers';
 import { resetFakeCoreDb, state as dbState } from '../../../../electron/services/__testing__/fake-core-db';
 import { ensureAccountRuntime } from '../../../../electron/services/accounts-runtime';
+import { getAccessTokenForMailHost } from '../../../../electron/services/oauth-service';
 import { getAccountSecrets, setAccountSecrets } from '../../../../electron/services/secure-credential-store';
 import { captureRegistryForLegacyBinding } from '../../../../electron/services/vault-credentials';
+import { getSmtpClientFor, setSmtpClientFor } from '../../../../electron/shared';
 
 const SAVED = { host: 'smtp.x.com', port: 465, secure: true, username: 'a@x.com', authMethod: 'password' };
+/** The registry row of an account sending with `smtp`. */
+const rowOf = (id: string, smtp: Record<string, unknown> = SAVED) => ({
+  id, email: smtp.username, imapConfig: { host: 'imap.x.com', port: 993, username: smtp.username }, smtpConfig: smtp, smtpConfigured: true,
+});
 
+// Changed deliberately (CASA 3.1.4, connect-owner.ts): smtp:connect used to
+// take the password of whichever account the window named ('acct-a') while
+// main's active account was another ('acct-1'), with nothing in the registry.
+// That IS the gap: a saved password now goes only to the account whose sending
+// slot the connect fills (the active one, or the one smtp:connectFor names),
+// for its own user name and server as the registry records them.
 beforeEach(async () => {
   resetFakeCoreDb();
+  h.registryReadable = true;
+  h.current = 'acct-a';
+  h.registry = [rowOf('acct-a')];
   h.handlers.clear();
   h.connect.mockReset().mockResolvedValue(undefined);
   h.smtpClient = { connect: h.connect, isConnected: () => false };
@@ -107,6 +137,8 @@ describe('smtp:connect', () => {
 
   // Breaks: a nodemailer "Missing credentials" stack instead of a clear message.
   it('fails clearly when nothing is saved', async () => {
+    h.current = 'acct-b';
+    h.registry = [rowOf('acct-a'), rowOf('acct-b', { ...SAVED, username: 'b@x.com' })];
     const res = await h.handlers.get('smtp:connect')!({}, { ...SAVED, username: 'b@x.com' }, 'acct-b');
     expect(res).toEqual({ success: false, error: 'No sending password saved for smtp.x.com — set up sending for this account.' });
     expect(h.connect).not.toHaveBeenCalled();
@@ -116,7 +148,11 @@ describe('smtp:connect', () => {
   // that IS saved, and the app must not send it to a server nothing vouches for.
   it('asks for the password when nothing says which server a saved one is for', async () => {
     dbState.blobs.set('secure-credentials', Buffer.from(`PLAIN1:${JSON.stringify({ 'acct-orphan': { smtp: { password: 'old-pw' } } })}`));
+    // An account configured after this run started: no startup record of it.
+    h.registry = [];
     captureRegistryForLegacyBinding();
+    h.registry = [rowOf('acct-orphan')];
+    h.current = 'acct-orphan';
     const res = await h.handlers.get('smtp:connect')!({}, SAVED, 'acct-orphan');
     expect(res).toEqual({
       success: false,
@@ -133,6 +169,14 @@ describe('smtp:connect', () => {
     h.connect.mockRejectedValueOnce(refusal);
     const res = await h.handlers.get('smtp:connect')!({}, SAVED, 'acct-a');
     expect(res).toEqual({ success: false, error: refusal.message, code: 'STARTTLS_UNAVAILABLE' });
+  });
+
+  // CASA 4.1.2 (1.5.3): None for a remote sending server, refused in core
+  // before any socket opened. Breaks: mail waits in the Outbox with no reason
+  // shown, because the window cannot tell this refusal from any other.
+  it('tags a refused None for a remote server so the window can explain it', async () => {
+    h.connect.mockRejectedValueOnce(Object.assign(new Error("Sarv Inbox connects to remote mail servers only over SSL/TLS or STARTTLS. Choose one of those in the account's server settings."), { code: 'PLAINTEXT_NOT_ALLOWED' }));
+    expect(await h.handlers.get('smtp:connect')!({}, SAVED, 'acct-a')).toEqual({ success: false, error: "Sarv Inbox connects to remote mail servers only over SSL/TLS or STARTTLS. Choose one of those in the account's server settings.", code: 'PLAINTEXT_NOT_ALLOWED' });
   });
 
   it('does not tag other failures', async () => {
@@ -160,10 +204,14 @@ describe('smtp:connectFor (multi-account send-as)', () => {
   // (a removed account the renderer still names) went ahead — the runtime
   // slot was "ensured" without looking at the answer, the vault was read and
   // the server dialled for an account that no longer exists here.
+  // Changed deliberately (1.5.3): the refusal is fixed words now. It used to
+  // name the account by its id, which spells the owner's address, in the
+  // composer and in its callers' log lines.
   it('refuses an account whose runtime cannot be opened, before reading the vault or dialling', async () => {
     vi.mocked(ensureAccountRuntime).mockResolvedValueOnce(null);
     const res = await h.handlers.get('smtp:connectFor')!({}, 'acct-gone', SAVED);
-    expect(res).toEqual({ success: false, error: 'Account acct-gone is not available' });
+    expect(res).toEqual({ success: false, error: SEND_ACCOUNT_UNAVAILABLE_MESSAGE });
+    expect(JSON.stringify(res)).not.toContain('acct-gone');
     expect(ensureAccountRuntime).toHaveBeenCalledWith('acct-gone');
     expect(h.connect).not.toHaveBeenCalled();
   });
@@ -227,7 +275,9 @@ describe('smtp:connect — the transport saved with the password', () => {
   // such a password (possibly a compromised window's, for an account the app
   // had not used yet) decides how it is sent.
   it('binds a legacy entry with no registry record strict, refusing a looser connect', async () => {
+    h.registry = [];
     captureRegistryForLegacyBinding();
+    h.registry = [rowOf('acct-a')];
     dbState.blobs.set('secure-credentials', Buffer.from(`PLAIN1:${JSON.stringify({ 'acct-a': { smtp: { password: 'smtp-pw', host: 'smtp.x.com' } } })}`));
     const res = await h.handlers.get('smtp:connect')!({}, UNENCRYPTED, 'acct-a');
     expect(res).toMatchObject({ success: false, error: expect.stringContaining('Re-enter your password') });
@@ -271,5 +321,82 @@ describe('smtp:connectFor — the transport saved with the password', () => {
     await setAccountSecrets('acct-a', { smtp: { password: 'smtp-pw', host: 'smtp.x.com', allowPlaintext: true } });
     expect(await h.handlers.get('smtp:connectFor')!({}, 'acct-a', SAVED)).toEqual({ success: true });
     expect((await getAccountSecrets('acct-a'))?.smtp?.allowPlaintext).toBe(false);
+  });
+});
+
+// Breaks: THE regression (1.5.3 review). A send held, scheduled or retrying in
+// an account that is NOT the active one never left: nothing connected that
+// account's sending (only the cross-account composer did, and after a restart
+// nothing at all). The outbox now connects it from MAIN's records — the
+// settings the account sends with, and that account's OWN saved password or
+// sign-in, never another account's (CASA 3.1.4).
+describe('connectSavedSendingAccount — the outbox connects another account\'s sending', () => {
+  const B = { ...SAVED, username: 'b@x.com' };
+  beforeEach(async () => {
+    h.registry = [rowOf('acct-a'), rowOf('acct-b', B)];
+    await setAccountSecrets('acct-b', { smtp: { password: 'b-pw', host: 'smtp.x.com' } });
+  });
+
+  it('connects acct-b with its own saved settings and password, into acct-b\'s slot', async () => {
+    expect(await connectSavedSendingAccount('acct-b')).toBe(true);
+    expect(h.connect).toHaveBeenCalledTimes(1);
+    expect(h.connect).toHaveBeenCalledWith(expect.objectContaining({ host: 'smtp.x.com', username: 'b@x.com', password: 'b-pw' }));
+    expect(setSmtpClientFor).toHaveBeenCalledWith('acct-b', expect.anything());
+  });
+
+  // Breaks (CASA 3.1.4): with nothing saved for acct-b, the active account's
+  // saved password is used for acct-b's sending.
+  it('never uses another account\'s saved password', async () => {
+    // acct-c sends with acct-a's own user name and server, and has nothing saved.
+    h.registry = [rowOf('acct-a'), rowOf('acct-c')];
+    await expect(connectSavedSendingAccount('acct-c')).rejects.toThrow(/No sending password saved/);
+    expect(h.connect).not.toHaveBeenCalled();
+    expect(setSmtpClientFor).not.toHaveBeenCalled();
+  });
+
+  // An OAuth account sends through its provider, with its own sign-in.
+  it('connects an OAuth account to its provider\'s sending server with its own sign-in', async () => {
+    const { accountIdFor } = await import('@sarvinbox/core');
+    const id = accountIdFor('b@gmail.com', 'imap.gmail.com');
+    h.registry = [rowOf('acct-a'), {
+      id, email: 'b@gmail.com', smtpConfig: null, smtpConfigured: false,
+      imapConfig: { host: 'imap.gmail.com', port: 993, username: 'b@gmail.com', authMethod: 'oauth2', oauthProvider: 'gmail' },
+    }];
+
+    expect(await connectSavedSendingAccount(id)).toBe(true);
+    expect(getAccessTokenForMailHost).toHaveBeenCalledWith('gmail', 'b@gmail.com', 'smtp', 'smtp.gmail.com');
+    expect(h.connect).toHaveBeenCalledWith(expect.objectContaining({ host: 'smtp.gmail.com', username: 'b@gmail.com', accessToken: 'oauth-token' }));
+  });
+
+  it.each([
+    ['is not configured', () => { h.registry = [rowOf('acct-a')]; }],
+    ['never set up sending', () => { h.registry = [rowOf('acct-a'), { ...rowOf('acct-b', B), smtpConfigured: false }]; }],
+    ['cannot be opened', () => { vi.mocked(ensureAccountRuntime).mockResolvedValueOnce(null); }],
+  ])('answers false, and dials nothing, for an account that %s', async (_label, arrange) => {
+    arrange();
+    expect(await connectSavedSendingAccount('acct-b')).toBe(false);
+    expect(h.connect).not.toHaveBeenCalled();
+  });
+
+  // An unreadable registry is not "no account": it throws, and nothing is dialled.
+  it('throws when the account registry cannot be read', async () => {
+    h.registryReadable = false;
+    await expect(connectSavedSendingAccount('acct-b')).rejects.toThrow();
+    expect(h.connect).not.toHaveBeenCalled();
+  });
+
+  // Idempotent: an account whose sending is already up is left as it is.
+  it('leaves an account that is already connected alone', async () => {
+    vi.mocked(getSmtpClientFor).mockReturnValueOnce({ isConnected: () => true } as never);
+    expect(await connectSavedSendingAccount('acct-b')).toBe(true);
+    expect(h.connect).not.toHaveBeenCalled();
+  });
+
+  // Transient: the server is unreachable. Thrown (the outbox waits and tries
+  // again), and acct-b's slot is not filled with a dead client.
+  it('throws when the server cannot be reached, leaving the slot empty', async () => {
+    h.connect.mockRejectedValueOnce(new Error('connect ETIMEDOUT'));
+    await expect(connectSavedSendingAccount('acct-b')).rejects.toThrow(/ETIMEDOUT/);
+    expect(setSmtpClientFor).not.toHaveBeenCalled();
   });
 });

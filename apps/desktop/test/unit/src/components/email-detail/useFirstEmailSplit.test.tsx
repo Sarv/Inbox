@@ -82,7 +82,7 @@ const bridgeWith = (answers: Record<string, FirstSplitGetResult | 'fail' | Defer
     get: vi.fn(async (accountId: string, threadId: string, options?: { withSource?: boolean }) => {
       gets.push({ accountId, threadId, options });
       const answer = answers[threadId];
-      if (!answer || answer === 'fail') return { success: false, error: 'Account acct-z is not available' };
+      if (!answer || answer === 'fail') return { success: false, error: 'This account is not available right now.' };
       // A fresh object per answer, as IPC delivers it (structured clone).
       if ('promise' in answer) return { success: true, data: structuredClone(await answer.promise) };
       return { success: true, data: structuredClone(answer) };

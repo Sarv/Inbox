@@ -45,8 +45,16 @@ import { pushFlagToServer } from './flag-push';
 
 const logger = createLogger('extension-workflow-runner');
 
-/** Per-message tracing (SARV_DEBUG_EXTENSIONS=1). Off by default: this is a hot path on a first sync. */
-const DEBUG_RUNNER = extensionDebugEnabled();
+/**
+ * Per-message tracing (SARV_DEBUG_EXTENSIONS=1). Off by default: this is a hot
+ * path on a first sync. Read once, on first use, never while the module loads:
+ * a release clears the variable at startup (release-debug-boot.ts), and a
+ * bundler may load this module before that runs.
+ */
+let debugRunner: boolean | undefined;
+function runnerDebugOn(): boolean {
+  return (debugRunner ??= extensionDebugEnabled());
+}
 
 /**
  * How many messages may wait for extension processing at once.
@@ -161,7 +169,7 @@ async function runOne(message: QueuedMessage): Promise<void> {
     await pushFlagToServer(storage, email, change);
   }
 
-  if (DEBUG_RUNNER) {
+  if (runnerDebugOn()) {
     logger.debug(
       `${message.stage} ${email.id} acct=${accountLogLabel(getAccountIdForStorage(storage), 'active')} ` +
         `workflows=${results.size} tags=${plan.changed ? plan.tags : 'unchanged'}`

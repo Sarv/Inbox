@@ -274,8 +274,11 @@ describe('drafts:delete — the scan it puts on the wire', () => {
 
     const res = await callDelete();
 
-    expect(deleteEmail).toHaveBeenCalledWith('Drafts', 41);
-    expect(res).toMatchObject({ success: true, imap: false, queued: 1 });
+    expect(deleteEmail).toHaveBeenCalledWith('Drafts', 41, '<d1@x>'); // CHANGED: + the draft's Message-ID, so the queue can find it again after a UIDVALIDITY reset
+    // CHANGED: the row with no UID is queued too, by its Message-ID alone (the
+    // scan that would have found it died); before, it was left to re-sync.
+    expect(deleteEmail).toHaveBeenCalledWith('Drafts', 0, '<d2@x>');
+    expect(res).toMatchObject({ success: true, imap: false, queued: 2 });
     rows.length = 1;
     rows[0] = { message_id: '<d1@x>', uid: 0 };
   });

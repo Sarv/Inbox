@@ -67,7 +67,7 @@ interface ApprovedCertificate {
 }
 
 /** Why a connect was refused before any credential was sent. */
-type SecurityRefusalCode = 'STARTTLS_UNAVAILABLE' | 'CERTIFICATE_UNTRUSTED';
+type SecurityRefusalCode = 'STARTTLS_UNAVAILABLE' | 'CERTIFICATE_UNTRUSTED' | 'PLAINTEXT_NOT_ALLOWED';
 
 interface AntivirusConfigureRequest {
   challenge: string;
@@ -689,12 +689,12 @@ contextBridge.exposeInMainWorld('electronAPI', {
     // Persist-first undo-send: enqueue held (durable) → commit when the undo
     // window elapses, or cancel on Undo. See smtp-handlers for the crash-safety.
     sendWithUndo: (options: SendEmailOptions, undoDelayMs: number) => ipcRenderer.invoke('smtp:sendWithUndo', options, undoDelayMs),
-    commitSend: (id: number, accountId?: string) => ipcRenderer.invoke('smtp:commitSend', id, accountId),
-    cancelSend: (id: number, accountId?: string) => ipcRenderer.invoke('smtp:cancelSend', id, accountId),
+    commitSend: (id: number, accountId: string | null) => ipcRenderer.invoke('smtp:commitSend', id, accountId),
+    cancelSend: (id: number, accountId: string | null) => ipcRenderer.invoke('smtp:cancelSend', id, accountId),
     // Send later. sendAt is a UTC epoch in SECONDS (the renderer converts from
     // the reader's local pick); reschedule/cancel go through the same outbox.
     scheduleSend: (options: SendEmailOptions, sendAt: number) => ipcRenderer.invoke('smtp:scheduleSend', options, sendAt),
-    rescheduleSend: (id: number, sendAt: number, accountId?: string) =>
+    rescheduleSend: (id: number, sendAt: number, accountId: string | null) =>
       ipcRenderer.invoke('smtp:rescheduleSend', id, sendAt, accountId),
   },
 
@@ -873,11 +873,11 @@ contextBridge.exposeInMainWorld('electronAPI', {
   // Outbox (SMTP send retry queue) + IMAP operation dead-letter queue
   outbox: {
     list: () => ipcRenderer.invoke('outbox:list'),
-    get: (id: number) => ipcRenderer.invoke('outbox:get', id),
+    get: (id: number, accountId: string | null) => ipcRenderer.invoke('outbox:get', id, accountId),
     counts: () => ipcRenderer.invoke('outbox:counts'),
-    retry: (id: number) => ipcRenderer.invoke('outbox:retry', id),
+    retry: (id: number, accountId: string | null) => ipcRenderer.invoke('outbox:retry', id, accountId),
     retryAll: () => ipcRenderer.invoke('outbox:retryAll'),
-    delete: (id: number) => ipcRenderer.invoke('outbox:delete', id),
+    delete: (id: number, accountId: string | null) => ipcRenderer.invoke('outbox:delete', id, accountId),
     discardAll: () => ipcRenderer.invoke('outbox:discardAll'),
     // Live signal that the outbox changed (enqueue/sent/failed/drained/deleted).
     onChanged: (callback: () => void) => {
@@ -890,8 +890,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
     counts: () => ipcRenderer.invoke('opqueue:counts'),
     failed: () => ipcRenderer.invoke('opqueue:failed'),
     retry: () => ipcRenderer.invoke('opqueue:retry'),
-    retryOne: (id: number) => ipcRenderer.invoke('opqueue:retryOne', id),
-    delete: (id: number) => ipcRenderer.invoke('opqueue:delete', id),
+    retryOne: (id: number, accountId: string | null) => ipcRenderer.invoke('opqueue:retryOne', id, accountId),
+    delete: (id: number, accountId: string | null) => ipcRenderer.invoke('opqueue:delete', id, accountId),
     discardAll: () => ipcRenderer.invoke('opqueue:discardAll'),
   },
 
@@ -1096,12 +1096,6 @@ contextBridge.exposeInMainWorld('electronAPI', {
 
   // Email Agent operations (behavior tracking, decisions, learning)
   agent: {
-    logAction: (emailId: string, actionType: string, options?: {
-      threadId?: string; actionValue?: string; source?: string; senderAddress?: string;
-    }) => ipcRenderer.invoke('agent:logAction', emailId, actionType, options),
-    logActionBatch: (actions: Array<{
-      emailId: string; actionType: string; threadId?: string; actionValue?: string; source?: string; senderAddress?: string;
-    }>) => ipcRenderer.invoke('agent:logActionBatch', actions),
     getRecentActions: (limit?: number, since?: number) =>
       ipcRenderer.invoke('agent:getRecentActions', limit, since),
     getActionsByEmail: (emailId: string) =>
@@ -1727,13 +1721,26 @@ export interface ElectronAPI {
     connectFor: (accountId: string, config: SMTPConfig) => Promise<{ success: boolean; error?: string; code?: SecurityRefusalCode }>;
     disconnect: () => Promise<{ success: boolean; error?: string }>;
     isConnected: () => Promise<{ success: boolean; data?: boolean; error?: string }>;
-    send: (options: SendEmailOptions) => Promise<{ success: boolean; queued?: boolean; messageId?: string; error?: string }>;
-    /** `code` 'locked': the send asked to be signed with a key still locked this session; nothing was queued. */
-    sendWithUndo: (options: SendEmailOptions, undoDelayMs: number) => Promise<{ success: boolean; id?: number; error?: string; code?: 'locked' }>;
-    commitSend: (id: number, accountId?: string) => Promise<{ success: boolean; failed?: number; deferred?: boolean }>;
-    cancelSend: (id: number, accountId?: string) => Promise<{ success: boolean; cancelled: boolean; error?: string }>;
-    scheduleSend: (options: SendEmailOptions, sendAt: number) => Promise<{ success: boolean; id?: number; error?: string; code?: 'locked' }>;
-    rescheduleSend: (id: number, sendAt: number, accountId?: string) => Promise<{ success: boolean; moved: boolean; error?: string }>;
+    /**
+     * `code` 'attachment': nothing was queued, and `error` is a plain note saying why — the user
+     * declined main's question about an attachment (a program, or a file whose contents don't
+     * match its type), or an attachment carried no file content.
+     */
+    send: (options: SendEmailOptions) => Promise<{ success: boolean; queued?: boolean; messageId?: string; error?: string; code?: 'attachment' }>;
+    /**
+     * `code` 'locked': the send asked to be signed with a key still locked this session; nothing was queued.
+     * 'attachment': as for `send`; `error` is the plain note, naming the file when there is one.
+     * `id` is a row of `accountId`'s outbox (decided by main): name that account to commit or cancel it.
+     */
+    sendWithUndo: (options: SendEmailOptions, undoDelayMs: number) => Promise<{ success: boolean; id?: number; accountId?: string; error?: string; code?: 'locked' | 'attachment' }>;
+    /**
+     * What became of THAT held send: sent/queued/deferred are success; failed, notFound and unavailable are not.
+     * Every action on an outbox row names the account whose row it is; none named is refused.
+     */
+    commitSend: (id: number, accountId: string | null) => Promise<CommitSendResult>;
+    cancelSend: (id: number, accountId: string | null) => Promise<{ success: boolean; cancelled: boolean; error?: string }>;
+    scheduleSend: (options: SendEmailOptions, sendAt: number) => Promise<{ success: boolean; id?: number; accountId?: string; error?: string; code?: 'locked' | 'attachment' }>;
+    rescheduleSend: (id: number, sendAt: number, accountId: string | null) => Promise<{ success: boolean; moved: boolean; error?: string }>;
   };
   unsubscribe: {
     run: (
@@ -1764,6 +1771,7 @@ export interface ElectronAPI {
     saveAttachment: (emailId: string, accountId: string | undefined, index: number) => Promise<PgpIpcResult<{ saved: boolean; filePath?: string; notScanned?: boolean }>>;
   };
   dialog: {
+    /** The files to attach: a program, or a file that is not its type, only after the user's yes in main's dialog. */
     pickFiles: () => Promise<{ success: boolean; data?: Array<{ filename: string; content: string; contentType: string; encoding: 'base64'; size: number }>; error?: string }>;
   };
   signatures: {
@@ -1910,11 +1918,11 @@ export interface ElectronAPI {
   };
   outbox: {
     list: () => Promise<{ success: boolean; data?: OutboxSend[]; error?: string }>;
-    get: (id: number) => Promise<{ success: boolean; data?: OutboxPreview; error?: string }>;
+    get: (id: number, accountId: string | null) => Promise<{ success: boolean; data?: OutboxPreview; error?: string }>;
     counts: () => Promise<{ success: boolean; data?: { pending: number; failed: number }; error?: string }>;
-    retry: (id: number) => Promise<{ success: boolean; data?: OutboxRetryResult; error?: string }>;
+    retry: (id: number, accountId: string | null) => Promise<{ success: boolean; data?: OutboxRetryResult; error?: string; notFound?: boolean }>;
     retryAll: () => Promise<{ success: boolean; data?: { retried: number; connected: boolean; drained: { sent: number; queued: number; failed: number } }; error?: string }>;
-    delete: (id: number) => Promise<{ success: boolean; error?: string }>;
+    delete: (id: number, accountId: string | null) => Promise<{ success: boolean; error?: string }>;
     discardAll: () => Promise<{ success: boolean; data?: { removed: number }; error?: string }>;
     onChanged: (callback: () => void) => () => void;
   };
@@ -1922,8 +1930,8 @@ export interface ElectronAPI {
     counts: () => Promise<{ success: boolean; data?: { pending: number; failed: number }; error?: string }>;
     failed: () => Promise<{ success: boolean; data?: FailedOperation[]; error?: string }>;
     retry: () => Promise<{ success: boolean; data?: { retried: number }; error?: string }>;
-    retryOne: (id: number) => Promise<{ success: boolean; data?: { retried: number }; error?: string }>;
-    delete: (id: number) => Promise<{ success: boolean; error?: string }>;
+    retryOne: (id: number, accountId: string | null) => Promise<{ success: boolean; data?: { retried: number }; error?: string }>;
+    delete: (id: number, accountId: string | null) => Promise<{ success: boolean; error?: string }>;
     discardAll: () => Promise<{ success: boolean; data?: { removed: number }; error?: string }>;
   };
   accounts: {
@@ -1950,7 +1958,8 @@ export interface ElectronAPI {
     unifiedCategoryCounts: (accountIds: string[], mode?: 'unread' | 'total') => Promise<{ success: boolean; data?: Record<string, number>; error?: string }>;
     unifiedSearch: (opts: { accountIds: string[]; searchQuery: any; limit?: number; offset?: number }) => Promise<{ success: boolean; data?: EmailRecord[]; total?: number; error?: string }>;
     unreadSummary: (accountIds: string[]) => Promise<{ success: boolean; data?: Array<{ accountId: string; unread: number }>; error?: string }>;
-    backgroundSync: (opts: { accountId: string; config: any }) => Promise<{ success: boolean; data?: { unread: number; skipped?: boolean }; error?: string }>;
+    /** `code` with `retryable: false`: refused before any credential was sent (an untrusted certificate, a STARTTLS refusal, None to a remote server). */
+    backgroundSync: (opts: { accountId: string; config: any }) => Promise<{ success: boolean; data?: { unread: number; skipped?: boolean }; error?: string; retryable?: boolean; code?: SecurityRefusalCode }>;
   };
   appSettings: {
     /** SYNCHRONOUS — every managed setting as { localStorageKey: rawStringValue }. */
@@ -2051,12 +2060,6 @@ export interface ElectronAPI {
     }>;
   };
   agent: {
-    logAction: (emailId: string, actionType: string, options?: {
-      threadId?: string; actionValue?: string; source?: string; senderAddress?: string;
-    }) => Promise<{ success: boolean; error?: string }>;
-    logActionBatch: (actions: Array<{
-      emailId: string; actionType: string; threadId?: string; actionValue?: string; source?: string; senderAddress?: string;
-    }>) => Promise<{ success: boolean; count?: number; error?: string }>;
     getRecentActions: (limit?: number, since?: number) =>
       Promise<{ success: boolean; data?: any[]; error?: string }>;
     getActionsByEmail: (emailId: string) =>
@@ -2419,6 +2422,8 @@ export interface SpammerRecord {
  */
 export interface OutboxSend {
   id: number;
+  /** The account whose outbox row this is (null before any account is active): name it on every action on the row. */
+  accountId: string | null;
   to: string;
   subject: string;
   status: string; // 'pending' | 'executing' | 'failed'
@@ -2452,6 +2457,21 @@ export interface OutboxPreview {
 }
 
 /** Outcome the main process reports after a manual single-send retry. */
+/** `smtp:commitSend`'s answer: the fate of the one held send it released. */
+export interface CommitSendResult {
+  success: boolean;
+  outcome?: 'sent' | 'queued' | 'failed' | 'deferred';
+  /** The outbox still has it and will send it; releasing the hold failed. */
+  deferred?: boolean;
+  /** 1 when the send was refused for good (it waits in the Outbox as failed). */
+  failed?: number;
+  /** No such send in that account's outbox: nothing was released. */
+  notFound?: boolean;
+  /** The sending account's outbox is not open: nothing was released. */
+  unavailable?: boolean;
+  error?: string;
+}
+
 export interface OutboxRetryResult {
   outcome: 'sent' | 'queued' | 'failed';
   connected: boolean;
@@ -2464,6 +2484,8 @@ export interface OutboxRetryResult {
  */
 export interface FailedOperation {
   id: number;
+  /** The account whose operation row this is (null before any account is active): name it on every action on the row. */
+  accountId: string | null;
   type: string;
   folderPath: string;
   uid: number;

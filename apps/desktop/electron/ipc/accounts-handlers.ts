@@ -18,10 +18,10 @@
  * is active on launch, so no account can grab the primary's database.
  */
 import type { EmailRecord, SearchQuery, ViewFilter } from '@sarvinbox/core';
-import { accountLogLabel, createLogger, errorDiagnostic, redactAccountIds } from '@sarvinbox/core';
+import { accountLogLabel, createLogger, errorDiagnostic, failureCause, redactAccountIds } from '@sarvinbox/core';
 import { ipcMain } from 'electron';
 
-import { takeVerifiedAccount } from '../services/account-add-proof';
+import { hasVerifiedAccount, settleVerifiedAccount, takeVerifiedAccount } from '../services/account-add-proof';
 import { settleRevocation, type AccountRevocation } from '../services/account-revocation';
 import {
   clearAccountRemoved,
@@ -30,13 +30,14 @@ import {
   markAccountRemoved,
   oauthIdentityOf,
   readRegistryAccounts,
+  readRegistryActiveAccountId,
   upsertRegistryAccounts,
   removeRegistryAccount,
   getRegistryActiveAccountId,
   setRegistryActiveAccountId,
+  writeRegistryActiveAccountId,
   getAllAppSettings,
-  setAppSetting,
-  deleteAppSetting,
+  writeAppSetting,
   type RegistryAccount,
 } from '../services/accounts-registry';
 import { ensureAccountRuntime, loadPrimaryAccountId, savePrimaryAccountId, clearPrimaryAccountId, accountInboxUnread, rekeyAccount, deleteAccountData, legacyDbExists, cleanupOrphanedAccountDbs, quiesceAccountRuntime } from '../services/accounts-runtime';
@@ -144,7 +145,7 @@ export function registerAccountsHandlers(): void {
     try {
       return { success: true, data: listRegistryAccounts() };
     } catch (error) {
-      logger.error('[Accounts] list failed:', error);
+      logger.error('[Accounts] list failed:', errorDiagnostic(error));
       return { success: false, error: (error as Error).message };
     }
   });
@@ -152,13 +153,28 @@ export function registerAccountsHandlers(): void {
   // Mirror the renderer's registry snapshot into the DB (upsert-only — a
   // transiently-empty snapshot can never wipe the durable list). Removal is
   // explicit via accounts:remove.
+  //
+  // Existing accounts are updated freely — except the mailbox they name (its
+  // address, user name and incoming server stay as recorded; another server is
+  // another account). A NEW id is written only for an account main saw sign in
+  // (account-add-proof: the add's probe, used by its activation), and writing
+  // its row spends that proof. Without this the window could list any id here, and every gate that
+  // trusts the registry — accounts:setActive first — would then treat it as
+  // configured and open (create) a database for it.
+  //
+  // `success: false` when the write failed or any row was left out; the rows
+  // that were admitted are written either way.
   ipcMain.handle('accounts:save', async (_event, accounts: RegistryAccount[]) => {
     try {
-      upsertRegistryAccounts(accounts ?? []);
+      const { added, refused } = upsertRegistryAccounts(accounts ?? [], (id) => hasVerifiedAccount(id));
+      for (const id of added) settleVerifiedAccount(id);
+      if (refused.length) {
+        return { success: false, error: 'An account that has not signed in was not saved. Add it again.' };
+      }
       return { success: true };
     } catch (error) {
-      logger.error('[Accounts] save failed:', error);
-      return { success: false, error: (error as Error).message };
+      logger.error('[Accounts] save failed:', errorDiagnostic(error));
+      return { success: false, error: 'The account list could not be saved.' };
     }
   });
 
@@ -175,12 +191,14 @@ export function registerAccountsHandlers(): void {
   // Lightweight active-pointer persist (NO runtime side effects — unlike
   // accounts:setActive which also spins up the account's runtime). Used by the
   // renderer whenever it changes the active account locally.
+  // Answers `success: false` when the pointer could not be stored.
   ipcMain.handle('accounts:setActivePointer', async (_event, accountId: string | null) => {
     try {
-      setRegistryActiveAccountId(accountId ?? null);
+      writeRegistryActiveAccountId(accountId ?? null);
       return { success: true };
     } catch (error) {
-      return { success: false, error: (error as Error).message };
+      logger.warn('[Accounts] storing the active-account pointer failed:', errorDiagnostic(error));
+      return { success: false, error: 'The active account could not be saved.' };
     }
   });
 
@@ -193,45 +211,56 @@ export function registerAccountsHandlers(): void {
     try {
       event.returnValue = getAllAppSettings();
     } catch (error) {
-      logger.error('[Settings] getAllSync failed:', error);
+      logger.error('[Settings] getAllSync failed:', errorDiagnostic(error));
       event.returnValue = {};
     }
   });
 
   // Async mirror of a localStorage write (fire-and-forget from the renderer).
+  // `success: false` when the setting was not stored (the throwing writer):
+  // the window's copy is then the only one until it is written again.
   ipcMain.handle('appSettings:set', async (_event, key: string, value: string) => {
     try {
-      setAppSetting(key, value);
+      writeAppSetting(key, value);
       // The blocklist stage is built from this blob; without this a zone the
       // user just added would not be queried until the next app start.
       noteAppSettingChanged(key);
       return { success: true };
     } catch (error) {
-      return { success: false, error: (error as Error).message };
+      logger.warn('[Settings] storing a setting failed:', errorDiagnostic(error));
+      return { success: false, error: 'The setting could not be saved.' };
     }
   });
 
-  // Async mirror of a localStorage.removeItem.
+  // Async mirror of a localStorage.removeItem. `success: false` when the stored
+  // copy could not be deleted.
   ipcMain.handle('appSettings:delete', async (_event, key: string) => {
     try {
-      deleteAppSetting(key);
+      writeAppSetting(key, null);
       noteAppSettingChanged(key);
       return { success: true };
     } catch (error) {
-      return { success: false, error: (error as Error).message };
+      logger.warn('[Settings] deleting a setting failed:', errorDiagnostic(error));
+      return { success: false, error: 'The setting could not be deleted.' };
     }
   });
 
   // One-time account-id canonicalization: migrate every main-process store
   // keyed by a legacy id (DB file, vault, primary pointer, in-memory runtime)
   // to the canonical `acct-<email>--<host>` id. Renderer-driven + idempotent.
+  // Main checks the change itself (rekeyAccount → rekeySourceAccount): `oldId`
+  // must be configured and `newId` exactly the id main derives from its saved
+  // address and server, not already another account's. A refusal changes
+  // nothing and answers `success: false`; the window keeps the old id.
   ipcMain.handle('accounts:rekey', async (_event, oldId: string, newId: string) => {
     try {
-      if (!oldId || !newId) return { success: false, error: 'oldId + newId required' };
+      if (!oldId || !newId || typeof oldId !== 'string' || typeof newId !== 'string') {
+        return { success: false, error: 'oldId + newId required' };
+      }
       await rekeyAccount(oldId, newId);
       return { success: true };
     } catch (error) {
-      logger.error('[Accounts] rekey failed:', error);
+      logger.warn('[Accounts] rekey refused or failed:', accountLogLabel(oldId), errorDiagnostic(error));
       return { success: false, error: (error as Error).message };
     }
   });
@@ -254,12 +283,17 @@ export function registerAccountsHandlers(): void {
       // reader, so "could not read it" never looks like "it was the last one".
       let wasRegistered = false;
       try { wasRegistered = readRegistryAccounts().some((a) => a.id === accountId); } catch { /* stays false */ }
+      // Tombstoned FIRST, before any data goes: the window keeps the account in
+      // its list until this handler returns (the revocation wait below), and a
+      // snapshot it mirrors meanwhile must not write the row straight back. The
+      // removed-account list is read and written loudly, so a core DB that cannot
+      // be read or written stops the removal here, with the account whole —
+      // like the warning-preference store above — instead of after its data is
+      // gone, or by writing a list that drops every other removal.
+      markAccountRemoved(accountId);
       await deleteAccountData(accountId);
       // Drop it from the durable registry too, so it doesn't reappear on the
-      // next hydrate/seed. Tombstoned FIRST: the window keeps the account in its
-      // list until this handler returns (the revocation wait below), and a
-      // snapshot it mirrors meanwhile must not write the row straight back.
-      markAccountRemoved(accountId);
+      // next hydrate/seed.
       removeRegistryAccount(accountId);
 
       // Now the registry is authoritative (we just dropped this account from it),
@@ -279,7 +313,7 @@ export function registerAccountsHandlers(): void {
         const removed = cleanupOrphanedAccountDbs({ keepAccountIds, staleAfterMs: 0 });
         if (removed.length) logger.info(`[Accounts] removal swept ${removed.length} orphan file(s):`, redactAccountIds(removed.join(', ')));
       } catch (e) {
-        logger.warn('[Accounts] orphan DB sweep after removal failed or was skipped:', (e as Error).message);
+        logger.warn('[Accounts] orphan DB sweep after removal failed or was skipped:', failureCause(e));
       }
       // Cached attachments (CASA M-7): this account's folder went with its data;
       // sweep orphans with the same keep-set — only when the registry was read.
@@ -291,7 +325,7 @@ export function registerAccountsHandlers(): void {
           if (keepAccountIds.length) await cleanupOrphanedAttachmentStores(keepAccountIds, { staleAfterMs: 0 });
           else if (wasRegistered) await removeAllCachedAttachments();
         } catch (e) {
-          logger.warn('[Accounts] attachment cleanup after removal failed:', (e as Error).message);
+          logger.warn('[Accounts] attachment cleanup after removal failed:', failureCause(e));
         }
       }
 
@@ -321,7 +355,7 @@ export function registerAccountsHandlers(): void {
             return o?.provider === removedOAuth.provider && o.email.toLowerCase() === removedOAuth.email.toLowerCase();
           });
         } catch (e) {
-          logger.warn('[Accounts] OAuth sign-out after removal SKIPPED (registry unreadable):', (e as Error).message);
+          logger.warn('[Accounts] OAuth sign-out after removal SKIPPED (registry unreadable):', failureCause(e));
         }
         if (stillUsed) {
           revocation = 'skipped';
@@ -330,14 +364,14 @@ export function registerAccountsHandlers(): void {
             const signedOut = await signOutOAuthAccount(removedOAuth.provider, removedOAuth.email);
             pendingRevocation = settleRevocation(removedOAuth.provider, signedOut.revocation);
           } catch (e) {
-            logger.warn('[Accounts] OAuth sign-out after removal failed:', (e as Error).message);
+            logger.warn('[Accounts] OAuth sign-out after removal failed:', failureCause(e));
             revocation = 'failed';
           }
         }
       }
 
       try { await disablePipelineAIIfProviderRemoved(); }
-      catch (e) { logger.warn('[Accounts] AI provider revalidation after removal failed:', (e as Error).message); }
+      catch (e) { logger.warn('[Accounts] AI provider revalidation after removal failed:', failureCause(e)); }
 
       // Cookies and cached images that remote content in its mail left (CASA
       // 6.6.1). One jar and one cache serve every account, so both are cleared
@@ -351,7 +385,7 @@ export function registerAccountsHandlers(): void {
       if (settled) revocation = settled;
       return revocation ? { success: true, revocation } : { success: true };
     } catch (error) {
-      logger.error('[Accounts] remove failed:', error);
+      logger.error('[Accounts] remove failed:', errorDiagnostic(error));
       return { success: false, error: (error as Error).message };
     }
   });
@@ -398,7 +432,9 @@ export function registerAccountsHandlers(): void {
         }
         adding = true;
       }
-      previousPersisted = getRegistryActiveAccountId();
+      // Read loudly: the undo below writes it back, and a pointer that could
+      // not be read must not be restored as "none".
+      previousPersisted = readRegistryActiveAccountId();
 
       // NOTE: we deliberately do NOT disconnect the previous account's engine on
       // switch. Tearing it down made switching BACK slow (full reconnect →
@@ -499,7 +535,7 @@ export function registerAccountsHandlers(): void {
               ]);
               return { emails: emails.map((e) => ({ ...e, accountId })), total };
             } catch (e) {
-              logger.warn('[Accounts] unifiedInbox: skipping account', accountLogLabel(accountId), (e as Error).message);
+              logger.warn('[Accounts] unifiedInbox: skipping account', accountLogLabel(accountId), failureCause(e));
               return { emails: [], total: 0 };
             }
           }),
@@ -510,7 +546,7 @@ export function registerAccountsHandlers(): void {
         const page = pageThreadMatches(merged, limit, offset);
         return { success: true, data: { emails: page, total, hasMore: offset + limit < total } };
       } catch (error) {
-        logger.error('[Accounts] unifiedInbox failed:', error);
+        logger.error('[Accounts] unifiedInbox failed:', errorDiagnostic(error));
         return { success: false, error: (error as Error).message };
       }
     },
@@ -539,7 +575,7 @@ export function registerAccountsHandlers(): void {
       }
       return { success: true, data: merged };
     } catch (error) {
-      logger.error('[Accounts] unifiedCategoryCounts failed:', error);
+      logger.error('[Accounts] unifiedCategoryCounts failed:', errorDiagnostic(error));
       return { success: false, error: (error as Error).message };
     }
   });
@@ -623,7 +659,7 @@ export function registerAccountsHandlers(): void {
       );
       return { success: true, data: summary };
     } catch (error) {
-      logger.error('[Accounts] unreadSummary failed:', error);
+      logger.error('[Accounts] unreadSummary failed:', errorDiagnostic(error));
       return { success: false, error: (error as Error).message };
     }
   });

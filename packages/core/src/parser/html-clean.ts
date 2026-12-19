@@ -24,9 +24,24 @@
 // This is NOT a security boundary — it shapes email HTML for an LLM
 // prompt. sanitize-html is used for its robust tokenizer, not as an
 // XSS filter.
+//
+// It IS on the main process with mail a stranger wrote (the background
+// categorizer runs it on arriving mail; reply drafts, summaries and the
+// Inbox Agent on what the user opens), so every step is linear in the
+// input: sanitize-html's parser keeps its open elements in a linear stack
+// (`linear-parser-stack.ts`), and the text passes are scans, not
+// backtracking regexes. Neither changes a character of the output.
 
 import { decodeHTML } from 'entities';
 import sanitizeHtml from 'sanitize-html';
+
+import { errorDiagnostic } from '../utils/error-diagnostic';
+import { createLogger } from '../utils/logger';
+import { isTrackerImageSrc } from '../utils/tracker-image';
+
+import { LinearStackTokenizer, LinearStackUnsupportedError } from './linear-parser-stack';
+
+const logger = createLogger('html-clean');
 
 // Structural/text tags worth keeping so the LLM sees document shape.
 // Everything not listed is discarded by sanitize-html (its text kept,
@@ -41,6 +56,23 @@ const ALLOWED_TAGS = [
   'sub', 'sup', 'small', 'hr', 'a',
 ];
 
+// The text passes below are exported for their tests only (the parser barrel
+// re-exports cleanEmailHtmlForLLM alone).
+
+/** What one `<img>` (its attributes as written) becomes: nothing for a tracker, else ` [image] `. */
+function imageMarker(attrs: string): string {
+  const w = attrs.match(/\bwidth\s*=\s*['"]?(\d+)/i);
+  const h = attrs.match(/\bheight\s*=\s*['"]?(\d+)/i);
+  if ((w && parseInt(w[1], 10) <= 2) || (h && parseInt(h[1], 10) <= 2)) return '';
+  const srcMatch = attrs.match(/\bsrc\s*=\s*"([^"]*)"/i)
+    || attrs.match(/\bsrc\s*=\s*'([^']*)'/i)
+    || attrs.match(/\bsrc\s*=\s*([^\s>]+)/i);
+  const src = srcMatch?.[1] || '';
+  if (!src) return '';
+  if (isTrackerImageSrc(src)) return '';
+  return ' [image] ';
+}
+
 /**
  * Turn a single `<img>` tag into either an empty string (tracker pixels
  * ≤2px or a known-tracker src) or a ` [image] ` text marker for content
@@ -51,20 +83,104 @@ const ALLOWED_TAGS = [
  * cache-ref dance with hashes; this main-process helper is used for
  * reply-draft context and summaries where the LLM doesn't echo an image
  * back, so a simple marker suffices.
+ *
+ * Exactly what `s.replace(/<img\b([^>]*)\/?>/gi, …)` did — a tag runs from
+ * `<img` to the first `>` after it, its attributes being everything between
+ * — found by a scan: that regex, with no `>` left, scanned to the end again
+ * from every `<img`, and 50 000 of them held the call for seconds. With no
+ * `>` after one `<img`, there is none after any later one either.
  */
-function replaceImages(s: string): string {
-  return s.replace(/<img\b([^>]*)\/?>/gi, (_m, attrs: string) => {
-    const w = attrs.match(/\bwidth\s*=\s*['"]?(\d+)/i);
-    const h = attrs.match(/\bheight\s*=\s*['"]?(\d+)/i);
-    if ((w && parseInt(w[1], 10) <= 2) || (h && parseInt(h[1], 10) <= 2)) return '';
-    const srcMatch = attrs.match(/\bsrc\s*=\s*"([^"]*)"/i)
-      || attrs.match(/\bsrc\s*=\s*'([^']*)'/i)
-      || attrs.match(/\bsrc\s*=\s*([^\s>]+)/i);
-    const src = srcMatch?.[1] || '';
-    if (!src) return '';
-    if (/track\.|\/o\/\?|\/open\?|\/pixel|\/tracking|\/beacon|\/__track|sendclean|hs-analytics|mailchimp\.com\/track|sendgrid\.net\/wf|mailgun.*\/o\/|salesforce\.com\/servlet\/servlet\.ImageServer/i.test(src)) return '';
-    return ' [image] ';
+export function replaceImages(s: string): string {
+  const start = /<img\b/gi;
+  let out = '';
+  let copied = 0;
+  for (let tag = start.exec(s); tag; tag = start.exec(s)) {
+    const end = s.indexOf('>', tag.index + tag[0].length);
+    if (end === -1) break;
+    out += s.slice(copied, tag.index) + imageMarker(s.slice(tag.index + tag[0].length, end));
+    copied = end + 1;
+    start.lastIndex = copied;
+  }
+  return copied === 0 ? s : out + s.slice(copied);
+}
+
+/**
+ * Every run of whitespace holding three or more line breaks, as one blank
+ * line: what `/(\s*\n\s*){3,}/g` → `'\n\n'` did (its match is always a
+ * whole run), one pass over each run instead of a regex that rescans a run
+ * from each of its characters — quadratic on a long run of non-breaking
+ * spaces, which held the call for over a minute at 200 000.
+ */
+export function collapseBlankLines(s: string): string {
+  return s.replace(/\s+/g, (run) => {
+    let breaks = 0;
+    for (const char of run) if (char === '\n' && ++breaks === 3) return '\n\n';
+    return run;
   });
+}
+
+/**
+ * Every `<span>…</span>` and `<small>…</small>` (any case) unwrapped to its
+ * content, an opening tag paired with the FIRST matching closing tag after
+ * it: what `/<(span|small)>([\s\S]*?)<\/\1>/gi` → `'$2'` did. That regex
+ * searched to the end from every opening tag with no closing tag after it —
+ * and the text holds such tags once entities are decoded (`&lt;span&gt;`).
+ * Here each name stops being searched for once it has no closing tag left.
+ */
+export function unwrapSpanAndSmall(s: string): string {
+  const opening = /<(span|small)>/gi;
+  const closing: Record<string, RegExp> = { span: /<\/span>/gi, small: /<\/small>/gi };
+  const exhausted = new Set<string>();
+  let out = '';
+  let copied = 0;
+  for (let tag = opening.exec(s); tag && exhausted.size < 2; tag = opening.exec(s)) {
+    const name = tag[1]!.toLowerCase();
+    if (exhausted.has(name)) continue;
+    const close = closing[name]!;
+    close.lastIndex = tag.index + tag[0].length;
+    const end = close.exec(s);
+    if (!end) {
+      exhausted.add(name);
+      continue;
+    }
+    out += s.slice(copied, tag.index) + s.slice(tag.index + tag[0].length, end.index);
+    copied = end.index + end[0].length;
+    opening.lastIndex = copied;
+  }
+  return copied === 0 ? s : out + s.slice(copied);
+}
+
+/** Whether the log has said that sanitize-html's parser refused the linear stack. */
+let linearStackRefusalLogged = false;
+
+/**
+ * sanitize-html, with its htmlparser2 keeping its open elements in a linear
+ * stack (`LinearStackTokenizer`). That parser keeps them in an array every
+ * start tag shifts and every end tag searches, so a body that never closes its
+ * elements, or repeats end tags that close nothing, cost the square of its
+ * length: `<div>` 20 000 times then `</p>` 25 000 times took most of a second
+ * per call, `<svg><title>` repeated about 0.2 s. The parser reads exactly as
+ * before — same events, same output, for every input
+ * (test/unit/parser/linear-parser-stack.test.ts, html-clean-linear.test.ts).
+ *
+ * Should an htmlparser2 update use its stack in a way the linear stack does
+ * not support, the stack throws `LinearStackUnsupportedError` rather than
+ * answer wrong; that body is then sanitized as before (correct, not linear),
+ * and the log says so once. Only that refusal: any other error is
+ * sanitize-html's own, would fail the same way without the linear stack, and
+ * is thrown as it is, neither retried nor logged as a refusal.
+ */
+function sanitizeLinear(html: string, options: sanitizeHtml.IOptions): string {
+  try {
+    return sanitizeHtml(html, { ...options, parser: { Tokenizer: LinearStackTokenizer } as unknown as sanitizeHtml.IOptions['parser'] });
+  } catch (error) {
+    if (!(error instanceof LinearStackUnsupportedError)) throw error;
+    if (!linearStackRefusalLogged) {
+      linearStackRefusalLogged = true;
+      logger.warn('[html-clean] the HTML parser refused the linear stack; sanitizing without it', errorDiagnostic(error));
+    }
+    return sanitizeHtml(html, options);
+  }
 }
 
 export interface CleanEmailHtmlOptions {
@@ -102,7 +218,8 @@ export function cleanEmailHtmlForLLM(html: string, options: CleanEmailHtmlOption
   //    <head>/<title>/<noscript> (tag AND text via nonTextTags), drops
   //    <meta>/<link> and every other non-allowed tag, removes HTML comments
   //    (incl. MSO conditionals), and keeps only href on <a>.
-  s = sanitizeHtml(s, {
+  //    Linear in the body: see sanitizeLinear.
+  s = sanitizeLinear(s, {
     allowedTags: ALLOWED_TAGS,
     allowedAttributes: { a: options.dropLinkHrefs ? [] : ['href'] },
     nonTextTags: ['style', 'script', 'head', 'title', 'noscript'],
@@ -121,7 +238,7 @@ export function cleanEmailHtmlForLLM(html: string, options: CleanEmailHtmlOption
   // 4. Collapse whitespace. Keep paragraph-style breaks (blank lines)
   //    but compress runs of spaces and 3+ blank lines.
   s = s.replace(/[ \t]+/g, ' ');
-  s = s.replace(/(\s*\n\s*){3,}/g, '\n\n');
+  s = collapseBlankLines(s);
 
   // 5. Iteratively strip empty tags left behind after sanitize
   //    (e.g. <span> </span> → "", <p></p> → ""). Capped to avoid
@@ -129,7 +246,7 @@ export function cleanEmailHtmlForLLM(html: string, options: CleanEmailHtmlOption
   for (let i = 0; i < 8; i++) {
     const before = s;
     s = s.replace(/<(\w+)>\s*<\/\1>/g, '');
-    s = s.replace(/<(span|small)>([\s\S]*?)<\/\1>/gi, '$2');
+    s = unwrapSpanAndSmall(s);
     if (s === before) break;
   }
 

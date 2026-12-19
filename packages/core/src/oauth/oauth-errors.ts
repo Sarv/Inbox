@@ -10,6 +10,8 @@
 // so it kept dialling and replaying a dead refresh token at the token endpoint
 // hundreds of times a minute (observed 2026-09-08).
 
+import { failureCause } from '../utils/error-diagnostic';
+
 import { OAuthError } from './types';
 
 /**
@@ -175,4 +177,26 @@ export function isOAuthServerUnreachableError(err: unknown): boolean {
 export function isSignInRequiredError(err: unknown): boolean {
   if ((err as { code?: unknown } | null | undefined)?.code === 'ACCOUNT_NOT_FOUND') return true;
   return isTerminalOAuthError(err);
+}
+
+// An OAuth error code as the token layer records it (see `oauthErrorCodeOf`).
+const LOGGABLE_OAUTH_ERROR = /^[A-Za-z0-9_.:-]{1,64}$/;
+
+/**
+ * A failed token request for a log line: the failure's code (`failureCause`:
+ * `TOKEN_REFRESH_FAILED`, `TOKEN_REFRESH_NETWORK_ERROR`, a class name) and,
+ * when the token endpoint answered, `status=<n>` and its OAuth `error=<code>`
+ * — read from the token-layer error itself or the one a wrapper carries on
+ * `cause`. Never the message: a refusal's used to quote the provider's whole
+ * body (`error_description`), and an error from elsewhere can quote anything.
+ * Use it wherever a refresh or sign-in failure is logged (CASA 6.5.1).
+ */
+export function oauthFailureForLog(err: unknown): string {
+  const parts = [failureCause(err)];
+  const answered = (oauthTokenErrorOf(err) ?? err) as { httpStatus?: unknown; oauthError?: unknown } | null | undefined;
+  const status = answered?.httpStatus;
+  if (typeof status === 'number' && Number.isInteger(status) && status >= 100 && status <= 599) parts.push(`status=${status}`);
+  const code = answered?.oauthError;
+  if (typeof code === 'string' && LOGGABLE_OAUTH_ERROR.test(code)) parts.push(`error=${code}`);
+  return parts.join(' ');
 }

@@ -9,8 +9,8 @@ import { isAIAssistEnabled } from '../../services/agent-settings';
 import { getDefaultProvider, removeOAuthProvidersForAccount, reportAIUnhealthy, syncAIProviderToMain } from '../../services/ai-service';
 import { isOnboardingPending } from '../../services/onboarding-progress';
 import { forgetImageTrustAccount, setImageTrustAccount } from '../../utils/remote-images';
-import { connectAccountId, loadSavedCredentials, loadSavedSmtpCredentials, saveCredentials, clearCredentials, saveSmtpCredentials, clearSmtpCredentials, deriveSmtpFromImap, forgetLegacySecretsFor, loadSmtpConfigured, saveSmtpConfigured, migrateAccounts, upsertAccount, removeAccount, saveAccounts, saveActiveAccountId, setAccountMirrored, accountIdFor, normalizeAccount, vaultEntryFor, vaultHasPassword, effectiveSmtpConfig, loadQuotaCache, saveQuotaCache } from '../helpers';
-import type { ConnectionSlice, EmailStore, SecurityRefusalCode, SliceCreator, StoredAccount } from '../types';
+import { connectAccountId, loadSavedCredentials, loadSavedSmtpCredentials, saveCredentials, clearCredentials, saveSmtpCredentials, clearSmtpCredentials, deriveSmtpFromImap, forgetLegacySecretsFor, loadSmtpConfigured, saveSmtpConfigured, migrateAccounts, upsertAccount, removeAccount, saveAccounts, saveActiveAccountId, setAccountMirrored, accountIdFor, normalizeAccount, vaultEntryFor, vaultHasPassword, effectiveSmtpConfig, loadQuotaCache, saveQuotaCache, isSecurityRefusal } from '../helpers';
+import type { ConnectionSlice, EmailStore, SliceCreator, StoredAccount } from '../types';
 
 // Concurrent connects to the SAME account join one run.
 //
@@ -30,8 +30,6 @@ import type { ConnectionSlice, EmailStore, SecurityRefusalCode, SliceCreator, St
 // ACCOUNT id, so switching accounts still connects both.
 const connectInFlight = createSingleFlight<void>();
 
-/** A refusal made before any credential was sent: shown in the security banner. */
-const isSecurityRefusal = (code: unknown): code is SecurityRefusalCode => code === 'STARTTLS_UNAVAILABLE' || code === 'CERTIFICATE_UNTRUSTED';
 const connectionLogger = createLogger('connection-store');
 
 const initialAccounts = migrateAccounts();
@@ -236,7 +234,10 @@ async function doConnect(
  * account they happened on, so a change of account drops them unless the same
  * write sets them (a rollback restoring the previous account's). Kept, they
  * made the banner blame one account's server while another was active — after
- * an add, or with no account left at all.
+ * an add, or with no account left at all. And the account now on screen loses
+ * its background-sync refusal mark: its own connect speaks for it from here,
+ * and a mark kept would come back stale, after the user fixed its settings,
+ * the moment they switched away.
  */
 export function followActiveAccount(
   set: Parameters<SliceCreator<ConnectionSlice>>[0],
@@ -252,6 +253,11 @@ export function followActiveAccount(
     const stale: Partial<EmailStore> = {};
     if (!('connectionSecurityIssue' in written)) Object.assign(stale, { connectionSecurityIssue: null, connectionSecurityCode: null });
     if (!('smtpSecurityIssue' in written)) Object.assign(stale, { smtpSecurityIssue: null, smtpSecurityCode: null });
+    const marks = get()?.backgroundSecurityRefusals;
+    if (after && marks && after in marks) {
+      const { [after]: _onScreen, ...rest } = marks;
+      stale.backgroundSecurityRefusals = rest;
+    }
     if (Object.keys(stale).length > 0) (set as (p: Partial<EmailStore>) => void)(stale);
   }) as Parameters<SliceCreator<ConnectionSlice>>[0];
 }
@@ -350,13 +356,16 @@ const connectionSlice = (
     }
   },
 
-  connect: async (config) => {
-    // The account id (also its vault key). Match an existing account by email +
-    // IMAP host so a reconnect reuses its stored id + DB, while the SAME address
-    // on a DIFFERENT provider becomes a separate account. Resolved BEFORE the
-    // single-flight join because it is this connect's identity — what decides
-    // whether another caller is asking for the same thing.
-    const acctId = connectAccountId(get().accounts, config.username, config.host);
+  connect: async (config, options) => {
+    // The account id (also its vault key). A form editing an existing account
+    // names it: the connect runs as that id, never one minted from the
+    // settings (an edit used to mint a second account). Otherwise match an
+    // existing account by email + IMAP host so a reconnect reuses its stored id
+    // + DB, while the SAME address on a DIFFERENT provider becomes a separate
+    // account. Resolved BEFORE the single-flight join because it is this
+    // connect's identity — what decides whether another caller is asking for
+    // the same thing.
+    const acctId = options?.accountId || connectAccountId(get().accounts, config.username, config.host);
 
     const pending = connectInFlight.pending(acctId);
     if (pending) {

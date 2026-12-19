@@ -42,6 +42,7 @@ export type {
 export { OperationQueue } from './operation-queue';
 export type {
   OperationType,
+  OperationTarget,
   QueuedOperation,
   OperationResult,
   QueueConfig,
@@ -101,6 +102,9 @@ export {
 
 // Mailbox-scoped critical section (select-then-work on a shared connection)
 export { withFolderSelected } from './with-folder';
+
+// Permanent delete of exactly the given UIDs (never another client's \Deleted mail)
+export { expungeExactly, type ExpungeClient } from './expunge-exactly';
 
 // A bounded attachment download that stopped at its byte limit (not a failed download).
 export { AttachmentSizeLimitError, isAttachmentSizeLimitError } from './attachment-size-limit';

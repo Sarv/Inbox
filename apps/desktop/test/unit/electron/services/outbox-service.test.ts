@@ -37,6 +37,8 @@ const h = vi.hoisted(() => {
     sends: [] as Array<Record<string, unknown>>,
     sendsThrow: false,
     storageFor: new Map<string, unknown>(),
+    /** The account the ACTIVE storage belongs to (null: the pre-account slot). */
+    activeId: null as string | null,
     smtpConnected: false,
     smtpClient: true,
     smtpConnectedFor: new Map<string, boolean>(),
@@ -57,6 +59,9 @@ const h = vi.hoisted(() => {
     initialize(opts: QueueRecord['initCalls'][number]): void {
       this.record.initCalls.push(opts);
       this.record.events.push('initialize');
+    }
+    isInitialized(): boolean {
+      return this.record.initCalls.length > 0;
     }
     async loadFromStorage(): Promise<void> {
       this.record.events.push('load');
@@ -87,6 +92,13 @@ vi.mock('@sarvinbox/core', async () => ({
 vi.mock('../../../../electron/shared', () => ({
   getStorage: () => h.state.storage,
   getStorageFor: (id: string) => h.state.storageFor.get(id) ?? null,
+  // Every open account runtime (the outbox drains and wakes for each).
+  getAllAccountRuntimes: () => [...h.state.storageFor.entries()].map(([id, storage]) => [id, { storage }]),
+  getCurrentAccountId: () => h.state.activeId,
+  getAccountIdForStorage: (storage: unknown) => {
+    for (const [id, owned] of h.state.storageFor) if (owned === storage) return id;
+    return storage === h.state.storage ? h.state.activeId : null;
+  },
   getSmtpClient: () => (h.state.smtpClient ? { isConnected: () => h.state.smtpConnected } : null),
   getSmtpClientFor: (id: string) =>
     h.state.smtpConnectedFor.has(id)
@@ -138,6 +150,7 @@ beforeEach(() => {
     },
   };
   h.state.storageFor.clear();
+  h.state.activeId = null;
   h.state.smtpConnected = false;
   h.state.smtpClient = true;
   h.state.smtpConnectedFor.clear();
@@ -166,7 +179,11 @@ describe('initOutbox', () => {
     const [q] = h.queues;
     expect(q.events).toEqual(['initialize', 'load', 'process']);
     expect(q.initCalls[0].storage).toBe(h.state.storage);
-    expect(q.initCalls[0].appendSentFn).toBe(appendSentFn);
+    // Changed deliberately: the active account's queue is that account's own
+    // queue now, so its send path and Sent-append are wrapped to name the
+    // account (see "TAGS …" below); before an account exists, nothing is added.
+    await q.initCalls[0].appendSentFn!('raw', 'mid', { folder: 'Sent' });
+    expect(h.state.appendCalls).toEqual([{ raw: 'raw', mid: 'mid', folder: 'Sent' }]);
   });
 
   it('reports SMTP connectivity live through the injected predicate', async () => {
@@ -236,19 +253,33 @@ describe('initOutbox', () => {
 });
 
 describe('rebindOutboxStorage', () => {
-  it('re-points the SAME queue at the now-active account storage', async () => {
+  // Changed deliberately (one queue per account database): this used to pin
+  // that the switch re-pointed the SAME queue at the next account's storage.
+  // That queue could be mid-drain on the previous account — its lock and its
+  // in-flight sends then described the wrong outbox — and the previous
+  // account, if it also had a per-account queue, was left with two drainers.
+  // Breaks: a switch moves a queue between databases.
+  it('makes the next account\'s own queue the active one and leaves the previous queue on its database', async () => {
     const svc = await load();
     svc.initOutbox({ sendFn });
     await vi.advanceTimersByTimeAsync(0);
+    const firstStorage = h.state.storage;
 
     const nextStorage = { tag: 'switched-db' };
     h.state.storage = nextStorage;
     svc.rebindOutboxStorage();
     await vi.advanceTimersByTimeAsync(0);
 
-    expect(h.queues).toHaveLength(1); // same singleton
-    const { initCalls } = h.queues[0];
-    expect(initCalls[initCalls.length - 1].storage).toBe(nextStorage);
+    expect(h.queues).toHaveLength(2);
+    expect(h.queues[0].initCalls.every((call) => call.storage === firstStorage)).toBe(true);
+    expect(h.queues[1].initCalls.every((call) => call.storage === nextStorage)).toBe(true);
+    expect(h.queues[1].events).toEqual(['initialize', 'load', 'process']);
+
+    // Switching back returns to the FIRST account's queue — not a third one.
+    h.state.storage = firstStorage;
+    svc.rebindOutboxStorage();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(h.queues).toHaveLength(2);
   });
 
   it('is a no-op warning when storage went away', async () => {
@@ -290,6 +321,68 @@ describe('notifyOutboxChanged', () => {
 
     h.state.window = { sent: [], sendThrows: true };
     expect(() => svc.notifyOutboxChanged()).not.toThrow();
+  });
+});
+
+// Breaks: one account's outbox drained by two queue instances at once — the
+// active account's queue and a per-account queue for the same id (the
+// calendar RSVP asks by id, a send-as resolves by id, an account switch makes
+// an account with its own queue the active one). Each had its own drain lock,
+// so one send could be attempted twice. There is exactly one queue per
+// account database, whichever way it is asked for.
+describe('one queue per account database', () => {
+  it('is the same queue asked for as the active outbox or by the active account\'s id', async () => {
+    const svc = await load();
+    svc.initOutbox({ sendFn });
+    h.state.activeId = 'acct-a';
+    h.state.storageFor.set('acct-a', h.state.storage);
+
+    expect(svc.getOutboxQueueForAccount('acct-a')).toBe(svc.getOutboxQueue());
+  });
+
+  it('is the same queue after switching to an account that already had its own', async () => {
+    const svc = await load();
+    svc.initOutbox({ sendFn });
+    const bStorage = { tag: 'b-db' };
+    h.state.storageFor.set('acct-b', bStorage);
+    const sendAs = svc.getOutboxQueueForAccount('acct-b'); // a send as acct-b while acct-a is active
+
+    h.state.storage = bStorage; // switch to acct-b
+    svc.rebindOutboxStorage();
+
+    expect(svc.getOutboxQueue()).toBe(sendAs);
+    expect(svc.getOutboxQueueForAccount('acct-b')).toBe(sendAs);
+  });
+
+  // Before any database is open there is no outbox: a throwaway, unwired
+  // queue (every call refuses) that nothing keeps.
+  it('hands out an unwired, unkept queue while no database is open', async () => {
+    h.state.storage = null;
+    const svc = await load();
+    svc.initOutbox({ sendFn });
+    const first = svc.getOutboxQueue();
+    expect(svc.getOutboxQueue()).not.toBe(first);
+    expect(h.queues.every((record) => record.initCalls.length === 0)).toBe(true);
+  });
+
+  // The start-up slot's database becomes the primary account's when claimed.
+  it('is the same queue once the start-up database is claimed by its account', async () => {
+    const svc = await load();
+    svc.initOutbox({ sendFn });
+    const before = svc.getOutboxQueue();
+
+    h.state.storageFor.set('acct-primary', h.state.storage); // claimDefaultRuntime
+    expect(svc.getOutboxQueueForAccount('acct-primary')).toBe(before);
+  });
+
+  // The sends of the active account's queue name that account, so a switch
+  // while one is in flight cannot send it through the newly active account.
+  it('tags the active account\'s sends with that account', async () => {
+    const svc = await load();
+    h.state.activeId = 'acct-a';
+    svc.initOutbox({ sendFn });
+    await h.queues[0].initCalls[0].sendFn({ to: 'x@y.com' });
+    expect(h.state.sendCalls[0]).toEqual({ to: 'x@y.com', accountId: 'acct-a' });
   });
 });
 
@@ -336,6 +429,35 @@ describe('per-account outbox', () => {
     const q = svc.getOutboxQueueForAccount('acct-x');
     expect(q).toBeTruthy();
     expect(h.queues[h.queues.length - 1].initCalls).toHaveLength(0);
+  });
+
+  // Breaks: any id the window names (an account that does not exist, one
+  // removed since) got a queue kept for the life of the process — a map that
+  // grows by one entry per made-up id. Only an account whose runtime is open
+  // (and a runtime only opens for a registered account) keeps a queue.
+  it('keeps no queue for an id with no open account', async () => {
+    const svc = await load();
+    svc.initOutbox({ sendFn });
+    const first = svc.getOutboxQueueForAccount('acct-ghost');
+    const second = svc.getOutboxQueueForAccount('acct-ghost');
+    expect(second).not.toBe(first);
+    expect(h.queues.slice(-2).every((record) => record.initCalls.length === 0)).toBe(true);
+  });
+
+  // Breaks: a removed (or closed) account keeps answering through a queue
+  // bound to the database that was closed under it.
+  it('forgets a queue once its account is no longer open', async () => {
+    const svc = await load();
+    svc.initOutbox({ sendFn });
+    h.state.storageFor.set('acct-a', { tag: 'a-db' });
+    const open = svc.getOutboxQueueForAccount('acct-a');
+    h.state.storageFor.delete('acct-a');
+    const closed = svc.getOutboxQueueForAccount('acct-a');
+    expect(closed).not.toBe(open);
+    h.state.storageFor.set('acct-a', { tag: 'a-db-reopened' });
+    const reopened = svc.getOutboxQueueForAccount('acct-a');
+    expect(reopened).not.toBe(open);
+    expect(h.queues[h.queues.length - 1].initCalls[0].storage).toEqual({ tag: 'a-db-reopened' });
   });
 
   it('drainOutboxForAccount recovers then drains, and notifies once', async () => {
@@ -493,5 +615,269 @@ describe('stopOutbox', () => {
   it('is safe to call when never initialised, and twice', async () => {
     const svc = await load();
     expect(() => { svc.stopOutbox(); svc.stopOutbox(); }).not.toThrow();
+  });
+});
+
+// Breaks: THE regression (1.5.3 review). The drain timers read only the ACTIVE
+// account's outbox. A reply sent as acct-b while acct-a was active (All
+// Inboxes) and scheduled for 9:00 — or held for Undo, or retrying after a
+// blip — sat in acct-b's outbox and did not go at 9:00; after a restart acct-b's
+// sending server was never even connected. Every open account's outbox is
+// drained and woken for now, and acct-b's sending is connected from its own
+// saved settings (connectSendingFn) when it has mail due.
+describe('every open account\'s outbox', () => {
+  const NOW_SECONDS = Math.floor(Date.parse('2026-09-27T12:00:00Z') / 1000);
+  const due = { id: 1, status: 'pending', nextRetryAt: null, scheduledAt: null };
+  const scheduled = (inSeconds: number) => ({ id: 2, status: 'pending', nextRetryAt: NOW_SECONDS + inSeconds, scheduledAt: NOW_SECONDS + inSeconds });
+
+  /** An account's database: its rows, as the drain and the wake-up read them. */
+  const outboxDb = (rows: { all?: Array<Record<string, unknown>>; due?: Array<Record<string, unknown>>; appendPending?: Array<Record<string, unknown>> }) => ({
+    getAllSends: vi.fn(async () => rows.all ?? rows.due ?? []),
+    getDueSends: vi.fn(async () => rows.due ?? []),
+    getAppendPendingSends: vi.fn(async () => rows.appendPending ?? []),
+  });
+
+  type Record_ = { events: string[]; processRejects: boolean; result: { sent: number; queued: number; failed: number } };
+  const recordOf = (svc: Service, accountId: string) =>
+    (svc.getOutboxQueueForAccount(accountId) as unknown as { record: Record_ }).record;
+  const processes = (record: Record_) => record.events.filter((e) => e === 'process').length;
+
+  let connect: ReturnType<typeof vi.fn>;
+  /** acct-a active (its own database), acct-b open in the background with `b`. */
+  const twoAccounts = async (b: ReturnType<typeof outboxDb>) => {
+    h.state.activeId = 'acct-a';
+    h.state.storageFor.set('acct-a', h.state.storage);
+    h.state.storageFor.set('acct-b', b);
+    const svc = await load();
+    svc.initOutbox({ sendFn, connectSendingFn: connect as never });
+    await vi.advanceTimersByTimeAsync(0);
+    return svc;
+  };
+
+  beforeEach(() => {
+    // Connecting acct-b's sending makes its client connected.
+    connect = vi.fn(async (accountId: string) => { h.state.smtpConnectedFor.set(accountId, true); return true; });
+  });
+
+  it('the periodic drain drains a non-active account\'s outbox too', async () => {
+    const svc = await twoAccounts(outboxDb({ due: [due] }));
+    const b = recordOf(svc, 'acct-b');
+    const before = processes(b);
+
+    await vi.advanceTimersByTimeAsync(60_000);
+
+    expect(processes(b)).toBe(before + 1);
+  });
+
+  it('wakes AT a non-active account\'s scheduled time, not on the next tick', async () => {
+    const svc = await twoAccounts(outboxDb({ all: [scheduled(10)] }));
+    const b = recordOf(svc, 'acct-b');
+    const before = processes(b);
+
+    await vi.advanceTimersByTimeAsync(9_000);
+    expect(processes(b)).toBe(before);
+    await vi.advanceTimersByTimeAsync(1_600);
+    expect(processes(b)).toBe(before + 1);
+  });
+
+  it('connects a non-active account\'s sending, as that account, before draining its due mail', async () => {
+    const svc = await twoAccounts(outboxDb({ due: [due] }));
+    const b = recordOf(svc, 'acct-b');
+    connect.mockImplementation(async (accountId: string) => {
+      b.events.push(`connect:${accountId}`);
+      h.state.smtpConnectedFor.set(accountId, true);
+      return true;
+    });
+
+    await vi.advanceTimersByTimeAsync(60_000);
+
+    expect(connect).toHaveBeenCalledTimes(1);
+    expect(b.events.slice(-2)).toEqual(['connect:acct-b', 'process']);
+
+    // Connected now: the next drain does not connect again.
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(connect).toHaveBeenCalledTimes(1);
+  });
+
+  // A Sent copy owed is work too: the queue completes it only while its
+  // sending is connected.
+  it('connects for a Sent copy still owed', async () => {
+    await twoAccounts(outboxDb({ appendPending: [{ id: 3, status: 'append_pending' }] }));
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(connect).toHaveBeenCalledWith('acct-b');
+  });
+
+  it('connects nothing for an outbox with nothing due', async () => {
+    await twoAccounts(outboxDb({ all: [scheduled(3 * 60 * 60)] }));
+    await vi.advanceTimersByTimeAsync(5 * 60_000);
+    expect(connect).not.toHaveBeenCalled();
+  });
+
+  // The active account's sending belongs to the window (smtp:connect, with
+  // its certificate prompt): it is never opened from the background.
+  it('never connects the active account\'s sending', async () => {
+    h.state.storage = { ...outboxDb({ due: [due] }), tag: 'active-db' };
+    await twoAccounts(outboxDb({}));
+    await vi.advanceTimersByTimeAsync(3 * 60_000);
+    expect(connect).not.toHaveBeenCalledWith('acct-a');
+  });
+
+  // Breaks: a wrong saved password (or a server that is down) is tried against
+  // the server every minute for as long as the app runs. After a failure the
+  // next attempt waits 1, 2, 4 … minutes — a transient failure and a refusal alike.
+  it('waits longer after each failed connect', async () => {
+    connect.mockRejectedValue(Object.assign(new Error('535 auth failed'), { code: 'EAUTH' }));
+    await twoAccounts(outboxDb({ due: [due] }));
+
+    await vi.advanceTimersByTimeAsync(60_000);   // t=1m: tries (next no sooner than 2m)
+    await vi.advanceTimersByTimeAsync(60_000);   // t=2m: tries (next no sooner than 4m)
+    await vi.advanceTimersByTimeAsync(60_000);   // t=3m: waits
+    expect(connect).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(60_000);   // t=4m: tries
+    expect(connect).toHaveBeenCalledTimes(3);
+    await vi.advanceTimersByTimeAsync(3 * 60_000); // t=5..7m: waits (next at 8m)
+    expect(connect).toHaveBeenCalledTimes(3);
+  });
+
+  it('waits after finding no sending set up, too', async () => {
+    connect.mockResolvedValue(false);
+    await twoAccounts(outboxDb({ due: [due] }));
+    await vi.advanceTimersByTimeAsync(3 * 60_000);
+    expect(connect).toHaveBeenCalledTimes(2);
+  });
+
+  // Recovered after the blip: the count is reset, so a later failure waits
+  // 1 minute again, not the doubled wait of the earlier run of failures.
+  it('a successful connect clears the wait', async () => {
+    connect.mockRejectedValueOnce(new Error('ETIMEDOUT'));
+    await twoAccounts(outboxDb({ due: [due] }));
+    await vi.advanceTimersByTimeAsync(2 * 60_000);         // t=1m fails, t=2m connects
+    expect(connect).toHaveBeenCalledTimes(2);
+    expect(h.state.smtpConnectedFor.get('acct-b')).toBe(true);
+
+    h.state.smtpConnectedFor.set('acct-b', false);          // the connection drops
+    connect.mockRejectedValue(new Error('ETIMEDOUT'));
+    await vi.advanceTimersByTimeAsync(60_000);              // t=3m fails: next at 4m
+    await vi.advanceTimersByTimeAsync(60_000);              // t=4m tries
+    expect(connect).toHaveBeenCalledTimes(4);
+  });
+
+  // The user pressed Retry: no wait, and the account's sending is tried now.
+  it('Retry connects past the wait', async () => {
+    connect.mockRejectedValueOnce(new Error('ETIMEDOUT'));
+    connect.mockRejectedValueOnce(new Error('ETIMEDOUT'));
+    const b = outboxDb({ due: [due] });
+    const svc = await twoAccounts(b);
+    await vi.advanceTimersByTimeAsync(2 * 60_000); // two failures: next no sooner than 4m
+    expect(connect).toHaveBeenCalledTimes(2);
+
+    await svc.retryOutboxOf({ accountId: 'acct-b', storage: b as never });
+    expect(connect).toHaveBeenCalledTimes(3);
+    expect(h.state.window!.sent).toContain('outbox:changed');
+  });
+
+  // Idempotent: two drains of one account at once (the timer and Retry all)
+  // make one connect attempt, not two logins.
+  it('makes one connect attempt at a time per account', async () => {
+    let finish: (value: boolean) => void = () => {};
+    connect.mockImplementation(() => new Promise<boolean>((resolve) => { finish = resolve; }));
+    const svc = await twoAccounts(outboxDb({ due: [due] }));
+
+    const first = svc.retryEveryOutbox();
+    const second = svc.retryEveryOutbox();
+    await vi.advanceTimersByTimeAsync(0);
+    finish(true);
+    await Promise.all([first, second]);
+
+    expect(connect).toHaveBeenCalledTimes(1);
+  });
+
+  // An outbox that cannot be read is left alone (no connect, no throw).
+  it('does not connect when the outbox cannot be read', async () => {
+    const b = outboxDb({});
+    b.getDueSends.mockRejectedValue(new Error('database is closed'));
+    await twoAccounts(b);
+    await expect(vi.advanceTimersByTimeAsync(60_000)).resolves.toBeDefined();
+    expect(connect).not.toHaveBeenCalled();
+  });
+
+  // Multi-account: one account's failing drain does not stop another's.
+  it('drains the other accounts when one account\'s drain fails', async () => {
+    const svc = await twoAccounts(outboxDb({ due: [due] }));
+    const a = recordOf(svc, 'acct-a');
+    const b = recordOf(svc, 'acct-b');
+    b.processRejects = true;
+    const before = processes(a);
+
+    await expect(vi.advanceTimersByTimeAsync(60_000)).resolves.toBeDefined();
+    expect(processes(a)).toBe(before + 1);
+  });
+
+  it('Retry all drains every open outbox and adds up what moved', async () => {
+    const svc = await twoAccounts(outboxDb({ due: [due] }));
+    recordOf(svc, 'acct-a').result = { sent: 1, queued: 0, failed: 0 };
+    recordOf(svc, 'acct-b').result = { sent: 2, queued: 1, failed: 1 };
+    h.state.window!.sent.length = 0;
+
+    await expect(svc.retryEveryOutbox()).resolves.toEqual({ sent: 3, queued: 1, failed: 1 });
+    expect(h.state.window!.sent).toEqual(['outbox:changed']);
+  });
+
+  it('Retry all keeps going past an account whose drain fails', async () => {
+    const svc = await twoAccounts(outboxDb({ due: [due] }));
+    recordOf(svc, 'acct-a').result = { sent: 1, queued: 0, failed: 0 };
+    recordOf(svc, 'acct-b').processRejects = true;
+    await expect(svc.retryEveryOutbox()).resolves.toEqual({ sent: 1, queued: 0, failed: 0 });
+  });
+
+  // Crash recovery runs for a background account's outbox too — once.
+  it('recovers a background account\'s outbox once, before its first drain', async () => {
+    const svc = await twoAccounts(outboxDb({}));
+    const b = recordOf(svc, 'acct-b');
+    await vi.advanceTimersByTimeAsync(3 * 60_000);
+    expect(b.events.filter((e) => e === 'load')).toHaveLength(1);
+    expect(b.events.indexOf('load')).toBeLessThan(b.events.indexOf('process'));
+  });
+
+  // Breaks: a Retry before the outbox is wired marks an unwired queue as
+  // recovered, so a send a crash left 'executing' is never put back.
+  it('recovers a queue only once it is wired', async () => {
+    const b = outboxDb({});
+    h.state.storageFor.set('acct-b', b);
+    const svc = await load();
+    await svc.retryOutboxOf({ accountId: 'acct-b', storage: b as never }); // before initOutbox
+    const record = h.queues[h.queues.length - 1];
+    expect(record.events).not.toContain('load');
+
+    h.state.activeId = 'acct-a';
+    h.state.storageFor.set('acct-a', h.state.storage);
+    svc.initOutbox({ sendFn });
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(record.events.filter((e) => e === 'load')).toHaveLength(1);
+  });
+
+  it('lists each open outbox once, the active one first', async () => {
+    const svc = await twoAccounts(outboxDb({}));
+    expect(svc.openOutboxes().map((o) => o.accountId)).toEqual(['acct-a', 'acct-b']);
+  });
+
+  it('reads sending as connected per account', async () => {
+    const svc = await load();
+    h.state.smtpConnected = true;
+    expect(svc.isSendingConnected(null)).toBe(true);
+    expect(svc.isSendingConnected('acct-b')).toBe(false);
+    h.state.smtpConnectedFor.set('acct-b', true);
+    expect(svc.isSendingConnected('acct-b')).toBe(true);
+  });
+
+  // Unreadable sends of one account must not stop the wake-up for another.
+  it('still wakes for one account when another\'s sends cannot be read', async () => {
+    const b = outboxDb({ all: [scheduled(10)] });
+    h.state.sendsThrow = true;
+    const svc = await twoAccounts(b);
+    const record = recordOf(svc, 'acct-b');
+    const before = processes(record);
+    await vi.advanceTimersByTimeAsync(10_600);
+    expect(processes(record)).toBe(before + 1);
   });
 });

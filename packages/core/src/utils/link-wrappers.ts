@@ -14,8 +14,13 @@
  *
  * Deliberately short. Each entry is a well-known forwarder that real mail is
  * full of; the list does not try to name every shortener on the internet (an
- * unknown one still gets the warning, it can only be remembered). A domain
- * matches itself and its subdomains (`hostIsOrUnder`), never a look-alike.
+ * unknown one still gets the warning, it can only be remembered). The
+ * shorteners named are the widely used ones whose links can be aimed at any
+ * site by whoever makes them: the public services anybody can use, the ones
+ * every user of a network or a posting tool gets, and Microsoft's aka.ms. A
+ * shortener that only ever leads to its owner's own site (youtu.be, amzn.to) is
+ * not a forwarder and is not listed. A domain matches itself and its
+ * subdomains (`hostIsOrUnder`), never a look-alike.
  *
  * Pure (host-match only), so it can move to the renderer if a view ever needs it.
  */
@@ -46,8 +51,29 @@ export const LINK_WRAPPERS: readonly LinkWrapperRule[] = Object.freeze([
   { domain: 'urldefense.com' },
   { domain: 'urldefense.proofpoint.com' },
   // Shorteners: the destination is only known to their server.
+  // The networks' own: every link posted on X, and on LinkedIn.
   { domain: 't.co' },
   { domain: 'lnkd.in' },
+  // Public shorteners anybody can make a link with, to anywhere.
+  { domain: 'bit.ly' },
+  { domain: 'bitly.com' },
+  { domain: 'tinyurl.com' },
+  { domain: 'is.gd' },
+  { domain: 'v.gd' },
+  { domain: 'cutt.ly' },
+  { domain: 't.ly' },
+  { domain: 'shorturl.at' },
+  { domain: 'rb.gy' },
+  { domain: 'rebrand.ly' },
+  { domain: 'tiny.cc' },
+  { domain: 's.id' },
+  // The social-media schedulers' (Hootsuite, Buffer): any of their users' links.
+  { domain: 'ow.ly' },
+  { domain: 'buff.ly' },
+  // Google's retired shortener: links made before 2019 still forward anywhere.
+  { domain: 'goo.gl' },
+  // Microsoft's redirector: any Microsoft employee can point one anywhere.
+  { domain: 'aka.ms' },
   // Click trackers of the large bulk-mail senders (Mailchimp, SendGrid, Mandrill).
   { domain: 'list-manage.com' },
   { domain: 'sendgrid.net' },

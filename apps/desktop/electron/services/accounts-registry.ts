@@ -21,7 +21,7 @@ import { app } from 'electron';
 import { getAccountIdForStorage } from '../shared';
 
 import { loadPrimaryAccountId } from './accounts-runtime';
-import { getCoreDb, getMeta, setMeta, coreDbExists, hasBlob } from './core-db';
+import { getCoreDb, getMeta, readMeta, setMeta, writeMeta, coreDbExists, hasBlob } from './core-db';
 import { loadImapAccount } from './imap-account-store';
 import { loadAccounts as loadOAuthAccounts } from './oauth-token-store';
 
@@ -31,6 +31,7 @@ export {
   getAllAppSettings,
   setAppSetting,
   deleteAppSetting,
+  writeAppSetting,
   isMigrationDone,
   markMigrationDone,
 } from './core-db';
@@ -159,12 +160,18 @@ export function listRegistryAccounts(): RegistryAccount[] {
 // So a removed id is remembered, durably, and every upsert drops it. Only adding
 // that account again through the add flow (accounts:setActive with a verified
 // `adding`) clears it.
+//
+// Read and written LOUDLY (`readMeta` / `writeMeta`): a list that could not be
+// read is not an empty list. Read as empty, it let a removed id back in (an id
+// change, a seed, a snapshot), and `markAccountRemoved` then wrote a list of one
+// over every other removal. So each of these THROWS when the store cannot be read
+// or written, and its caller refuses what it was about to do.
 const REMOVED_META_KEY = 'removed_account_ids';
 /** Tombstones kept; the oldest goes first. A re-add clears its own anyway. */
 const MAX_REMOVED_IDS = 200;
 
 function readRemovedAccountIds(): string[] {
-  const raw = getMeta(REMOVED_META_KEY);
+  const raw = readMeta(REMOVED_META_KEY);
   if (!raw) return [];
   try {
     const parsed: unknown = JSON.parse(raw);
@@ -175,30 +182,35 @@ function readRemovedAccountIds(): string[] {
 }
 
 function writeRemovedAccountIds(ids: string[]): void {
-  setMeta(REMOVED_META_KEY, ids.length ? JSON.stringify(ids.slice(-MAX_REMOVED_IDS)) : null);
+  writeMeta(REMOVED_META_KEY, ids.length ? JSON.stringify(ids.slice(-MAX_REMOVED_IDS)) : null);
 }
 
-/** Remember that `id` was removed, so no snapshot or seed can re-add it. */
+/**
+ * Remember that `id` was removed, so no snapshot or seed can re-add it. THROWS
+ * when the list cannot be read or written — it never writes over removals it
+ * could not read.
+ */
 export function markAccountRemoved(id: string): void {
   if (!id) return;
   writeRemovedAccountIds([...readRemovedAccountIds().filter((removed) => removed !== id), id]);
 }
 
-/** Forget `id`'s removal: the user is adding that account again. */
+/** Forget `id`'s removal: the user is adding that account again. THROWS like markAccountRemoved. */
 export function clearAccountRemoved(id: string): void {
   if (!id) return;
   const ids = readRemovedAccountIds();
   if (ids.includes(id)) writeRemovedAccountIds(ids.filter((removed) => removed !== id));
 }
 
-/** Whether `id` was removed and not added again since. */
+/** Whether `id` was removed and not added again since. THROWS when that cannot be read. */
 export function isAccountRemoved(id: string): boolean {
   return !!id && readRemovedAccountIds().includes(id);
 }
 
 /**
  * Insert or update ONE account (by id). Secrets are stripped before writing.
- * A removed account (see the tombstones above) is not written.
+ * A removed account (see the tombstones above) is not written. THROWS when the
+ * removed-account list cannot be read, or the row cannot be written.
  */
 export function upsertRegistryAccount(a: RegistryAccount): void {
   if (!a?.id || !a.email) return;
@@ -245,24 +257,129 @@ function writeRegistryRow(a: RegistryAccount): void {
 }
 
 /**
- * Upsert a whole list of accounts (a snapshot mirror from the renderer). This
- * NEVER deletes rows the snapshot omits — a transiently-empty renderer registry
- * (the very bug this fixes) must not be able to wipe the durable list. Explicit
- * removal goes through `removeRegistryAccount`.
+ * The id main derives for an account from its OWN saved address and server:
+ * `accountIdFor(username, host)` — the id the add flow mints, the one a sign-in
+ * proof names (account-add-proof) and the one seeding uses. The username is the
+ * IMAP login, else the address, exactly as the window's canonicalization reads
+ * them. Null when the config names no server or no login: an id that cannot be
+ * derived is nobody's canonical id.
  */
-export function upsertRegistryAccounts(accounts: RegistryAccount[]): void {
-  if (!Array.isArray(accounts) || accounts.length === 0) return;
+export function derivedAccountId(account: Pick<RegistryAccount, 'email' | 'imapConfig'> | null | undefined): string | null {
+  const cfg = account?.imapConfig;
+  const host = typeof cfg?.host === 'string' ? cfg.host : '';
+  const login = typeof cfg?.username === 'string' ? cfg.username : '';
+  const username = login || (typeof account?.email === 'string' ? account.email : '');
+  if (!host.trim() || !username.trim()) return null;
+  return accountIdFor(username, host);
+}
+
+/** What a snapshot mirror did: the ids it newly registered, and the ids it left out. */
+export interface RegistrySnapshotResult {
+  added: string[];
+  refused: string[];
+}
+
+const recordedText = (value: unknown): string | null =>
+  typeof value === 'string' && value.trim() !== '' ? value : null;
+const sameText = (a: unknown, b: unknown): boolean =>
+  typeof a === 'string' && typeof b === 'string' && a.trim().toLowerCase().replace(/\.$/, '') === b.trim().toLowerCase().replace(/\.$/, '');
+
+/**
+ * `a` as the window sent it, but with the mailbox its registry row already
+ * records: the address, the IMAP user name and the incoming server. The
+ * window's mirror renames accounts and changes their settings (and the port or
+ * connection security of their server); it never re-points an account at
+ * another mailbox. An account's database holds ITS server's UIDs, folder state
+ * and queued changes, and connect-owner.ts trusts these three fields to decide
+ * whose mailbox a connect may fill — so they change only when an account is
+ * added. `changed` says whether the window had asked for another one.
+ */
+function withRecordedMailbox(a: RegistryAccount, recorded: RegistryAccount): { account: RegistryAccount; changed: boolean } {
+  const email = recordedText(recorded.email);
+  const login = recordedText(recorded.imapConfig?.username);
+  const host = recordedText(recorded.imapConfig?.host);
+  const sent = a.imapConfig;
+  const changed = (email !== null && !sameText(a.email, email))
+    || (login !== null && !sameText(sent?.username, login))
+    || (host !== null && !sameText(sent?.host, host));
+  if (!changed) return { account: a, changed };
+  const imapConfig = sent
+    ? { ...sent, ...(login !== null ? { username: login } : {}), ...(host !== null ? { host } : {}) }
+    : recorded.imapConfig;
+  return { account: { ...a, email: email ?? a.email, imapConfig }, changed };
+}
+
+/**
+ * Mirror the window's account list into the registry (`accounts:save`).
+ *
+ * Upsert-only: it NEVER deletes rows the snapshot omits — a transiently-empty
+ * renderer registry (the very bug this table fixes) must not be able to wipe the
+ * durable list. Explicit removal goes through `removeRegistryAccount`. Removed
+ * accounts (tombstones) are dropped from the snapshot.
+ *
+ * A row the registry already holds is updated as the window sends it (a rename,
+ * the order, its settings), except for the mailbox it names: its address, user
+ * name and incoming server stay as recorded (`withRecordedMailbox`) — another
+ * server is another account. A NEW id is written only when it is an account main
+ * saw sign in: `mayAdd(id)` (the sign-in proof, account-add-proof) and the row
+ * is that account — its id is the one main derives from the row's own address
+ * and server. Every other gate (accounts:setActive, ensureAccountRuntime, the
+ * named-account resolver) trusts this table, so a row the window could write
+ * for any id would walk that id past all of them. Anything else is left out and
+ * reported in `refused`.
+ *
+ * THROWS when the registry cannot be read or written: "could not save" must not
+ * answer "saved", and "could not read" must not decide which ids are new.
+ */
+export function upsertRegistryAccounts(
+  accounts: RegistryAccount[],
+  mayAdd: (accountId: string) => boolean,
+): RegistrySnapshotResult {
+  const result: RegistrySnapshotResult = { added: [], refused: [] };
+  if (!Array.isArray(accounts) || accounts.length === 0) return result;
   // Removed accounts are dropped from the snapshot (read once, not per row).
   const removed = new Set(readRemovedAccountIds());
   const kept = accounts.filter((a) => !a?.id || !removed.has(a.id));
   if (kept.length < accounts.length) {
     logger.info(`[Registry] snapshot mirror skipped ${accounts.length - kept.length} removed account(s)`);
   }
-  if (kept.length === 0) return;
-  const tx = getCoreDb().transaction((list: RegistryAccount[]) => {
-    for (const a of list) if (a?.id && a.email) writeRegistryRow(a);
-  });
-  try { tx(kept); } catch (e) { logger.error('[Registry] bulk upsert failed:', e); }
+  const known = new Map(readRegistryAccounts().map((a) => [a.id, a]));
+  const rows: RegistryAccount[] = [];
+  const keptMailbox: string[] = [];
+  for (const a of kept) {
+    if (!a?.id || typeof a.id !== 'string' || !a.email) continue;
+    const recorded = known.get(a.id);
+    if (!recorded) {
+      if (derivedAccountId(a) !== a.id || !mayAdd(a.id)) {
+        result.refused.push(a.id);
+        continue;
+      }
+      known.set(a.id, a); // a duplicate row in the same snapshot is an update
+      result.added.push(a.id);
+      rows.push(a);
+      continue;
+    }
+    const { account, changed } = withRecordedMailbox(a, recorded);
+    if (changed) keptMailbox.push(a.id);
+    rows.push(account);
+  }
+  if (result.refused.length) {
+    logger.warn(
+      `[Registry] snapshot mirror left out ${result.refused.length} account(s) main never saw sign in:`,
+      result.refused.map((id) => accountLogLabel(id)).join(', '),
+    );
+  }
+  if (keptMailbox.length) {
+    logger.warn(
+      `[Registry] snapshot mirror kept the recorded address, user name and incoming server of ${keptMailbox.length} account(s):`,
+      keptMailbox.map((id) => accountLogLabel(id)).join(', '),
+    );
+  }
+  if (rows.length === 0) return result;
+  getCoreDb().transaction((list: RegistryAccount[]) => {
+    for (const a of list) writeRegistryRow(a);
+  })(rows);
+  return result;
 }
 
 /** Permanently remove one account row (on account deletion). Idempotent. */
@@ -280,8 +397,91 @@ export function getRegistryActiveAccountId(): string | null {
   return getMeta(ACTIVE_META_KEY);
 }
 
+/**
+ * The persisted active-account pointer, THROWING when it cannot be read (where
+ * `getRegistryActiveAccountId` answers null). For a caller that may write the
+ * value it read back (accounts:setActive's undo): a pointer it could not read
+ * must not be restored as "none".
+ */
+export function readRegistryActiveAccountId(): string | null {
+  return readMeta(ACTIVE_META_KEY);
+}
+
 export function setRegistryActiveAccountId(id: string | null): void {
   setMeta(ACTIVE_META_KEY, id);
+}
+
+/**
+ * Persist the active-account pointer, THROWING when the core DB cannot be
+ * written (`setRegistryActiveAccountId` only logs). For the window's own mirror
+ * of it (`accounts:setActivePointer`), which is told whether it was saved.
+ */
+export function writeRegistryActiveAccountId(id: string | null): void {
+  writeMeta(ACTIVE_META_KEY, id);
+}
+
+// ===== Account-id canonicalization (accounts:rekey) ===========================
+
+/** Whether two rows record the same mailbox: the same address, IMAP user name and incoming server. */
+function sameMailbox(a: RegistryAccount, b: RegistryAccount): boolean {
+  const login = (account: RegistryAccount): unknown => recordedText(account.imapConfig?.username) ?? account.email;
+  return sameText(a.email, b.email) && sameText(login(a), login(b)) && sameText(a.imapConfig?.host, b.imapConfig?.host);
+}
+
+/** The rows an id change joins: `oldId`'s, and `newId`'s when it already has one (always the same mailbox). */
+export interface RekeyRows {
+  source: RegistryAccount;
+  target: RegistryAccount | null;
+}
+
+/**
+ * The registry rows of an id change from `oldId` to `newId`, when it is the
+ * one-time canonicalization it claims to be — and a THROW otherwise, before
+ * anything has moved. The change is allowed only when:
+ *   - `oldId` is a configured account (read loudly: an unreadable registry
+ *     refuses, never guesses);
+ *   - `newId` is exactly the id main derives from that row's own address and
+ *     server (`derivedAccountId`), the id the window's canonicalization asks for;
+ *   - `newId` is not a removed account, and is either not configured or
+ *     configured for the SAME mailbox — the same address, IMAP user name and
+ *     incoming server (`target`). Such a row is a second record of this very
+ *     account: one startup seeding wrote from the saved sign-in before the
+ *     window canonicalized, or one an earlier attempt registered before it
+ *     stopped (rekeyAccount writes the new row first). Refusing it would leave
+ *     the account on its old id forever.
+ * An id change moves `oldId`'s saved password, cached attachments, mail
+ * database and primary pointer onto `newId`. Without these checks the window
+ * could name ANOTHER account as `newId`: `oldId`'s password dropped, its
+ * attachments merged into the other account's, and — `oldId` being the
+ * primary — the other account pointed at `oldId`'s mail. Which of the two ids
+ * holds a mail database is the caller's to check (rekeyAccount never puts one
+ * over another).
+ */
+export function rekeySourceAccount(oldId: string, newId: string): RekeyRows {
+  if (typeof oldId !== 'string' || typeof newId !== 'string' || !oldId || !newId) {
+    throw new Error('Both account ids are required.');
+  }
+  const accounts = readRegistryAccounts();
+  const source = accounts.find((a) => a.id === oldId);
+  if (!source) throw new Error('That account is not configured.');
+  if (derivedAccountId(source) !== newId) {
+    throw new Error('That is not the id this account is saved under.');
+  }
+  const target = accounts.find((a) => a.id === newId) ?? null;
+  if ((target && !sameMailbox(source, target)) || isAccountRemoved(newId)) {
+    throw new Error('That id already belongs to another account.');
+  }
+  return { source, target };
+}
+
+/**
+ * Register `newId` with the saved settings of `source`, whose data an id change
+ * is about to move there (see rekeySourceAccount); a row `newId` already had
+ * (the same mailbox) takes them. THROWS on a failed write. The old row is left
+ * in place, as the window's mirror always left it.
+ */
+export function registerRekeyedAccount(source: RegistryAccount, newId: string): void {
+  writeRegistryRow({ ...source, id: newId });
 }
 
 export interface AccountIdentity { email: string; name: string; aliases: string[] }

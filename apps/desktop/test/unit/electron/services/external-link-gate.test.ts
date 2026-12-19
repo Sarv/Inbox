@@ -255,16 +255,76 @@ describe('the warning', () => {
 
 describe('"Don\'t ask again"', () => {
   // Breaks: ticking the box does not stick, so the same site asks every time.
-  it('remembers the host, and the next link to it opens without asking', async () => {
+  // Changed deliberately (CASA 5.1.2 review, 2026-12): this used to open
+  // `http://news.example:8080/` without asking too; a remembered host now
+  // covers https on the default port only (see the next block).
+  it('remembers the host, and the next https link to it opens without asking', async () => {
     const { gate, store, openExternal, showWarning, answer } = harness();
     answer(OPEN_BUTTON, true);
     await expect(gate.open('https://News.Example/today', WINDOW)).resolves.toBe('opened');
     expect(store.hosts()).toEqual(['news.example']);
 
     await expect(gate.open('https://news.example/tomorrow?x=1', WINDOW)).resolves.toBe('opened');
-    await expect(gate.open('http://news.example:8080/', WINDOW)).resolves.toBe('opened');
+    await expect(gate.open('https://news.example:443/explicit-default-port', WINDOW)).resolves.toBe('opened');
     expect(showWarning).toHaveBeenCalledOnce();
     expect(openExternal).toHaveBeenCalledTimes(3);
+  });
+
+  // CASA 5.1.2 (independent review, 2026-12): a remembered host opened without
+  // asking on ANY scheme and port, so one tick on https://site also trusted
+  // plain http to it (readable and changeable on the way) and every other
+  // service on that machine. Breaks if an http link or another port of a
+  // remembered host opens without the warning.
+  it('honours a remembered host only over https on the default port', async () => {
+    const { gate, openExternal, showWarning } = harness({ hosts: ['news.example'] });
+    for (const url of ['http://news.example/', 'http://news.example:80/', 'https://news.example:8443/', 'http://news.example:443/', 'https://news.example:80/']) {
+      await expect(gate.open(url, WINDOW), url).resolves.toBe('cancelled');
+    }
+    expect(showWarning).toHaveBeenCalledTimes(5);
+    expect(openExternal).not.toHaveBeenCalled();
+    // An entry stored before this change (a bare hostname) still opens https.
+    await expect(gate.open('https://news.example/still-trusted', WINDOW)).resolves.toBe('opened');
+    expect(showWarning).toHaveBeenCalledTimes(5);
+  });
+
+  // Breaks: the warning for an http link or another port offers "Don't ask
+  // again", which would then trust a different link (https, default port)
+  // than the one on screen; or the https warning loses its checkbox.
+  it('offers the checkbox only for https on the default port', () => {
+    for (const url of ['http://news.example/', 'https://news.example:8443/', 'http://news.example:8080/']) {
+      const options = linkWarningOptions(new URL(url));
+      expect(options.checkboxLabel, url).toBeUndefined();
+      expect(options.checkboxChecked, url).toBeUndefined();
+      expect(options.defaultId, url).toBe(CANCEL_BUTTON);
+    }
+    for (const url of ['https://news.example/', 'https://news.example:443/']) {
+      expect(linkWarningOptions(new URL(url)).checkboxLabel, url).toBe("Don't ask again for news.example");
+    }
+  });
+
+  // Breaks: a link to an unusual port looks like any other link of that site,
+  // so the user cannot tell why a remembered site asked.
+  it('says a link to another port always asks', () => {
+    expect(linkWarningOptions(new URL('https://news.example:8443/a')).detail).toBe(
+      "news.example\n\nhttps://news.example:8443/a\n\nThis link goes to port 8443, not the site's usual one, so it always asks.",
+    );
+    expect(linkWarningOptions(new URL('http://news.example:8080/')).detail).toBe(
+      "news.example\n\nhttp://news.example:8080/\n\nThis link is not secure (http).\n\nThis link goes to port 8080, not the site's usual one, so it always asks.",
+    );
+    expect(linkWarningOptions(new URL('https://news.example:443/')).detail).not.toContain('port');
+  });
+
+  // Breaks: a dialog that answers "checked" for an http link or another port
+  // writes the host down, so the https site opens without asking afterwards.
+  it('never remembers a host from an http link or another port, whatever the dialog answered', async () => {
+    const { gate, store, openExternal, answer } = harness();
+    answer(OPEN_BUTTON, true);
+    await expect(gate.open('http://news.example/', WINDOW)).resolves.toBe('opened');
+    answer(OPEN_BUTTON, true);
+    await expect(gate.open('https://news.example:8443/', WINDOW)).resolves.toBe('opened');
+    expect(store.write).not.toHaveBeenCalled();
+    expect(openExternal).toHaveBeenCalledTimes(2);
+    expect(logs.containing('opened=true, remembered=false, forwarder=false')).toHaveLength(2);
   });
 
   // Breaks: a remembered host also trusts its subdomains, its parent, or a
@@ -430,6 +490,54 @@ describe('link forwarders (Safe Links, redirects, Translate, shorteners, click t
     expect(store.write).not.toHaveBeenCalled();
     // What opens is the link that was clicked, never the unwrapped destination.
     expect(openExternal).toHaveBeenCalledExactlyOnceWith(SAFE_LINK);
+  });
+});
+
+// CASA 5.1.2 (independent review, 2026-12): bit.ly, tinyurl.com and the
+// other public shorteners were not forwarders, so their warning offered "Don't
+// ask again" and one tick trusted every site anybody ever shortened there.
+// Breaks if a shortener family gets the checkbox back, or a remembered entry
+// for one (an older build's) opens its links without asking.
+describe('URL shorteners', () => {
+  const SHORT_LINKS = [
+    // Public shorteners anybody can use.
+    'https://bit.ly/3AbCdEf',
+    'https://bitly.com/3AbCdEf',
+    'https://tinyurl.com/yc8x4abc',
+    'https://is.gd/AbCdEf',
+    'https://v.gd/AbCdEf',
+    'https://cutt.ly/AbCdEf',
+    'https://t.ly/AbCd',
+    'https://shorturl.at/AbCdE',
+    'https://rb.gy/abc123',
+    'https://rebrand.ly/abc123',
+    'https://tiny.cc/abc123',
+    'https://s.id/abc123',
+    // The posting tools'.
+    'https://ow.ly/AbCd50Xyz',
+    'https://buff.ly/3AbCdEf',
+    // Google's retired one and Microsoft's redirector.
+    'https://goo.gl/AbCdEf',
+    'https://aka.ms/AbCdEf',
+  ];
+
+  it.each(SHORT_LINKS)('offers no "Don\'t ask again" for %s, and says why it always asks', (url) => {
+    const options = linkWarningOptions(new URL(url));
+    expect(options.checkboxLabel).toBeUndefined();
+    expect(options.detail).toContain('This site forwards links to other sites, so its links always ask.');
+    expect(options.detail).not.toContain('It goes on to');
+  });
+
+  it.each(SHORT_LINKS)('never honours a remembered entry for %s, nor writes one', async (url) => {
+    const { gate, store, showWarning, openExternal, answer } = harness({ hosts: [new URL(url).hostname] });
+    await expect(gate.open(url, WINDOW)).resolves.toBe('cancelled');
+    expect(showWarning).toHaveBeenCalledOnce();
+    expect(openExternal).not.toHaveBeenCalled();
+
+    answer(OPEN_BUTTON, true);
+    await expect(gate.open(url, WINDOW)).resolves.toBe('opened');
+    expect(store.write).not.toHaveBeenCalled();
+    expect(openExternal).toHaveBeenCalledExactlyOnceWith(url);
   });
 });
 
@@ -601,6 +709,9 @@ describe('what reaches the log', () => {
     answer(OPEN_BUTTON, true);
     await gate.open(`https://other-${SENTINEL_HOST}/SENTINEL`, WINDOW);
     store.breakReads(false);
+    // The http link above is not remembered (CASA 5.1.2 review), so this one
+    // asks too; Open, then the OS fails with an error naming the address.
+    answer(OPEN_BUTTON);
     openExternal.mockRejectedValueOnce(new Error(`Failed to open https://${SENTINEL_HOST}/SENTINEL`));
     await gate.open(`https://${SENTINEL_HOST}/SENTINEL-again`, WINDOW);
     showWarning.mockRejectedValueOnce(new Error(`dialog for https://x-${SENTINEL_HOST}/SENTINEL failed`));
@@ -622,9 +733,13 @@ describe('what reaches the log', () => {
     // What a line may say: the scheme, booleans and counts.
     expect(logs.containing('Refused a link with an unsupported scheme: file:')).toHaveLength(1);
     expect(logs.containing('Warned before a https: link: opened=false, remembered=false, forwarder=false')).toHaveLength(2);
-    expect(logs.containing('Warned before a http: link: opened=true, remembered=true, forwarder=false')).toHaveLength(1);
-    // Ticked, but the list could not be read, so nothing was saved.
-    expect(logs.containing('Warned before a https: link: opened=true, remembered=false, forwarder=false')).toHaveLength(1);
+    // Changed deliberately (CASA 5.1.2 review): an http link is never
+    // remembered, so this ticked one now logs remembered=false.
+    expect(logs.containing('Warned before a http: link: opened=true, remembered=false, forwarder=false')).toHaveLength(1);
+    // Ticked, but the list could not be read, so nothing was saved; and the
+    // link the OS then failed to open.
+    expect(logs.containing('Warned before a https: link: opened=true, remembered=false, forwarder=false')).toHaveLength(2);
+    expect(logs.containing('The browser could not open a https: link')).toHaveLength(1);
     expect(logs.containing('Warned before a https: link: opened=true, remembered=false, forwarder=true')).toHaveLength(1);
   });
 });

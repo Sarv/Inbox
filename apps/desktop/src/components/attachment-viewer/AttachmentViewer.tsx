@@ -1,4 +1,5 @@
 import {
+  ATTACHMENT_CONTENT_MISMATCH_MESSAGE,
   MAX_INLINE_TEXT_BYTES,
   attachmentViewerKind,
   isPreviewableAttachment,
@@ -136,7 +137,10 @@ export function AttachmentViewer({
   if (!current) return null;
 
   const busy = isBusy(emailId, filename, accountId);
-  const canOpenExternally = isPreviewableAttachment(filename);
+  // Main refused the preview (or an open) because the bytes are not the type
+  // the name says: the file is download-only, so only "Save a copy" is offered.
+  const mismatch = getStatus(emailId, filename, accountId)?.error === ATTACHMENT_CONTENT_MISMATCH_MESSAGE;
+  const canOpenExternally = isPreviewableAttachment(filename) && !mismatch;
   const saveCurrent = () => {
     onMinimize?.();
     void saveCopy({ emailId, filename, accountId });
@@ -242,7 +246,17 @@ export function AttachmentViewer({
         </div>
 
         <div className="flex-1 overflow-auto bg-muted/30">
-          {kind !== 'unsupported' && !url ? (
+          {mismatch ? (
+            <UnsupportedCard
+              filename={filename}
+              failed={false}
+              mismatch
+              canOpenExternally={false}
+              busy={busy}
+              onSave={saveCurrent}
+              onOpenExternally={openCurrent}
+            />
+          ) : kind !== 'unsupported' && !url ? (
             <div className="flex h-full flex-col items-center justify-center gap-3 p-8 text-center" aria-label="Attachment preview pending">
               {busy ? <Loader2 className="h-6 w-6 animate-spin text-primary" /> : <button type="button" onClick={() => setAttempt((value) => value + 1)} className="rounded border border-border px-3 py-2 text-sm hover:bg-accent">Retry preview</button>}
               <p className="text-sm text-muted-foreground">{busy ? 'Preparing this attachment for viewing…' : 'This attachment has not been opened.'}</p>
@@ -480,6 +494,7 @@ function TextBody({ url }: { url: string }) {
 function UnsupportedCard({
   filename,
   failed,
+  mismatch = false,
   canOpenExternally,
   busy,
   onSave,
@@ -488,6 +503,8 @@ function UnsupportedCard({
 }: {
   filename: string;
   failed: boolean;
+  /** The bytes are not the type the name says: say so, and offer saving only. */
+  mismatch?: boolean;
   canOpenExternally: boolean;
   busy: boolean;
   onSave: () => void;
@@ -498,12 +515,16 @@ function UnsupportedCard({
     <div className="flex h-full flex-col items-center justify-center gap-3 p-8 text-center">
       <div className="rounded-lg bg-muted/50 p-4">{getFileIcon(filename)}</div>
       <div className="max-w-sm text-sm text-muted-foreground">
-        {failed
-          ? 'This file could not be shown in Sarv Inbox.'
-          : `Sarv Inbox cannot show ${getFileType(filename)} files.`}
-        {canOpenExternally
-          ? ' Open it in an app on your computer, or save a copy.'
-          : ' Save a copy to open it yourself.'}
+        {mismatch
+          ? ATTACHMENT_CONTENT_MISMATCH_MESSAGE
+          : <>
+            {failed
+              ? 'This file could not be shown in Sarv Inbox.'
+              : `Sarv Inbox cannot show ${getFileType(filename)} files.`}
+            {canOpenExternally
+              ? ' Open it in an app on your computer, or save a copy.'
+              : ' Save a copy to open it yourself.'}
+          </>}
       </div>
       <div className="flex items-center gap-2">
         {onRetry && <button type="button" onClick={onRetry} disabled={busy} className="rounded border border-border px-3 py-1.5 text-xs hover:bg-accent disabled:opacity-50">Retry preview</button>}

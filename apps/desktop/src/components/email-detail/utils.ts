@@ -14,6 +14,9 @@ import {
 } from 'lucide-react';
 import * as React from 'react';
 
+import { createMessageMemo } from '../../utils/message-memo';
+import { openMessages } from '../../utils/open-messages';
+
 const log = createLogger('EmailDetail');
 
 // Get file icon based on extension
@@ -286,6 +289,87 @@ export function stripSignatureFromHtml(body: string): { newContent: string; hasS
   }
 
   return { newContent: body, hasSignature: false };
+}
+
+/**
+ * How many messages' stripped bodies are kept. Fewer than the other message
+ * memos: a stripped body is a new string, not one the store already holds.
+ * The open thread's are kept whatever their number (open-messages.ts).
+ */
+const STRIP_MEMO_CAPACITY = 200;
+
+/**
+ * A strip as a memo keeps it: `newContent` only when the strip changed the
+ * body, else null, read back as the body the caller asks with. Kept as the
+ * body itself, an entry would hold on to the copy it was first computed from
+ * after a re-fetch had replaced it with an equal one.
+ */
+interface StripMemo<R> {
+  newContent: string | null;
+  result: Omit<R, 'newContent'>;
+}
+
+function stripMemo<R extends { newContent: string }>(body: string, stripped: R): StripMemo<R> {
+  const { newContent, ...result } = stripped;
+  return { newContent: newContent === body ? null : newContent, result };
+}
+
+function readStripMemo<R extends { newContent: string }>(body: string, memo: StripMemo<R>): R {
+  return { ...memo.result, newContent: memo.newContent ?? body } as R;
+}
+
+/** The characters a strip keeps alive: the body asked about, and a stripped copy when it made one. */
+function stripWeight(body: string | null, memo: StripMemo<{ newContent: string }>): number {
+  return (body?.length ?? 0) + (memo.newContent?.length ?? 0);
+}
+
+const quoteStrips = createMessageMemo<
+  { body: string | null; isHtml: boolean },
+  StripMemo<ReturnType<typeof stripQuotedContent>>
+>({
+  same: (a, b) => a.body === b.body && a.isHtml === b.isHtml,
+  weight: (input, memo) => stripWeight(input.body, memo),
+  capacity: STRIP_MEMO_CAPACITY,
+  pins: openMessages,
+});
+
+/**
+ * {@link stripQuotedContent} for one stored message, done once per body.
+ *
+ * The thread list strips every expanded reply while it renders, and it renders
+ * again whenever anything in the thread changes — each body that lands, each
+ * spinner that starts or stops. An unread thread opens with every reply
+ * expanded, and in a long reply chain each of those bodies carries the whole
+ * conversation, so re-parsing them all on every render held the reader for
+ * seconds. The strip depends on the body alone; a body that changes is a miss.
+ */
+export function stripQuotedContentOf(
+  emailId: string,
+  body: string | null,
+  isHtml: boolean,
+): ReturnType<typeof stripQuotedContent> {
+  const memo = quoteStrips.get(emailId, { body, isHtml }, (input) =>
+    stripMemo(input.body ?? '', stripQuotedContent(input.body, input.isHtml)));
+  return readStripMemo(body ?? '', memo);
+}
+
+const signatureStrips = createMessageMemo<string, StripMemo<ReturnType<typeof stripSignatureFromHtml>>>({
+  same: (a, b) => a === b,
+  weight: stripWeight,
+  capacity: STRIP_MEMO_CAPACITY,
+  pins: openMessages,
+});
+
+/**
+ * {@link stripSignatureFromHtml} for one stored message, done once per body —
+ * for the same reason as {@link stripQuotedContentOf}. A message can ask with
+ * two bodies (with and without its quoted history); both are kept.
+ */
+export function stripSignatureFromHtmlOf(
+  emailId: string,
+  body: string,
+): ReturnType<typeof stripSignatureFromHtml> {
+  return readStripMemo(body, signatureStrips.get(emailId, body, (input) => stripMemo(input, stripSignatureFromHtml(input))));
 }
 
 /**

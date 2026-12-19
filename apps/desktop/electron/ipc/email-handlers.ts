@@ -6,7 +6,7 @@
 
 import path from 'path';
 
-import { folderLogLabel, createDeferredFetchError, errorDiagnostic, fetchBodyQueued, withFolderSelected, sanitizeIcsText, createLogger, setEmailReadFlag, applyReadFlagCountDelta, hasCidRefs, isTrashFolder, isStarredFolder, findFolderByType, resolveStandardFolder, withFiledCounts, buildImapSearchCriteria, hasServerSearchableCriteria, addTag, removeTag, hasTag, isLocalSentMirror, needsAttachmentMetadata, type ParsedSearchQuery, type UserActionType } from '@sarvinbox/core';
+import { folderLogLabel, createDeferredFetchError, errorDiagnostic, fetchBodyQueued, withFolderSelected, sanitizeIcsText, createLogger, setEmailReadFlag, applyReadFlagCountDelta, hasCidRefs, isTrashFolder, isStarredFolder, findFolderByType, resolveStandardFolder, withFiledCounts, buildImapSearchCriteria, hasServerSearchableCriteria, addTag, removeTag, hasTag, isLocalSentMirror, needsAttachmentMetadata, messageIdSearchValue, safeAttachmentFilename, type ParsedSearchQuery, type UserActionType } from '@sarvinbox/core';
 import { app, ipcMain, dialog, shell, type IpcMainInvokeEvent } from 'electron';
 import ICAL from 'ical.js';
 
@@ -287,6 +287,19 @@ function parseSearchOperators(query: string): {
 }
 
 /**
+ * The server UIDs of the rows a bulk move sends, with each row's id beside it.
+ * Moves re-file the local rows first (which clears their UIDs), so the row id
+ * is how the queue learns which message each UID is: after a server-side
+ * UIDVALIDITY reset it finds the message again by its Message-ID instead of
+ * moving whatever the old number names now. Rows with no server UID are local
+ * only and have nothing to send.
+ */
+function serverTargets(items: ReadonlyArray<{ id: string; uid?: number | null }>): { uids: number[]; ids: string[] } {
+  const sendable = items.filter((item): item is { id: string; uid: number } => typeof item.uid === 'number' && item.uid > 0);
+  return { uids: sendable.map((item) => item.uid), ids: sendable.map((item) => item.id) };
+}
+
+/**
  * Shared core for user-initiated Move / Copy to an ARBITRARY folder (the toolbar
  * and bulk-bar pickers). Single source of truth so move and copy — and their
  * single vs bulk callers — can't drift apart on the delicate tag/UID handling.
@@ -335,13 +348,14 @@ async function placeEmailInFolder(
       if (syncEngine?.isConnected() && pool && email.messageId) {
         const { client: conn, release } = await pool.acquire();
         try {
-          const msgId = email.messageId.replace(/^<|>$/g, '');
+          const msgId = messageIdSearchValue(email.messageId);
           const uids = await withFolderSelected<number[]>(conn, sourceFolder.path, () =>
             conn.search({ header: [{ name: 'Message-ID', value: msgId }] }));
           if (uids.length > 0) {
             uid = uids[0];
           } else {
-            logger.warn(`[Main] Message-ID ${msgId} not found in ${folderLogLabel(sourceFolder.path)}, skipping IMAP ${mode}`);
+            // Never the Message-ID itself: it is mail metadata (often the sender's host).
+            logger.warn(`[Main] Message not found by Message-ID in ${folderLogLabel(sourceFolder.path)}, skipping IMAP ${mode}`);
             return;
           }
         } finally {
@@ -349,8 +363,10 @@ async function placeEmailInFolder(
         }
       }
       if (uid) {
-        if (mode === 'move') await opQueue?.move(sourceFolder.path, uid, destFolder.path);
-        else await opQueue?.copy(sourceFolder.path, uid, destFolder.path);
+        // The row's id goes with the op: this uid may come from a live search
+        // rather than the stored row, and the move has re-filed the row already.
+        if (mode === 'move') await opQueue?.move(sourceFolder.path, uid, destFolder.path, email.id);
+        else await opQueue?.copy(sourceFolder.path, uid, destFolder.path, email.id);
       }
     } catch (err) {
       logger.error(`[Main] IMAP ${mode} failed:`, err);
@@ -542,7 +558,9 @@ export function registerEmailHandlers(): void {
     chooseSavePath: async filename => {
       const window = getMainWindow();
       const options: Electron.SaveDialogOptions = {
-        defaultPath: path.win32.basename(filename) || 'attachment',
+        // The name a save starts from, cleaned and cut as every file written
+        // from an attachment is (safeAttachmentFilename): never its extension.
+        defaultPath: safeAttachmentFilename(filename),
         filters: [{ name: 'All Files', extensions: ['*'] }],
       };
       const result = window ? await dialog.showSaveDialog(window, options) : await dialog.showSaveDialog(options);
@@ -1560,7 +1578,7 @@ export function registerEmailHandlers(): void {
       let accepted = true;
       if (email.uid && sourceFolder) {
         const opQueue = (syncEngine as any)?.operationQueue;
-        try { accepted = await opQueue?.moveToTrash(sourceFolder.path, email.uid) !== 'failed'; }
+        try { accepted = await opQueue?.moveToTrash(sourceFolder.path, email.uid, emailId) !== 'failed'; }
         catch (error) { accepted = false; logger.error('[Main] IMAP trash move failed:', error); }
       }
 
@@ -1674,7 +1692,7 @@ export function registerEmailHandlers(): void {
       let accepted = true;
       if (email.uid && srcFolder) {
         const opQueue = (syncEngine as any)?.operationQueue;
-        try { accepted = await opQueue?.archive(srcFolder.path, email.uid) !== 'failed'; }
+        try { accepted = await opQueue?.archive(srcFolder.path, email.uid, emailId) !== 'failed'; }
         catch (error) { accepted = false; logger.error('[Main] IMAP archive move failed:', error); }
       }
 
@@ -2201,9 +2219,9 @@ export function registerEmailHandlers(): void {
             // persists the op and replays it on reconnect (gating on
             // isConnected() dropped offline actions). folderPath + uids are the
             // source location, captured before the mutations above.
-            const changedUids = changed.map(item => item.uid).filter((uid): uid is number => typeof uid === 'number' && uid > 0);
-            await queueAndLearn(changed.map(item => item.id), 'archive', syncEngine && changedUids.length
-              ? () => syncEngine.bulkArchive(folderPath, changedUids) : undefined, { destination: archiveFolder.path });
+            const target = serverTargets(changed);
+            await queueAndLearn(changed.map(item => item.id), 'archive', syncEngine && target.uids.length
+              ? () => syncEngine.bulkArchive(folderPath, target.uids, target.ids) : undefined, { destination: archiveFolder.path });
             break;
           }
 
@@ -2239,9 +2257,9 @@ export function registerEmailHandlers(): void {
             // persists the op and replays it on reconnect (gating on
             // isConnected() dropped offline actions). folderPath + uids are the
             // source location, captured before the mutations above.
-            const changedUids = changed.map(item => item.uid).filter((uid): uid is number => typeof uid === 'number' && uid > 0);
-            await queueAndLearn(changed.map(item => item.id), 'spam', syncEngine && changedUids.length
-              ? () => syncEngine.bulkMoveToSpam(folderPath, changedUids) : undefined, { destination: spamFolder?.path ?? '' });
+            const target = serverTargets(changed);
+            await queueAndLearn(changed.map(item => item.id), 'spam', syncEngine && target.uids.length
+              ? () => syncEngine.bulkMoveToSpam(folderPath, target.uids, target.ids) : undefined, { destination: spamFolder?.path ?? '' });
             break;
           }
 
@@ -2280,7 +2298,8 @@ export function registerEmailHandlers(): void {
               // isConnected() dropped offline actions). folderPath + uids are
               // the source location, captured before the mutations above.
               if (syncEngine) {
-                syncEngine.bulkMove(folderPath, uids, inboxFolder.path).catch((err: any) => {
+                const target = serverTargets(items);
+                syncEngine.bulkMove(folderPath, target.uids, inboxFolder.path, target.ids).catch((err: any) => {
                   logger.error('[Main] Bulk IMAP move-from-spam failed:', err);
                 });
               }

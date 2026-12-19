@@ -1,13 +1,21 @@
 import * as Sentry from '@sentry/electron/renderer';
 import { Component, type ErrorInfo, type ReactNode } from 'react';
 
+import { crashReportsAllowed } from '../sentry';
+
 interface Props {
   children: ReactNode;
 }
 
 interface State {
   hasError: boolean;
+  /** Whether a report of this error went to Sarv: the user said yes and Sentry is on. */
+  reported: boolean;
 }
+
+/** What the fallback says. "Reported" only when a report went: never to a user who declined. */
+export const CRASH_FALLBACK_REPORTED = 'Sarv Inbox hit an unexpected error and a report was sent to Sarv. Reloading usually recovers.';
+export const CRASH_FALLBACK_NOT_REPORTED = 'Sarv Inbox hit an unexpected error. Reloading usually recovers.';
 
 /**
  * Top-level React error boundary that reports uncaught render errors to Sentry
@@ -17,18 +25,27 @@ interface State {
  * `@sentry/react`, whose `ErrorBoundary` would need its bundled `@sentry/core`
  * to match the one inside `@sentry/electron`. The fallback uses inline styles
  * so it still renders when a crash has broken the styled component tree.
+ *
+ * The fallback says a report was sent only when one was: the user said yes to
+ * crash reports (main's answer, read per event by `crashReportsAllowed`) and
+ * Sentry is enabled (a build with a DSN). Otherwise the capture is dropped by
+ * the renderer's own filter, and the fallback says nothing about reporting.
  */
 export class SentryErrorBoundary extends Component<Props, State> {
-  state: State = { hasError: false };
+  state: State = { hasError: false, reported: false };
 
-  static getDerivedStateFromError(): State {
+  static getDerivedStateFromError(): Partial<State> {
     return { hasError: true };
   }
 
   componentDidCatch(error: Error, info: ErrorInfo): void {
+    // Decided with the same rule the renderer's beforeSend applies, at the
+    // same moment, so the sentence and the capture cannot disagree.
+    const reported = crashReportsAllowed() && Sentry.isEnabled();
     Sentry.captureException(error, {
       contexts: { react: { componentStack: info.componentStack } },
     });
+    this.setState({ reported });
   }
 
   private handleReload = (): void => {
@@ -57,8 +74,7 @@ export class SentryErrorBoundary extends Component<Props, State> {
       >
         <h1 style={{ fontSize: '1.25rem', fontWeight: 600 }}>Something went wrong</h1>
         <p style={{ maxWidth: '28rem', color: '#9ca3af' }}>
-          Sarv Inbox hit an unexpected error and the crash has been reported. Reloading
-          usually recovers.
+          {this.state.reported ? CRASH_FALLBACK_REPORTED : CRASH_FALLBACK_NOT_REPORTED}
         </p>
         <button
           type="button"

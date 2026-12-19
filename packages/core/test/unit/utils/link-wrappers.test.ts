@@ -28,6 +28,22 @@ describe('isLinkWrapper', () => {
       'urldefense.proofpoint.com',
       't.co',
       'lnkd.in',
+      'bit.ly',
+      'bitly.com',
+      'tinyurl.com',
+      'is.gd',
+      'v.gd',
+      'cutt.ly',
+      't.ly',
+      'shorturl.at',
+      'rb.gy',
+      'rebrand.ly',
+      'tiny.cc',
+      's.id',
+      'ow.ly',
+      'buff.ly',
+      'goo.gl',
+      'aka.ms',
       'list-manage.com',
       'sendgrid.net',
       'mandrillapp.com',
@@ -67,6 +83,68 @@ describe('isLinkWrapper', () => {
     'https://evil.example/url?q=https://other.example',
     'https://outlook.com/?url=https://evil.example',
   ])('does not treat %s as a forwarder', (url) => {
+    expect(isLinkWrapper(u(url))).toBe(false);
+  });
+});
+
+// CASA 5.1.2 (independent review, 2026-12): only t.co and lnkd.in were listed,
+// so a bit.ly or tinyurl.com link offered "Don't ask again", and one tick
+// trusted every site anybody ever shortened there. Breaks if a shortener family
+// drops out of the list (the warning gets its checkbox back) or the match turns
+// into a substring one.
+describe('URL shorteners', () => {
+  // The public services anybody can make a short link with, to anywhere.
+  it.each([
+    'https://bit.ly/3AbCdEf',
+    'https://bitly.com/3AbCdEf',
+    'https://tinyurl.com/yc8x4abc',
+    'https://preview.tinyurl.com/yc8x4abc',
+    'https://is.gd/AbCdEf',
+    'https://v.gd/AbCdEf',
+    'https://cutt.ly/AbCdEf',
+    'https://t.ly/AbCd',
+    'https://shorturl.at/AbCdE',
+    'https://rb.gy/abc123',
+    'https://rebrand.ly/abc123',
+    'https://tiny.cc/abc123',
+    'https://s.id/abc123',
+    'https://BIT.LY./Upper',
+  ])('treats the public shortener link %s as a forwarder', (url) => {
+    expect(isLinkWrapper(u(url))).toBe(true);
+    // Only their server knows where it goes: nothing to name.
+    expect(unwrappedDestination(u(url))).toBeNull();
+  });
+
+  // The posting tools' shorteners: every link any of their users schedules.
+  it.each(['https://ow.ly/AbCd50Xyz', 'https://buff.ly/3AbCdEf'])('treats the posting-tool shortener link %s as a forwarder', (url) => {
+    expect(isLinkWrapper(u(url))).toBe(true);
+  });
+
+  // Google's retired goo.gl (old links still forward anywhere, and Maps shares
+  // live under it) and Microsoft's aka.ms (any employee can aim one anywhere).
+  it.each([
+    'https://goo.gl/AbCdEf',
+    'https://maps.app.goo.gl/AbCdEf',
+    'https://aka.ms/AbCdEf',
+  ])('treats the vendor redirector link %s as a forwarder', (url) => {
+    expect(isLinkWrapper(u(url))).toBe(true);
+  });
+
+  // A look-alike of a shortener, or a host merely containing its name, is an
+  // ordinary site: it keeps its checkbox, and the match is not a substring one.
+  it.each([
+    'https://bit.ly.evil.example/x',
+    'https://notbit.ly/x',
+    'https://bitly.com.evil.example/x',
+    'https://tinyurl.com.evil.example/x',
+    'https://mytinyurl.com/x',
+    'https://kiss.id/x',
+    'https://aka.ms.evil.example/x',
+    'https://xaka.ms/x',
+    'https://goo.gl.evil.example/x',
+    'https://youtu.be/dQw4w9WgXcQ',
+    'https://amzn.to/3AbCdEf',
+  ])('does not treat %s as a shortener', (url) => {
     expect(isLinkWrapper(u(url))).toBe(false);
   });
 });

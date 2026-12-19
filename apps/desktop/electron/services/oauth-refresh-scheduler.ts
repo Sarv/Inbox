@@ -34,13 +34,14 @@
  * late fire; true immunity would need a worker thread (overkill here).
  */
 
-import { createLogger, isOAuthServerUnreachableError } from '@sarvinbox/core';
+import { createLogger, errorDiagnostic, isOAuthServerUnreachableError, oauthFailureForLog } from '@sarvinbox/core';
 import type { OAuthProviderId } from '@sarvinbox/core';
 import { Notification, powerMonitor } from 'electron';
 
 import { getMainWindow } from '../shared';
 import { restoreAndFocusWindow } from '../utils/window-focus';
 
+import { oauthSignInLogLabel } from './oauth-log-label';
 import {
   getValidAccessToken,
   msUntilRefresh,
@@ -113,12 +114,17 @@ function sendToRenderer(channel: string, payload: unknown): void {
   try {
     win.webContents.send(channel, payload);
   } catch (err) {
-    logger.warn(`[OAuthRefresh] could not deliver ${channel} to the renderer:`, err);
+    logger.warn(`[OAuthRefresh] could not deliver ${channel} to the renderer:`, errorDiagnostic(err));
   }
 }
 
-function notifyReauthRequired(provider: OAuthProviderId, email: string, reason: string): void {
-  logger.error(`[OAuthRefresh] ${provider}:${email} needs re-login — ${reason}`);
+/**
+ * `reason` is what the account's banner says; `logReason` is what app.log
+ * says, built with `oauthFailureForLog` (CASA 6.5.1: the failure's code, the
+ * HTTP status and the OAuth error code — never the provider's error text).
+ */
+function notifyReauthRequired(provider: OAuthProviderId, email: string, reason: string, logReason: string): void {
+  logger.error(`[OAuthRefresh] ${oauthSignInLogLabel(provider, email)} needs re-login — ${logReason}`);
 
   // Record it FIRST, and unconditionally. Everything below is a delivery
   // attempt that can fail silently (no window yet, notifications unsupported,
@@ -155,7 +161,7 @@ function notifyReauthRequired(provider: OAuthProviderId, email: string, reason: 
       n.show();
     }
   } catch (err) {
-    logger.warn('[OAuthRefresh] failed to show re-login notification:', err);
+    logger.warn('[OAuthRefresh] failed to show re-login notification:', errorDiagnostic(err));
   }
 }
 
@@ -166,7 +172,7 @@ function notifyReauthRequired(provider: OAuthProviderId, email: string, reason: 
  */
 function resolveReauth(provider: OAuthProviderId, email: string): void {
   if (!clearReauthRequired(provider, email)) return;
-  logger.info(`[OAuthRefresh] ${provider}:${email} no longer needs re-login`);
+  logger.info(`[OAuthRefresh] ${oauthSignInLogLabel(provider, email)} no longer needs re-login`);
   sendToRenderer('oauth:reauth-resolved', { provider, email });
 }
 
@@ -180,7 +186,7 @@ async function runRefresh(provider: OAuthProviderId, email: string): Promise<voi
     failCounts.delete(key);
     unreachableCounts.delete(key);
     resolveReauth(provider, email);
-    logger.info(`[OAuthRefresh] proactively refreshed ${provider}:${email}`);
+    logger.info(`[OAuthRefresh] proactively refreshed ${oauthSignInLogLabel(provider, email)}`);
     await scheduleAccount(provider, email); // reschedule off the fresh token
   } catch (err) {
     // Account was removed mid-flight → just stop; nothing to re-auth.
@@ -197,7 +203,7 @@ async function runRefresh(provider: OAuthProviderId, email: string): Promise<voi
     // so re-arm and leave the failure count untouched.
     if (isRefreshDeferredError(err)) {
       logger.info(
-        `[OAuthRefresh] ${provider}:${email} deferred while suspended — re-checking after wake`,
+        `[OAuthRefresh] ${oauthSignInLogLabel(provider, email)} deferred while suspended — re-checking after wake`,
       );
       armTimer(key, DEFERRED_RETRY_MS, () => void runRefresh(provider, email));
       return;
@@ -220,8 +226,8 @@ async function runRefresh(provider: OAuthProviderId, email: string): Promise<voi
       unreachableCounts.set(key, n);
       const delay = Math.min(RETRY_BASE_MS * n, RETRY_MAX_MS);
       logger.warn(
-        `[OAuthRefresh] cannot reach the OAuth server for ${provider}:${email} `
-        + `(attempt ${n}) — retry in ${delay / 1000}s, session left signed in: ${(err as Error).message}`,
+        `[OAuthRefresh] cannot reach the OAuth server for ${oauthSignInLogLabel(provider, email)} `
+        + `(attempt ${n}) — retry in ${delay / 1000}s, session left signed in: ${oauthFailureForLog(err)}`,
       );
       armTimer(key, delay, () => { void runRefresh(provider, email); });
       return;
@@ -237,10 +243,12 @@ async function runRefresh(provider: OAuthProviderId, email: string): Promise<voi
       clearTimer(key);
       failCounts.delete(key);
       unreachableCounts.delete(key);
+      const consecutive = terminal ? '' : `${n} consecutive refresh failures — `;
       notifyReauthRequired(
         provider,
         email,
-        terminal ? (err as Error).message : `${n} consecutive refresh failures — ${(err as Error).message}`,
+        `${consecutive}${(err as Error).message}`,
+        `${consecutive}${oauthFailureForLog(err)}`,
       );
       return;
     }
@@ -248,7 +256,7 @@ async function runRefresh(provider: OAuthProviderId, email: string): Promise<voi
     // Transient and under the cap → retry with linear backoff.
     const delay = Math.min(RETRY_BASE_MS * n, RETRY_MAX_MS);
     logger.warn(
-      `[OAuthRefresh] transient refresh failure ${n}/${MAX_TRANSIENT_FAILURES} for ${provider}:${email} — retry in ${delay / 1000}s: ${(err as Error).message}`,
+      `[OAuthRefresh] transient refresh failure ${n}/${MAX_TRANSIENT_FAILURES} for ${oauthSignInLogLabel(provider, email)} — retry in ${delay / 1000}s: ${oauthFailureForLog(err)}`,
     );
     armTimer(key, delay, () => { void runRefresh(provider, email); });
   }
@@ -303,7 +311,7 @@ export async function startOAuthRefreshScheduler(): Promise<void> {
     try {
       powerMonitor.on('resume', resumeHandler);
     } catch (err) {
-      logger.warn('[OAuthRefresh] could not subscribe to power resume — tokens refresh on their timers only:', err);
+      logger.warn('[OAuthRefresh] could not subscribe to power resume — tokens refresh on their timers only:', errorDiagnostic(err));
     }
   } else {
     logger.warn('[OAuthRefresh] powerMonitor unavailable — post-sleep token re-evaluation is disabled');
@@ -313,7 +321,7 @@ export async function startOAuthRefreshScheduler(): Promise<void> {
     for (const a of accounts) await scheduleAccount(a.provider, a.email);
     logger.info(`[OAuthRefresh] scheduler started for ${accounts.length} account(s)`);
   } catch (err) {
-    logger.error('[OAuthRefresh] start failed:', err);
+    logger.error('[OAuthRefresh] start failed:', errorDiagnostic(err));
   }
 }
 
@@ -329,7 +337,7 @@ export function stopOAuthRefreshScheduler(): void {
       try {
         powerMonitor.removeListener('resume', resumeHandler);
       } catch (err) {
-        logger.warn('[OAuthRefresh] could not remove the power resume listener:', err);
+        logger.warn('[OAuthRefresh] could not remove the power resume listener:', errorDiagnostic(err));
       }
     }
     resumeHandler = null;

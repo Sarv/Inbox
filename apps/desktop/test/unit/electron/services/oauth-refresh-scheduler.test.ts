@@ -56,6 +56,8 @@ const h = vi.hoisted(() => {
     notifThrows: false,
     notifications: [] as Array<{ opts: { title: string; body: string }; handlers: Map<string, () => void> }>,
     win: null as FakeWin | null,
+    /** Every line the scheduler logged, as `LEVEL message`. */
+    logLines: [] as string[],
   };
 
   class FakeNotification {
@@ -82,10 +84,20 @@ vi.mock('electron', () => ({
 
 vi.mock('../../../../electron/shared', () => ({ getMainWindow: () => h.state.win }));
 
-vi.mock('@sarvinbox/core', () => ({
+vi.mock('@sarvinbox/core', async () => ({
+  // The REAL log labels and id rule: a sign-in is written as its provider and
+  // its account's label (oauth-log-label.ts), never its address.
+  ...(await import('../../../helpers/core-log-helpers')),
+  accountIdFor: (await import('../../../../../../packages/core/src/utils/id')).accountIdFor,
+  oauthImapPreset: (await import('../../../../../../packages/core/src/utils/oauth-imap-presets')).oauthImapPreset,
   createLogger: () => ({
-    info: () => {}, warn: () => {}, error: () => {}, debug: () => {}, trace: () => {},
+    info: (message: string) => { h.state.logLines.push(`INFO ${message}`); },
+    warn: (message: string) => { h.state.logLines.push(`WARN ${message}`); },
+    error: (message: string) => { h.state.logLines.push(`ERROR ${message}`); },
+    debug: () => {}, trace: () => {},
   }),
+  // The REAL log helper, so the lines below are the ones app.log gets.
+  oauthFailureForLog: (await import('../../../../../../packages/core/src/oauth/oauth-errors')).oauthFailureForLog,
   // Mirrors the real implementation (see packages/core oauth-errors, unit-tested
   // there) rather than a marker flag, so this suite pins the actual contract:
   // the scheduler routes on the error CODE the token-refresher attaches.
@@ -124,6 +136,8 @@ vi.mock('../../../../electron/services/oauth-service', () => ({
   isRefreshDeferredError: (err: unknown) => !!(err as { deferred?: boolean })?.deferred,
 }));
 
+import { accountIdFor } from '../../../../../../packages/core/src/utils/id';
+import { accountLogLabel } from '../../../../../../packages/core/src/utils/log-labels';
 import {
   rescheduleOAuthAccount,
   scheduleAccount,
@@ -166,6 +180,7 @@ beforeEach(() => {
   s.notifSupported = true;
   s.notifThrows = false;
   s.notifications.length = 0;
+  s.logLines.length = 0;
   s.win = h.makeWin();
   clearAllReauthRequired();
 });
@@ -173,6 +188,9 @@ beforeEach(() => {
 afterEach(() => {
   stopOAuthRefreshScheduler();
   vi.useRealTimers();
+  // CLAUDE.md, Logging (1.5.3): no scheduler line, on any path below
+  // (refreshed, deferred, unreachable, retry, re-login), writes the address.
+  expect(h.state.logLines.filter((line) => line.toLowerCase().includes(EMAIL))).toEqual([]);
 });
 
 describe('startOAuthRefreshScheduler', () => {
@@ -779,5 +797,51 @@ describe('cannot reach the OAuth server', () => {
     expect(h.state.refreshCalls).toHaveLength(before);
     await vi.advanceTimersByTimeAsync(1);
     expect(h.state.refreshCalls).toHaveLength(before + 1);
+  });
+});
+
+/**
+ * CASA 6.5.1 (independent review, 2026-12): the re-login and retry lines logged
+ * the error's message, which for a refused refresh quoted the provider's whole
+ * body (error_description included). Breaks if either line quotes the message
+ * again, or stops naming the code, status and OAuth error code.
+ */
+describe('what a failed refresh writes to the log', () => {
+  // Changed deliberately (1.5.3, CLAUDE.md Logging): these lines used to name
+  // the sign-in as `gmail:<address>`; they name the provider and the account's
+  // label now (oauth-log-label.ts). Breaks if the address comes back.
+  const SIGN_IN = `gmail:${accountLogLabel(accountIdFor(EMAIL, 'imap.gmail.com'))}`;
+  const refused = (status: number, oauthError: string, terminalVerdict: boolean): Error => Object.assign(
+    new Error(`Token refresh failed (${status}): ${oauthError} SENTINEL-DESCRIPTION`),
+    { code: 'TOKEN_REFRESH_FAILED', httpStatus: status, oauthError, terminal: terminalVerdict },
+  );
+
+  it('logs the re-login with the code, status and OAuth error code; the banner keeps its reason', async () => {
+    h.state.due.set(K, 0);
+    h.state.failWith.set(K, refused(400, 'invalid_grant', true));
+    await scheduleAccount(GMAIL, EMAIL);
+    await vi.advanceTimersByTimeAsync(5_000);
+
+    expect(h.state.logLines.filter((line) => line.includes('needs re-login'))).toEqual([
+      `ERROR [OAuthRefresh] ${SIGN_IN} needs re-login — TOKEN_REFRESH_FAILED status=400 error=invalid_grant`,
+    ]);
+    expect(h.state.logLines.filter((line) => line.includes('SENTINEL') || line.includes(EMAIL))).toEqual([]);
+    // What the account's banner says is unchanged: the error's own message.
+    expect(listReauthRequired()[0].reason).toContain('Token refresh failed (400): invalid_grant');
+  });
+
+  it('logs each transient retry, and the re-login after five, without the message', async () => {
+    h.state.due.set(K, 0);
+    h.state.failWith.set(K, refused(503, 'temporarily_unavailable', false));
+    await scheduleAccount(GMAIL, EMAIL);
+    await vi.advanceTimersByTimeAsync(5_000 + 60_000 + 120_000 + 180_000 + 240_000);
+
+    const retries = h.state.logLines.filter((line) => line.includes('transient refresh failure'));
+    expect(retries).toHaveLength(4);
+    expect(retries[0]).toBe(`WARN [OAuthRefresh] transient refresh failure 1/5 for ${SIGN_IN} — retry in 60s: TOKEN_REFRESH_FAILED status=503 error=temporarily_unavailable`);
+    expect(h.state.logLines.filter((line) => line.includes('needs re-login'))).toEqual([
+      `ERROR [OAuthRefresh] ${SIGN_IN} needs re-login — 5 consecutive refresh failures — TOKEN_REFRESH_FAILED status=503 error=temporarily_unavailable`,
+    ]);
+    expect(h.state.logLines.filter((line) => line.includes('SENTINEL') || line.includes(EMAIL))).toEqual([]);
   });
 });

@@ -5,6 +5,7 @@ import {
   aiEndpointHost,
   aiEndpointOrigin,
   checkAIEndpoint,
+  defaultAIEndpointOrigin,
   isLoopbackHost,
 } from '../../../src/utils';
 
@@ -123,4 +124,23 @@ describe('aiEndpointHost', () => {
     expect(aiEndpointHost('file:///models')).toBeNull();
     expect(aiEndpointHost(undefined)).toBeNull();
   });
+});
+
+describe('defaultAIEndpointOrigin', () => {
+  // The only address main binds a key saved before address binding to (CASA
+  // revalidation). Breaks: such a key binds to an address a request chose, or
+  // an OpenAI/Gemini key saved by an older version stops working.
+  it('is the origin of the type\'s published endpoint', () => {
+    expect(defaultAIEndpointOrigin('openai')).toBe('https://api.openai.com');
+    expect(defaultAIEndpointOrigin('gemini')).toBe('https://generativelanguage.googleapis.com');
+  });
+
+  // Breaks: a type with no published endpoint, or a name on Object.prototype,
+  // yields an origin (or throws) and a request naming that type binds the key.
+  it.each(['custom', 'sarv', 'constructor', '__proto__', 'toString', '', undefined, null])(
+    'is null for a type with no published endpoint (%s)',
+    (type) => {
+      expect(defaultAIEndpointOrigin(type)).toBeNull();
+    },
+  );
 });

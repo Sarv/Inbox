@@ -30,7 +30,7 @@ export interface RegistryRow {
   updated_at: number;
 }
 
-type FailPoint = 'select' | 'insert' | 'delete' | 'transaction' | 'settings' | 'blob-read';
+type FailPoint = 'select' | 'insert' | 'delete' | 'transaction' | 'settings' | 'blob-read' | 'meta-read' | 'meta-write' | 'settings-write';
 
 interface FakeState {
   rows: Map<string, RegistryRow>;
@@ -159,13 +159,28 @@ export function backupCoreDb(): void {
   state.backups += 1;
 }
 
-export function getMeta(key: string): string | null {
+/** The strict read (core-db's `readMeta`); fails under the 'meta-read' fail point. */
+export function readMeta(key: string): string | null {
+  if (state.fail.has('meta-read')) boom('meta-read');
   return state.meta.get(key) ?? null;
 }
 
-export function setMeta(key: string, value: string | null): void {
+/** The swallowing read: an unreadable store answers null, as in core-db. */
+export function getMeta(key: string): string | null {
+  try { return readMeta(key); } catch { return null; }
+}
+
+/** The throwing write (core-db's `writeMeta`); fails under the 'meta-write' fail point. */
+export function writeMeta(key: string, value: string | null): void {
+  if (!key) throw new Error('A stored value needs a key');
+  if (state.fail.has('meta-write')) boom('meta-write');
   if (value == null) state.meta.delete(key);
   else state.meta.set(key, value);
+}
+
+/** The logging write: a failed write is swallowed, as in core-db. */
+export function setMeta(key: string, value: string | null): void {
+  try { writeMeta(key, value); } catch { /* logged by the real module */ }
 }
 
 export function isMigrationDone(flag: string): boolean {
@@ -186,13 +201,23 @@ export function readAppSetting(key: string): string | null {
   return state.settings.get(key) ?? null;
 }
 
+/** The throwing write (core-db's `writeAppSetting`); fails under the 'settings-write' fail point. */
+export function writeAppSetting(key: string, value: string | null): void {
+  if (!key) throw new Error('A setting needs a key');
+  if (state.fail.has('settings-write')) boom('settings-write');
+  if (value == null) state.settings.delete(key);
+  else state.settings.set(key, value);
+}
+
+/** The logging writes: a failed write is swallowed, as in core-db. */
 export function setAppSetting(key: string, value: string): void {
   if (!key) return;
-  state.settings.set(key, value);
+  try { writeAppSetting(key, value); } catch { /* logged by the real module */ }
 }
 
 export function deleteAppSetting(key: string): void {
-  state.settings.delete(key);
+  if (!key) return;
+  try { writeAppSetting(key, null); } catch { /* logged by the real module */ }
 }
 
 export function readBlob(key: string): Buffer | null {

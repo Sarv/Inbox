@@ -15,7 +15,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vites
  *   - blank fields are dropped rather than persisted as empty strings.
  */
 
-const h = vi.hoisted(() => ({ userData: '', encAvailable: true, backend: 'gnome_libsecret' }));
+const h = vi.hoisted(() => ({ userData: '', encAvailable: true, backend: 'gnome_libsecret', logs: [] as string[] }));
 
 vi.mock('electron', () => ({
   app: { getPath: () => h.userData, getName: () => 'Sarv Inbox Test', isPackaged: false },
@@ -36,7 +36,9 @@ vi.mock('../../../../electron/services/core-db', async () => await import('../..
 
 vi.mock('@sarvinbox/core', () => ({
   createLogger: () => ({
-    info: () => {}, warn: () => {}, error: () => {}, debug: () => {}, trace: () => {},
+    info: (message: string) => { h.logs.push(`INFO ${message}`); },
+    warn: (message: string) => { h.logs.push(`WARN ${message}`); },
+    error: () => {}, debug: () => {}, trace: () => {},
   }),
 }));
 
@@ -44,6 +46,7 @@ import { resetFakeCoreDb, state as dbState } from '../../../../electron/services
 import {
   bindAccountSecretHost,
   bindAccountSecretTransport,
+  copyAccountSecrets,
   deleteAccountSecrets,
   getAccountSecrets,
   hasAccountSecrets,
@@ -51,7 +54,6 @@ import {
   legacySecureCredFilesExist,
   migrateSecureCredsFromFile,
   narrowAccountSecretTransport,
-  rekeyAccountSecrets,
   removeAccountCertificatePin,
   setAccountCertificatePin,
   setAccountSecrets,
@@ -78,6 +80,7 @@ beforeEach(() => {
   resetFakeCoreDb();
   h.encAvailable = true;
   h.backend = 'gnome_libsecret';
+  h.logs.length = 0;
   rmSync(h.userData, { recursive: true, force: true });
   mkdirSync(h.userData, { recursive: true });
 });
@@ -190,27 +193,66 @@ describe('an undecodable vault', () => {
   });
 });
 
-describe('rekeyAccountSecrets', () => {
-  it('moves the entry to the canonical id', async () => {
+// The vault's part of an account-id change (rekeyAccount). Changed deliberately
+// (1.5.3 review): the change used to MOVE the entry (`rekeyAccountSecrets`, the
+// canonical id's entry winning) before the mail moved, so a change that stopped
+// halfway left the old id, which the window keeps, without its password. Now
+// the entry is COPIED, the old id's winning, and forgotten only once the mail
+// has moved.
+describe('copyAccountSecrets', () => {
+  // Breaks: a change that fails after this step leaves the old id — still the
+  // one in use — unable to sign in.
+  it('copies the entry to the new id and keeps the old one', async () => {
     await setAccountSecrets('acct-old', { imap: { password: 'pw' } });
-    await rekeyAccountSecrets('acct-old', 'acct-new');
-    await expect(getAccountSecrets('acct-old')).resolves.toBeNull();
+    await expect(copyAccountSecrets('acct-old', 'acct-new')).resolves.toBe(true);
     await expect(getAccountSecrets('acct-new')).resolves.toEqual({ imap: { password: 'pw', ...STRICT } });
+    await expect(getAccountSecrets('acct-old')).resolves.toEqual({ imap: { password: 'pw', ...STRICT } });
   });
 
-  it('keeps the canonical entry when BOTH ids have secrets, dropping the old one', async () => {
-    await setAccountSecrets('acct-old', { imap: { password: 'old' } });
-    await setAccountSecrets('acct-new', { imap: { password: 'new' } });
-    await rekeyAccountSecrets('acct-old', 'acct-new');
-    await expect(getAccountSecrets('acct-new')).resolves.toEqual({ imap: { password: 'new', ...STRICT } });
-    await expect(getAccountSecrets('acct-old')).resolves.toBeNull();
+  // Breaks (idempotent re-run): a retry keeps the copy an earlier attempt left,
+  // though the user saved a new password under the old id since.
+  it('lets the old id\'s entry win, kind by kind, and keeps a kind only the new id has', async () => {
+    await setAccountSecrets('acct-new', { imap: { password: 'stale' }, smtp: { password: 'smtp-only-new' } });
+    await setAccountSecrets('acct-old', { imap: { password: 'current' } });
+    await expect(copyAccountSecrets('acct-old', 'acct-new')).resolves.toBe(false);
+    await expect(getAccountSecrets('acct-new')).resolves.toEqual({
+      imap: { password: 'current', ...STRICT },
+      smtp: { password: 'smtp-only-new', ...STRICT },
+    });
   });
 
-  it('is idempotent and no-ops on missing / equal ids', async () => {
-    await rekeyAccountSecrets('', 'acct-new');
-    await rekeyAccountSecrets('acct-old', '');
-    await rekeyAccountSecrets('same', 'same');
-    await rekeyAccountSecrets('never-existed', 'acct-new');
+  // Breaks: an approved certificate is lost by the id change, so the user is
+  // asked again — or a pin only the new id held is dropped.
+  it('merges approved certificates, the old id\'s winning', async () => {
+    const pin = { host: 'imap.office.lan', port: 993, sha256: 'AB:CD', pem: 'PEM', approvedAt: 1, subject: 's', issuer: 'i', validFrom: 'a', validTo: 'b' };
+    await setAccountCertificatePin('acct-old', 'imap', pin);
+    await setAccountCertificatePin('acct-new', 'imap', { ...pin, sha256: 'OLD:ER' });
+    await setAccountCertificatePin('acct-new', 'smtp', { ...pin, host: 'smtp.office.lan' });
+    await copyAccountSecrets('acct-old', 'acct-new');
+    expect((await getAccountSecrets('acct-new'))?.certificates).toEqual({ imap: pin, smtp: { ...pin, host: 'smtp.office.lan' } });
+  });
+
+  // Breaks: an old id with nothing saved wipes what the new id holds (the
+  // re-run of a change whose mail already moved).
+  it('leaves the new id alone when the old id has nothing, and no-ops on missing or equal ids', async () => {
+    await setAccountSecrets('acct-new', { imap: { password: 'kept' } });
+    await expect(copyAccountSecrets('never-existed', 'acct-new')).resolves.toBe(false);
+    await expect(copyAccountSecrets('', 'acct-new')).resolves.toBe(false);
+    await expect(copyAccountSecrets('acct-old', '')).resolves.toBe(false);
+    await expect(copyAccountSecrets('same', 'same')).resolves.toBe(false);
+    await expect(getAccountSecrets('acct-new')).resolves.toEqual({ imap: { password: 'kept', ...STRICT } });
+  });
+
+  // Breaks (transient failure): a copy that was not stored is reported done, the
+  // mail moves, and the account comes up under the new id with no password.
+  it('THROWS when the vault cannot be read or written', async () => {
+    await setAccountSecrets('acct-old', { imap: { password: 'pw' } });
+    dbState.fail.add('blob-read');
+    await expect(copyAccountSecrets('acct-old', 'acct-new')).rejects.toThrow();
+    dbState.fail.delete('blob-read');
+    dbState.failBlobWrite = true;
+    await expect(copyAccountSecrets('acct-old', 'acct-new')).rejects.toThrow();
+    dbState.failBlobWrite = false;
     await expect(getAccountSecrets('acct-new')).resolves.toBeNull();
   });
 });
@@ -487,7 +529,8 @@ describe('approved certificates (CASA 4.1.2)', () => {
   // leaves it behind under the old id.
   it('goes with the account on delete and on re-key', async () => {
     await setAccountCertificatePin('acct-old', 'imap', PIN);
-    await rekeyAccountSecrets('acct-old', 'acct-new');
+    await copyAccountSecrets('acct-old', 'acct-new');
+    await deleteAccountSecrets('acct-old');
     expect((await getAccountSecrets('acct-new'))?.certificates).toEqual({ imap: PIN });
     await deleteAccountSecrets('acct-new');
     await expect(getAccountSecrets('acct-new')).resolves.toBeNull();
@@ -521,4 +564,59 @@ describe('Linux without a system keyring (basic_text)', () => {
     h.backend = 'kwallet5';
     expect(isSecureStorageAvailable()).toBe(true);
   }));
+});
+
+/**
+ * CASA 6.7.1 (independent review, 2026-12): opening the credential vault left
+ * no trace in app.log. Breaks if a run that opens the vault does not say so
+ * once, says so on every connect, names the wrong protection, records an open
+ * that was refused, or writes anything it holds. A fresh module per test: the
+ * once-per-run memory is module state.
+ */
+describe('what opening the vault writes to the log', () => {
+  const fresh = async () => {
+    vi.resetModules();
+    const db = await import('../../../../electron/services/__testing__/fake-core-db');
+    const store = await import('../../../../electron/services/secure-credential-store');
+    db.resetFakeCoreDb();
+    return { db, store };
+  };
+  const unsealLines = () => h.logs.filter((line) => line.includes('[SecretAccess]'));
+
+  it('records the first open of a run once, with its protection, never a secret or an account', async () => {
+    const { store } = await fresh();
+    await store.setAccountSecrets('acct-SENTINEL-user-example-com', { imap: { password: 'SENTINEL-PW', host: 'imap.example.com' } });
+    for (let i = 0; i < 5; i++) await store.getAccountSecrets('acct-SENTINEL-user-example-com');
+    await store.hasAccountSecrets('acct-other');
+    expect(unsealLines()).toEqual(['INFO [SecretAccess] Opened the credential vault (first time this run): protection=os-key-store']);
+    expect(h.logs.join('\n')).not.toContain('SENTINEL');
+  });
+
+  // The recovery fallback is named for what it is.
+  it('names a marked-plaintext vault as such', async () => {
+    const { db, store } = await fresh();
+    db.state.blobs.set(BLOB_KEY, plainEnvelope({ 'acct-a': { imap: { password: 'SENTINEL-PW' } } }));
+    await expect(store.getAccountSecrets('acct-a')).resolves.toMatchObject({ imap: { password: 'SENTINEL-PW' } });
+    expect(unsealLines()).toEqual(['INFO [SecretAccess] Opened the credential vault (first time this run): protection=marked-plaintext']);
+    expect(h.logs.join('\n')).not.toContain('SENTINEL');
+  });
+
+  // A locked keychain is a refusal, not an open: the first SUCCESSFUL open is the one recorded.
+  it('records nothing while the vault cannot be opened, then the first open that works', async () => {
+    const { db, store } = await fresh();
+    db.state.blobs.set(BLOB_KEY, Buffer.from(`ENC1:${process.platform === 'linux' ? 'v11' : ''}enc({"acct-a":{}})`, 'utf8'));
+    h.encAvailable = false;
+    await expect(store.getAccountSecrets('acct-a')).rejects.toThrow('Credentials are encrypted but safeStorage is unavailable');
+    expect(unsealLines()).toEqual([]);
+    h.encAvailable = true;
+    await expect(store.getAccountSecrets('acct-a')).resolves.toEqual({});
+    expect(unsealLines()).toEqual(['INFO [SecretAccess] Opened the credential vault (first time this run): protection=os-key-store']);
+  });
+
+  // No vault yet (a fresh install): nothing was unsealed, nothing is recorded.
+  it('records nothing when there is no vault to open', async () => {
+    const { store } = await fresh();
+    await expect(store.getAccountSecrets('acct-a')).resolves.toBeNull();
+    expect(unsealLines()).toEqual([]);
+  });
 });

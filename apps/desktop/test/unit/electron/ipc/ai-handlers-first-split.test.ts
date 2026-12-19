@@ -79,6 +79,7 @@ vi.mock('../../../../electron/services/pipeline-ai-config-store', () => ({ clear
 vi.mock('../../../../electron/services/unified-pipeline-service', () => ({ onCategoryDefinitionUpserted: vi.fn() }));
 
 import { registerAIHandlers, UNNAMED_MAILBOX_LABEL } from '../../../../electron/ipc/ai-handlers';
+import { ACCOUNT_UNAVAILABLE_MESSAGE } from '../../../../electron/services/account-target';
 import { ensureAccountRuntime } from '../../../../electron/services/accounts-runtime';
 import { setBackgroundSplitEnabled } from '../../../../electron/services/conversation-extraction-scheduler';
 import { openTestAccount, type TestAccount } from '../../../helpers/account-storage';
@@ -483,10 +484,14 @@ describe('ai:getThreadSummary / ai:saveThreadSummary — routed by the owning ac
 
   // Breaks (fail securely): a removed account's late request wrote its summary
   // into the active account, or created a blank database for the dead id.
+  // Changed deliberately (1.5.3): the refusal is fixed words
+  // (ACCOUNT_UNAVAILABLE_MESSAGE, an AccountUnavailableError). It used to be
+  // "Account <id> is not available", and an id spells its owner's address —
+  // shown in the window and written to app.log by every caller that logged it.
   it('refuses a removed account without touching the active account or creating a database', async () => {
     h.registry = ['acct-a'];
     h.byId.delete('acct-b');
-    expect(await saveSummary('late', 'acct-b')).toMatchObject({ success: false, error: expect.stringMatching(/acct-b is not available/) });
+    expect(await saveSummary('late', 'acct-b')).toMatchObject({ success: false, error: ACCOUNT_UNAVAILABLE_MESSAGE });
     expect(await getSummary('acct-b')).toMatchObject({ success: false });
     expect(await a.getThreadSummary(THREAD)).toBeNull();
     expect(h.created).toEqual([]);

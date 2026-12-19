@@ -5,6 +5,8 @@ import { join } from 'path';
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { heavyTestTimeout } from '../../../../../../packages/core/src/test-support/heavy-test-timeout';
+
 /**
  * The confinement of extension code. These pin the settings and the supervision;
  * whether those settings really stop a fetch is proved against real Electron by
@@ -278,7 +280,7 @@ describe('the renderer extension code runs in', () => {
     });
     // Not the app's preload: that one's bridge reaches every IPC channel.
     expect(String(view.options.webPreferences.preload)).toMatch(/extension-sandbox-preload\.js$/);
-  });
+  }, heavyTestTimeout(460)); // heavy by design: see heavy-test-timeout.ts
 
   // A release build gets no DevTools on a page holding a live port into main.
   it('has DevTools only in a dev run', async () => {

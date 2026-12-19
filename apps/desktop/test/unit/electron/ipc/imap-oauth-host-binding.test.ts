@@ -11,6 +11,10 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const h = vi.hoisted(() => ({
   handlers: new Map<string, (...a: any[]) => any>(),
+  /** Main's account registry: the accounts the connects below are for. */
+  registry: [] as Array<Record<string, unknown>>,
+  /** Main's active account: the one whose engine imap:connect fills. */
+  current: 'acct-me@gmail.com-imap.gmail.com',
   getToken: vi.fn(),
   getAccountSecrets: vi.fn(),
   probeConnect: vi.fn(async () => {}),
@@ -32,6 +36,8 @@ vi.mock('@sarvinbox/core', async () => ({
   ...(await import('@sarvinbox/core/connection-security')),
   // The real certificate rules (pure): which failures are an untrusted certificate, and the pin options.
   ...(await import('../../../../../../packages/core/src/utils/tls')),
+  // The real list of each provider's own mail servers: whose sign-in an account may use (connect-owner.ts).
+  ...(await import('../../../../../../packages/core/src/oauth/token-destinations')),
   withTimeout: (p: Promise<unknown>) => p,
   accountIdFor: (user: string, host?: string) => `acct-${user}-${host ?? ''}`,
   ImapFlowClient: class {
@@ -43,6 +49,8 @@ vi.mock('@sarvinbox/core', async () => ({
   },
   isAuthError: (e: Error) => /auth/i.test(e?.message ?? ''),
   isQuotaError: () => false,
+  // The real rule (pure): which failures were refused before any credential was sent.
+  isSecurityRefusalError: (await import('../../../../../../packages/core/src/imap/imap-errors')).isSecurityRefusalError,
   isStartTlsUnavailableError: (e: { code?: string } | undefined) => e?.code === 'STARTTLS_UNAVAILABLE',
   STARTTLS_UNAVAILABLE: 'STARTTLS_UNAVAILABLE',
   isTerminalOAuthError: () => true,
@@ -63,7 +71,7 @@ vi.mock('../../../../electron/shared', () => ({
   requireSyncEngine: () => h.engine,
   getMainWindow: () => null,
   sendToWindow: vi.fn(),
-  getCurrentAccountId: () => 'acct-active',
+  getCurrentAccountId: () => h.current,
   setCurrentAccount: vi.fn(),
   getIsQuitting: () => false,
   getSystemSuspended: () => false,
@@ -84,6 +92,7 @@ vi.mock('../../../../electron/services/imap-account-store', () => ({
   saveImapAccount: vi.fn(), loadImapAccount: vi.fn(), clearImapAccount: vi.fn(),
 }));
 vi.mock('../../../../electron/services/secure-credential-store', () => ({ getAccountSecrets: h.getAccountSecrets }));
+vi.mock('../../../../electron/services/accounts-registry', () => ({ readRegistryAccounts: () => h.registry }));
 vi.mock('../../../../electron/sentry', () => ({ identifyClient: vi.fn() }));
 vi.mock('../../../../electron/services/unified-pipeline-service', () => ({
   getPipelineUserEmail: () => null,
@@ -102,9 +111,20 @@ const refused = () => Object.assign(new Error('A gmail sign-in can only be used 
 });
 const GMAIL = { host: 'imap.gmail.com', port: 993, secure: true, username: 'me@gmail.com', authMethod: 'oauth2', oauthProvider: 'gmail' };
 const EVIL = { ...GMAIL, host: 'imap.evil.example' };
+/** The Gmail account's id, made from its address and server as every account id is (this file's accountIdFor). */
+const GMAIL_ID = accountIdFor('me@gmail.com', 'imap.gmail.com');
+/** The Gmail account's registry row; `imap` overrides its recorded incoming server. */
+const gmailRow = (imap: Record<string, unknown> = {}) => ({ id: GMAIL_ID, email: 'me@gmail.com', imapConfig: { ...GMAIL, ...imap }, smtpConfig: null, smtpConfigured: false });
 
 beforeEach(() => {
   h.handlers.clear();
+  // A token, or the self-heal's password, goes only to the account whose
+  // engine the connect fills — the active one for imap:connect, the named one
+  // for backgroundSync — for its own address (CASA 3.1.4,
+  // connect-owner-binding.test.ts). Changed deliberately: this used to be any
+  // id ('acct-1', 'acct-2', …) with nothing in the registry.
+  h.current = GMAIL_ID;
+  h.registry = [gmailRow()];
   // Stand-in for the real guard: only Gmail's own server gets a token.
   h.getToken.mockReset().mockImplementation(async (_p: string, _u: string, _proto: string, host: string) => {
     if (host !== 'imap.gmail.com') throw refused();
@@ -171,10 +191,16 @@ describe('imap:connect', () => {
   // Changed deliberately (transport binding): the vaulted entry in these two
   // tests now records the relaxations saved with it, as every entry written
   // since does; an entry without them is bound on first use (vault-credentials.test.ts).
+  //
+  // Changed deliberately (CASA 3.1.4): the token used to be asked for and then
+  // refused by the host guard. The account's recorded server is not Gmail's,
+  // so a Gmail sign-in is not this account's to use and the token store is not
+  // asked at all; the self-heal to its own password is unchanged.
   it('lets a converted account on a non-provider host self-heal to its vaulted password', async () => {
+    h.registry = [gmailRow({ host: 'mail.example.org' })];
     h.getAccountSecrets.mockResolvedValue({ imap: SAVED_APP_PW });
     const res = await h.handlers.get('imap:connect')!({}, { ...GMAIL, host: 'mail.example.org' }, 'acct-1');
-    expect(h.getToken).toHaveBeenCalledWith('gmail', 'me@gmail.com', 'imap', 'mail.example.org');
+    expect(h.getToken).not.toHaveBeenCalled();
     // The rest of the connect (pool, sync) is outside this harness; reaching
     // the engine with the password config is the part that matters here.
     expect(String(res.error ?? '')).not.toContain('own mail servers');
@@ -191,6 +217,7 @@ describe('imap:connect', () => {
   // used to carry `allowInsecureTLS: false`; the retired switch is now dropped,
   // and a pin on the OAuth config is dropped too (only main's store has pins).
   it('sends the healed password no more loosely than it was saved for', async () => {
+    h.registry = [gmailRow({ host: 'mail.example.org' })];
     h.getAccountSecrets.mockResolvedValue({ imap: SAVED_APP_PW });
     await h.handlers.get('imap:connect')!({}, { ...GMAIL, host: 'mail.example.org', port: 143, secure: false, security: 'none', allowInsecureTLS: true, certificatePin: { sha256: 'AB', pem: 'FROM-THE-WINDOW' } }, 'acct-1');
     expect(h.engine.connect).toHaveBeenCalledWith(expect.objectContaining({
@@ -216,12 +243,13 @@ describe('imap:connect', () => {
 describe('accounts:backgroundSync (multi-account)', () => {
   // Breaks: a non-active account's background connect becomes the unguarded path.
   it('asks for an IMAP token for exactly that account\'s host, and refuses a foreign one', async () => {
-    await h.handlers.get('accounts:backgroundSync')!({}, { accountId: 'acct-2', config: GMAIL });
+    h.current = 'acct-someone-else'; // background sync is for the accounts not on screen
+    await h.handlers.get('accounts:backgroundSync')!({}, { accountId: GMAIL_ID, config: GMAIL });
     expect(h.getToken).toHaveBeenLastCalledWith('gmail', 'me@gmail.com', 'imap', 'imap.gmail.com');
     expect(h.engine.connect).toHaveBeenCalledWith(expect.objectContaining({ accessToken: 'gmail-token' }));
 
     h.engine.connect.mockClear();
-    const res = await h.handlers.get('accounts:backgroundSync')!({}, { accountId: 'acct-3', config: EVIL });
+    const res = await h.handlers.get('accounts:backgroundSync')!({}, { accountId: GMAIL_ID, config: EVIL });
     expect(h.getToken).toHaveBeenLastCalledWith('gmail', 'me@gmail.com', 'imap', 'imap.evil.example');
     expect(res.success).toBe(false);
     expect(h.engine.connect).not.toHaveBeenCalled();

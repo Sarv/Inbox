@@ -5,7 +5,7 @@
  */
 
 import type { IMAPConfig, SyncEngineOptions } from '@sarvinbox/core';
-import { failureCause, folderLogLabel, accountLogLabel, withTimeout, limitTransport, ImapFlowClient, isAuthError, isQuotaError, isStartTlsUnavailableError, isCertificateUntrustedError, isTerminalOAuthError, createLogger, LogAggregator, planFolderDrift, applyFolderDrift, resolveConnectionSecurity, STARTTLS_UNAVAILABLE, CERTIFICATE_UNTRUSTED } from '@sarvinbox/core';
+import { errorDiagnostic, failureCause, folderLogLabel, accountLogLabel, withTimeout, limitTransport, ImapFlowClient, isAuthError, isQuotaError, isStartTlsUnavailableError, isCertificateUntrustedError, isTerminalOAuthError, createLogger, LogAggregator, planFolderDrift, applyFolderDrift, resolveConnectionSecurity, STARTTLS_UNAVAILABLE, CERTIFICATE_UNTRUSTED, isPlaintextNotAllowedError, PLAINTEXT_NOT_ALLOWED, isSecurityRefusalError } from '@sarvinbox/core';
 import { ipcMain } from 'electron';
 
 import { identifyClient } from '../sentry';
@@ -16,6 +16,7 @@ import { ensureAccountRuntime, accountInboxUnread, accountDbExists } from '../se
 import { kickBackfillScheduler } from '../services/backfill-scheduler';
 import { kickBodyPrefetchScheduler } from '../services/body-prefetch-scheduler';
 import { applyCertificatePin, requestingWindow, withCertificateApproval, type CertificateTrustRequest } from '../services/certificate-trust';
+import { activeConnectOwnerId, connectOwner, isOwnMailbox, ownMailboxRefusal, resolveConnectOwner, typedPasswordRefusal, type ConnectOwner } from '../services/connect-owner';
 import { markConnectionUnstable } from '../services/connection-health';
 import { saveImapAccount, loadImapAccount, clearImapAccount, forgetImapAccountFor } from '../services/imap-account-store';
 import { getAccessTokenForMailHost, attachImapBearer } from '../services/oauth-service';
@@ -26,7 +27,7 @@ import {
   provisionCategoryLabelsOnConnect,
   retryPipelineInitOnConnect,
 } from '../services/unified-pipeline-service';
-import { narrowSavedTransport, resolveVaultPassword, vaultIdCandidates, vaultRefusalMessage, withSavedPassword, type VaultPasswordFound, type VaultPasswordResult } from '../services/vault-credentials';
+import { narrowSavedTransport, ownerVaultIds, resolveVaultPassword, vaultIdCandidates, vaultRefusalMessage, withSavedPassword, type VaultPasswordFound, type VaultPasswordResult } from '../services/vault-credentials';
 import { getStorage, getSyncEngine, getMainWindow, requireSyncEngine, requireStorage, sendToWindow, getCurrentAccountId, getStorageFor, getSyncEngineFor, getIsQuitting, getSystemSuspended, setCurrentAccount } from '../shared';
 const logger = createLogger('sync-handlers');
 
@@ -63,21 +64,19 @@ const disconnectBridged = new WeakSet<object>();
 const lastConnectConfig = new WeakMap<object, IMAPConfig>();
 
 /**
- * Resolve an account's IMAP password from the encrypted vault, trying every id
- * a legacy account may have been vaulted under (see `vaultIdCandidates`), and
- * returning it ONLY for the host it was saved for, with the transport saved
- * alongside it (see vault-credentials.ts).
+ * Resolve the IMAP password of the account a connect fills (its OWNER, see
+ * connect-owner.ts) from the encrypted vault: only under the owner's own ids,
+ * including the ones a legacy account was vaulted under (`ownerVaultIds`), and
+ * ONLY for the host it was saved for, with the transport saved alongside it
+ * (see vault-credentials.ts). Never under ids derived from the window's config,
+ * which let the window choose whose password a connect got (CASA 3.1.4).
  * Single source of truth so the active/reconnect AND background-sync connect
  * paths agree: the background path used to look up only the exact id and
  * silently failed on legacy-keyed accounts ("No password configured") while the
  * active path found them.
  */
-function resolveVaultImapPassword(
-  accountId: string | undefined,
-  username: string,
-  host?: string,
-): Promise<VaultPasswordResult> {
-  return resolveVaultPassword(vaultIdCandidates(accountId, username, host), 'imap', host);
+async function resolveVaultImapPassword(owner: ConnectOwner, host?: string): Promise<VaultPasswordResult> {
+  return resolveVaultPassword(ownerVaultIds(owner), 'imap', host);
 }
 
 /**
@@ -111,8 +110,7 @@ function imapCertificateRequest(event: unknown, config: IMAPConfig, accountId: s
  * blocking forever.
  */
 function resolveVaultImapPasswordWaiting(
-  accountId: string | undefined,
-  username: string,
+  owner: ConnectOwner,
   host?: string,
   { timeoutMs = 10_000, pollMs = 150 }: { timeoutMs?: number; pollMs?: number } = {},
 ): Promise<VaultPasswordResult> {
@@ -121,7 +119,7 @@ function resolveVaultImapPasswordWaiting(
     const attempt = async () => {
       // A throw (vault not yet decryptable) is "not ready", never a rejection:
       // left unhandled it would leave this promise — and the connect — pending forever.
-      const result = await resolveVaultImapPassword(accountId, username, host)
+      const result = await resolveVaultImapPassword(owner, host)
         .catch((): VaultPasswordResult => ({ status: 'none' }));
       if (result.status !== 'none') return resolve(result);              // got an answer → proceed now
       if (Date.now() - started >= timeoutMs) return resolve(result);     // give up → re-auth
@@ -129,6 +127,12 @@ function resolveVaultImapPasswordWaiting(
     };
     void attempt();
   });
+}
+
+/** The code the window's security banner is told for a latched security refusal. */
+function securityRefusalCode(error: unknown): typeof CERTIFICATE_UNTRUSTED | typeof PLAINTEXT_NOT_ALLOWED | typeof STARTTLS_UNAVAILABLE {
+  if (isCertificateUntrustedError(error)) return CERTIFICATE_UNTRUSTED;
+  return isPlaintextNotAllowedError(error) ? PLAINTEXT_NOT_ALLOWED : STARTTLS_UNAVAILABLE;
 }
 
 /**
@@ -164,7 +168,7 @@ async function probeImapCredentials(config: IMAPConfig): Promise<{ success: bool
     return { success: true };
   } catch (error) {
     // Expected outcome for bad credentials — log at info, not error.
-    logger.info('[Main] probeCredentials rejected:', (error as Error).message);
+    logger.info('[Main] probeCredentials rejected:', failureCause(error));
     // An untrusted certificate is tagged, so the caller can offer it for review.
     return { success: false, error: (error as Error).message, ...(isCertificateUntrustedError(error) ? { code: CERTIFICATE_UNTRUSTED } : {}) };
   } finally {
@@ -381,7 +385,7 @@ export function registerSyncHandlers(): void {
     try {
       await reconcileFolderDrift(engine, storage, getCurrentAccountId() ?? undefined);
     } catch (e) {
-      logger.warn('[Accounts] active-account reconcile sweep failed:', (e as Error).message);
+      logger.warn('[Accounts] active-account reconcile sweep failed:', failureCause(e));
     } finally {
       activeReconcileRunning = false;
     }
@@ -444,7 +448,7 @@ export function registerSyncHandlers(): void {
       const quotaKey = accountId ?? getCurrentAccountId();
       const parkedMs = quotaBackoff.remainingMs(quotaKey);
       if (parkedMs > 0) {
-        logger.info(`[Main] connect skipped for ${quotaKey} — quota back-off active (server connection cap); ${Math.round(parkedMs / 1000)}s left`);
+        logger.info(`[Main] connect skipped for ${accountLogLabel(quotaKey)} — quota back-off active (server connection cap); ${Math.round(parkedMs / 1000)}s left`);
         return { success: false, error: 'Connection paused (server connection cap) — retrying shortly', retryable: true };
       }
 
@@ -463,6 +467,14 @@ export function registerSyncHandlers(): void {
         if (!config.oauthProvider) {
           throw new Error('authMethod=oauth2 requires oauthProvider');
         }
+        // Whose saved sign-in this may use: the account whose engine it fills —
+        // the active one — never the id or address the window names (CASA
+        // 3.1.4, connect-owner.ts). Its token only for its own address at its
+        // own provider; its password (the self-heal below) only for its own
+        // user name and server.
+        const owner = connectOwner(activeConnectOwnerId(accountId));
+        const tokenRefusal = ownMailboxRefusal(owner, 'imap', 'oauth', config);
+        const passwordIsOwn = isOwnMailbox(owner, 'imap', 'password', config);
         // SELF-HEAL an account that was converted to oauth2 in place. Signing in
         // with OAuth to an address already connected by app password used to
         // rewrite that account's authMethod (addAccount dedupes on email+host).
@@ -474,15 +486,23 @@ export function registerSyncHandlers(): void {
         // OAuth-only account stores no password, so it never pays for the probe
         // below and can never be downgraded. Once healed the account is no longer
         // oauth2, so this runs at most once.
-        const vaulted = await resolveVaultImapPassword(accountId, config.username, config.host).catch((): VaultPasswordResult => ({ status: 'none' }));
+        const vaulted = owner && passwordIsOwn
+          ? await resolveVaultImapPassword(owner, config.host).catch((): VaultPasswordResult => ({ status: 'none' }))
+          : { status: 'none' as const };
         const vaultHit = vaulted.status === 'found' ? vaulted : undefined;
         const vaultPw = vaultHit?.password;
+        // Not this account's sign-in, and no password of its own to fall back
+        // to: settled — no token is read, nothing is dialled.
+        if (tokenRefusal && !vaultHit) return { success: false, error: tokenRefusal, retryable: false };
 
         // Why the OAuth path is unusable, if it is — covers BOTH failure modes:
         // no token obtainable (missing/refresh rejected), or a token the mail
         // server won't accept.
         let oauthFailure: string | undefined;
+        // The same, for app.log: a cause, never the server's or provider's text.
+        let oauthFailureCause: string | undefined;
         try {
+          if (tokenRefusal) throw new Error(tokenRefusal);
           config = {
             ...config,
             accessToken: await getAccessTokenForMailHost(config.oauthProvider, config.username, 'imap', config.host),
@@ -493,18 +513,20 @@ export function registerSyncHandlers(): void {
             // must not silently downgrade a working OAuth account.
             if (!probe.success && isAuthError(new Error(probe.error ?? ''))) {
               oauthFailure = probe.error;
+              oauthFailureCause = 'token refused by the server';
             }
           }
         } catch (tokenErr) {
           // Without a password to fall back to this stays terminal, as before.
           if (!vaultPw) throw tokenErr;
           oauthFailure = (tokenErr as Error).message;
+          oauthFailureCause = failureCause(tokenErr);
         }
 
         if (vaultHit && oauthFailure) {
           logger.warn(
-            `[Main] connect: OAuth unusable for ${config.username} on ${config.host} `
-            + `(${oauthFailure}) — falling back to the vaulted app password and repairing the account`,
+            `[Main] connect: OAuth unusable for ${accountLogLabel(owner?.id)} `
+            + `(${oauthFailureCause}) — falling back to the vaulted app password and repairing the account`,
           );
           // Sent no more loosely than the password was saved for: this config
           // was an OAuth one, whose relaxations nobody chose for the password.
@@ -523,10 +545,15 @@ export function registerSyncHandlers(): void {
         }
       } else if (!config.password) {
         // Password auth: the renderer no longer ships the password (it's stripped
-        // from localStorage), so pull it from the encrypted vault via the shared
-        // multi-id lookup (handles legacy account-key variants). Wait briefly for
-        // the vault to become readable — at cold start this connect can beat it.
-        const vaulted = await resolveVaultImapPasswordWaiting(accountId, config.username, config.host);
+        // from localStorage), so pull it from the encrypted vault. Only the
+        // password of the account whose engine this fills — the active one —
+        // and only when the config names that account's own user name and
+        // server (CASA 3.1.4, connect-owner.ts); legacy id variants are its own
+        // (ownerVaultIds). Wait briefly for the vault to become readable — at
+        // cold start this connect can beat it.
+        const own = resolveConnectOwner(activeConnectOwnerId(accountId), 'imap', 'password', config);
+        if ('refusal' in own) return { success: false, error: own.refusal, retryable: false };
+        const vaulted = await resolveVaultImapPasswordWaiting(own.owner, config.host);
         const refusal = vaultRefusalMessage('imap', config.host, vaulted);
         if (refusal) {
           // Settled, not transient: retrying can't make the saved password valid
@@ -541,6 +568,16 @@ export function registerSyncHandlers(): void {
           config = applied.config;
           saved = vaulted;
         }
+      } else {
+        // A password TYPED into the config (Settings, the reconnect dialog, the
+        // add flow): the window's own, so no saved secret is at stake — but the
+        // active account's database is. It is used only for that account's own
+        // user name on its own incoming server, or for an account being added
+        // exactly the mailbox its id was minted from (CASA 3.1.4,
+        // connect-owner.ts). An account does not move to another server in
+        // place: its database holds that server's UIDs and queued changes.
+        const typedRefusal = typedPasswordRefusal(connectOwner(activeConnectOwnerId(accountId)), config);
+        if (typedRefusal) return { success: false, error: typedRefusal, retryable: false };
       }
 
       // The certificate this account approved for this server, or none (normal
@@ -554,7 +591,7 @@ export function registerSyncHandlers(): void {
       // (the startup "No password configured" loop). Bail retriably instead — the
       // renderer's reconnect flow tries again once credentials are available.
       if (config.authMethod !== 'oauth2' && !config.password) {
-        logger.warn(`[Main] connect: no password available yet for ${config.username}@${config.host} — deferring connect (retriable)`);
+        logger.warn(`[Main] connect: no password available yet for ${accountLogLabel(accountId ?? getCurrentAccountId() ?? undefined)} — deferring connect (retriable)`);
         return { success: false, error: 'Credentials not ready — will retry', retryable: true };
       }
 
@@ -590,7 +627,7 @@ export function registerSyncHandlers(): void {
           // the 35s; the fall-through below then connects with this config.
           await withTimeout(syncEngine.forceReconnect(connectConfig), 35000, 'Force-reconnect timed out (35s)');
         } catch (frErr) {
-          logger.warn('[Main] connect: forceReconnect failed, falling through to plain connect:', frErr);
+          logger.warn('[Main] connect: forceReconnect failed, falling through to plain connect:', errorDiagnostic(frErr));
           // Try a clean teardown then fall through to plain connect
           // below. This is the last-resort path.
           try { await syncEngine.disconnect(); } catch { /* ignore */ }
@@ -605,6 +642,10 @@ export function registerSyncHandlers(): void {
       }
       // Only once THIS config is the one connected: a connect() that met one
       // already in flight returns without dialling, which proves nothing.
+      // No sign-in proof is recorded here (account-add-proof): a connect fills
+      // an account that is already configured, or one the add flow activated on
+      // its probe's proof. It never changes an account's server, so it never
+      // needs a new id registered.
       if (saved && syncEngine.isConnectedWith(connectConfig)) await narrowSavedTransport('imap', saved, config);
 
       // Initialize connection pool for parallel sync. Gmail-aware sizing: the
@@ -717,7 +758,7 @@ export function registerSyncHandlers(): void {
           if (!isActiveEngine()) return;
           const win = getMainWindow();
           if (win && !win.isDestroyed()) {
-            win.webContents.send('imap:security-error', error.message, isCertificateUntrustedError(error) ? CERTIFICATE_UNTRUSTED : STARTTLS_UNAVAILABLE);
+            win.webContents.send('imap:security-error', error.message, securityRefusalCode(error));
           }
         });
       }
@@ -728,7 +769,7 @@ export function registerSyncHandlers(): void {
       // Fix any sent emails showing as unread
       if (storage) {
         storage.markSentEmailsAsRead().catch((err) => {
-          logger.error('Failed to mark sent emails as read:', err);
+          logger.error('Failed to mark sent emails as read:', errorDiagnostic(err));
         });
       }
 
@@ -737,7 +778,7 @@ export function registerSyncHandlers(): void {
       // before the renderer pushes Settings → Profile.
       if (!getPipelineUserEmail() && config.username) {
         setPipelineUserProfile({ userEmail: config.username });
-        logger.info('[Main] Pipeline userEmail set from IMAP credentials:', config.username);
+        logger.info('[Main] Pipeline userEmail set from the IMAP sign-in');
       }
 
       // Persist the last-good config (main-process, encrypted) so the
@@ -764,7 +805,7 @@ export function registerSyncHandlers(): void {
           // certificate is not kept here: it lives with the saved credentials
           // and is applied by main on every connect.
           security: config.security,
-        }).catch((e) => logger.error('[Main] saveImapAccount failed:', e));
+        }).catch((e) => logger.error('[Main] saveImapAccount failed:', errorDiagnostic(e)));
       }
 
       // Connected — a slot was free, so clear any escalating quota/timeout
@@ -779,8 +820,15 @@ export function registerSyncHandlers(): void {
       // what buried the genuine failures in the log. Say it once per attempt,
       // in one line, and never as retryable.
       if (isTerminalOAuthError(error)) {
-        logger.warn(`[Main] connect refused — ${(error as Error).message}; only an interactive sign-in can fix this`);
+        logger.warn(`[Main] connect refused for ${accountLogLabel(accountId ?? getCurrentAccountId() ?? undefined)} — ${failureCause(error)}; only an interactive sign-in can fix this`);
         return { success: false, error: (error as Error).message, retryable: false };
+      }
+      // Connection security None for a server that is not this computer (CASA
+      // 4.1.2): refused in core before any socket opened. Settled until the
+      // user picks SSL/TLS or STARTTLS; not retryable, saved config kept.
+      if (isPlaintextNotAllowedError(error)) {
+        logger.warn(`[Main] connect refused — connection security None is allowed only for a mail server on this computer (${accountLogLabel(accountId ?? getCurrentAccountId() ?? undefined)})`);
+        return { success: false, error: (error as Error).message, retryable: false, code: PLAINTEXT_NOT_ALLOWED };
       }
       // A STARTTLS account whose server would not encrypt (CASA M-5): settled
       // until the user changes the account's connection security. One line,
@@ -796,7 +844,7 @@ export function registerSyncHandlers(): void {
         logger.warn(`[Main] connect refused — the incoming server's certificate is not trusted for ${accountLogLabel(accountId ?? getCurrentAccountId() ?? undefined)}`);
         return { success: false, error: (error as Error).message, retryable: false, code: CERTIFICATE_UNTRUSTED };
       }
-      logger.error('IMAP connect error:', error);
+      logger.error('IMAP connect error:', errorDiagnostic(error));
       const quotaKey = accountId ?? getCurrentAccountId();
       // Quota ("too many simultaneous connections"): tear our engine down so a
       // pool/primary from a prior successful connect doesn't sit counted against
@@ -810,9 +858,9 @@ export function registerSyncHandlers(): void {
       // parks for a shorter flat window). Shared with backgroundSync/resetAndReconnect.
       const parked = quotaBackoff.parkOnError(quotaKey, error);
       if (parked.reason === 'quota') {
-        logger.warn(`[Main] connect: quota hit for ${quotaKey} (too many connections) — backing off ${Math.round(parked.backoffMs / 1000)}s (attempt ${parked.attempt})`);
+        logger.warn(`[Main] connect: quota hit for ${accountLogLabel(quotaKey)} (too many connections) — backing off ${Math.round(parked.backoffMs / 1000)}s (attempt ${parked.attempt})`);
       } else if (parked.reason === 'timeout') {
-        logger.warn(`[Main] connect: timed out for ${quotaKey} — backing off ${Math.round(parked.backoffMs / 60000)}m (attempt ${parked.attempt})`);
+        logger.warn(`[Main] connect: timed out for ${accountLogLabel(quotaKey)} — backing off ${Math.round(parked.backoffMs / 60000)}m (attempt ${parked.attempt})`);
       }
       return {
         success: false,
@@ -877,7 +925,7 @@ export function registerSyncHandlers(): void {
       clearImapAccount().catch(() => {});
       return { success: true };
     } catch (error) {
-      logger.error('IMAP disconnect error:', error);
+      logger.error('IMAP disconnect error:', errorDiagnostic(error));
       return {
         success: false,
         error: (error as Error).message,
@@ -1015,7 +1063,7 @@ export function registerSyncHandlers(): void {
         data: { connected: syncEngine.isConnected() }
       };
     } catch (error) {
-      logger.error('Reset and reconnect error:', error);
+      logger.error('Reset and reconnect error:', errorDiagnostic(error));
       return {
         success: false,
         error: (error as Error).message,
@@ -1058,7 +1106,7 @@ export function registerSyncHandlers(): void {
       }
       return { success: true, data: { connected: reconnected, reconnected } };
     } catch (error) {
-      logger.error('Ensure connection error:', error);
+      logger.error('Ensure connection error:', errorDiagnostic(error));
       return {
         success: false,
         error: (error as Error).message,
@@ -1136,7 +1184,7 @@ export function registerSyncHandlers(): void {
         try { requireSyncEngine().forceReconnect().catch(() => {}); } catch { /* ignore */ }
         return { success: false, error: message, timedOut: true };
       }
-      logger.error('IMAP sync error:', error);
+      logger.error('IMAP sync error:', errorDiagnostic(error));
       return {
         success: false,
         error: message,
@@ -1177,7 +1225,7 @@ export function registerSyncHandlers(): void {
       }
       return { success: true };
     } catch (error) {
-      logger.error('Stop sync error:', error);
+      logger.error('Stop sync error:', errorDiagnostic(error));
       return {
         success: false,
         error: (error as Error).message,
@@ -1211,7 +1259,7 @@ export function registerSyncHandlers(): void {
         },
       };
     } catch (error) {
-      logger.error('Get status error:', error);
+      logger.error('Get status error:', errorDiagnostic(error));
       return {
         success: false,
         error: (error as Error).message,
@@ -1259,7 +1307,7 @@ export function registerSyncHandlers(): void {
 
       return { success: true, data: !!mode, mode };
     } catch (error) {
-      logger.error('Start real-time sync error:', error);
+      logger.error('Start real-time sync error:', errorDiagnostic(error));
       return {
         success: false,
         error: (error as Error).message,
@@ -1276,7 +1324,7 @@ export function registerSyncHandlers(): void {
       await syncEngine.stopRealTime();
       return { success: true };
     } catch (error) {
-      logger.error('Stop real-time sync error:', error);
+      logger.error('Stop real-time sync error:', errorDiagnostic(error));
       return {
         success: false,
         error: (error as Error).message,
@@ -1311,7 +1359,7 @@ export function registerSyncHandlers(): void {
       const updatedCount = await syncEngine.refreshFolderFlags(folderPath);
       return { success: true, data: updatedCount };
     } catch (error) {
-      logger.error('Refresh flags error:', error);
+      logger.error('Refresh flags error:', errorDiagnostic(error));
       return {
         success: false,
         error: (error as Error).message,
@@ -1412,7 +1460,7 @@ export function registerSyncHandlers(): void {
           const mode = await engine.startRealTime('INBOX');
           logger.info('[IDLE] backgroundSync re-armed IDLE (socket alive) for', accountLogLabel(accountId), '→', mode);
         } catch (e) {
-          logger.warn('[IDLE] backgroundSync IDLE re-arm failed for', accountLogLabel(accountId), (e as Error).message);
+          logger.warn('[IDLE] backgroundSync IDLE re-arm failed for', accountLogLabel(accountId), failureCause(e));
         }
         return { success: true, data: { unread: await totalUnread(rt.storage), live: true, reidled: true } };
       }
@@ -1425,15 +1473,24 @@ export function registerSyncHandlers(): void {
         let cfg = config;
         let bgSaved: VaultPasswordFound | undefined;
         if (cfg.authMethod === 'oauth2' && cfg.oauthProvider) {
+          // This account's own sign-in only: its address at its provider (CASA
+          // 3.1.4, connect-owner.ts). Refused before any token is read.
+          const notOwn = ownMailboxRefusal(connectOwner(accountId), 'imap', 'oauth', cfg);
+          if (notOwn) return { success: false, error: notOwn, retryable: false };
           cfg = { ...cfg, accessToken: await getAccessTokenForMailHost(cfg.oauthProvider, cfg.username, 'imap', cfg.host) };
         } else if (!cfg.password) {
           // Password auth: the renderer no longer ships the password (stripped
           // from localStorage), so inject it from the encrypted vault via the
-          // SAME multi-id lookup the active/reconnect path uses — a single-id
-          // lookup here silently missed legacy-keyed accounts ("No password
-          // configured") while the active path found them. Wait briefly for the
-          // vault at cold start (same startup race as the foreground path).
-          const vaulted = await resolveVaultImapPasswordWaiting(accountId, cfg.username, cfg.host);
+          // SAME owner-bound lookup the active/reconnect path uses — this
+          // account's own password, for its own user name and server, never
+          // another configured account's (CASA 3.1.4). A single-id lookup here
+          // once silently missed legacy-keyed accounts ("No password
+          // configured") while the active path found them; both now take the
+          // account's legacy ids from ownerVaultIds. Wait briefly for the vault
+          // at cold start (same startup race as the foreground path).
+          const own = resolveConnectOwner(accountId, 'imap', 'password', cfg);
+          if ('refusal' in own) return { success: false, error: own.refusal, retryable: false };
+          const vaulted = await resolveVaultImapPasswordWaiting(own.owner, cfg.host);
           const refusal = vaultRefusalMessage('imap', cfg.host, vaulted);
           if (refusal) return { success: false, error: refusal, retryable: false };
           if (vaulted.status === 'found') {
@@ -1442,6 +1499,11 @@ export function registerSyncHandlers(): void {
             cfg = applied.config;
             bgSaved = vaulted;
           }
+        } else {
+          // A typed password: only for this account's own user name on its own
+          // incoming server (CASA 3.1.4, connect-owner.ts typedPasswordRefusal).
+          const typedRefusal = typedPasswordRefusal(connectOwner(accountId), cfg);
+          if (typedRefusal) return { success: false, error: typedRefusal, retryable: false };
         }
         // The account's approved certificate for this server, or none.
         cfg = await applyCertificatePin(cfg, 'imap', vaultIdCandidates(accountId, cfg.username, cfg.host));
@@ -1481,7 +1543,7 @@ export function registerSyncHandlers(): void {
           'Background sync timed out',
         );
       } catch (e) {
-        logger.warn('[Accounts] background INBOX catch-up sync failed (going LIVE anyway) for', accountLogLabel(accountId), (e as Error).message);
+        logger.warn('[Accounts] background INBOX catch-up sync failed (going LIVE anyway) for', accountLogLabel(accountId), failureCause(e));
       }
 
       // STATUS-then-reconcile sweep across this account's non-INBOX folders (fresh
@@ -1490,7 +1552,7 @@ export function registerSyncHandlers(): void {
       try {
         await reconcileFolderDrift(engine, rt.storage, accountId);
       } catch (e) {
-        logger.warn('[Accounts] STATUS sweep failed for', accountLogLabel(accountId), (e as Error).message);
+        logger.warn('[Accounts] STATUS sweep failed for', accountLogLabel(accountId), failureCause(e));
       }
 
       // Go LIVE: tagged IDLE bridges + real-time push. Idempotent.
@@ -1503,7 +1565,7 @@ export function registerSyncHandlers(): void {
         const mode = await engine.startRealTime('INBOX');
         logger.info('[IDLE] backgroundSync startRealTime for', accountLogLabel(accountId), '→ mode:', mode);
       } catch (e) {
-        logger.warn('[IDLE] startRealTime FAILED for', accountLogLabel(accountId), (e as Error).message);
+        logger.warn('[IDLE] startRealTime FAILED for', accountLogLabel(accountId), failureCause(e));
       }
 
       return { success: true, data: { unread: await totalUnread(rt.storage) } };
@@ -1516,10 +1578,17 @@ export function registerSyncHandlers(): void {
       // aborts/closes it so it releases back to the server instead of leaking.
       try { await getSyncEngineFor(accountId)?.disconnect?.(); } catch { /* best effort */ }
 
-      // An untrusted certificate (CASA 4.1.2): settled, never parked as a blip.
-      if (isCertificateUntrustedError(error)) {
-        logger.warn(`[Accounts] backgroundSync: the incoming server's certificate is not trusted for ${accountLogLabel(accountId)}`);
-        return { success: false, error: (error as Error).message, retryable: false, code: CERTIFICATE_UNTRUSTED };
+      // Refused before any credential was sent (CASA M-5 / 4.1.2): an
+      // untrusted certificate, a STARTTLS server that would not encrypt, or
+      // connection security None for a remote server. Settled, never parked
+      // as a blip, and tagged with which one: this account is not on screen,
+      // so no banner of its own speaks for it — the window marks it from
+      // this code (runBackgroundSyncCycle), or nothing would say why its
+      // mail stopped.
+      if (isSecurityRefusalError(error)) {
+        const code = securityRefusalCode(error);
+        logger.warn(`[Accounts] backgroundSync: refused before sign-in (${code}) for ${accountLogLabel(accountId)}`);
+        return { success: false, error: (error as Error).message, retryable: false, code };
       }
 
       // "Too many simultaneous connections" (or a connect timeout, usually the
@@ -1535,7 +1604,7 @@ export function registerSyncHandlers(): void {
         logger.warn(`[Accounts] backgroundSync: connect timed out for ${accountLogLabel(accountId)} — backing off ${Math.round(parked.backoffMs / 60000)}m`);
         return { success: false, error: (error as Error).message };
       }
-      logger.warn('[Accounts] backgroundSync failed for', accountLogLabel(accountId), (error as Error).message);
+      logger.warn('[Accounts] backgroundSync failed for', accountLogLabel(accountId), failureCause(error));
       return { success: false, error: (error as Error).message };
     }
   }

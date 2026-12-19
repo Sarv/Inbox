@@ -207,6 +207,55 @@ describe('UIDVALIDITY', () => {
     expect(ctx.db.rowsPrimaryIn(INBOX).every((e) => e.uid != null && e.uid <= 3)).toBe(true);
   });
 
+  // Regression (data loss): the re-key deleted every row of the folder, uid or
+  // not. A draft never uploaded, a sent copy mirrored before the server had it,
+  // or a message moved here whose new UID was not written back yet exist ONLY
+  // on this disk — a server-side reset made them vanish for good.
+  it('a reset keeps local-only rows and links the server copy onto them, without duplicates', async () => {
+    const ctx = setup();
+    ctx.server.addMessages(INBOX, 3);
+    await sync(ctx, INBOX);
+    const inbox = ctx.db.folderId(INBOX);
+    const draft = ctx.db.seedEmail({ folderId: inbox, uid: 0, tags: '|INBOX|draft|', messageId: '<local-draft@test.local>' });
+    const mirror = ctx.db.seedEmail({ folderId: inbox, uid: 0, tags: '|INBOX|read|', messageId: '<sent-copy@test.local>' });
+    const inFlight = ctx.db.seedEmail({ folderId: inbox, uid: null, tags: '|INBOX|', messageId: '<moved-here@test.local>' });
+    ctx.server.bumpUidValidity(INBOX, 42);
+    // The sent copy reaches the server only now (APPEND after the reset).
+    ctx.server.addMessage(INBOX, { messageId: '<sent-copy@test.local>' });
+
+    const res = await sync(ctx, INBOX);
+
+    expect(res.uidValidityChanged).toBe(true);
+    expect(ctx.db.row(draft.id)).toMatchObject({ uid: 0, tags: '|INBOX|draft|' });   // untouched
+    expect(ctx.db.row(inFlight.id)).toMatchObject({ uid: null, tags: '|INBOX|' });   // untouched
+    // The server's copy was linked onto the kept row (new-space UID), not inserted again.
+    expect(ctx.db.row(mirror.id)!.uid).toBe(4);
+    expect(ctx.db.allRows().filter((e) => e.messageId === '<sent-copy@test.local>')).toHaveLength(1);
+    // The three server-backed rows were re-keyed exactly once: 3 + 3 local-only rows.
+    expect(ctx.db.allRows()).toHaveLength(6);
+    expect(ctx.db.rowsPrimaryIn(INBOX).filter((e) => (e.uid ?? 0) > 0).map((e) => e.uid).sort()).toEqual([1, 2, 3, 4]);
+
+    // Re-running the sync (an interrupted pass retried) changes nothing further.
+    await sync(ctx, INBOX);
+    expect(ctx.db.allRows()).toHaveLength(6);
+    expect(ctx.db.row(draft.id)).toMatchObject({ uid: 0 });
+  });
+
+  // Regression: the history backfill kept its floor and its "complete" mark from
+  // the OLD UID space, so after a reset the folder's older mail — deleted by the
+  // re-key — was never downloaded again (a complete folder is never paged).
+  it('a reset restarts the history backfill in the new UID space', async () => {
+    const ctx = setup();
+    ctx.server.addMessages(INBOX, 3);
+    await sync(ctx, INBOX);
+    await ctx.db.updateFolder(ctx.db.folderId(INBOX), { backfillOldestUid: 500, backfillComplete: true });
+    ctx.server.bumpUidValidity(INBOX, 42);
+
+    await sync(ctx, INBOX);
+
+    expect(ctx.db.folder(INBOX)).toMatchObject({ uidValidity: 42, backfillOldestUid: null, backfillComplete: false });
+  });
+
   it('the new validity is adopted ONLY together with the re-key', async () => {
     // Adopting it without re-keying is what permanently defeated the recovery: the
     // next sync then saw "no change" and left every row mis-keyed forever.

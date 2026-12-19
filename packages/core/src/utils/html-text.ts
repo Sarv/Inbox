@@ -15,8 +15,8 @@
  * {@link stripHtmlTags} is the other half: the text exactly as written, tags
  * removed, for callers that read lines or only ask "is there any text?".
  */
+import { BoundedParser, normalizeHtmlStructure } from '@sarv-in/mailguard/html';
 import { compile } from 'html-to-text';
-import { Parser } from 'htmlparser2';
 
 import { MAX_HTML_PARSE_BYTES } from './mail-parse';
 
@@ -30,13 +30,132 @@ export interface HtmlToPlainTextOptions {
 }
 
 /**
+ * Elements whose `html-to-text` formatting costs more the deeper they nest,
+ * and how much per level. A link with an href collects the text of everything
+ * inside it, so each nested link holds another copy (measured: about 17 bytes
+ * of heap per character per level); a blockquote prefixes every line inside it
+ * with `> `, a list indents every line, and a heading upper-cases every word,
+ * once per level. Everything else (div, table, p, span…) costs the same at any
+ * depth.
+ */
+const AMPLIFYING_ELEMENTS: ReadonlyMap<string, number> = new Map([
+  ['a', 6],
+  ['blockquote', 1],
+  ['ul', 1],
+  ['ol', 1],
+  ['h1', 1],
+  ['h2', 1],
+  ['h3', 1],
+  ['h4', 1],
+  ['h5', 1],
+  ['h6', 1],
+]);
+
+/** A tag weighs as much as a line of text: it can end one, and every line carries all the prefixes. */
+const TAG_WEIGHT = 20;
+
+/**
+ * The most nesting amplification a body may carry into a conversion, in
+ * characters times weighted levels: about 3 bytes of heap each, so roughly
+ * 400 MB on top of what converting the body costs anyway. Ordinary mail is
+ * well under it. The heaviest is a long reply thread, a blockquote per reply:
+ * 2.6 MB over 56 replies measures about 68 million, 2 MB over 100 replies
+ * about 94 million (test/unit/utils/html-text-linear.test.ts).
+ */
+export const MAX_CONVERSION_LOAD = 128_000_000;
+
+/**
+ * How deep a body over {@link MAX_CONVERSION_LOAD} is flattened before it is
+ * converted: its words kept in order, its structure past this depth dropped.
+ * A block's edge (a `div`, `p`, `td`, `li`…) becomes a line break, so words
+ * on either side never run together, and a `<style>` or `<script>` past it
+ * goes whole rather than turning into text (`normalizeHtmlStructure`).
+ */
+export const OVERLOADED_CONVERSION_DEPTH = 2;
+
+/** The most load one character can carry once nesting is bounded at 512: a tag of three, inside 512 links. */
+const MAX_LOAD_PER_CHAR = Math.ceil((TAG_WEIGHT / 3) * 6 * 512);
+
+/**
+ * How much nesting amplification `html-to-text` would do converting `html`:
+ * every character, and every tag at {@link TAG_WEIGHT}, times the weighted
+ * count of {@link AMPLIFYING_ELEMENTS} open around it. One linear read.
+ */
+export function conversionLoad(html: string): number {
+  let amplification = 0;
+  let load = 0;
+  const parser = new BoundedParser({
+    onopentag(name) {
+      load += TAG_WEIGHT * amplification;
+      amplification += AMPLIFYING_ELEMENTS.get(name) ?? 0;
+    },
+    onclosetag(name) {
+      amplification -= AMPLIFYING_ELEMENTS.get(name) ?? 0;
+    },
+    ontext(text) {
+      load += text.length * amplification;
+    },
+  });
+  parser.end(html);
+  return load;
+}
+
+/**
+ * The HTML to give `html-to-text` for `html`: `normalizeHtmlStructure` of it
+ * (`@sarv-in/mailguard/html`), never the HTML as written.
+ *
+ * Normalised because the parser underneath costs the square of a body that
+ * nests without end, or repeats end tags that close nothing: a crafted 1.5 MB
+ * body held the main process for seconds and then overflowed the converter's
+ * stack. Normalised, it is parsed in linear time, and ordinary mail converts
+ * to exactly the same text (test/unit/utils/html-text-linear.test.ts and
+ * parse-mail.test.ts pin it).
+ *
+ * And flattened to {@link OVERLOADED_CONVERSION_DEPTH} when its nesting would
+ * still make the converter's OWN formatting multiply the body: 500 nested
+ * links around 1.5 MB of words took the 2 GB heap the app runs with (a crash,
+ * not an error), and 500 nested blockquotes turned 1.5 MB into 76 MB of text.
+ * No ordinary mail carries that load ({@link MAX_CONVERSION_LOAD}); a body
+ * that does (a reply chain of some 130 replies and 2.6 MB reaches it) keeps
+ * its words, in order, and its lines, without the rest of its structure.
+ */
+export function htmlForTextConversion(html: string): string {
+  const normalized = noLongerThan(normalizeHtmlStructure(html), html.length);
+  if (normalized.length * MAX_LOAD_PER_CHAR <= MAX_CONVERSION_LOAD) return normalized;
+  if (conversionLoad(normalized) <= MAX_CONVERSION_LOAD) return normalized;
+  return noLongerThan(normalizeHtmlStructure(html, { maxDepth: OVERLOADED_CONVERSION_DEPTH }), html.length);
+}
+
+/**
+ * `html` cut to `max` characters, never between the two halves of a
+ * surrogate pair. Flattening can make a hostile body LONGER than it was
+ * written (a `<br>` for a three-character `<p>`, a line break where a block
+ * ends without its end tag, `&lt;` for each `<` of escaped raw text), and the
+ * callers' size caps were checked against the body as written: mailparser
+ * refuses an HTML part over `maxHtmlLengthToParse` with an error that fails the
+ * whole message. So the result is never longer than the body; what a cut
+ * loses is the end of a hostile body's text. Ordinary mail is never cut: it
+ * is not flattened, and normalising only drops tags.
+ */
+function noLongerThan(html: string, max: number): string {
+  if (html.length <= max) return html;
+  const end = max > 0 && isHighSurrogate(html.charCodeAt(max - 1)) ? max - 1 : max;
+  return html.slice(0, end);
+}
+
+function isHighSurrogate(code: number): boolean {
+  return code >= 0xd800 && code <= 0xdbff;
+}
+
+/**
  * Visible text of an HTML fragment. Never throws — returns `''` for empty,
  * non-string, or unconvertible input, because every caller is on a path where a
  * malformed body must not fail the whole message.
  *
  * Size-capped with the same {@link MAX_HTML_PARSE_BYTES} budget the mailparser
  * call sites use: bodies are attacker-controlled and conversion is synchronous
- * CPU work on the main thread.
+ * CPU work on the main thread. Converted from {@link htmlForTextConversion},
+ * so a hostile body costs linear time and bounded memory.
  */
 /**
  * One compiled converter per option set, built on first use. `convert()`
@@ -63,7 +182,7 @@ export function htmlToPlainText(html: string, options: HtmlToPlainTextOptions = 
   if (typeof html !== 'string' || html.trim() === '') return '';
   const capped = html.length > MAX_HTML_PARSE_BYTES ? html.slice(0, MAX_HTML_PARSE_BYTES) : html;
   try {
-    return converterFor(options.keepLinkHrefs === true)(capped).trim();
+    return converterFor(options.keepLinkHrefs === true)(htmlForTextConversion(capped)).trim();
   } catch {
     return '';
   }
@@ -113,7 +232,11 @@ export interface StripHtmlTagsOptions {
  *     (`</script >`, `</SCRIPT>`), and comments (Outlook conditionals too);
  *   - a `<` that opens no tag stays text (`a < b`), where the regex deleted
  *     everything up to the next `>`;
- *   - linear time, where the regex was quadratic on a run of `<`.
+ *   - linear time, where the regex was quadratic on a run of `<`: read with
+ *     `BoundedParser` (`@sarv-in/mailguard/html`), htmlparser2's parser with
+ *     its stack of open elements kept at most 512 deep, so a body that nests
+ *     without end or repeats end tags that close nothing is linear too. Up to
+ *     that depth it sends the parser's own events, so the text is the same.
  *
  * NOT a sanitizer: the output is text and can hold a `<` (from `&lt;`). Escape
  * it before it goes anywhere HTML is rendered.
@@ -132,7 +255,7 @@ export function stripHtmlTags(html: string, options: StripHtmlTagsOptions = {}):
   const skipped = lines ? NON_TEXT_ELEMENTS_FOR_LINES : NON_TEXT_ELEMENTS;
   const text: string[] = [];
   let skipDepth = 0;
-  const parser = new Parser({
+  const parser = new BoundedParser({
     onopentagname(name) {
       if (skipped.has(name)) skipDepth += 1;
       if (!lines || skipDepth > 0) return;

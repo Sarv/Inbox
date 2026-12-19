@@ -124,6 +124,7 @@ export function SmtpConfigForm({ onVerified, onBack, submitLabel = 'Verify & Con
 
       <ConnectionSecuritySelect
         server="smtp"
+        host={host}
         value={security}
         onChange={(value, defaultPortFor) => { setSecurity(value); setPort(String(defaultPortFor)); }}
         className={inputCls}

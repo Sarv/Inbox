@@ -1,5 +1,5 @@
 // @vitest-environment happy-dom
-import { MAX_INLINE_TEXT_BYTES, buildAttachmentUrl } from '@sarvinbox/core/attachment-kind';
+import { ATTACHMENT_CONTENT_MISMATCH_MESSAGE, MAX_INLINE_TEXT_BYTES, buildAttachmentUrl } from '@sarvinbox/core/attachment-kind';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { AttachmentDownloadProgress } from '../../../../../electron/preload';
@@ -183,6 +183,35 @@ describe('unsupported and failed', () => {
   // SECURITY — the user's constraint. Breaks: an executable gets an "Open in
   // system app" button, which asks the OS to LAUNCH it. Saving is offered (it
   // opens nothing); launching is not.
+  // CASA 5.2.1 review. Breaks: the viewer offers to hand an SVG to the OS,
+  // whose default app for it is often a browser that runs its scripts. It is
+  // still drawn in the app, through <img> (see above).
+  it('offers no system-app button for an SVG it draws', async () => {
+    mounted = view(['diagram.svg']);
+    await settle();
+    expect(mounted.find('img')).not.toBeNull();
+    expect(mounted.byLabel('Open in system app')).toBeNull();
+  });
+
+  // CASA 5.2.1. Breaks: main refused the preview because the file's contents
+  // are not its type, and the viewer sits on "Retry preview" (which fails the
+  // same way) or still offers the system app; it must say why and offer saving.
+  it('says why and offers only Save a copy when main refuses the contents', async () => {
+    prepareAttachmentPreview.mockResolvedValue({ success: false, error: ATTACHMENT_CONTENT_MISMATCH_MESSAGE });
+    mounted = view(['invoice.pdf']);
+    await settle();
+
+    expect(viewerText()).toContain(ATTACHMENT_CONTENT_MISMATCH_MESSAGE);
+    expect(viewerText()).not.toContain('Retry preview');
+    expect(mounted.byLabel('Open in system app')).toBeNull();
+    expect(mounted.find('iframe')).toBeNull();
+    const save = Array.from(document.querySelectorAll('button')).find((button) => button.textContent?.trim() === 'Save a copy');
+    fire(save!, 'click');
+    await settle();
+    expect(downloadAttachment).toHaveBeenCalledWith('email-1', 'invoice.pdf', 'acct-2', expect.any(String));
+    expect(previewAttachment).not.toHaveBeenCalled();
+  });
+
   it('offers no system-app button for a type that must never be launched', async () => {
     for (const name of ['setup.exe', 'run.sh', 'macro.vbs', 'invoice.pdf.exe']) {
       mounted?.unmount();

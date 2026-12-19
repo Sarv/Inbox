@@ -17,18 +17,21 @@
  *
  * Envelope: `ENC1:<safeStorage ciphertext of {"<providerId>":{"key","origin"},…}>`,
  * with legacy `PLAIN1:` envelopes accepted for recovery only. New writes require
- * an OS secure store. Entries written before origin binding are a bare key
- * string; they are bound to the first origin they're used with.
+ * an OS secure store. Every key is saved bound to the origin of the address it
+ * was entered for. Entries written before origin binding (a bare key string, or
+ * an object with no origin) may only be bound to their provider type's own
+ * published endpoint (`defaultAIEndpointOrigin`); for any other address the
+ * user enters the key again.
  */
 import { promises as fs, renameSync } from 'fs';
 import { join } from 'path';
 
-import { aiEndpointOrigin, checkAIEndpoint, createLogger } from '@sarvinbox/core';
+import { aiEndpointOrigin, checkAIEndpoint, createLogger, defaultAIEndpointOrigin } from '@sarvinbox/core';
 import { app } from 'electron';
 
 import { getBlob, setBlob } from './core-db';
 import { isOsBackedEncryption } from './os-encryption';
-import { isEncryptedEnvelope, sealJson, openJson, type EnvelopeErrors } from './safe-storage-envelope';
+import { isEncryptedEnvelope, noteFirstUnseal, sealJson, openJson, type EnvelopeErrors } from './safe-storage-envelope';
 import { createWriteQueue } from './write-queue';
 
 const logger = createLogger('ai-secret-store');
@@ -36,8 +39,8 @@ const logger = createLogger('ai-secret-store');
 const LEGACY_FILE_NAME = 'ai-secrets.json';
 const BLOB_KEY = 'ai-secrets';
 
-/** A key, and the endpoint origin it may be sent to. A bare string is a
- *  pre-binding entry (bound on first use). */
+/** A key, and the endpoint origin it may be sent to. A bare string (or no
+ *  origin) is a pre-binding entry, see `resolveAiKey`. */
 type VaultEntry = string | { key: string; origin?: string };
 type Vault = Record<string, VaultEntry>;
 
@@ -64,7 +67,10 @@ const ENVELOPE_ERRORS: EnvelopeErrors = {
 };
 
 function deserialize(buf: Buffer): Vault {
-  return openJson<Vault>(buf, ENVELOPE_ERRORS);
+  const vault = openJson<Vault>(buf, ENVELOPE_ERRORS);
+  // Once per run (CASA 6.7.1): which store, and how it was protected.
+  noteFirstUnseal(logger, 'AI key store', buf);
+  return vault;
 }
 
 async function readVault(): Promise<Vault> {
@@ -141,20 +147,25 @@ export async function listAiSecretIds(): Promise<string[]> {
  * Save (or replace) a provider's key, bound to the origin of `baseUrl` — the
  * endpoint the user configured it for. An empty key deletes the entry.
  *
- * @throws when `baseUrl` is given but is not an address main may call
- *   (`checkAIEndpoint`, e.g. plain HTTP to another computer). Saved unbound
- *   instead, the key would bind to whichever address first asked for it.
+ * @throws when a key is given and `baseUrl` is missing or is not an address
+ *   main may call (`checkAIEndpoint`, e.g. plain HTTP to another computer).
+ *   A key is never saved unbound: it would bind to whichever address first
+ *   asked for it. The renderer always sends the provider's address, or its
+ *   type's published default (`effectiveAIBaseUrl`).
  */
 export async function setAiSecret(providerId: string, apiKey: string, baseUrl?: string): Promise<number | undefined> {
   if (!providerId) return undefined;
-  const check = baseUrl ? checkAIEndpoint(baseUrl) : undefined;
-  if (apiKey && check && !check.ok) throw new Error(check.message);
-  const origin = check?.ok ? check.origin : undefined;
+  let origin: string | undefined;
+  if (apiKey) {
+    const check = checkAIEndpoint(baseUrl);
+    if (!check.ok) throw new Error(check.message);
+    origin = check.origin;
+  }
   let writeId: number | undefined;
   await writeVault((v) => {
     writeId = ++writeSeq;
     lastWrites.set(providerId, { writeId, previous: v[providerId] ?? null });
-    if (apiKey) v[providerId] = { key: apiKey, ...(origin ? { origin } : {}) };
+    if (apiKey && origin) v[providerId] = { key: apiKey, origin };
     else delete v[providerId];
   });
   return writeId;
@@ -181,16 +192,29 @@ export type AiKeyResult =
   | { status: 'found'; key: string }
   /** A key is saved, but for a different endpoint than the one asked for. */
   | { status: 'origin-mismatch'; boundOrigin: string }
+  /**
+   * A key saved before keys were bound to an address, asked for at an address
+   * other than its provider type's published endpoint. Refused: only the user
+   * entering it again can say which address it belongs to.
+   */
+  | { status: 'reentry-required' }
   | { status: 'none' };
 
 /**
  * The saved key for `providerId`, but only if `url` is on the origin it was
  * saved for. The URL (like the provider id) comes from the renderer, which
  * also renders untrusted email HTML — without this check, it could have main
- * attach the user's OpenAI key to a request to a server of its own. An
- * unbound (pre-binding) key is bound to `url`'s origin on first use.
+ * attach the user's OpenAI key to a request to a server of its own.
+ *
+ * An unbound (pre-binding) key is bound on first use ONLY when `url` is on
+ * the published endpoint of the provider `type` (`defaultAIEndpointOrigin`:
+ * OpenAI's or Gemini's own address, never one a request chooses). Any other
+ * address gets `reentry-required`, and the key stays unbound until the user
+ * enters it again, which binds it to the address they enter it for. `type`
+ * comes from the renderer too, but it can only pick between vendors' own
+ * endpoints, none of which an attacker runs.
  */
-export async function resolveAiKey(providerId: string, url: string | undefined): Promise<AiKeyResult> {
+export async function resolveAiKey(providerId: string, url: string | undefined, type?: string): Promise<AiKeyResult> {
   const origin = aiEndpointOrigin(url);
   if (!providerId || !origin) return { status: 'none' };
   // Through the write queue, so a key saved just before this request (the
@@ -206,11 +230,15 @@ export async function resolveAiKey(providerId: string, url: string | undefined):
     logger.warn(`[AiSecrets] refused the saved key for ${providerId} at ${origin} — it was saved for ${bound}`);
     return { status: 'origin-mismatch', boundOrigin: bound };
   }
+  if (defaultAIEndpointOrigin(type) !== origin) {
+    logger.warn(`[AiSecrets] refused the unbound saved key for ${providerId} at ${origin}: not its provider's own address, it must be entered again`);
+    return { status: 'reentry-required' };
+  }
   await writeVault((v) => {
     const current = v[providerId];
     if (keyOf(current) === key && !originOf(current)) v[providerId] = { key, origin };
   });
-  logger.info(`[AiSecrets] bound the saved key for ${providerId} to ${origin} (first use)`);
+  logger.info(`[AiSecrets] bound the saved key for ${providerId} to ${origin} (first use, its provider's own address)`);
   return { status: 'found', key };
 }
 
@@ -221,8 +249,10 @@ export async function resolveAiKey(providerId: string, url: string | undefined):
  * address can no longer bind the key by using it, and an unbound key binds to
  * whichever address asks first, so a key saved for a LAN server would go to
  * the first HTTPS address a compromised renderer named (the CASA H-1 leak).
- * Pinned, it is refused everywhere until the user enters it again for an HTTPS
- * address. A key that is already bound is left alone.
+ * (An unbound key now binds only to its provider's own published endpoint,
+ * see `resolveAiKey`; pinning still settles it to the address it was saved
+ * for.) Pinned, it is refused everywhere until the user enters it again for
+ * an HTTPS address. A key that is already bound is left alone.
  */
 export async function pinAiSecretOrigin(providerId: string, url: string): Promise<void> {
   if (!providerId) return;

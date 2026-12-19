@@ -2,7 +2,7 @@ import { getLogLevel, setLogLevel, setLogSink } from '@sarvinbox/core/logger';
 import { describe, it, expect, afterEach, vi } from 'vitest';
 
 import { captureLogs } from '../../../../../../packages/core/src/test-support/log-capture';
-import { reportSendFailure } from '../../../../src/utils/send-failure';
+import { AttachmentNotSentError, reportSendFailure } from '../../../../src/utils/send-failure';
 
 /**
  * Shared by every compose surface (new compose, inline reply, inline forward).
@@ -51,6 +51,23 @@ describe('reportSendFailure', () => {
       expect(logs.containing(SENTINEL)).toEqual([]);
       expect(logs.containing('Failed to send email (EENVELOPE)')).toHaveLength(1);
       expect(logs.containing('Failed to send email (')).toHaveLength(2);
+    } finally {
+      logs.stop();
+    }
+  });
+
+  // CASA 5.2.1 (2026-12). Breaks: the user said Cancel to main's question
+  // about an attachment and is then told the send FAILED, or the note naming
+  // the file reaches app.log.
+  it("shows main's note about a declined attachment as written, and logs no file name", () => {
+    const { alertSpy } = stub();
+    const logs = captureLogs({ setLogSink, setLogLevel, getLogLevel });
+    try {
+      reportSendFailure(new AttachmentNotSentError('Not sent: you chose not to send "SENTINEL-report.xls", whose contents don\'t match its file type.'));
+      expect(alertSpy).toHaveBeenCalledExactlyOnceWith('Not sent: you chose not to send "SENTINEL-report.xls", whose contents don\'t match its file type.');
+      expect(logs.containing('SENTINEL')).toEqual([]);
+      expect(logs.containing('Failed to send email')).toEqual([]);
+      expect(logs.containing('Not sent: an attachment was declined or unreadable')).toHaveLength(1);
     } finally {
       logs.stop();
     }

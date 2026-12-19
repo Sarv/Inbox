@@ -7,6 +7,7 @@
 import { folderLogLabel, accountLogLabel, classifyDomainPhones, classifyDomainUrls, htmlMiningWindow, htmlToPlainText, isSentMailFolder, mineAttributedPhones, mineContactSignals, phoneDomainOf, parseAddresses, type SenderPhones, type SenderUrls, createLogger } from '@sarvinbox/core';
 import { ipcMain } from 'electron';
 
+import { AccountUnavailableError } from '../services/account-target';
 import { refreshContactClassifications } from '../services/contact-classification-service';
 import { requireStorage, getStorageFor, getAllAccountRuntimes } from '../shared';
 const logger = createLogger('contacts-handlers');
@@ -21,7 +22,11 @@ const logger = createLogger('contacts-handlers');
 function storageForAccount(accountId?: string | null): ReturnType<typeof requireStorage> {
   if (accountId) {
     const s = getStorageFor(accountId);
-    if (!s) throw new Error(`storage not available for account ${accountId}`);
+    if (!s) {
+      // Labelled in the log; the error itself names no account (its id spells the address).
+      logger.warn(`[Contacts] storage not available for ${accountLogLabel(accountId)}`);
+      throw new AccountUnavailableError();
+    }
     return s as ReturnType<typeof requireStorage>;
   }
   return requireStorage();

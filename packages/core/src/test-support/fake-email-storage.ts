@@ -23,7 +23,7 @@
  *     the row still belongs to another REAL folder (repointing the primary and
  *     clearing the uid), and hard-deletes only the last-folder case.
  *   - `invalidateFolderMembership` re-keys a whole folder through those same
- *     unlink-or-delete semantics.
+ *     unlink-or-delete semantics, leaving rows with no server UID untouched.
  *
  * Deliberately NOT modelled: SQL, threads/rollups, FTS, embeddings, ordering
  * beyond `date DESC`. Storage-layer SQL is covered by the storage-node tests.
@@ -373,13 +373,18 @@ export class FakeEmailStorage {
     return result;
   }
 
-  async invalidateFolderMembership(folderId: string): Promise<{ unlinked: number; deleted: number }> {
+  async invalidateFolderMembership(folderId: string): Promise<{ unlinked: number; deleted: number; kept: number }> {
     this.note('invalidateFolderMembership');
     const folder = this.folderById(folderId);
-    if (!folder) return { unlinked: 0, deleted: 0 };
-    const ids = this.rowsTaggedWith(folder.path).map((e) => e.id);
-    if (ids.length === 0) return { unlinked: 0, deleted: 0 };
-    return this.unlinkOrDeleteEmailsFromFolder(ids, folderId);
+    if (!folder) return { unlinked: 0, deleted: 0, kept: 0 };
+    // As SqliteStorage: only rows carrying a server UID are re-keyed. A row
+    // with none (local draft, sent copy not yet on the server, move in flight)
+    // exists only locally and is left exactly as it is.
+    const tagged = this.rowsTaggedWith(folder.path);
+    const ids = tagged.filter((e) => (e.uid ?? 0) > 0).map((e) => e.id);
+    const kept = tagged.length - ids.length;
+    if (ids.length === 0) return { unlinked: 0, deleted: 0, kept };
+    return { ...(await this.unlinkOrDeleteEmailsFromFolder(ids, folderId)), kept };
   }
 
   async getEmailIdsByFolderAndUids(folderId: string, uids: number[]): Promise<Array<{ id: string; uid: number }>> {

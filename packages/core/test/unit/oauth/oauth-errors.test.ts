@@ -5,6 +5,7 @@ import {
   isOAuthTokenError,
   isSignInRequiredError,
   isTerminalOAuthError,
+  oauthFailureForLog,
   oauthTokenErrorOf,
 } from '../../../src/oauth/oauth-errors';
 import { OAuthError } from '../../../src/oauth/types';
@@ -260,5 +261,42 @@ describe('isSignInRequiredError', () => {
     expect(isSignInRequiredError(new OAuthError('Cannot reach OAuth server', 'TOKEN_REFRESH_NETWORK_ERROR'))).toBe(false);
     expect(isSignInRequiredError(coded('TOKEN_REFRESH_TIMEOUT'))).toBe(false);
     expect(isSignInRequiredError(null)).toBe(false);
+  });
+});
+
+/**
+ * What a refresh or sign-in failure may say in app.log (CASA 6.5.1). Breaks
+ * if the re-login and retry lines go back to quoting the error's message —
+ * which carried the provider's whole refusal body, error_description included
+ * — or lose the status and OAuth error code that tell failures apart.
+ */
+describe('oauthFailureForLog', () => {
+  const refused = (status: number, oauthError?: string): OAuthError => {
+    const error = new OAuthError(`Token refresh failed (${status}): SENTINEL description`, 'TOKEN_REFRESH_FAILED', oauthError);
+    error.httpStatus = status;
+    if (oauthError) error.oauthError = oauthError;
+    return error;
+  };
+
+  it('names the code, the status and the OAuth error code, never the message', () => {
+    expect(oauthFailureForLog(refused(400, 'invalid_grant'))).toBe('TOKEN_REFRESH_FAILED status=400 error=invalid_grant');
+    expect(oauthFailureForLog(refused(503))).toBe('TOKEN_REFRESH_FAILED status=503');
+    expect(oauthFailureForLog(refused(400, 'invalid_grant'))).not.toContain('SENTINEL');
+  });
+
+  // A wrapper (the IMAP client's OAUTH_REFRESH_FAILED) keeps its own code and
+  // reports the answer its cause carries.
+  it('reads the answer through a wrapper that carries the refusal on cause', () => {
+    const wrapper = Object.assign(new Error('SENTINEL wrapped'), { code: 'OAUTH_REFRESH_FAILED', cause: refused(401, 'invalid_client') });
+    expect(oauthFailureForLog(wrapper)).toBe('OAUTH_REFRESH_FAILED status=401 error=invalid_client');
+  });
+
+  // An error that never reached the endpoint, or did not come from the token
+  // layer at all, is one word; a malformed status or code is dropped.
+  it('says only the failure for anything else', () => {
+    expect(oauthFailureForLog(coded('TOKEN_REFRESH_NETWORK_ERROR', 'Cannot reach SENTINEL'))).toBe('TOKEN_REFRESH_NETWORK_ERROR');
+    expect(oauthFailureForLog(new TypeError('SENTINEL in a message'))).toBe('TypeError');
+    expect(oauthFailureForLog('SENTINEL string')).toBe('string');
+    expect(oauthFailureForLog(Object.assign(refused(400), { httpStatus: 42, oauthError: 'has spaces SENTINEL' }))).toBe('TOKEN_REFRESH_FAILED');
   });
 });

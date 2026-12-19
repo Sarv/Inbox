@@ -26,6 +26,7 @@ import type { EmailRecord } from '../types/models';
 import { logger } from '../utils/logger';
 import { isTimeoutError, withTimeout } from '../utils/timeout';
 
+import { capabilityArgumentPermissions } from './capability-permissions';
 import {
   createExtensionContext,
   ExtensionContextImpl,
@@ -921,6 +922,11 @@ export class ExtensionHost {
    * the declared priority and then by id, so the answer is stable across runs
    * rather than depending on activation order — an app feature that silently
    * changed hands between launches would be impossible to support.
+   *
+   * Only an extension holding the permission for what the call carries is a
+   * candidate (`capabilityArgumentPermissions`): the caller's arguments go to
+   * the provider as they are, and for `thread.summarize` they are a thread's
+   * mail. Declaring a capability is not consent to receive that.
    */
   findCapabilityProvider(capability: string): { extensionId: string; exportName: string } | null {
     const candidates: { extensionId: string; exportName: string; priority: number }[] = [];
@@ -933,6 +939,15 @@ export class ExtensionHost {
         // the code does not do. Skipping it lets a lower-priority extension
         // that DOES implement the capability still serve the app.
         if (typeof exports[contribution.export] !== 'function') continue;
+        // Declared, but not allowed to see what the call carries. Skipped the
+        // same way, so a provider the user did grant can still serve.
+        const missing = this.missingCapabilityPermission(active, capability);
+        if (missing) {
+          logger.warn(
+            `[ExtensionHost] ${extensionId} declares capability '${capability}' but was not granted '${missing}'; not calling it`
+          );
+          continue;
+        }
         candidates.push({
           extensionId,
           exportName: contribution.export,
@@ -945,6 +960,24 @@ export class ExtensionHost {
     candidates.sort((a, b) => b.priority - a.priority || a.extensionId.localeCompare(b.extensionId));
     const [best] = candidates;
     return { extensionId: best.extensionId, exportName: best.exportName };
+  }
+
+  /**
+   * Whether this extension is active and holds every permission a call to
+   * `capability` needs — the rule `findCapabilityProvider` applies, for a
+   * listing that must not offer what a call would refuse.
+   */
+  mayServeCapability(extensionId: string, capability: string): boolean {
+    const active = this.activeExtensions.get(extensionId);
+    return active !== undefined && this.missingCapabilityPermission(active, capability) === null;
+  }
+
+  /** The first permission a capability call needs that this extension was not granted. */
+  private missingCapabilityPermission(active: ActiveExtension, capability: string): ExtensionPermission | null {
+    for (const permission of capabilityArgumentPermissions(capability)) {
+      if (!active.context.hasPermission(permission)) return permission;
+    }
+    return null;
   }
 
   /**

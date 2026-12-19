@@ -246,6 +246,9 @@ Established shared helpers (extend this list as you add more):
   Use it in clients and account forms instead of reading `secure`. Its
   `TransportOptIns` is encryption only (`allowPlaintext`): the old
   `allowInsecureTLS` ("allow self-signed") is retired and ignored everywhere.
+  'none' is for a server on this computer only: both clients refuse any other
+  host before a socket opens (`refusesPlaintext`, code `PLAINTEXT_NOT_ALLOWED`,
+  a security refusal), and forms offer None only where `plaintextAllowedFor(host)`.
 - `resolveTlsOptions(config)` — `packages/core/src/utils/tls.ts`. The ONLY place
   a mail connection's TLS options are built: always `rejectUnauthorized: true`
   with a TLS 1.2 floor; with a `certificatePin` (password accounts only) the
@@ -360,6 +363,15 @@ Established shared helpers (extend this list as you add more):
   throws, bounded wait, logs no file name. `writeProtectedAttachment` already
   calls it before its commit; call it for any other path that writes or hands
   an attachment to another app — never for the user's own files (key exports).
+- `safeAttachmentFilename(name, fallback?, stemSuffix?)` —
+  `packages/core/src/utils/safe-path.ts`. The name of any file written from an
+  attachment that the OS opens or shows (the private copy for the default app,
+  Downloads, a save dialog's default): `safeFilename`'s cleaning, but a name
+  too long for the file system is cut in its STEM, never its extension
+  (`….bat.txt` once became `….bat`). A path that opens the file checks the
+  bytes against the name it WRITES and refuses when `attachmentExtension`
+  differs from the attachment's. Keep `safeFilename` for the legacy cache's
+  own names, which older builds wrote with it.
 - `PGP_FAILURE_MESSAGE` / `PgpFlowCode` — `packages/core/src/pgp/failure.ts`
   (renderer: `@sarvinbox/core/pgp-failure`), with `logPgpFailure(log, context, error)` /
   `pgpFlowCode(error)` in `apps/desktop/electron/services/pgp-failure.ts`. The ONE
@@ -410,6 +422,14 @@ Established shared helpers (extend this list as you add more):
 - `truncateMiddle(text, maxChars, marker?)` — `packages/core/src/utils/truncate-middle.ts`
   (renderer: `@sarvinbox/core/truncate-middle`). A long text with its middle cut
   out, head and tail kept.
+- `usableUidValidity(value)` — `packages/core/src/utils/uid-validity.ts`. A
+  UIDVALIDITY, or null when it is missing/0/NaN. A stored UID is sent only while
+  the live mailbox reports the UIDVALIDITY it was stored under; otherwise find the
+  message by Message-ID (the operation queue's `verifyUidSpace`, the drafts'
+  `draftRowsForLiveSpace`). `expungeExactly(client, uids, folder)`
+  (`packages/core/src/imap/expunge-exactly.ts`) is the one permanent delete: never
+  a plain mailbox-wide EXPUNGE of other clients' \Deleted mail, never a refused
+  delete reported as done.
 
 - `checkAIEndpoint(url)` — `packages/core/src/utils/ai-provider-auth.ts`. The one
   transport rule for an AI provider address: https to any host, plain http only to
@@ -423,12 +443,18 @@ Established shared helpers (extend this list as you add more):
   the retry at each call site.
 - `toOneLine(text)` — `packages/core/src/utils/log-text.ts`. Text that did not come
   from our code, made safe to write as one line of app.log.
+- `hostForLog(host)` — `packages/core/src/utils/log-text.ts`. A server name the window
+  or a saved setting supplied, for a log line: one line, cut at 253 characters.
 - `readBlob(key)` — `apps/desktop/electron/services/core-db.ts`. A core-DB blob, or
   null when there is none; THROWS when the store cannot be read, where `getBlob`
   answers null. Use it for any store whose readers decide what is gone or what to
   overwrite (the OAuth token store and the credential vault do). Its twin
   `writeBlob(key, data)` THROWS on a failed write, where `setBlob` only logs:
   use it for any write the user is told succeeded (an approved certificate).
+  The same pair for small values: `readMeta(key)` / `writeMeta(key, value)`
+  against `getMeta` / `setMeta` (an account-id change reads and moves the
+  primary pointer with them; the removed-account list is read and written
+  with them, so an unreadable list refuses a removal instead of overwriting it).
 - `trimChars` / `trimCharsStart` / `trimCharsEnd(value, set)` —
   `packages/core/src/utils/trim-chars.ts` (and `trimTrailingSlashes(value)` in
   `trailing-slash.ts`, built on it). Trim a set of characters (a string, or a
@@ -460,6 +486,20 @@ Established shared helpers (extend this list as you add more):
   `@sarvinbox/core/html-text`). Tags out, text kept as written, entities decoded
   once, script and style dropped. Use it instead of `.replace(/<[^>]+>/g, '')`;
   use `htmlToPlainText` when the text should read as rendered.
+- `parseMail(source)` — `packages/core/src/utils/parse-mail.ts`. The ONE parse of
+  a message's source, `simpleParser`'s result field for field with its HTML-to-text
+  conversion run on `normalizeHtmlStructure` so a hostile body costs linear time:
+  never call `simpleParser` or import `htmlparser2` (parse other HTML with
+  `@sarv-in/mailguard/html`), or `test/unit/utils/mail-parse-guard.test.ts` fails.
+- `LinearStackTokenizer` — `packages/core/src/parser/linear-parser-stack.ts`. Pass
+  it as `parser: { Tokenizer: LinearStackTokenizer }` to sanitize-html: its own
+  htmlparser2 (12, which reads differently from the 10 `normalizeHtmlStructure`
+  models) keeps its open elements in a stack that costs O(1) per operation, so a
+  hostile body is linear and every body reads exactly as before.
+- `isTrackerImageSrc(src)` — `packages/core/src/utils/tracker-image.ts` (renderer:
+  `@sarvinbox/core/tracker-image`). Whether an image src is a known open-tracking
+  pixel, in linear time. Use it instead of a tracker regex (the old one's
+  `mailgun.*\/o\/` was quadratic on a sender's src).
 - `hostIsOrUnder(host, domain)` — `packages/core/src/utils/host-match.ts` (renderer:
   `@sarvinbox/core/host-match`). Whether a host is a domain or a subdomain of it,
   never a substring match.
@@ -516,6 +556,12 @@ Established shared helpers (extend this list as you add more):
 - `captureLogs(controls)` — `packages/core/src/test-support/log-capture.ts`. Every
   logger line AND raw `console.*` call a test's code makes, as app.log would get
   it. Use it for a sentinel test that mail or typed text never reaches the log.
+- `heavyTestTimeout(localCoverageMs)` — `packages/core/src/test-support/heavy-test-timeout.ts`.
+  The time limit for a test whose work grows with its input (whole bodies, a
+  corpus, a build): its local `pnpm test:coverage` time x25, never under
+  vitest's 5 s, because CI runs such tests many times slower and a timeout there
+  is a red build with nothing wrong. Room for a slow runner, never a bound on the
+  work: prove complexity with sizes and counts, not the clock.
 - `parseLLMJsonArray(raw)` / `salvageDiagnosticsSummary(d)` —
   `packages/core/src/agent/llm-json-array.ts` (agent barrel). The categorizers' three-pass parse
   of a model's JSON array, and a log summary of how it went that quotes nothing.

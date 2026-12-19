@@ -478,6 +478,7 @@ export function ThreadChatView({ ctx }: ThreadChatViewProps) {
       return (
         <>
           <SecurityIndicator
+            emailId={email.id}
             accountId={messageAccountOf(email as { accountId?: string | null }, paneAccountId)}
             fromName={email.fromName}
             fromAddress={email.fromAddress}

@@ -1,3 +1,4 @@
+import { AI_KEY_REENTRY_MESSAGE } from '@sarvinbox/core';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 /**
@@ -116,7 +117,9 @@ describe('prepareAIProviderConfig — transport rule', () => {
   ])('accepts plain HTTP to this computer (%s)', async (baseUrl) => {
     await expect(prepareAIProviderConfig({ type: 'custom', apiKey: '', providerId: 'p1', baseUrl }))
       .resolves.toMatchObject({ apiKey: 'sk-1', baseUrl });
-    expect(h.resolveAiKey).toHaveBeenCalledWith('p1', baseUrl);
+    // Changed deliberately (CASA revalidation): the provider type goes with the
+    // lookup, since a key saved before binding binds only to its type's own address.
+    expect(h.resolveAiKey).toHaveBeenCalledWith('p1', baseUrl, 'custom');
   });
 
   // Breaks: HTTPS providers, or a type's default endpoint, get refused.
@@ -124,7 +127,7 @@ describe('prepareAIProviderConfig — transport rule', () => {
     await expect(prepareAIProviderConfig({ type: 'custom', apiKey: 'typed', baseUrl: 'https://models.example/v1' }))
       .resolves.toMatchObject({ apiKey: 'typed' });
     await expect(prepareAIProviderConfig({ type: 'openai', apiKey: '', providerId: 'p1' })).resolves.toMatchObject({ apiKey: 'sk-1' });
-    expect(h.resolveAiKey).toHaveBeenCalledWith('p1', 'https://api.openai.com/v1');
+    expect(h.resolveAiKey).toHaveBeenCalledWith('p1', 'https://api.openai.com/v1', 'openai');
   });
 
   // Known boundary, deliberately not refused here: a config with no address at
@@ -152,4 +155,31 @@ describe('reportAIEndpointRefused', () => {
     h.window = state;
     expect(() => reportAIEndpointRefused(refusal)).not.toThrow();
   });
+});
+
+// CASA revalidation. What breaks if this fails: a key saved before keys were
+// bound to an address is refused for the background pipeline, and the user is
+// never told why AI stopped or what to do (enter the key again).
+describe('prepareAIProviderConfig — a key that must be entered again', () => {
+  it('passes the provider type to the vault and raises the Fix banner with the re-enter message', async () => {
+    h.resolveAiKey.mockResolvedValue({ status: 'reentry-required' });
+
+    const out = await prepareAIProviderConfig({ type: 'custom', apiKey: '', providerId: 'p1', baseUrl: 'https://models.example/v1' });
+
+    expect(h.resolveAiKey).toHaveBeenCalledWith('p1', 'https://models.example/v1', 'custom');
+    expect(out.apiKey).toBe('');
+    expect(h.send).toHaveBeenCalledExactlyOnceWith('ai-categorization:error', {
+      message: AI_KEY_REENTRY_MESSAGE, terminal: true, kind: 'client', reason: AI_KEY_REENTRY_MESSAGE,
+    });
+  });
+
+  // Breaks: an ordinary missing or mismatched key raises the re-enter banner too.
+  it.each([{ status: 'none' }, { status: 'origin-mismatch', boundOrigin: 'https://api.openai.com' }])(
+    'raises no banner for %j',
+    async (result) => {
+      h.resolveAiKey.mockResolvedValue(result);
+      await prepareAIProviderConfig({ type: 'openai', apiKey: '', providerId: 'p1' });
+      expect(h.send).not.toHaveBeenCalled();
+    },
+  );
 });

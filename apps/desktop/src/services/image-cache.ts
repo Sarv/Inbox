@@ -14,6 +14,9 @@
 // on chat-view open. rawBody is durable in DB so this is deterministic and
 // lossless.
 
+import { createMessageMemo } from '../utils/message-memo';
+import { openMessages } from '../utils/open-messages';
+
 const REF_PREFIX = 'sarv-image:';
 const cache = new Map<string, string>();
 
@@ -27,6 +30,12 @@ const cache = new Map<string, string>();
 const MAX_ENTRIES = 300;
 const MAX_TOTAL_CHARS = 32 * 1024 * 1024; // ~32MB of data-URL chars
 let totalChars = 0;
+/**
+ * How many entries have ever been evicted. While it stands still, everything
+ * registered is still cached — which is what lets {@link populateCacheFromBody}
+ * skip a body it has already walked.
+ */
+let evictions = 0;
 
 function evictIfNeeded(): void {
   while (cache.size > MAX_ENTRIES || totalChars > MAX_TOTAL_CHARS) {
@@ -34,6 +43,7 @@ function evictIfNeeded(): void {
     if (oldest.done) break;
     totalChars -= cache.get(oldest.value)?.length ?? 0;
     cache.delete(oldest.value);
+    evictions += 1;
   }
 }
 
@@ -100,6 +110,34 @@ export function populateCacheFromHtml(html: string | null | undefined): void {
   const matches = html.match(DATA_URL_RE);
   if (!matches) return;
   for (const dataUrl of matches) registerImage(dataUrl);
+}
+
+/** The bodies already walked, and how many evictions the cache had made by then. */
+const walkedBodies = createMessageMemo<{ html: string; evictions: number }, true>({
+  same: (a, b) => a.html === b.html && a.evictions === b.evictions,
+  weight: (input) => input.html.length,
+  variants: 1,
+  pins: openMessages,
+});
+
+/**
+ * {@link populateCacheFromHtml} for one message's body, skipped when this
+ * exact body was walked before and nothing has been evicted since — every
+ * image it registered is then still in the cache.
+ *
+ * The open thread is walked again whenever any of its bodies lands, and in a
+ * long reply chain every body quotes the whole conversation, inline images
+ * included: walking all of them each time scanned and hashed the same images
+ * once per message per arrival. Now only the body that is new is walked. After
+ * any eviction the next walk runs in full again, as it always did, so an image
+ * pushed out by other threads' work comes back the same way.
+ */
+export function populateCacheFromBody(id: string, html: string | null | undefined): void {
+  if (!html) return;
+  walkedBodies.get(id, { html, evictions }, (walk) => {
+    populateCacheFromHtml(walk.html);
+    return true;
+  });
 }
 
 /**

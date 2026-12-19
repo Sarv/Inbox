@@ -31,7 +31,7 @@ export const FOLDER_UPDATE_FIELDS: ReadonlySet<string> = new Set<
   keyof FolderRecord | 'lastKnownMessageCount' | 'lastKnownUidnext'
 >([
   'name', 'path', 'parentId',
-  'uidValidity', 'lastSyncUid', 'lastSyncTime', 'highestModseq',
+  'uidValidity', 'lastSyncUid', 'lastSyncTime', 'highestModseq', 'rekeyedAt',
   'totalCount', 'unreadCount',
   'backfillOldestUid', 'backfillComplete',
   'specialUse', 'subscribed', 'syncEnabled', 'syncMode', 'keepDays',
@@ -330,15 +330,27 @@ export class FolderRepository extends BaseRepository {
    * other memberships (this folder's tag dropped, primary repointed, uid cleared
    * for a fresh re-sync); a row in no other folder is deleted. Replaces the blind
    * `deleteByFolder` hard-delete that wiped label rows still present elsewhere.
+   *
+   * Only rows that carry a server UID are re-keyed. A row with none (NULL or 0)
+   * holds no number from the old UID space, and it is exactly the kind of row
+   * that exists only on this disk: a draft not yet uploaded, a sent copy
+   * mirrored before IMAP has it, a message moved here whose new UID the queue
+   * has not written back yet. The ordinary deletion reconcile never touches
+   * those (it reads `PRIMARY_FOLDER_WITH_UID_SQL` rows only); the re-key used to
+   * delete them, and nothing would ever bring them back. They are left as they
+   * are, and the folder's re-sync links the server's copy onto them by
+   * Message-ID when it has one (`message_id` is UNIQUE, so no duplicate).
    */
-  async invalidateFolderMembership(folderId: string): Promise<{ unlinked: number; deleted: number }> {
+  async invalidateFolderMembership(folderId: string): Promise<{ unlinked: number; deleted: number; kept: number }> {
     const folder = this.db.prepare('SELECT path FROM folders WHERE id = ?').get(folderId) as { path: string } | undefined;
-    if (!folder) return { unlinked: 0, deleted: 0 };
-    const ids = (this.db
-      .prepare(`SELECT id FROM emails WHERE instr(tags, '|' || ? || '|') > 0`)
-      .all(folder.path) as Array<{ id: string }>).map((r) => r.id);
-    if (ids.length === 0) return { unlinked: 0, deleted: 0 };
-    return this.unlinkOrDeleteFromFolder(ids, folderId);
+    if (!folder) return { unlinked: 0, deleted: 0, kept: 0 };
+    const rows = this.db
+      .prepare(`SELECT id, COALESCE(uid, 0) > 0 AS keyed FROM emails WHERE instr(tags, '|' || ? || '|') > 0`)
+      .all(folder.path) as Array<{ id: string; keyed: number }>;
+    const ids = rows.filter((r) => r.keyed === 1).map((r) => r.id);
+    const kept = rows.length - ids.length;
+    if (ids.length === 0) return { unlinked: 0, deleted: 0, kept };
+    return { ...(await this.unlinkOrDeleteFromFolder(ids, folderId)), kept };
   }
 
   /**
@@ -700,6 +712,7 @@ export class FolderRepository extends BaseRepository {
       lastSyncUid: row.last_sync_uid,
       lastSyncTime: row.last_sync_time,
       highestModseq: row.highest_modseq || null,  // CONDSTORE support
+      rekeyedAt: row.rekeyed_at ?? null,
       totalCount: row.total_count,
       unreadCount: row.unread_count,
       serverMessageCount: row.last_known_message_count || 0,

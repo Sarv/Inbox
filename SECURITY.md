@@ -125,8 +125,11 @@ A handful cannot be fixed that way. Those are listed in
 pnpm 8 offers — and every entry must be justified here. An undocumented entry is
 a bug: the point of the gate is that nothing high-severity is silently carried.
 
-Reviewed 2026-12-03: `pnpm audit --audit-level=high` exits 0. The ignore list
-holds 18 CVEs, all in `tar` 7, published on 1–2 December 2026:
+Reviewed 2026-12-19: `pnpm audit --audit-level=high` exits 0. The ignore list
+holds 21 CVEs, all in `tar` 7, published between 1 and 7 December 2026:
+[CVE-2026-140118](https://github.com/advisories/GHSA-343g-5v7x-x325),
+[CVE-2026-140119](https://github.com/advisories/GHSA-5qxq-cgm8-6j7r),
+[CVE-2026-140229](https://github.com/advisories/GHSA-9239-v992-p74f),
 [CVE-2026-140230](https://github.com/advisories/GHSA-xm6h-2993-3ch9),
 [CVE-2026-140231](https://github.com/advisories/GHSA-9hmx-4f52-v64x),
 [CVE-2026-140234](https://github.com/advisories/GHSA-wpwg-r92p-fjjh),
@@ -146,16 +149,19 @@ holds 18 CVEs, all in `tar` 7, published on 1–2 December 2026:
 [CVE-2026-140251](https://github.com/advisories/GHSA-98v3-7xjr-fg83) and
 [CVE-2026-140252](https://github.com/advisories/GHSA-25mm-r35j-6hgm). They cover
 symbolic links that escape the extraction folder, PAX headers that rename or
-resize an entry, and archives that exhaust memory or never finish. Every one is
-fixed only in tar 8, a rewrite with a new API.
+resize an entry, and archives that exhaust memory or never finish (the three
+added on 2026-12-19: a link path that makes extraction quadratic until the heap
+runs out, twice, and a decompression-ratio bypass). Every one is fixed only in
+tar 8, a rewrite with a new API.
 
 - **The app's own tar is fixed.** The desktop app unpacks extension archives with
   tar (`extension-marketplace.ts`, and `scripts/prefetch-default-extensions.mjs`
   when the build seeds the default extensions), and now requires tar 8.1.0.
 - **What still has tar 7 is build tooling.** `electron-builder` (through
-  `app-builder-lib`) and `node-gyp` require `^7.5.7`, including their latest
-  releases (26.18 and 13.1), and call tar 7's stream API, so forcing tar 8 on
-  them would break the build. Both are desktop devDependencies and neither ships
+  `app-builder-lib`, `^7.5.7` in its latest release, 26.18) and `node-gyp` 12
+  require tar 7 and call its stream API, so forcing tar 8 on them would break
+  the build. node-gyp 13.2 has moved to tar 8, but `@electron/rebuild` (4.2.1,
+  its latest) still requires node-gyp `^12.2.0`. Both are desktop devDependencies and neither ships
   in the app. `app-builder-lib` packs the project's own build output and unpacks
   the tool archives `electron-builder` downloads for itself. `node-gyp` unpacks
   the Node and Electron headers, which it checks against their published
@@ -167,11 +173,17 @@ fixed only in tar 8, a rewrite with a new API.
   `apps/desktop/test/unit/electron/services/extension-archive-tar.test.ts` fails
   if the tar that the installer or the seed script loads, or the desktop
   package's declared range, is older than 8.0.2.
-- **Remove these entries** when `electron-builder` and `node-gyp` move to tar 8.
+- **Remove these entries** when `electron-builder` and `@electron/rebuild` move
+  to tar 8.
   The non-blocking full report in CI shows them until then.
 
-Fixed in the same review by overrides, all in tooling the desktop app does not
-ship:
+Fixed by overrides, all in tooling the desktop app does not ship. On
+2026-12-19:
+[GHSA-p4f5-76q4-ffq7](https://github.com/advisories/GHSA-p4f5-76q4-ffq7)
+(critical, `vite` 8.3.0–8.3.6, a dev server exposed to the network permits
+remote code execution), used for the dev server, the test runner and the
+renderer build, is fixed by `vite@8` ~8.3.8 (the patch release, not 8.4). On
+2026-12-03:
 [GHSA-ghv9-86vm-4v8m](https://github.com/advisories/GHSA-ghv9-86vm-4v8m)
 (critical, `cross-spawn` < 7.1.0, command injection when spawning a batch file
 on Windows), used by React Native's debugger, ESLint and `electron-builder`, is

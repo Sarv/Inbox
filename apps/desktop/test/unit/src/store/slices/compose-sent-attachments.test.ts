@@ -13,7 +13,7 @@ import { createComposeSlice } from '../../../../../src/store/slices/compose-slic
 import { needsAttachmentMetadata } from '../../../../../src/utils/attachment-metadata';
 
 const smtp = {
-  sendWithUndo: vi.fn(async (_payload: SendEmailOptions, _delay: number) => ({ success: true, id: 42 })),
+  sendWithUndo: vi.fn(async (_payload: SendEmailOptions, _delay: number) => ({ success: true, id: 42, accountId: 'acct-1' })),
   commitSend: vi.fn(async () => ({ success: true })),
   cancelSend: vi.fn(async () => ({ success: true, cancelled: true })),
 };
@@ -156,7 +156,9 @@ describe('optimistic Sent attachments during the undo-send window', () => {
     await store.getState().undoSend();
     expect(store.getState().threadEmails).toEqual([]);
     expect(store.getState().pendingSend).toBeNull();
-    expect(smtp.cancelSend).toHaveBeenCalledWith(42, undefined);
+    // Changed deliberately: Undo names the account main said holds row 42,
+    // not the send-as option (undefined for the active account).
+    expect(smtp.cancelSend).toHaveBeenCalledWith(42, 'acct-1');
     expect(smtp.commitSend).not.toHaveBeenCalled();
   });
 });

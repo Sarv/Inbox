@@ -75,7 +75,8 @@ export interface RepairStorage {
 
 /** The server-side move, from the account's OperationQueue. Null when there is none. */
 export interface RepairQueue {
-  move(sourcePath: string, uid: number, destPath: string): Promise<unknown>;
+  /** `emailId`: the row, re-filed (UID cleared) before the move is queued. */
+  move(sourcePath: string, uid: number, destPath: string, emailId?: string): Promise<unknown>;
 }
 
 export interface RepairSummary {
@@ -137,7 +138,7 @@ export async function repairMessage(
   // Local first, then the server: the source uid names the message until the
   // move lands, and the queue persists it across a disconnect.
   if (moved && queue && email.uid > 0) {
-    queue.move(moved.sourcePath, email.uid, moved.destPath).catch((err: unknown) => {
+    queue.move(moved.sourcePath, email.uid, moved.destPath, email.id).catch((err: unknown) => {
       logger.warn(`[SpamRepair] server move failed for uid ${email.uid} in ${folderLogLabel(moved!.sourcePath)}: ${failureCause(err)}`);
     });
   }

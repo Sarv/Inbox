@@ -6,6 +6,7 @@ import { pathToFileURL } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { ExternalOpenService, MAX_EXTERNAL_ICS_BYTES, MAX_EXTERNAL_OPEN_QUEUE, parseExternalMailto, readExternalCalendarFile } from '../../../../electron/services/external-open-service';
+import { relaunchOptions } from '../../../../electron/utils/release-debug-guard';
 
 const ics = 'BEGIN:VCALENDAR\r\nVERSION:2.0\r\nEND:VCALENDAR\r\n';
 
@@ -117,6 +118,16 @@ describe('OS launch request queue', () => {
     expect(await service.enqueueArgv(['/Applications/Inbox', '--evil=mailto:bad@example.com', 'relative.ics', '/tmp/a.txt', 'mailto:a@example.com', pathToFileURL('/tmp/meeting.ics').href])).toEqual({ accepted: 2, rejected: 0 });
     service.acknowledgeOpen(service.getPendingOpen()!.id);
     expect(service.getPendingOpen()).toMatchObject({ kind: 'calendar-import', filename: 'meeting.ics', text: ics });
+  });
+
+  // 1.5.3 review. Breaks: a mailto: launch that a release restarts once
+  // without a debug variable (release-debug-guard.ts) loses its link in the
+  // running app, which gets the RESTART's arguments, loop guard first.
+  it('opens the link a release restart hands over, skipping its loop guard', async () => {
+    const service = create();
+    const { args } = relaunchOptions({ argv: ['C:\\Program Files\\Sarv Inbox\\Sarv Inbox.exe', 'mailto:a@example.com'], platform: 'win32', env: {} });
+    expect(await service.enqueueArgv(['C:\\Program Files\\Sarv Inbox\\Sarv Inbox.exe', ...args])).toEqual({ accepted: 1, rejected: 0 });
+    expect(service.getPendingOpen()).toMatchObject({ kind: 'compose', to: ['a@example.com'] });
   });
 
   it('reports rejected argument counts without exposing raw URL or path content', async () => {

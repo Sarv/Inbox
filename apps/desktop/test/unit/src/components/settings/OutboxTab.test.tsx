@@ -27,6 +27,8 @@ const api = {
       data: [
         {
           id: 11,
+          // Whose outbox row this is: every action on it names this account.
+          accountId: 'acct-1',
           to: 'friend@example.com',
           subject: 'Later',
           status: 'pending',
@@ -44,7 +46,11 @@ const api = {
     discardAll: vi.fn(),
     delete: vi.fn(),
   },
-  opQueue: { failed: vi.fn(async () => ({ success: true, data: [] })) },
+  opQueue: {
+    failed: vi.fn(async (): Promise<{ success: boolean; data: unknown[] }> => ({ success: true, data: [] })),
+    retryOne: vi.fn(),
+    delete: vi.fn(),
+  },
   smtp: {
     rescheduleSend: vi.fn(async (_id: number, _sendAt: number) => ({ success: true, moved: true })),
     cancelSend: vi.fn(),
@@ -107,8 +113,9 @@ describe('OutboxTab scheduled rows', () => {
     await settle();
 
     expect(api.smtp.rescheduleSend).toHaveBeenCalledTimes(1);
-    const [id, sendAt] = api.smtp.rescheduleSend.mock.calls[0];
+    const [id, sendAt, accountId] = api.smtp.rescheduleSend.mock.calls[0] as unknown as [number, number, string];
     expect(id).toBe(11);
+    expect(accountId).toBe('acct-1');
     expect(sendAt).toBeGreaterThan(Math.floor(Date.now() / 1000));
     // The list is re-read, or the row keeps showing the old time.
     expect(api.outbox.list).toHaveBeenCalledTimes(2);
@@ -140,6 +147,52 @@ describe('OutboxTab scheduled rows', () => {
     view.unmount();
   });
 
+  // "Send now" says what main reports for THAT message. It used to say
+  // "Message sent." for any answer that was not `deferred`: for a send refused
+  // for good, one no longer in the Outbox, or one whose account is not open.
+  describe('Send now', () => {
+    const sendNow = async (answer: Record<string, unknown>) => {
+      api.smtp.commitSend.mockResolvedValue(answer as never);
+      const view = render(<OutboxTab />);
+      await settle();
+      fire(view.byLabel('Send now'), 'click');
+      await settle();
+      expect(api.smtp.commitSend).toHaveBeenCalledWith(11, 'acct-1');
+      return view;
+    };
+
+    // Breaks: a delivered message is not called sent.
+    it('says sent when main reports it sent', async () => {
+      const view = await sendNow({ success: true, outcome: 'sent' });
+      expect(view.container.textContent).toContain('Message sent.');
+      view.unmount();
+    });
+
+    // Transient: offline or retrying — on its way, not sent yet.
+    it.each([
+      [{ success: true, outcome: 'queued' }],
+      [{ success: true, outcome: 'deferred', deferred: true }],
+    ])('says it is on its way for %j', async (answer) => {
+      const view = await sendNow(answer);
+      expect(view.container.textContent).toContain('it will go out as soon as the server answers');
+      expect(view.container.textContent).not.toContain('Message sent.');
+      view.unmount();
+    });
+
+    // Breaks: THE regression — a refusal was shown as "Message sent.".
+    it.each([
+      [{ success: false, notFound: true, error: 'This message is no longer in the Outbox.' }, 'no longer in the Outbox'],
+      [{ success: false, unavailable: true, error: 'The account this message is sent from is not available right now.' }, 'not available right now'],
+      [{ success: false, outcome: 'failed', failed: 1, error: '550 mailbox unavailable' }, '550 mailbox unavailable'],
+      [{ success: false }, 'could not be sent'],
+    ])('shows the refusal for %j, never "Message sent."', async (answer, shown) => {
+      const view = await sendNow(answer);
+      expect(view.container.textContent).toContain(shown);
+      expect(view.container.textContent).not.toContain('Message sent.');
+      view.unmount();
+    });
+  });
+
   // Click-away: the menu must close on a press elsewhere, or it sits over the
   // rows below and eats the next click.
   it('closes the menu on a press outside it', async () => {
@@ -162,6 +215,7 @@ describe('OutboxTab scheduled rows', () => {
 describe('OutboxTab delivered rows', () => {
   const row = (over: Record<string, unknown>) => ({
     id: 21,
+    accountId: 'acct-1',
     to: 'friend@example.com',
     subject: 'hi',
     status: 'pending',
@@ -250,8 +304,149 @@ describe('OutboxTab delivered rows', () => {
     expect(view.container.textContent).toContain('Unlock your key in Settings → Encryption, then retry.');
     fire(view.byLabel('Retry send'), 'click');
     await settle();
-    expect(api.outbox.retry).toHaveBeenCalledWith(21);
+    expect(api.outbox.retry).toHaveBeenCalledWith(21, 'acct-1');
     expect(view.container.textContent).toContain('Message sent.');
+    view.unmount();
+  });
+});
+
+// Breaks: an Outbox action reaches another account's row. Row ids are numbers
+// in ONE account's outbox (send 21 exists in every account that has sent 21
+// mails), so the tab names, on every action, the account main listed the row
+// for — not the account that is active when the button is pressed.
+describe('OutboxTab names the account of the row it acts on', () => {
+  const failedSend = { id: 21, accountId: 'acct-2', to: 'a@example.com', subject: 'x', status: 'failed', retryCount: 5, lastError: 'boom', nextRetryAt: null, scheduledAt: null, createdAt: 1_700_000_000 };
+  const scheduled = { id: 11, accountId: 'acct-2', to: 'b@example.com', subject: 'Later', status: 'pending', retryCount: 0, lastError: null, nextRetryAt: SCHEDULED_AT, scheduledAt: SCHEDULED_AT, createdAt: 1_700_000_000 };
+  const failedOp = { id: 9, accountId: 'acct-2', type: 'move', folderPath: 'INBOX', uid: 3, status: 'failed', retryCount: 5, lastError: 'NO', createdAt: 1_700_000_000, data: { targetFolder: 'Archive' } };
+
+  const show = async () => {
+    api.outbox.list.mockResolvedValue({ success: true, data: [failedSend, scheduled] });
+    api.opQueue.failed.mockResolvedValue({ success: true, data: [failedOp] });
+    const view = render(<OutboxTab />);
+    await settle();
+    return view;
+  };
+  const accept = () => {
+    const confirmButton = [...document.querySelectorAll('button')].find((b) => /^(Discard|Cancel message)$/.test(b.textContent ?? ''));
+    fire(confirmButton ?? null, 'click');
+  };
+
+  it('passes the row\'s account to every action on a send or a failed action', async () => {
+    api.outbox.retry.mockResolvedValue({ success: true, data: { outcome: 'queued', connected: true, lastError: null } } as never);
+    api.opQueue.retryOne.mockResolvedValue({ success: true } as never);
+    api.opQueue.delete.mockResolvedValue({ success: true } as never);
+    api.outbox.get.mockResolvedValue({ success: false, error: 'x' });
+    api.outbox.delete.mockResolvedValue({ success: true } as never);
+    api.smtp.commitSend.mockResolvedValue({ success: true, outcome: 'sent' } as never);
+    api.smtp.cancelSend.mockResolvedValue({ success: true, cancelled: true } as never);
+    const view = await show();
+
+    fire(view.byLabel('Retry send'), 'click'); await settle();
+    // The queued list's preview (the scheduled list's is first on the page).
+    fire(view.all('[aria-label="Preview message"]')[1], 'click'); await settle();
+    fire(view.byLabel('Send now'), 'click'); await settle();
+    fire(view.byLabel('Retry failed action'), 'click'); await settle();
+    fire(view.byLabel('Discard send'), 'click'); await settle(); accept(); await settle();
+    fire(view.byLabel('Cancel scheduled message'), 'click'); await settle(); accept(); await settle();
+    fire(view.byLabel('Discard failed action'), 'click'); await settle(); accept(); await settle();
+
+    expect(api.outbox.retry).toHaveBeenCalledWith(21, 'acct-2');
+    expect(api.outbox.get).toHaveBeenCalledWith(21, 'acct-2');
+    expect(api.smtp.commitSend).toHaveBeenCalledWith(11, 'acct-2');
+    expect(api.opQueue.retryOne).toHaveBeenCalledWith(9, 'acct-2');
+    expect(api.outbox.delete).toHaveBeenCalledWith(21, 'acct-2');
+    expect(api.smtp.cancelSend).toHaveBeenCalledWith(11, 'acct-2');
+    expect(api.opQueue.delete).toHaveBeenCalledWith(9, 'acct-2');
+    view.unmount();
+  });
+
+  // Breaks: a refused discard (its account is not available) still drops the
+  // row from the list, as if the message had been thrown away.
+  it('keeps a row main refused to discard, and says why', async () => {
+    api.outbox.delete.mockResolvedValue({ success: false, error: 'The account this message is sent from is not available right now.' } as never);
+    const view = await show();
+
+    fire(view.byLabel('Discard send'), 'click'); await settle(); accept(); await settle();
+
+    expect(view.container.textContent).toContain('The account this message is sent from is not available right now.');
+    expect(view.container.textContent).toContain('boom');
+    view.unmount();
+  });
+
+  // Breaks: a refused cancel or move (its account is not available) reads as
+  // "Too late — it is already on its way" for a message that was not touched.
+  it('says why a cancel was refused, not that it was too late', async () => {
+    api.smtp.cancelSend.mockResolvedValue({ success: false, cancelled: false, error: 'The account this message is sent from is not available right now.' } as never);
+    const view = await show();
+
+    fire(view.byLabel('Cancel scheduled message'), 'click'); await settle(); accept(); await settle();
+
+    expect(view.container.textContent).toContain('The account this message is sent from is not available right now.');
+    expect(view.container.textContent).not.toContain('Too late');
+    view.unmount();
+  });
+
+  // A refusal with no reason still says something; a cancel main could not
+  // make in time still says it was too late.
+  it('words a refused cancel without a reason, and a late one as too late', async () => {
+    api.smtp.cancelSend.mockResolvedValueOnce({ success: false, cancelled: false } as never);
+    const view = await show();
+    fire(view.byLabel('Cancel scheduled message'), 'click'); await settle(); accept(); await settle();
+    expect(view.container.textContent).toContain('The message could not be cancelled.');
+
+    api.smtp.cancelSend.mockResolvedValueOnce({ success: true, cancelled: false } as never);
+    fire(view.byLabel('Cancel scheduled message'), 'click'); await settle(); accept(); await settle();
+    expect(view.container.textContent).toContain('Too late to cancel');
+    view.unmount();
+  });
+
+  // Breaks: a failed action main refused to discard leaves the list as if it had.
+  it('keeps a failed action main refused to discard', async () => {
+    api.opQueue.delete.mockResolvedValueOnce({ success: false, error: 'The account this message is sent from is not available right now.' } as never);
+    const view = await show();
+    fire(view.byLabel('Discard failed action'), 'click'); await settle(); accept(); await settle();
+    expect(view.container.textContent).toContain('The account this message is sent from is not available right now.');
+    expect(view.byLabel('Discard failed action')).not.toBeNull();
+    view.unmount();
+  });
+
+  // Breaks: a delete queued by Message-ID alone (a discarded Gmail draft with
+  // no Drafts UID) shows its internal negative key as "UID -2814…".
+  it('shows a failed delete queued by Message-ID without a UID', async () => {
+    api.outbox.list.mockResolvedValue({ success: true, data: [] });
+    api.opQueue.failed.mockResolvedValue({ success: true, data: [
+      { ...failedOp, id: 7, type: 'delete', folderPath: 'Drafts', uid: -281474976710655 },
+      { ...failedOp, id: 8 },
+    ] });
+    const view = render(<OutboxTab />);
+    await settle();
+    expect(view.container.textContent).toContain('delete · by Message-ID');
+    expect(view.container.textContent).not.toContain('UID -');
+    expect(view.container.textContent).toContain('move · UID 3');
+    view.unmount();
+  });
+
+  it('words a refused move without a reason', async () => {
+    api.smtp.rescheduleSend.mockResolvedValueOnce({ success: false, moved: false } as never);
+    const view = await show();
+    fire(view.byLabel('Change delivery time'), 'click');
+    fire(view.all('button').find((button) => button.textContent?.includes('Tomorrow morning')) ?? null, 'click');
+    await settle();
+    expect(view.container.textContent).toContain('The message could not be moved.');
+    view.unmount();
+  });
+
+  it('says why a move was refused, not that it was too late', async () => {
+    api.smtp.rescheduleSend.mockResolvedValue({ success: false, moved: false, error: 'The account this message is sent from is not available right now.' } as never);
+    const view = await show();
+
+    fire(view.byLabel('Change delivery time'), 'click');
+    fire(view.all('button').find((button) => button.textContent?.includes('Tomorrow morning')) ?? null, 'click');
+    await settle();
+
+    expect(api.smtp.rescheduleSend.mock.calls[0][2 as never]).toBe('acct-2');
+    expect(view.container.textContent).toContain('The account this message is sent from is not available right now.');
+    expect(view.container.textContent).not.toContain('Too late');
     view.unmount();
   });
 });
@@ -276,5 +471,57 @@ describe('OutboxTab preview', () => {
     const frame = view.find('[data-frame]');
     expect(frame?.textContent).toContain('tracker.example');
     expect(frame?.getAttribute('data-block')).toBe('true');
+  });
+});
+
+// Breaks: THE regression (1.5.3 review). The Outbox lists every open account's
+// sends now — a reply sent as another account and scheduled or failing is in
+// THAT account's outbox — so two rows can share an id (send 1 exists in every
+// account). Keyed by id alone, React merged them, and a busy or open row
+// disabled or opened the other account's row with the same id. And a send of
+// an account other than the active one said nothing about whose it is.
+describe('OutboxTab with two accounts\' sends', () => {
+  const failed = (accountId: string, extra: Record<string, unknown> = {}) => ({
+    id: 1, accountId, to: 'friend@example.com', subject: `From ${accountId}`, status: 'failed', retryCount: 5,
+    lastError: '550 no such user', nextRetryAt: null, scheduledAt: null, createdAt: 1_700_000_000, ...extra,
+  });
+
+  const show = async () => {
+    api.outbox.list.mockResolvedValue({
+      success: true,
+      data: [failed('acct-1'), failed('acct-2', { otherAccount: true, accountEmail: 'two@example.test' })],
+    });
+    api.opQueue.failed.mockResolvedValue({ success: true, data: [] });
+    const view = render(<OutboxTab />);
+    await settle();
+    return view;
+  };
+
+  it('lists both rows with the same id, and says whose the other account\'s is', async () => {
+    const view = await show();
+    expect(view.container.textContent).toContain('Messages (2)');
+    expect(view.container.textContent).toContain('From acct-1');
+    expect(view.container.textContent).toContain('From acct-2');
+    expect(view.container.textContent).toContain('From two@example.test');
+    // The active account's row looks as it always did.
+    expect(view.container.textContent?.match(/· From /g)).toHaveLength(1);
+    view.unmount();
+  });
+
+  it('marks only the row being retried as busy, and retries it in its own account', async () => {
+    let finish: (value: unknown) => void = () => {};
+    api.outbox.retry.mockImplementationOnce((() => new Promise((resolve) => { finish = resolve; })) as never);
+    const view = await show();
+    const [first, second] = view.all('[aria-label="Retry send"]') as HTMLButtonElement[];
+
+    fire(second, 'click');
+    await settle();
+    expect(api.outbox.retry).toHaveBeenCalledWith(1, 'acct-2');
+    expect(second.disabled).toBe(true);
+    expect(first.disabled).toBe(false);
+
+    finish({ success: true, data: { outcome: 'sent', connected: true, lastError: null } });
+    await settle();
+    view.unmount();
   });
 });
