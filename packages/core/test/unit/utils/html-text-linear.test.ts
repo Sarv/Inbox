@@ -1,6 +1,7 @@
 import { BoundedParser } from '@sarv-in/mailguard/html';
 import { describe, expect, it, vi } from 'vitest';
 
+import { heavyTestTimeout } from '../../../src/test-support/heavy-test-timeout';
 import { HTML_MAIL_CORPUS, randomHtmlBodies, replyChainHtml } from '../../../src/test-support/html-mail-corpus';
 import { measureParserStackWork } from '../../../src/test-support/parser-stack-work';
 
@@ -32,7 +33,8 @@ vi.doUnmock('@sarv-in/mailguard/html');
 
 const CORPUS = [...HTML_MAIL_CORPUS, ...randomHtmlBodies(300)];
 
-describe('html-text helpers — ordinary mail reads exactly as before', () => {
+// Heavy by design (whole bodies, corpora, builds): the CI time limit, see heavy-test-timeout.ts.
+describe('html-text helpers — ordinary mail reads exactly as before', { timeout: heavyTestTimeout(400) }, () => {
   // Breaks if normalising before conversion changes one character of the
   // text that becomes clean_body, a snippet, a mined signature or a prompt.
   it('converts every corpus body to the same text, with and without link hrefs', () => {
@@ -83,7 +85,8 @@ const READERS: Array<[string, (html: string) => string]> = [
   ['stripHtmlTags by lines', (html) => linear.stripHtmlTags(html, { lines: true })],
 ];
 
-describe('html-text helpers — a hostile body is read in linear work', () => {
+// Heavy by design (whole bodies, corpora, builds): the CI time limit, see heavy-test-timeout.ts.
+describe('html-text helpers — a hostile body is read in linear work', { timeout: heavyTestTimeout(250) }, () => {
   // THE regression (CASA re-validation, HTML DoS), per reader and shape:
   // doubling the body may at most double the parser's stack work (it used to
   // quadruple it, and html-to-text then overflowed its stack and the text was
@@ -149,7 +152,8 @@ const AMPLIFIED_BODIES: Array<[string, string]> = [
 
 const AMPLIFIERS = ['a', 'blockquote', 'ul', 'ol', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6'];
 
-describe('htmlForTextConversion — nesting that makes the converter multiply a body', () => {
+// Heavy by design (whole bodies, corpora, builds): the CI time limit, see heavy-test-timeout.ts.
+describe('htmlForTextConversion — nesting that makes the converter multiply a body', { timeout: heavyTestTimeout(2_200) }, () => {
   // THE regression (CASA re-validation, HTML DoS), per shape: nesting under
   // 512 needs no normalising, yet html-to-text's formatting multiplies the
   // body by its depth. Measured with 1.5 MB of words: 500 nested links took

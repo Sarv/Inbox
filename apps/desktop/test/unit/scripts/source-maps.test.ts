@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { parse as parseYaml } from 'yaml';
 
+import { heavyTestTimeout } from '../../../../../packages/core/src/test-support/heavy-test-timeout';
 import { hasInlineSourceMap, isSourceMapFile, shippedSourceMaps } from '../../../../../scripts/lib/source-maps.mjs';
 
 /**
@@ -119,7 +120,8 @@ describe('the release workflow', () => {
   });
 });
 
-describe('the renderer build', () => {
+// Heavy by design (whole bodies, corpora, builds): the CI time limit, see heavy-test-timeout.ts.
+describe('the renderer build', { timeout: heavyTestTimeout(620) }, () => {
   const saved = process.env.SENTRY_AUTH_TOKEN;
   afterEach(() => {
     if (saved === undefined) delete process.env.SENTRY_AUTH_TOKEN;

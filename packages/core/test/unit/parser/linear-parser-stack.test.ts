@@ -4,6 +4,7 @@ import * as htmlparser2v10 from 'htmlparser2';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { LinearStackTokenizer, LinearStackUnsupportedError, TopFirstStack, topFirstArray } from '../../../src/parser/linear-parser-stack';
+import { heavyTestTimeout } from '../../../src/test-support/heavy-test-timeout';
 import { HTML_MAIL_CORPUS, randomHtmlBodies } from '../../../src/test-support/html-mail-corpus';
 import { captureLogs } from '../../../src/test-support/log-capture';
 import { getLogLevel, setLogLevel, setLogSink } from '../../../src/utils/logger';
@@ -176,7 +177,8 @@ function parityBodies(): string[] {
   return [...HTML_MAIL_CORPUS, ...randomHtmlBodies(300), ...hostile, ...fuzz];
 }
 
-describe('LinearStackTokenizer', () => {
+// Heavy by design (whole bodies, corpora, builds): the CI time limit, see heavy-test-timeout.ts.
+describe('LinearStackTokenizer', { timeout: heavyTestTimeout(330) }, () => {
   // THE guarantee: with the linear stack, sanitize-html's htmlparser2 sends
   // exactly the events it sends without it — same names, attributes, text,
   // implied closes and source positions — on every body. Breaks if the stack
