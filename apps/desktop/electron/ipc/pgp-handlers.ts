@@ -17,13 +17,14 @@ import { PGP_ENCRYPTED_PLACEHOLDER, PgpKeyError } from '@sarvinbox/core/pgp';
 import { dialog, ipcMain } from 'electron';
 
 import { requireTargetAccountId, resolveAccountTarget } from '../services/account-target';
-import { attachmentScanRequired, getAttachmentOperationProtection, writeProtectedAttachment, type ProtectedAttachmentOperation } from '../services/attachment-download-protection';
+import { getAttachmentOperationProtection, writeProtectedAttachment, type ProtectedAttachmentOperation } from '../services/attachment-download-protection';
 import { markDownloadedFromInternet } from '../services/mark-downloaded';
 import { pgpUserMessage } from '../services/pgp-failure';
 import { PgpKeyringError, type PgpKeyring } from '../services/pgp-keyring';
 import { PgpReader, type StoredSource } from '../services/pgp-reader';
 import { getPgpKeyring, readPgpPrefsFromSettings } from '../services/pgp-service';
-import { getExtensionManager, getMainWindow } from '../shared';
+import { attachmentScanRequiredNow } from '../services/scanners-in-use';
+import { getMainWindow } from '../shared';
 
 const logger = createLogger('pgp-handlers');
 
@@ -295,7 +296,7 @@ export function registerPgpHandlers(): void {
     },
     // 0600 where POSIX modes exist; a no-op on Windows, where the folder's ACL governs.
     writeFile: (filePath, content) => writeFile(filePath, content, { mode: 0o600 }),
-    attachmentScanRequired: () => attachmentScanRequired(getExtensionManager()),
+    attachmentScanRequired: attachmentScanRequiredNow,
     protectAttachmentSave: async (target, consume) => {
       const operations = getAttachmentOperationProtection();
       if (!operations) throw new Error('Attachment protection is unavailable. Try again.');

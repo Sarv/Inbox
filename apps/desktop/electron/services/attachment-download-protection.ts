@@ -43,16 +43,29 @@ export function isScannerExtensionAvailable(
   return Boolean(registry?.get(extensionId)?.enabled && registry?.getLoaded(extensionId));
 }
 
-/** Include enabled scanners whose permission grant has failed. */
-export function downloadScanners(manager?: ExtensionManager | null): DownloadScanner[] {
+/**
+ * Include enabled scanners whose permission grant has failed.
+ *
+ * `isSetUp` says whether the user has set a scanner up (signed in to it). The
+ * Sarv scanner is installed and on for everyone, so "turned on" alone no longer
+ * means the user wants attachments scanned: one nobody has signed in to is
+ * reported as not enabled, and protects, warns and blocks nothing. Production
+ * passes `isScannerSetUp`, which answers true when it cannot tell, so an
+ * unreadable store keeps protection on rather than silently dropping it.
+ */
+export function downloadScanners(
+  manager?: ExtensionManager | null,
+  isSetUp: (extensionId: string) => boolean = () => true
+): DownloadScanner[] {
   if (!manager) return [];
   const registry = manager.getRegistry();
   return registry.getAll().map((extension) => {
     const manifest = registry.getLoaded(extension.id)?.manifest;
+    const enabled = extension.enabled && isSetUp(extension.id);
     return {
       id: extension.id,
-      enabled: extension.enabled,
-      active: extension.enabled && manifest !== undefined,
+      enabled,
+      active: enabled && manifest !== undefined,
       scanner:
         extension.id === 'clamav-scan' ||
         extension.grantedPermissions.includes('security:scan-attachments') ||
@@ -67,8 +80,11 @@ export function downloadScanners(manager?: ExtensionManager | null): DownloadSca
   });
 }
 
-export function attachmentScanRequired(manager?: ExtensionManager | null): boolean {
-  return downloadScanners(manager).some((extension) => extension.enabled && extension.scanner);
+export function attachmentScanRequired(
+  manager?: ExtensionManager | null,
+  isSetUp?: (extensionId: string) => boolean
+): boolean {
+  return downloadScanners(manager, isSetUp).some((extension) => extension.enabled && extension.scanner);
 }
 
 export interface ProtectedDownloadContent {

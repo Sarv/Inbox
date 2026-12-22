@@ -17,15 +17,17 @@ import {
 } from '../../utils/remote-images';
 import { removeLinkRule, useLinkRules, type LinkRule } from '../../utils/security-rules';
 import { reloadTrustedSenders } from '../../utils/trusted-senders';
+import { useScannerExtensionOn } from '../antivirus/useScannerExtensionOn';
 import { useConfirm } from '../ConfirmDialog';
 import { BlockedSendersPanel } from '../settings/BlockedSendersPanel';
 import { Tooltip } from '../Tooltip';
 
+import { AntivirusTab } from './AntivirusTab';
 import { BlocklistsTab } from './BlocklistsTab';
 import { CredentialStorageStatus } from './CredentialStorageStatus';
 import { TrustedSendersPanel } from './TrustedSendersPanel';
 
-type SecurityTab = 'overview' | 'links' | 'senders' | 'images' | 'identity' | 'blocklists' | 'spam';
+type SecurityTab = 'overview' | 'links' | 'senders' | 'images' | 'identity' | 'blocklists' | 'spam' | 'antivirus';
 
 const tabs: { id: SecurityTab; label: string }[] = [
   { id: 'overview', label: 'Overview' },
@@ -36,6 +38,9 @@ const tabs: { id: SecurityTab; label: string }[] = [
   { id: 'blocklists', label: 'Blocklists' },
   { id: 'spam', label: 'Spam' },
 ];
+
+/** Shown only while the Sarv scanner extension is on: its setup lives here and nowhere else. */
+const ANTIVIRUS_TAB: { id: SecurityTab; label: string } = { id: 'antivirus', label: 'Antivirus' };
 
 const LEVEL_ICON: Record<SecurityLevel, typeof Shield> = {
   verified: ShieldCheck, authenticated: Shield, unverified: ShieldQuestion, caution: ShieldAlert, danger: ShieldX,
@@ -54,8 +59,15 @@ const LEVEL_ORDER: SecurityLevel[] = ['verified', 'authenticated', 'unverified',
  * trusted, and every allowance the user has granted. The shield beside each
  * sender is the per-message view; this is the whole picture.
  */
-export function Security({ initialTab }: { initialTab?: SecurityTab } = {}) {
+export function Security({ initialTab, tabRequestId }: { initialTab?: SecurityTab; tabRequestId?: number } = {}) {
   const [activeTab, setActiveTab] = useState<SecurityTab>(initialTab ?? 'overview');
+  const antivirusOn = useScannerExtensionOn();
+  // A new request for a tab (Security opened again from a "Set up antivirus"
+  // button) switches to it even when Security is already on screen.
+  useEffect(() => { setActiveTab(initialTab ?? 'overview'); }, [initialTab, tabRequestId]);
+  const shownTabs = antivirusOn ? [...tabs, ANTIVIRUS_TAB] : tabs;
+  // The Antivirus tab, or a link to it, while the extension is off falls back to Overview.
+  const shownTab: SecurityTab = activeTab === 'antivirus' && antivirusOn === false ? 'overview' : activeTab;
 
   return (
     <div className="flex flex-col min-w-0 w-full h-full bg-background">
@@ -68,12 +80,12 @@ export function Security({ initialTab }: { initialTab?: SecurityTab } = {}) {
 
       <div className="px-6 border-b border-border">
         <nav className="flex gap-1 -mb-px overflow-x-auto" aria-label="Security sections">
-          {tabs.map((tab) => (
+          {shownTabs.map((tab) => (
             <button
               key={tab.id}
               onClick={() => setActiveTab(tab.id)}
               className={`px-4 py-3 text-sm font-medium whitespace-nowrap border-b-2 transition-colors ${
-                activeTab === tab.id
+                shownTab === tab.id
                   ? 'border-primary text-primary'
                   : 'border-transparent text-muted-foreground hover:text-foreground hover:border-border'
               }`}
@@ -85,15 +97,16 @@ export function Security({ initialTab }: { initialTab?: SecurityTab } = {}) {
       </div>
 
       <div className="flex-1 min-w-0 overflow-y-auto">
-        {activeTab === 'overview' && <OverviewTab />}
-        {activeTab === 'links' && <LinksTab />}
-        {activeTab === 'senders' && (
+        {shownTab === 'overview' && <OverviewTab />}
+        {shownTab === 'links' && <LinksTab />}
+        {shownTab === 'senders' && (
           <div className="w-full p-6"><BlockedSendersPanel /></div>
         )}
-        {activeTab === 'images' && <ImagesTab />}
-        {activeTab === 'identity' && <IdentityTab />}
-        {activeTab === 'blocklists' && <BlocklistsTab />}
-        {activeTab === 'spam' && <SpamTab />}
+        {shownTab === 'images' && <ImagesTab />}
+        {shownTab === 'identity' && <IdentityTab />}
+        {shownTab === 'blocklists' && <BlocklistsTab />}
+        {shownTab === 'spam' && <SpamTab />}
+        {shownTab === 'antivirus' && antivirusOn && <AntivirusTab />}
       </div>
     </div>
   );

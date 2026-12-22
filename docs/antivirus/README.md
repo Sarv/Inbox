@@ -18,26 +18,31 @@ its release package without changing where its source is maintained.
 
 ## Install and use
 
-1. Run Sarv Inbox 1.3.2 or later. Version 1.3.1 and earlier do not have the
-   scanner host API.
-2. In Extensions, choose **Install from folder** and select
-   `extensions/clamav-scan` from this checkout. Its manifest is
-   `sarvinbox-extension.json`; no npm install or extension build is needed.
-3. Open a message and the **Antivirus scan** extension panel. Click
-   **Configure scanner** to open the trusted app dialog.
-4. Sign in to the scanner's web UI using Sarv OAuth and create a scanning token.
-   Save the `iv_` token securely; the server shows it only once. Enter the scanner
-   origin and this scanner-only credential in the app. **Verify scanner**
-   authenticates and checks metadata without sending mail. Review operator,
-   region, privacy terms, retention and limits, select allowed accounts and
-   affirm attachment sharing. No account or upload is selected automatically.
+1. The extension ships with Sarv Inbox and is installed and switched on for
+   every profile once (`installDefaultAntivirusExtension`). It does nothing
+   until someone signs in: a scanner nobody has set up scans, warns and blocks
+   nothing (`isScannerSetUp`, joined to the extension list in
+   `scanners-in-use.ts`). A profile that already had it keeps it as it was, and
+   one the user removed does not get it back.
+2. While the extension is on, **Security → Antivirus** appears. It is the only
+   place scanning is set up; the extension panel's **Configure scanner** and the
+   missing-setup warning's **Set up antivirus** open it.
+3. Choose the mailbox to protect and **Sign in with Sarv**: the same browser
+   sign-in (Sarv OAuth with PKCE, loopback callback) as onboarding's antivirus
+   step. Review the operator, region, retention and privacy terms, agree to
+   attachment sharing and **Turn on scanning**. Inbox creates an `iv_` scanning
+   credential valid for 90 days; the extension never receives it.
+4. Once on, the tab lists the approved mailboxes. **Change approved mailboxes**
+   asks the scanner again with the saved credential and needs fresh consent
+   (and separate consent for email text). **Turn off scanning** removes the
+   saved sign-in, which returns the app to "not set up".
 5. Click an attachment to view it, choose **Open in system app**, **Download**,
    or **Save all**. The app retrieves the selected attachment in the background,
    shows the scanning state and allows viewing, opening or saving after a
    complete, byte-matched **No threat detected** result when the scanner is
    configured for that account. Threats, incomplete scans and scanner errors
-   stop the action. If scanner setup or that account's sharing approval is
-   missing, an in-app warning shows the complete attachment filename and offers
+   stop the action. If scanning is set up but that account's sharing approval
+   is missing, an in-app warning shows the complete attachment filename and offers
    **Cancel**, **Set up antivirus** or **View anyway** for a preview. Other actions
    use **Open anyway**, **Download anyway** or **Add anyway**. Continuing shows
    **Not scanned** and sends nothing to the scanner. The **Don't show this
@@ -56,8 +61,8 @@ its release package without changing where its source is maintained.
 
 A ZIP distribution must be extracted first; the local installer accepts a
 folder. A marketplace release may be indexed in SarvInbox-extensions while
-the extension source stays in this Inbox repository. This extension is not
-added to default installs.
+the extension source stays in this Inbox repository. This extension is
+installed by default (see step 1).
 
 Distribution ZIPs and their checksums are generated artifacts. Recreate a ZIP
 from the maintained source, from the Inbox repository root:
@@ -128,9 +133,10 @@ locally tested platform is Linux arm64 in Docker; native amd64 was not executed.
   consent again. Scans are triggered by an attachment view, an explicit open,
   a download action or a manual scan;
   mailbox contents are not changed. Installing an extension alone does not
-  consent to uploads. An enabled scanner with attachment permission offers the
-  trusted in-app warning only when setup or the account's sharing approval is
-  missing. Scanning is the app's work, so it and its setup do not depend on the
+  consent to uploads. A scanner nobody has signed in to does nothing at all:
+  no scan, no warning, no block. Once set up, an enabled scanner with
+  attachment permission offers the trusted in-app warning only when the
+  account's sharing approval is missing. Scanning is the app's work, so it and its setup do not depend on the
   extension's code running: a machine that cannot start extension code still scans. Choosing to continue unscanned sends no mail to the scanner.
   Remembering the warning choice applies only to that account's missing-setup
   actions and creates no attachment-sharing consent. **Show warnings again** in

@@ -1,12 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { createAntivirusDesktopBackend, requireScannerSecureStorage } from '../../../../electron/services/antivirus-desktop-backend';
+import { createAntivirusDesktopBackend, isScannerSetUp, requireScannerSecureStorage } from '../../../../electron/services/antivirus-desktop-backend';
 import type { AntivirusDependencies, ScanSource, ScannerConfiguration } from '../../../../electron/services/antivirus-scan-service';
 import { consentFingerprint, scannerOrigin, type ScannerCapabilities } from '../../../../electron/services/antivirus-transport';
 
 const h = vi.hoisted(() => ({
   deps: null as AntivirusDependencies | null,
-  available: true, storageBackend: 'gnome_libsecret', blobs: new Map<string, Buffer>(), ignoreWrite: false, isPackaged: false,
+  available: true, storageBackend: 'gnome_libsecret', blobs: new Map<string, Buffer>(), ignoreWrite: false, isPackaged: false, unreadable: false,
   accounts: [{ id: 'account-a', email: 'a@example.test' }, { id: 'account-b', email: 'b@example.test' }],
   storages: new Map<string, any>(), engines: new Map<string, any>(),
   requireStorage: vi.fn(), encrypt: vi.fn(), decrypt: vi.fn(), send: vi.fn(), resetWarnings: vi.fn(),
@@ -24,6 +24,7 @@ vi.mock('../../../../electron/services/account-target', () => ({ requireAccountS
 vi.mock('../../../../electron/services/attachment-warning-preferences', () => ({ unscannedWarningPreferences: { resetAll: h.resetWarnings } }));
 vi.mock('../../../../electron/services/core-db', () => ({
   getCoreDb: () => ({}), getBlob: (key: string) => h.blobs.get(key) ?? null,
+  readBlob: (key: string) => { if (h.unreadable) throw new Error('profile locked'); return h.blobs.get(key) ?? null; },
   setBlob: (key: string, value: Buffer) => { if (!h.ignoreWrite) h.blobs.set(key, value); }, deleteBlob: (key: string) => h.blobs.delete(key),
 }));
 vi.mock('../../../../electron/services/antivirus-scan-service', () => ({
@@ -40,7 +41,7 @@ const cap = (): ScannerCapabilities => ({ protocolVersion: 1,
 const configuration = (): ScannerConfiguration => { const capabilities = cap(); return { endpoint: 'https://scanner.test', credential: 'synthetic-test-key', allowedAccountIds: ['account-b'], allowBody: false, capabilities, fingerprint: consentFingerprint(capabilities) }; };
 
 beforeEach(() => {
-  vi.resetAllMocks(); h.available = true; h.storageBackend = 'gnome_libsecret'; h.ignoreWrite = false; h.blobs.clear(); h.storages.clear(); h.engines.clear();
+  vi.resetAllMocks(); h.unreadable = false; h.available = true; h.storageBackend = 'gnome_libsecret'; h.ignoreWrite = false; h.blobs.clear(); h.storages.clear(); h.engines.clear();
   h.isPackaged = false; vi.stubEnv('VITE_DEV_SERVER_URL', undefined);
   h.accounts = [{ id: 'account-a', email: 'a@example.test' }, { id: 'account-b', email: 'b@example.test' }];
   h.encrypt.mockImplementation((value: string) => Buffer.from(`${process.platform === 'linux' ? 'v11' : ''}sealed(${value})`));
@@ -265,5 +266,34 @@ describe('scanner exact mailbox source adapter', () => {
     engine.isConnected.mockReturnValue(true); email.uid = 0;
     expect((await deps().sources('message-b', 'account-b'))[0]).toMatchObject({ unavailableCode: 'attachment-location' });
     expect(engine.listAttachmentScanParts).not.toHaveBeenCalled();
+  });
+});
+
+describe('whether the user has set a scanner up', () => {
+  // Breaks: the antivirus extension, on for everyone, starts warning or
+  // blocking attachments for people who never signed in to the scanner, or
+  // stops scanning for someone who did.
+  it('is set up exactly while a configuration is saved', async () => {
+    expect(isScannerSetUp('clamav-scan')).toBe(false);
+    await deps().writeConfiguration('clamav-scan', configuration(), 'os-keychain');
+    expect(isScannerSetUp('clamav-scan')).toBe(true);
+    expect(isScannerSetUp('other-scanner')).toBe(false);
+    await deps().writeConfiguration('clamav-scan', undefined);
+    expect(isScannerSetUp('clamav-scan')).toBe(false);
+  });
+
+  // Breaks: a sign-in kept only in memory (no keychain) is treated as no sign-in.
+  it('counts a sign-in held for this session only', async () => {
+    h.available = false;
+    await deps().writeConfiguration('clamav-scan', configuration(), 'session');
+    expect(h.blobs.size).toBe(0);
+    expect(isScannerSetUp('clamav-scan')).toBe(true);
+  });
+
+  // Breaks: a profile that cannot be read looks like "never signed in", and
+  // attachments of someone who set scanning up open unscanned.
+  it('answers set up when the store cannot be read', () => {
+    h.unreadable = true;
+    expect(isScannerSetUp('clamav-scan')).toBe(true);
   });
 });

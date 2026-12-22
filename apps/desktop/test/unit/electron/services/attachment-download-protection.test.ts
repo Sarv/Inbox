@@ -734,6 +734,25 @@ describe('download scanner recognition', () => {
     expect(isScannerExtensionAvailable(null, 'clamav-scan')).toBe(false);
   });
 
+  // Breaks: the antivirus extension, on by default, warns, blocks or scans for
+  // everyone, including people who never signed in to the scanner.
+  it('leaves out a scanner nobody has set up', () => {
+    const manager = {
+      getRegistry: () => ({
+        getAll: () => [{ id: 'clamav-scan', enabled: true, grantedPermissions: ['security:scan-attachments'] }],
+        getLoaded: () => ({ manifest: { permissions: ['security:scan-attachments'] } }),
+      }),
+    } as unknown as Parameters<typeof downloadScanners>[0];
+    const asked: string[] = [];
+    const notSetUp = (id: string) => { asked.push(id); return false; };
+    expect(downloadScanners(manager, notSetUp)).toEqual([
+      { id: 'clamav-scan', enabled: false, active: false, scanner: true, granted: true },
+    ]);
+    expect(attachmentScanRequired(manager, notSetUp)).toBe(false);
+    expect(asked).toContain('clamav-scan');
+    expect(attachmentScanRequired(manager, () => true)).toBe(true);
+  });
+
   it('does not require scanning for unrelated or disabled extensions', () => {
     const manager = {
       getRegistry: () => ({

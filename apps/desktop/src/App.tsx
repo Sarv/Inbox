@@ -5,7 +5,6 @@ import { useEffect, useState, useCallback, useRef } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 
 import { AIStatusBanner } from './components/AIStatusBanner';
-import { AntivirusSetupModal } from './components/antivirus/AntivirusSetupModal';
 import { UnscannedAttachmentWarning } from './components/antivirus/UnscannedAttachmentWarning';
 import { AppSidebar, AppSection } from './components/AppSidebar';
 import { AssistantSourcePane } from './components/assistant/AssistantSourcePane';
@@ -137,6 +136,9 @@ function App() {
   // the AI-inactive banner opens Providers, where the provider is configured).
   const [aiSettingsInitialTab, setAiSettingsInitialTab] = useState<string | undefined>(undefined);
   const [aiSettingsNavigationId, setAiSettingsNavigationId] = useState(0);
+  // Deep-link Security to a tab: "Set up antivirus" anywhere opens Security → Antivirus.
+  const [securityInitialTab, setSecurityInitialTab] = useState<string | undefined>(undefined);
+  const [securityNavigationId, setSecurityNavigationId] = useState(0);
   const [assistantAttachment, setAssistantAttachment] = useState<{ accountId: string; emailId: string; filename: string } | null>(null);
   const [assistantSource, setAssistantSource] = useState<InboxAssistantSource | null>(null);
   const [assistantReplyRequestId, setAssistantReplyRequestId] = useState<number | undefined>();
@@ -213,6 +215,8 @@ function App() {
   const doNavigate = useCallback((next: AppSection) => {
     setSettingsInitialTab(undefined);
     setAiSettingsInitialTab(undefined);
+    setSecurityInitialTab(undefined);
+    if (next === 'security') setSecurityNavigationId((id) => id + 1);
     if (next === 'ai-settings') setAiSettingsNavigationId((id) => id + 1);
     setActiveSection(next);
   }, []);
@@ -279,6 +283,12 @@ function App() {
     document.addEventListener('sarvinbox:open-settings', handler);
     return () => document.removeEventListener('sarvinbox:open-settings', handler);
   }, []);
+
+  // "Set up antivirus" (the unscanned-attachment warning, the scanner's own
+  // panel) → Security → Antivirus, the one place scanning is set up.
+  useEffect(() => window.electronAPI?.antivirus?.onOpenSetup?.(() => {
+    requestSection('security', () => setSecurityInitialTab('antivirus'));
+  }), [requestSection]);
 
   // Clicking a new-mail notification (from any section) → switch to the Mail
   // view so the email the bridge just selected is actually shown.
@@ -921,7 +931,7 @@ function App() {
       case 'settings':
         return <Settings initialTab={settingsInitialTab as any} openAddAccount={openAddAccountOnMount} onAddAccountConsumed={() => setOpenAddAccountOnMount(false)} onDirtyChange={(d) => { settingsDirtyRef.current = d; }} />;
       case 'security':
-        return <Security />;
+        return <Security initialTab={securityInitialTab as any} tabRequestId={securityNavigationId} />;
       case 'ai-settings':
         return <AISettings
           initialTab={aiSettingsInitialTab as any}
@@ -1095,7 +1105,6 @@ function App() {
           onClose={() => setAssistantAttachment(null)}
         />
       )}
-      <AntivirusSetupModal />
       <UnscannedAttachmentWarning />
       {/* Auto-update prompt. Self-hiding: renders nothing unless the main
           process says there is something to show. */}

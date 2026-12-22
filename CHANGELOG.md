@@ -22,6 +22,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   now offers **Create new label**, which opens the New label window and picks
   the label you make, so you no longer have to go to Settings → Labels and come
   back.
+- **Antivirus has its own place: Security → Antivirus.** Attachment scanning
+  is now set up in one tab under Security, shown while the antivirus extension
+  is on. Choose a mailbox and **Sign in with Sarv**, the same browser sign-in as
+  in onboarding, review the scanner's privacy terms and turn scanning on. The
+  same tab lists the mailboxes that are scanned, changes them, brings back
+  warnings you hid and turns scanning off. "Set up antivirus" on an attachment
+  warning, and "Configure scanner" in the scan panel, open it. The old setup
+  window, and its form for typing a scanner address and key, are gone.
+- **The antivirus extension comes switched on.** Every profile gets it once,
+  but it sends nothing, warns about nothing and blocks nothing until you sign in
+  under Security → Antivirus, so attachments open exactly as before until then.
+  If you had switched it off, it stays off; if you remove it, it does not come
+  back.
 
 ### Fixed
 - **macOS no longer asks to let "Electron" find devices on your local

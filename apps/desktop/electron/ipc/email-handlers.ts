@@ -13,7 +13,7 @@ import ICAL from 'ical.js';
 import { resolveAccountTarget, resolveNamedOrActiveAccountTarget, requireTargetAccountId } from '../services/account-target';
 import { getAntivirusScanService } from '../services/antivirus-scan-service';
 import { attachmentErrorMessage, MAX_ATTACHMENT_BYTES, readCachedAttachment, resolveAttachmentFile } from '../services/attachment-cache';
-import { AttachmentDownloadProtection, downloadScanners, setAttachmentOperationProtection, writeProtectedAttachment } from '../services/attachment-download-protection';
+import { AttachmentDownloadProtection, setAttachmentOperationProtection, writeProtectedAttachment } from '../services/attachment-download-protection';
 import { AttachmentPreviewProtection, setAttachmentPreviewProtection } from '../services/attachment-preview-protection';
 import { AttachmentSavedFiles } from '../services/attachment-saved-files';
 import { confirmUnscannedAttachment } from '../services/attachment-unscanned-warning';
@@ -26,8 +26,9 @@ import {
 import { changeEmailCategory } from '../services/classification-actions';
 import { getHeaderBackfillState, kickHeaderBackfill } from '../services/header-backfill';
 import { reportSenderVerdict } from '../services/reputation-service';
+import { scannersInUse } from '../services/scanners-in-use';
 import { applyUserSpamVerdict } from '../services/spam-verdict-actions';
-import { getSyncEngine, getMainWindow, getExtensionManager, getAccountIdForStorage, requireStorage, requireSyncEngine } from '../shared';
+import { getSyncEngine, getMainWindow, getAccountIdForStorage, requireStorage, requireSyncEngine } from '../shared';
 
 import { logUserAction } from './agent-handlers';
 
@@ -531,7 +532,7 @@ export function registerEmailHandlers(): void {
     revealPath: filePath => shell.showItemInFolder(filePath),
   });
   const downloadDependencies = {
-    scanners: () => downloadScanners(getExtensionManager()),
+    scanners: scannersInUse,
     checkSetup: (extensionId, accountId) => getAntivirusScanService().getAttachmentSetupRequirement(extensionId, accountId),
     confirmUnscanned: confirmUnscannedAttachment,
     scan: (extensionId, messageId, accountId, filename, options) =>

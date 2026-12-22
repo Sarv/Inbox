@@ -180,7 +180,7 @@ export class AntivirusOAuthService {
       await this.dependencies.prepareExtension();
       this.assertLive(controller, accountId);
       const previous = await this.dependencies.scanService().getTrustedSetup(SARV_SCANNER_EXTENSION_ID);
-      if (previous.configured && !previous.savedCredentialsLocked) throw new Error('A scanner is already configured. Keep its connection, or update its approved accounts in Extensions settings.');
+      if (previous.configured && !previous.savedCredentialsLocked) throw new Error('A scanner is already configured. Keep its connection, or update its approved accounts in Security → Antivirus.');
       const config = await this.request('/ui/config', {}, undefined, controller.signal);
       if (config.authProvider !== 'sarv' || config.serviceMode !== 'scanner' || config.issuerUrl !== ISSUER ||
         config.clientId !== CLIENT_ID || config.tokenAudience !== AUDIENCE || config.discoveryUrl !== '/ui/oauth/discovery' ||
@@ -239,7 +239,7 @@ export class AntivirusOAuthService {
     try {
       const existing = await this.dependencies.scanService().getTrustedSetup(SARV_SCANNER_EXTENSION_ID);
       if (existing.configured && !existing.savedCredentialsLocked) {
-        throw new Error('Scanner setup changed. Keep the existing connection or review it in Extensions settings.');
+        throw new Error('Scanner setup changed. Keep the existing connection or review it in Security → Antivirus.');
       }
       const issued = await this.request('/api/v1/tokens', { method: 'POST', body: JSON.stringify({ name: 'Sarv Inbox attachment scanning', expiresInDays: 90 }) }, pending.accessToken);
       if (typeof issued.id === 'string' && /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(issued.id)) issuedId = issued.id;
@@ -252,7 +252,7 @@ export class AntivirusOAuthService {
       this.dependencies.assertAuthorized(input.accountId);
       const beforeSave = await this.dependencies.scanService().getTrustedSetup(SARV_SCANNER_EXTENSION_ID);
       if (beforeSave.configured && !beforeSave.savedCredentialsLocked) {
-        throw new Error('Scanner setup changed. Keep the existing connection or review it in Extensions settings.');
+        throw new Error('Scanner setup changed. Keep the existing connection or review it in Security → Antivirus.');
       }
       const setup = await this.dependencies.scanService().configure(SARV_SCANNER_EXTENSION_ID, { challenge: fresh.challenge,
         allowedAccountIds: [input.accountId], allowBody: false, attachmentConsent: true, bodyConsent: false });
