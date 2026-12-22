@@ -148,7 +148,13 @@ describe('pgpOutgoingTransform', () => {
       request: { encrypt: false, sign: true },
       preferEncrypt: false,
     });
-    await expect(noKey(raw, context())).rejects.toMatchObject({ transient: false, message: PGP_FAILURE_MESSAGE, code: undefined });
+    // Changed deliberately (1.5.4, CASA 6.2.1): OutgoingMimeError is a
+    // UserFacingError now, which leaves `code` unset instead of setting it to
+    // undefined, so "no code" is asserted on the value, not by toMatchObject.
+    const noKeyError = await noKey(raw, context()).catch((e) => e);
+    expect(noKeyError).toBeInstanceOf(OutgoingMimeError);
+    expect(noKeyError).toMatchObject({ transient: false, message: PGP_FAILURE_MESSAGE });
+    expect(noKeyError.code).toBeUndefined();
     const locked = pgpOutgoingTransform(
       fakeKeyring({ signingKeyFor: async () => { throw new PgpKeyringError('locked'); } }),
       { request: { encrypt: true, sign: true }, preferEncrypt: false },

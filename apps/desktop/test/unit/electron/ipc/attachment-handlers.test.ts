@@ -3,7 +3,7 @@ import * as fs from 'fs';
 import { tmpdir } from 'os';
 import { basename, dirname, join, relative, sep } from 'path';
 
-import { getLogLevel, setLogLevel, setLogSink } from '@sarvinbox/core';
+import { getLogLevel, setLogLevel, setLogSink, UserFacingError } from '@sarvinbox/core';
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 /**
@@ -111,11 +111,10 @@ vi.mock('../../../../electron/services/attachment-unscanned-warning', () => ({
 vi.mock('../../../../electron/ipc/agent-handlers', () => ({ logUserAction: vi.fn() }));
 
 import { captureLogs } from '../../../../../../packages/core/src/test-support/log-capture';
-import { registerEmailHandlers } from '../../../../electron/ipc/email-handlers';
+import { ATTACHMENT_FAILURE_MESSAGE, NO_CALENDAR_APP_MESSAGE, registerEmailHandlers } from '../../../../electron/ipc/email-handlers';
 import {
   accountAttachmentDir,
   ATTACHMENT_CACHE_MAX_BYTES,
-  attachmentErrorMessage,
   cachedAttachmentSize,
   getOrCacheAttachment,
   legacyAttachmentCacheRoot,
@@ -136,6 +135,14 @@ afterAll(() => rmSync(TMP, { recursive: true, force: true }));
 const ACTIVE = 'acct-1';
 const OTHER = 'acct-2';
 const EMAIL_ID = 'email-1';
+// Changed deliberately (CASA 6.2.1), throughout this file: an attachment answer
+// never carries a caught error's text. The scan service's sentences reach the
+// window because it throws them as UserFacingError, so the mocks below throw
+// them that way too; a cancel carries code CANCELLED (the window branches on
+// it); and the OS's own openPath text is replaced by a fixed sentence.
+const CANCELLED = { code: 'CANCELLED' } as const;
+const NO_APP = 'No app on this computer can open this file.';
+
 const FILENAME = 'report.pdf';
 const BYTES = Buffer.from('%PDF-1.7 body');
 const CALENDAR_ICS = 'BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:synthetic@example.invalid\r\nDTSTART:20261005T090000Z\r\nSUMMARY:Synthetic\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n';
@@ -646,7 +653,7 @@ describe('emails:previewAttachment', () => {
     });
     expect(await preview()(downloadEvent(), EMAIL_ID, FILENAME)).toEqual({
       success: false,
-      error: 'No application is registered',
+      error: NO_APP,
     });
     expect(existsSync(opened)).toBe(false);
   });
@@ -700,7 +707,7 @@ describe('trusted attachment preview scan handlers', () => {
   it('blocks both viewers after threat, incomplete coverage or missing scanner setup', async () => {
     enableScanner();
     for (const reason of ['Download blocked: ClamAV detected a threat.', 'Download blocked: the attachment could not be fully scanned.']) {
-      h.scanDownload.mockRejectedValue(new Error(reason));
+      h.scanDownload.mockRejectedValue(new UserFacingError(reason));
       expect(await prepare()(downloadEvent(), EMAIL_ID, FILENAME)).toEqual({ success: false, error: reason });
       expect(await preview()(downloadEvent(), EMAIL_ID, FILENAME)).toEqual({ success: false, error: reason });
     }
@@ -718,7 +725,7 @@ describe('trusted attachment preview scan handlers', () => {
     const pending = prepare()(downloadEvent(), EMAIL_ID, FILENAME, 'acct-2', 'view-cancel');
     await vi.waitFor(() => expect(observed).toBeDefined());
     expect(await h.handlers.get('emails:cancelAttachmentDownload')!(downloadEvent(), 'view-cancel')).toEqual({ success: true, data: { cancelled: true } });
-    expect(await pending).toEqual({ success: false, error: 'Download cancelled.' });
+    expect(await pending).toEqual({ success: false, error: 'Download cancelled.', ...CANCELLED });
     expect(h.openPath).not.toHaveBeenCalled();
   });
 
@@ -790,7 +797,7 @@ describe('protected calendar import', () => {
 
   it('blocks a generated calendar when setup changes after the warning', async () => {
     enableScanner(); h.scannerSetup.mockResolvedValue({ configured: false, allowedAccountIds: [] });
-    h.warning.mockImplementation(async () => { h.missingSetupAssert.mockRejectedValue(new Error('Antivirus setup changed. Try again.')); return 'continue'; });
+    h.warning.mockImplementation(async () => { h.missingSetupAssert.mockRejectedValue(new UserFacingError('Antivirus setup changed. Try again.')); return 'continue'; });
     expect(await calendar()(downloadEvent(), EMAIL_ID, 'acct-2')).toMatchObject({ success: false, error: 'Antivirus setup changed. Try again.' });
     expect(h.otherStorage.getEmail).not.toHaveBeenCalled(); expect(h.openPath).not.toHaveBeenCalled();
   });
@@ -809,7 +816,7 @@ describe('protected calendar import', () => {
   it('rechecks setup after a calendar fallback read and before writing or opening the generated file', async () => {
     enableScanner(); h.scannerSetup.mockResolvedValue({ configured: false, allowedAccountIds: [] }); h.warning.mockResolvedValue('continue');
     h.syncEngine.getCalendarIcs.mockImplementation(async () => {
-      h.missingSetupAssert.mockRejectedValue(new Error('Antivirus setup changed. Try again.')); return CALENDAR_ICS;
+      h.missingSetupAssert.mockRejectedValue(new UserFacingError('Antivirus setup changed. Try again.')); return CALENDAR_ICS;
     });
     expect(await calendar()(downloadEvent(), EMAIL_ID, 'acct-2')).toEqual({ success: false, error: 'Antivirus setup changed. Try again.' });
     expect(h.openPath).not.toHaveBeenCalled();
@@ -824,7 +831,7 @@ describe('protected calendar import', () => {
     h.storage.getEmail.mockResolvedValue({ id: EMAIL_ID });
     expect(await calendar()(downloadEvent(), EMAIL_ID)).toEqual({ success: false, error: 'No calendar invite found for this email' });
     h.storage.getEmail.mockResolvedValue({ id: EMAIL_ID, calendarIcs: CALENDAR_ICS }); h.openPath.mockResolvedValue('No calendar app');
-    expect(await calendar()(downloadEvent(), EMAIL_ID)).toEqual({ success: false, error: 'No calendar app', noHandler: true });
+    expect(await calendar()(downloadEvent(), EMAIL_ID)).toEqual({ success: false, error: NO_CALENDAR_APP_MESSAGE, noHandler: true });
   });
 
   // Breaks: '[Main] openCalendarInvite error:' logs the error whole. The first
@@ -901,9 +908,9 @@ describe('per-action missing antivirus setup warnings', () => {
 
   it.each(['cancel', 'setup'] as const)('reads no bytes for warning choice %s, opening setup only when requested', async response => {
     enableScanner(); h.scannerSetup.mockResolvedValue({ configured: false, allowedAccountIds: [] }); h.warning.mockResolvedValue(response);
-    expect(await download()(downloadEvent(), EMAIL_ID, FILENAME)).toEqual({ success: false, error: 'Download cancelled.' });
-    expect(await prepare()(downloadEvent(), EMAIL_ID, FILENAME)).toEqual({ success: false, error: 'Download cancelled.' });
-    expect(await preview()(downloadEvent(), EMAIL_ID, FILENAME)).toEqual({ success: false, error: 'Download cancelled.' });
+    expect(await download()(downloadEvent(), EMAIL_ID, FILENAME)).toEqual({ success: false, error: 'Download cancelled.', ...CANCELLED });
+    expect(await prepare()(downloadEvent(), EMAIL_ID, FILENAME)).toEqual({ success: false, error: 'Download cancelled.', ...CANCELLED });
+    expect(await preview()(downloadEvent(), EMAIL_ID, FILENAME)).toEqual({ success: false, error: 'Download cancelled.', ...CANCELLED });
     expect(h.openScannerSetup).toHaveBeenCalledTimes(response === 'setup' ? 3 : 0);
     expect(h.storage.getEmail).not.toHaveBeenCalled(); expect(h.scanDownload).not.toHaveBeenCalled(); expect(h.openPath).not.toHaveBeenCalled();
   });
@@ -913,7 +920,7 @@ describe('per-action missing antivirus setup warnings', () => {
     'Download blocked: the scanner sign-in is no longer valid. Sign in again in Security → Attachment scanning.',
     'Download blocked: the scanner could not be reached. Check your connection and try again.',
     'Download blocked: the scanner is busy with other files. Try again in a moment.'])('offers no warning for configured scan failure: %s', async error => {
-    enableScanner(); h.scanDownload.mockRejectedValue(new Error(error));
+    enableScanner(); h.scanDownload.mockRejectedValue(new UserFacingError(error));
     expect(await download()(downloadEvent(), EMAIL_ID, FILENAME)).toEqual({ success: false, error });
     expect(await prepare()(downloadEvent(), EMAIL_ID, FILENAME)).toEqual({ success: false, error });
     expect(h.warning).not.toHaveBeenCalled(); expect(h.syncEngine.fetchAttachmentPart).not.toHaveBeenCalled();
@@ -930,9 +937,9 @@ describe('per-action missing antivirus setup warnings', () => {
   it('does not mark a cancelled destination or failed OS open as an unscanned success', async () => {
     enableScanner(); h.scannerSetup.mockResolvedValue({ configured: false, allowedAccountIds: [] }); h.warning.mockResolvedValue('continue');
     h.saveDialog = { canceled: true, filePath: '' };
-    expect(await download()(downloadEvent(), EMAIL_ID, FILENAME)).toEqual({ success: false, error: 'Save cancelled' });
+    expect(await download()(downloadEvent(), EMAIL_ID, FILENAME)).toEqual({ success: false, error: 'Save cancelled', ...CANCELLED });
     h.openPath.mockResolvedValue('No application is registered');
-    expect(await preview()(downloadEvent(), EMAIL_ID, FILENAME)).toEqual({ success: false, error: 'No application is registered' });
+    expect(await preview()(downloadEvent(), EMAIL_ID, FILENAME)).toEqual({ success: false, error: NO_APP });
   });
 
   it('cancels a pending custom warning through the trusted cancellation endpoint and ignores late Continue', async () => {
@@ -942,7 +949,7 @@ describe('per-action missing antivirus setup warnings', () => {
     const pending = prepare()(downloadEvent(), EMAIL_ID, FILENAME, 'acct-2', 'warning-cancel');
     await vi.waitFor(() => expect(h.warning).toHaveBeenCalled());
     expect(await h.handlers.get('emails:cancelAttachmentDownload')!(downloadEvent(), 'warning-cancel')).toEqual({ success: true, data: { cancelled: true } });
-    expect(await pending).toEqual({ success: false, error: 'Download cancelled.' });
+    expect(await pending).toEqual({ success: false, error: 'Download cancelled.', ...CANCELLED });
     finish('continue'); await Promise.resolve();
     expect(h.otherStorage.getEmail).not.toHaveBeenCalled(); expect(h.scanDownload).not.toHaveBeenCalled();
   });
@@ -970,14 +977,16 @@ describe('emails:downloadAttachment', () => {
   });
 
   // Breaks: the renderer distinguishes a cancelled dialog from a real failure by
-  // this exact string — changing it turns "user changed their mind" into a
-  // logged error, which is how real errors get ignored.
-  it('reports a cancelled dialog as "Save cancelled"', async () => {
+  // its code (CANCELLED; it used to be this exact string) — losing it turns
+  // "user changed their mind" into a logged error, which is how real errors
+  // get ignored.
+  it('reports a cancelled dialog as "Save cancelled" with the cancelled code', async () => {
     h.saveDialog = { canceled: true, filePath: '' };
 
     expect(await download()(downloadEvent(), EMAIL_ID, FILENAME)).toEqual({
       success: false,
       error: 'Save cancelled',
+      code: 'CANCELLED',
     });
   });
 
@@ -1044,7 +1053,7 @@ describe('emails:downloadAttachment', () => {
   it('defaults to cancellation for an enabled but unconfigured scanner', async () => {
     enableScanner(); h.scannerSetup.mockResolvedValue({ configured: false, allowedAccountIds: [] });
     const result = await download()(downloadEvent(), EMAIL_ID, FILENAME);
-    expect(result).toEqual({ success: false, error: 'Download cancelled.' });
+    expect(result).toEqual({ success: false, error: 'Download cancelled.', ...CANCELLED });
     expect(h.warning).toHaveBeenCalledOnce(); expect(h.openScannerSetup).not.toHaveBeenCalled();
     expect(h.scanDownload).not.toHaveBeenCalled(); expect(h.syncEngine.fetchAttachmentPart).not.toHaveBeenCalled();
   });
@@ -1207,17 +1216,20 @@ describe('pruneAttachmentCache', () => {
   });
 });
 
-describe('attachmentErrorMessage', () => {
-  // Breaks: an unexpected failure reaches the UI as "[object Object]" or an
-  // empty string, so the user is told nothing at all.
-  it('passes an AttachmentError through and describes anything else', async () => {
-    const known = await resolveAttachmentFile({ emailId: EMAIL_ID, filename: 'nope.pdf' }).catch(
-      (error) => attachmentErrorMessage(error),
-    );
+// Changed deliberately (CASA 6.2.1): `attachmentErrorMessage` handed any
+// error's own message to the window. It is gone; the handlers answer with
+// `ipcFailure`, so an AttachmentError's sentence (ours) still shows and
+// anything else gets the fixed ATTACHMENT_FAILURE_MESSAGE. The tests below pin
+// that through the real handlers.
+describe('attachment failure answers', () => {
+  // Breaks: an AttachmentError's sentence (written for the user) is replaced
+  // by the generic one, or an unexpected error's text reaches the window.
+  it('passes an AttachmentError through and replaces anything else with the fixed sentence', async () => {
+    h.storage.getEmail.mockResolvedValue({ id: EMAIL_ID, folderId: 'f1', uid: 42, attachmentNames: '[]' });
+    expect(await base64()({}, EMAIL_ID, 'nope.pdf')).toEqual({ success: false, error: 'Attachment not found on this email' });
 
-    expect(known).toBe('Attachment not found on this email');
-    expect(attachmentErrorMessage(new Error('disk on fire'))).toBe('disk on fire');
-    expect(attachmentErrorMessage(undefined)).toBe('Attachment could not be read');
+    h.storage.getEmail.mockRejectedValue(new Error('disk on fire'));
+    expect(await base64()({}, EMAIL_ID, FILENAME)).toEqual({ success: false, error: ATTACHMENT_FAILURE_MESSAGE });
   });
 
   const SENTINEL_NAME = 'SENTINEL-Payslip-Jane-Doe.pdf';
@@ -1225,22 +1237,24 @@ describe('attachmentErrorMessage', () => {
     id: EMAIL_ID, folderId: 'f1', uid: 42, attachmentNames: JSON.stringify([name]),
   });
 
-  // Breaks: '[attachment-cache] unexpected failure:' logs the error whole (at
-  // error level, kept in a release app.log), and an unexpected failure can
-  // quote the attachment's name or other mail text. The message handed back to
-  // the renderer stays as it was.
-  it('logs an unexpected failure by class and code only, and still returns its message', () => {
+  // Breaks: an unexpected failure that quotes the attachment's name (it comes
+  // from the mail) reaches the window or app.log. Changed deliberately (CASA
+  // 6.2.1): the window used to get that message as it was; it now gets the
+  // fixed sentence, and the log keeps the class and code.
+  it('answers an unexpected failure with the fixed sentence and logs its class and code only', async () => {
+    h.storage.getEmail.mockRejectedValue(Object.assign(new Error(`Attachment "${SENTINEL_NAME}" not found`), { code: 'EPARSE' }));
     const logs = captureLogs({ setLogSink, setLogLevel, getLogLevel });
-    let message: string;
+    let result: unknown;
     try {
-      message = attachmentErrorMessage(Object.assign(new Error(`Attachment "${SENTINEL_NAME}" not found`), { code: 'EPARSE' }));
+      result = await base64()({}, EMAIL_ID, FILENAME);
     } finally {
       logs.stop();
     }
 
-    expect(message).toBe(`Attachment "${SENTINEL_NAME}" not found`);
+    expect(result).toEqual({ success: false, error: ATTACHMENT_FAILURE_MESSAGE });
+    expect(JSON.stringify(result)).not.toContain('SENTINEL');
     expect(logs.containing('SENTINEL')).toEqual([]);
-    expect(logs.lines).toEqual(["[ERROR] [attachment-cache] [attachment-cache] unexpected failure: { name: 'Error', code: 'EPARSE' }"]);
+    expect(logs.containing("Get attachment base64 error: { name: 'Error', code: 'EPARSE' }")).toHaveLength(1);
   });
 
   // Breaks (the whole-message fallback, which most opens during a sync take):
@@ -1260,9 +1274,11 @@ describe('attachmentErrorMessage', () => {
     }
 
     expect(h.syncEngine.fetchAttachment).toHaveBeenCalledWith(EMAIL_ID, 'INBOX', 42, SENTINEL_NAME);
-    expect(result).toEqual({ success: false, error: 'Attachment not found in message' });
+    // Changed deliberately (CASA 6.2.1): core's plain Error text is no longer
+    // the answer, and its one log line is the handler's.
+    expect(result).toEqual({ success: false, error: ATTACHMENT_FAILURE_MESSAGE });
     expect(logs.containing('SENTINEL')).toEqual([]);
-    expect(logs.containing("[attachment-cache] unexpected failure: { name: 'Error' }")).toHaveLength(1);
+    expect(logs.containing("Get attachment base64 error: { name: 'Error' }")).toHaveLength(1);
   });
 
   // Breaks: a failure whose message quotes mail text (a storage or IMAP error

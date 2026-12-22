@@ -1,4 +1,4 @@
-import { parseAddresses, type EmailRecord, type FollowUp, type FolderRecord, type SearchQuery } from '@sarvinbox/core';
+import { parseAddresses, UserFacingError, type EmailRecord, type FollowUp, type FolderRecord, type SearchQuery } from '@sarvinbox/core';
 
 import type { InboxAssistantAccount, InboxAssistantDashboard, InboxAssistantSource } from '../../src/types/inbox-assistant';
 import type { LocalCalendarPreferences, LocalCalendarRange, LocalCalendarSnapshot } from '../../src/types/local-calendar';
@@ -28,20 +28,20 @@ const MAILBOX: SearchQuery = { query: '', scope: 'mailbox', collapseThreads: tru
 
 function selectedAccounts(value: unknown, registered: InboxAssistantAccount[]): InboxAssistantAccount[] {
   if (!value || typeof value !== 'object' || Array.isArray(value)
-    || Object.keys(value).some(key => key !== 'accountIds')) throw new Error('Choose accounts for the Inbox Agent overview.');
+    || Object.keys(value).some(key => key !== 'accountIds')) throw new UserFacingError('Choose accounts for the Inbox Agent overview.');
   const ids = (value as { accountIds?: unknown }).accountIds;
   if (!Array.isArray(ids) || ids.length > 10 || ids.some(id => typeof id !== 'string' || !id || id.length > 500)) {
-    throw new Error('Choose up to ten connected accounts for the overview.');
+    throw new UserFacingError('Choose up to ten connected accounts for the overview.');
   }
   return [...new Set(ids as string[])].map(id => {
     const account = registered.find(item => item.id === id);
-    if (!account) throw new Error('An overview account is no longer connected. Refresh your accounts.');
+    if (!account) throw new UserFacingError('An overview account is no longer connected. Refresh your accounts.');
     return account;
   });
 }
 
 function validCount(value: number): number {
-  if (!Number.isSafeInteger(value) || value < 0) throw new Error('Local conversation counts are unavailable.');
+  if (!Number.isSafeInteger(value) || value < 0) throw new UserFacingError('Local conversation counts are unavailable.');
   return value;
 }
 
@@ -112,7 +112,7 @@ export async function buildInboxAssistantDashboard(value: unknown, deps: InboxAs
   // Never return a removed account's rows from a request that raced disconnect.
   const current = deps.accounts();
   if (accounts.some(account => !current.some(item => item.id === account.id && item.email === account.email))) {
-    throw new Error('Your connected accounts changed. Refresh the overview.');
+    throw new UserFacingError('Your connected accounts changed. Refresh the overview.');
   }
   const ready = data.filter(item => item.status === 'ready');
   const complete = ready.length === accounts.length;
@@ -131,7 +131,7 @@ export async function buildInboxAssistantDashboard(value: unknown, deps: InboxAs
 
   let meetings: InboxAssistantDashboard['meetings'] = { status: 'unavailable', scope: 'local-only', timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC', items: [] };
   try {
-    if (!deps.calendar) throw new Error('Local calendar unavailable.');
+    if (!deps.calendar) throw new UserFacingError('Local calendar unavailable.');
     const timeZone = deps.calendar.preferences().timeZone;
     const date = dateInTimeZone(now, timeZone);
     const range = { startMs: startOfLocalDate(date, timeZone), endMs: startOfLocalDate(addLocalDays(date, 7), timeZone) };

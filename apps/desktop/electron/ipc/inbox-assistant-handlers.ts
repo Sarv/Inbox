@@ -1,6 +1,6 @@
 import { createHmac, randomBytes } from 'node:crypto';
 
-import { effectiveAIBaseUrl, hasTag, parseAttachmentNames } from '@sarvinbox/core';
+import { effectiveAIBaseUrl, hasTag, parseAttachmentNames, UserFacingError } from '@sarvinbox/core';
 import { ipcMain, type IpcMainInvokeEvent } from 'electron';
 
 import type { InboxAssistantActivity, InboxAssistantAIUsage } from '../../src/types/inbox-assistant';
@@ -17,12 +17,14 @@ import { agentSpamVerdicts, createAgentLabel, dropAgentLabel, labelAgentEmails, 
 import { createAgentSettingActions } from '../services/inbox-agent-setting-host';
 import { createInboxAgentChangeJournal } from '../services/inbox-assistant-change-journal';
 import { buildInboxAssistantDashboard } from '../services/inbox-assistant-dashboard';
+import { inboxAgentFailureMessage } from '../services/inbox-assistant-failure';
 import { inboxAssistantHistory } from '../services/inbox-assistant-history';
 import { InboxAssistantService } from '../services/inbox-assistant-service';
 import { callInboxAssistantAI, callInboxAssistantChat, INBOX_ASSISTANT_SYSTEM_PROMPT } from '../services/inbox-assistant-usage';
 import { getLocalCalendarService } from '../services/local-calendar-service';
 import { getPipelineAIConfig } from '../services/unified-pipeline-service';
 import { getMainWindow } from '../shared';
+import { logIpcFailure } from '../utils/ipc-failure';
 
 import { logUserAction } from './agent-handlers';
 import { restoreEmailsFromTrash } from './email-handlers';
@@ -45,17 +47,17 @@ const PROVIDER_IDENTITY_KEY = randomBytes(32);
  */
 async function namedAccountTarget(accountId: string) {
   const assertRegistered = () => {
-    if (!readRegistryAccounts().some(account => account.id === accountId)) throw new Error('The account is no longer connected.');
+    if (!readRegistryAccounts().some(account => account.id === accountId)) throw new UserFacingError('The account is no longer connected.');
   };
   assertRegistered();
   const storage = await requireAccountStorage(accountId);
   const target = await resolveNamedOrActiveAccountTarget(accountId);
-  if (target.storage !== storage) throw new Error('The account changed.');
+  if (target.storage !== storage) throw new UserFacingError('The account changed.');
   return {
     storage, engine: target.syncEngine,
     assertCurrent: async () => {
       assertRegistered();
-      if (await requireAccountStorage(accountId) !== storage) throw new Error('The account changed.');
+      if (await requireAccountStorage(accountId) !== storage) throw new UserFacingError('The account changed.');
     },
   };
 }
@@ -107,14 +109,14 @@ const service = new InboxAssistantService({
   callAI: async (prompt, signal, onUsage?: (usage: InboxAssistantAIUsage) => void, options?: { maxOutputTokens?: number }) => {
     signal.throwIfAborted();
     const config = getPipelineAIConfig();
-    if (!config) throw new Error('Choose an AI provider in AI → Providers before asking the Inbox Agent.');
+    if (!config) throw new UserFacingError('Choose an AI provider in AI → Providers before asking the Inbox Agent.');
     const callConfig = options?.maxOutputTokens === undefined ? config : { ...config, maxOutputTokens: options.maxOutputTokens };
     return callInboxAssistantAI(callConfig, INBOX_ASSISTANT_SYSTEM_PROMPT, prompt, signal, onUsage);
   },
   callAIChat: async (request, signal, onUsage) => {
     signal.throwIfAborted();
     const config = getPipelineAIConfig();
-    if (!config) throw new Error('Choose an AI provider in AI → Providers before asking the Inbox Agent.');
+    if (!config) throw new UserFacingError('Choose an AI provider in AI → Providers before asking the Inbox Agent.');
     return callInboxAssistantChat(config, request, signal, onUsage);
   },
   openMailbox: async accountId => {
@@ -125,7 +127,7 @@ const service = new InboxAssistantService({
         // Retrieval has checked completeness; bypass a legacy clean preview
         // rather than letting the download helper treat it as the full body.
         const downloaded = await fetchAssistantMessageBody(accountId, email.id, options?.signal, { force: true });
-        if (await requireAccountStorage(accountId) !== storage) throw new Error('The source account changed during download.');
+        if (await requireAccountStorage(accountId) !== storage) throw new UserFacingError('The source account changed during download.');
         return downloaded;
       },
     };
@@ -220,7 +222,12 @@ export function registerInboxAssistantHandlers(): void {
         return { success: false, error: 'Inbox Agent requests must come from the main app window.' };
       }
       try { return { success: true, data: await run(value, event) }; }
-      catch (error) { return { success: false, error: (error as Error).message || 'Inbox Agent could not complete the request.' }; }
+      catch (error) {
+        // One line, class and code only; the window gets a sentence of ours
+        // (or the AI classifier's), never the caught error's text (CASA 6.2.1).
+        logIpcFailure(channel, error);
+        return { success: false, error: inboxAgentFailureMessage(error) };
+      }
     });
   };
   // A run's activity goes to the requesting app frame only; never broadcast mailbox details.
@@ -244,31 +251,32 @@ export function registerInboxAssistantHandlers(): void {
   register('inboxAssistant:rewindChat', value => service.rewindChat(value));
   register('inboxAssistant:restoreRewindChat', value => service.restoreRewindChat(value));
   register('inboxAssistant:draftEmail', (value, event) => service.draftEmail(value, forward(event)));
-  register('inboxAssistant:history', () => service.history());
   register('inboxAssistant:changeSet', (value, event) => service.decideChangeSet(value, forward(event)));
   register('inboxAssistant:ask', (value, event) => service.ask(value, forward(event)));
   register('inboxAssistant:cancel', value => service.cancel(value));
-  register('inboxAssistant:clearHistory', () => { service.clearHistory(); return null; });
+  // `inboxAssistant:history` and `inboxAssistant:clearHistory` were removed in
+  // 1.5.4: nothing in the app called them (chats are read and cleared one at a
+  // time), and an unused channel is surface the window could still reach.
   register('inboxAssistant:source', async value => {
     const ref = value as { accountId?: unknown; emailId?: unknown; filename?: unknown } | null;
     if (!ref || typeof ref.accountId !== 'string' || !ref.accountId || ref.accountId.length > 500
       || typeof ref.emailId !== 'string' || !ref.emailId || ref.emailId.length > 500
       || (ref.filename !== undefined && (typeof ref.filename !== 'string' || !ref.filename || ref.filename.length > 1024))) {
-      throw new Error('Invalid source reference.');
+      throw new UserFacingError('Invalid source reference.');
     }
-    if (!readRegistryAccounts().some(account => account.id === ref.accountId)) throw new Error('The source account is no longer connected.');
+    if (!readRegistryAccounts().some(account => account.id === ref.accountId)) throw new UserFacingError('The source account is no longer connected.');
     const storage = await requireAccountStorage(ref.accountId);
     const email = await storage.getEmail(ref.emailId);
-    if (!email) throw new Error('This source is no longer available in its original account.');
+    if (!email) throw new UserFacingError('This source is no longer available in its original account.');
     if (ref.filename) {
       const names = parseAttachmentNames(email.attachmentNames);
       const attachments = await storage.getAttachments(email.id);
       if (!names.includes(ref.filename) && !attachments.some(item => item.filename === ref.filename)) {
-        throw new Error('This attachment is no longer available on the source message.');
+        throw new UserFacingError('This attachment is no longer available on the source message.');
       }
     }
     if (!readRegistryAccounts().some(account => account.id === ref.accountId) || await requireAccountStorage(ref.accountId) !== storage) {
-      throw new Error('The source account is no longer connected.');
+      throw new UserFacingError('The source account is no longer connected.');
     }
     return { emailId: email.id, threadId: email.threadId || email.id, filename: ref.filename };
   });

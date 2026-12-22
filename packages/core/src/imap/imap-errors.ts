@@ -10,6 +10,7 @@
 
 import { isTerminalOAuthError, oauthTokenErrorOf } from '../oauth/oauth-errors';
 import { isPlaintextNotAllowedError } from '../utils/connection-security';
+import { isTimeoutError } from '../utils/timeout';
 import { isCertificateUntrustedError } from '../utils/tls';
 
 type AnyErr = Error & {
@@ -21,6 +22,12 @@ type AnyErr = Error & {
   throttleReset?: number;
   /** ImapFlow: set on STARTTLS / TLS-upgrade failures. */
   tlsFailed?: boolean;
+  /** ImapFlow: set on a failed LOGIN / AUTHENTICATE (kept by `toImapError`). */
+  authenticationFailed?: boolean;
+  /** ImapFlow: the bracketed response code of that reply, e.g. `AUTHENTICATIONFAILED`. */
+  serverResponseCode?: string;
+  /** ImapFlow: 'NO' | 'BAD' — set only when the SERVER answered the command. */
+  responseStatus?: string;
   status?: number;
   cause?: unknown;
 };
@@ -118,6 +125,35 @@ export function isConnectionParkedError(error: unknown): boolean {
   return haystack(error).includes('connection pool parked');
 }
 
+/** The haystack words that say a wait ran out (ETIMEDOUT, "timed out after Nms", "Timeout"). */
+const TIMEOUT_WORDS = ['etimedout', 'timed out', 'timeout'] as const;
+const hasTimeoutWording = (haystackText: string): boolean => TIMEOUT_WORDS.some((word) => haystackText.includes(word));
+/** The haystack word for a connection the far end refused. */
+const CONNECTION_REFUSED_WORD = 'econnrefused';
+
+/**
+ * A connection the far end refused outright (ECONNREFUSED, on the error or
+ * its `cause`): nothing is listening on that host and port, or a firewall
+ * rejects it. One kind of {@link isConnectionError}, told apart so a user can
+ * be told to check the server name and port rather than their network.
+ */
+export function isConnectionRefusedError(error: unknown): boolean {
+  return error instanceof Error && haystack(error).includes(CONNECTION_REFUSED_WORD);
+}
+
+/**
+ * A wait that ran out: ImapFlow's connect-phase timeouts, our own
+ * `withTimeout` losing its race, or a socket / command reporting ETIMEDOUT or
+ * "timed out". Says only what happened, not what to do: unlike
+ * {@link isConnectionError} it includes a `withTimeout` whose message has no
+ * timeout wording, so it must not stand in for that classifier's
+ * re-queue / reconnect decisions.
+ */
+export function isNetworkTimeoutError(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  return isTimeoutError(error) || isConnectTimeoutError(error) || hasTimeoutWording(haystack(error));
+}
+
 /**
  * Socket/network-level failure — reconnecting (IMAP) or retrying (HTTP) is the
  * correct response. Deliberately conservative (does NOT match a bare
@@ -150,15 +186,13 @@ export function isConnectionError(error: unknown): boolean {
     m.includes('socket') ||
     m.includes('epipe') ||
     m.includes('econnreset') ||
-    m.includes('econnrefused') ||
-    m.includes('etimedout') ||
+    m.includes(CONNECTION_REFUSED_WORD) ||
     // Our own op/connect timeouts (withTimeout → "IMAP STORE … timed out after
     // 60000ms", "… timed out after Nms") mean the CONNECTION is hung, not that
     // the change is invalid. Treat as connection errors so the op-queue RE-QUEUES
     // and retries after reconnect instead of dead-lettering a valid read/move on
     // the first stall (the "Failed actions" pile-up on a flaky server).
-    m.includes('timed out') ||
-    m.includes('timeout') ||
+    hasTimeoutWording(m) ||
     m.includes('enotconn') ||
     m.includes('enotfound') ||
     m.includes('eai_again') ||
@@ -193,6 +227,58 @@ export function isUpstreamError(error: unknown): boolean {
   );
 }
 
+/**
+ * RFC 5530 response codes on a sign-in reply that settle the credentials as
+ * refused: wrong password or token (AUTHENTICATIONFAILED), an identity that
+ * may not use this mailbox (AUTHORIZATIONFAILED), an expired password
+ * (EXPIRED). Only the user can fix these.
+ */
+const REFUSED_SIGN_IN_CODES: ReadonlySet<string> = new Set(['AUTHENTICATIONFAILED', 'AUTHORIZATIONFAILED', 'EXPIRED']);
+
+/**
+ * Response codes on a sign-in reply that say it was turned away for a reason
+ * that is NOT the credentials: one that passes on its own (RFC 5530
+ * UNAVAILABLE — Dovecot's "Temporary authentication failure" — INUSE, LIMIT,
+ * SERVERBUG, OVERQUOTA, and the common THROTTLED), or a security setting
+ * (PRIVACYREQUIRED). Latching "sign in again" on one would stop a healthy
+ * account until the user re-entered a password that was right all along.
+ */
+const NOT_A_CREDENTIAL_VERDICT_CODES: ReadonlySet<string> = new Set([
+  'UNAVAILABLE', 'INUSE', 'LIMIT', 'SERVERBUG', 'OVERQUOTA', 'THROTTLED', 'PRIVACYREQUIRED',
+]);
+
+/** A refused sign-in in the words servers use (matched against the lower-cased haystack). */
+const REFUSED_SIGN_IN_WORDS = [
+  'invalid credentials',
+  'authentication failed',
+  'authenticationfailed',
+  'login failed',
+  'bad credentials',
+  'app password',
+  // ImapFlow could not agree on ANY SASL mechanism: it has a token but the
+  // server advertises no AUTH=XOAUTH2/OAUTHBEARER, or a password but no
+  // AUTH=PLAIN/LOGIN. Terminal in exactly the same way — retrying re-runs the
+  // identical capability check — so it must stop the reconnect ladder and
+  // surface re-authentication rather than spin forever.
+  'unsupported authentication mechanism',
+] as const;
+
+/**
+ * More refusal wordings the window's old text match caught before main
+ * answered codes (CASA 6.2.1): Microsoft 365's "NO AUTHENTICATE failed.",
+ * "Invalid login or password", "Unauthorized", Gmail's "Application-specific
+ * password required" and "Username and Password not accepted". Looser words,
+ * so a reply that also reads as throttling or a connection cap is never
+ * taken for one.
+ */
+const LOOSE_REFUSED_SIGN_IN_WORDS = [
+  'authenticate failed',
+  'invalid login',
+  'unauthorized',
+  'password not accepted',
+  'application-specific password',
+] as const;
+
 /** Authentication failure — terminal until the user re-enters credentials. */
 export function isAuthError(error: unknown): boolean {
   if (!(error instanceof Error)) return false;
@@ -215,21 +301,23 @@ export function isAuthError(error: unknown): boolean {
   // so the token layer's error is usually on `cause`, not the error itself.
   const tokenError = oauthTokenErrorOf(error);
   if (tokenError !== undefined) return isTerminalOAuthError(tokenError);
+  // The server's own bracketed verdict (kept by toImapError; it is not in
+  // the reply text) decides first, either way.
+  const responseCode = typeof e.serverResponseCode === 'string' ? e.serverResponseCode.toUpperCase() : '';
+  if (REFUSED_SIGN_IN_CODES.has(responseCode)) return true;
+  if (NOT_A_CREDENTIAL_VERDICT_CODES.has(responseCode)) return false;
   const m = haystack(error);
-  return (
-    m.includes('invalid credentials') ||
-    m.includes('authentication failed') ||
-    m.includes('authenticationfailed') ||
-    m.includes('login failed') ||
-    m.includes('bad credentials') ||
-    m.includes('app password') ||
-    // ImapFlow could not agree on ANY SASL mechanism: it has a token but the
-    // server advertises no AUTH=XOAUTH2/OAUTHBEARER, or a password but no
-    // AUTH=PLAIN/LOGIN. Terminal in exactly the same way — retrying re-runs the
-    // identical capability check — so it must stop the reconnect ladder and
-    // surface re-authentication rather than spin forever.
-    m.includes('unsupported authentication mechanism')
-  );
+  if (REFUSED_SIGN_IN_WORDS.some((word) => m.includes(word))) return true;
+  // Throttling or a connection cap at LOGIN (Gmail's "[ALERT] Too many
+  // simultaneous connections") is turned away for now, not refused.
+  if (isRateLimited(error) || isQuotaError(error)) return false;
+  // ImapFlow's marker on a LOGIN / AUTHENTICATE the SERVER answered NO or
+  // BAD, whatever its wording. Only then: ImapFlow sets the same flag on its
+  // own AuthenticationFailure("Already logged out"), raised when a connect we
+  // force-closed (a timeout) reaches the sign-in step — a dead socket, not a
+  // verdict on the credentials.
+  if (e.authenticationFailed === true && (e.responseStatus === 'NO' || e.responseStatus === 'BAD')) return true;
+  return LOOSE_REFUSED_SIGN_IN_WORDS.some((word) => m.includes(word));
 }
 
 /** IMAPError code: a STARTTLS account's server would not encrypt (CASA M-5). */

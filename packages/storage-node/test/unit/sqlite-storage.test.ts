@@ -1531,6 +1531,36 @@ describe('SQLiteStorage pending operations queue', () => {
     expect((await storage.getPendingOperations()).map((o) => o.id)).toEqual([keep]);
     expect(await storage.deleteFailedOperations()).toBe(0);
   });
+
+  // Breaks: the Outbox's "Discard" on one failed action (opqueue:delete) can
+  // drop a PENDING operation by id — the user's move/flag/delete still on its
+  // way to the server is silently lost, and the mailbox and the server disagree.
+  it('deleteFailedOperation removes one row only while it is failed', async () => {
+    const storage = ctx.get();
+    const pending = await storage.savePendingOperation({ type: 'markRead', folderPath: 'INBOX', uid: 30, retryCount: 0 });
+    const failed = await storage.savePendingOperation({ type: 'markRead', folderPath: 'INBOX', uid: 31, retryCount: 0 });
+    await storage.markPendingOperationFailed(failed, 'boom');
+
+    expect(await storage.deleteFailedOperation(pending)).toBe(false);
+    expect((await storage.getPendingOperations()).map((o) => o.id)).toContain(pending);
+
+    expect(await storage.deleteFailedOperation(failed)).toBe(true);
+    expect(await storage.getFailedOperations()).toEqual([]);
+    // Idempotent: a second discard of the same id (a double click) is a no-op.
+    expect(await storage.deleteFailedOperation(failed)).toBe(false);
+  });
+
+  // Breaks: Discard races a Retry — the row was re-armed to pending between
+  // the list and the click, and the discard still removed it.
+  it('deleteFailedOperation keeps a failed row that was re-armed before the discard', async () => {
+    const storage = ctx.get();
+    const id = await storage.savePendingOperation({ type: 'markRead', folderPath: 'INBOX', uid: 32, retryCount: 0 });
+    await storage.markPendingOperationFailed(id, 'boom');
+    await storage.resetFailedOperation(id);
+
+    expect(await storage.deleteFailedOperation(id)).toBe(false);
+    expect((await storage.getPendingOperations()).map((o) => o.id)).toContain(id);
+  });
 });
 
 // The outbox owns mail the user believes is sent. The invariants that matter:

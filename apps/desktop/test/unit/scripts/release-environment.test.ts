@@ -5,15 +5,22 @@ import { describe, expect, it } from 'vitest';
 import { parse as parseYaml } from 'yaml';
 
 /**
- * The release secrets are usable only by version-tag releases (CASA 6.7.1):
- * they live in the `release` GitHub Environment, which admits only `v*` tags,
- * and only the release jobs that need them reference it.
+ * Which committed jobs use the release secrets, and the `release` GitHub
+ * Environment they run in (CASA 6.7.1). The secrets are REPOSITORY-level
+ * Actions secrets, by the owner's decision; the environment admits only `v*`
+ * tags and holds no secrets, so the jobs in it read the repository copies (a
+ * job falls back to a repository secret of the same name). What this test
+ * keeps true: only the release jobs that need a secret reference one, and
+ * they run in the environment, so only a `v*` tag can run them.
  *
- * What breaks if this goes red: a job reads a secret without the environment
- * (then the secret must exist at repository level, where any branch's
- * workflow can read it), a pull-request or other workflow starts reading
- * signing secrets, or docs/RELEASING.md stops listing a secret the user must
- * put in the environment — and the next release silently ships without it.
+ * What breaks if this goes red: a job reads a secret outside the environment
+ * (a branch could then run it), a pull-request or other committed workflow
+ * starts reading signing secrets, docs/RELEASING.md stops listing a secret the
+ * release reads (and a rebuilt repository's next release silently ships
+ * without it), or the docs claim again that the secrets live in the
+ * environment, or tell a reader to delete them. It checks committed files
+ * only: a repository secret can still be read by any workflow that someone
+ * with write access pushes to a branch, which no test here can prevent.
  */
 
 type Job = { environment?: string | { name?: string }; permissions?: Record<string, string>; steps?: unknown[] };
@@ -71,8 +78,8 @@ describe('the release environment', () => {
 describe('every other workflow', () => {
   const others = readdirSync(WORKFLOWS).filter((name) => /\.ya?ml$/.test(name) && name !== 'release.yml');
 
-  // Breaks: CI (pull requests) or another workflow needs a release secret,
-  // which would have to be put back at repository level.
+  // Breaks: CI (pull requests) or another committed workflow starts reading a
+  // release secret, which it can, since they are repository secrets.
   it('reads no stored secret', () => {
     expect(others).toContain('ci.yml');
     const readers = others.flatMap((name) => secretsRead(parsed(name)).map((secret) => `${name}: ${secret}`));
@@ -90,8 +97,8 @@ describe('every other workflow', () => {
 describe('docs/RELEASING.md', () => {
   const releasing = readFileSync(fileURLToPath(new URL('../../../../../docs/RELEASING.md', import.meta.url)), 'utf8');
 
-  // Breaks: a secret the workflow reads is missing from the list the user
-  // copies into the environment, so the first release after the move builds
+  // Breaks: a secret the workflow reads is missing from the list of
+  // repository secrets to set, so a rebuilt repository's first release builds
   // without it (no Gmail sign-in, an unsigned app, or a failed publish).
   it('lists every secret the release reads', () => {
     const read = secretsRead(release);
@@ -99,11 +106,26 @@ describe('docs/RELEASING.md', () => {
     expect(read.filter((name) => !releasing.includes(`\`${name}\``))).toEqual([]);
   });
 
-  // Breaks: the one-time setup loses the step that actually restricts the
-  // secrets (the tag rule, deleting the repository-level copies).
+  // Breaks: the one-time setup loses the step that restricts which refs can
+  // run the jobs that read secrets (the tag rule).
   it('keeps the one-time setup steps', () => {
     expect(releasing).toContain('environment: release');
     expect(releasing).toMatch(/Ref type: Tag\*, pattern `v\*`/);
-    expect(releasing).toContain('gh secret delete <NAME> --repo Sarv/Inbox');
+    expect(releasing).toContain('gh secret set <NAME> --repo Sarv/Inbox');
+  });
+
+  // Changed deliberately (1.5.4, CASA 6.7.1): this test used to require the
+  // step that deleted the repository-level copies after moving every secret
+  // into the environment. The owner decided the secrets stay repository
+  // secrets, so the page now says so, and must never tell a reader to delete
+  // them. Breaks: the page claims again that the secrets live in the
+  // environment (an assessor reads it against the real settings), or a
+  // reader follows a delete step and the next release ships unsigned or
+  // without its update key.
+  it('says the secrets are repository secrets and the environment holds none, and never says to delete one', () => {
+    expect(releasing).toContain('is a **repository-level** Actions secret');
+    expect(releasing).toContain('holds **no secrets of its own**');
+    expect(releasing).not.toContain('gh secret delete');
+    expect(releasing).not.toMatch(/Every secret the release reads lives in/);
   });
 });

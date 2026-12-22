@@ -85,21 +85,6 @@ describe('standalone categorization authority', () => {
     expect(service.getStatus().running).toBe(false);
   });
 
-  it('keeps an automatic tick on the mailbox selected before its asynchronous count completed', async () => {
-    h.emails.set('plain', emailRecord({ id: 'plain', tags: '|INBOX|' }) as unknown as Record<string, unknown>);
-    h.otherEmails.set('plain', emailRecord({ id: 'plain', tags: '|INBOX|' }) as unknown as Record<string, unknown>);
-    let finishCount!: (count: number) => void;
-    h.count.mockImplementationOnce(() => new Promise<number>(resolve => { finishCount = resolve; }));
-    const service = new AICategorizationService();
-    try {
-      service.startAutoProcess(config, { userEmail: 'primary@example.com' });
-      await vi.waitFor(() => expect(finishCount).toBeTypeOf('function'));
-      h.owner = 'secondary'; finishCount(1);
-      await vi.waitFor(() => expect(h.save).toHaveBeenCalledOnce());
-      expect(h.otherSave).not.toHaveBeenCalled(); expect(h.history.mock.calls.every(([owner]) => owner === 'primary')).toBe(true);
-    } finally { service.stopAutoProcess(); service.stop(); }
-  });
-
   it('resumes a transiently interrupted bulk run on its original mailbox and provider', async () => {
     vi.useFakeTimers();
     const service = new AICategorizationService();

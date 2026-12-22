@@ -547,6 +547,39 @@ Established shared helpers (extend this list as you add more):
   diagnostics object, a log line) instead of keeping or logging `error.message`,
   which can quote query words, mail text or a provider's response body.
   Renderer: `@sarvinbox/core/error-diagnostic`.
+- `ipcFailure(context, error, fallback, extra?)` / `ipcFailureAnswer` /
+  `publicErrorMessage(error, fallback)` — `apps/desktop/electron/utils/ipc-failure.ts`,
+  with `UserFacingError` / `isUserFacingError` / `FAILURE_CODES` in
+  `packages/core/src/utils/user-facing-error.ts` (renderer:
+  `@sarvinbox/core/user-facing-error`). What a handler's failure tells the
+  window (CASA 6.2.1): `{ success: false, error, code? }` with a
+  UserFacingError's own sentence, a fixed sentence for a recognised failure
+  (network, timeout, refused, certificate, STARTTLS, plaintext, sign-in,
+  throttled), or the handler's fixed fallback — never a caught error's message —
+  and ONE log line with `errorDiagnostic`. Throw a `UserFacingError` for a
+  sentence written for the user; branch in the renderer on `code`, never on the
+  text. The IPC sender guard does the same for an exception that escapes a
+  handler, and `test/unit/electron/ipc/ipc-error-text-guard.test.ts` fails if a
+  handler file sends error text again. `publicFailure(error, fallback)` is the
+  same rule without the log line, answering `{ message, code?, source }` for a
+  service that words its own result. Codes a classifier never picks
+  (`ACCOUNT_UNAVAILABLE`, `ALREADY_IN_PROGRESS`, `CANCELLED`,
+  `ATTACHMENT_CONTENT_MISMATCH`, `SECURE_STORAGE_UNAVAILABLE` — the secret
+  stores' refusal when this device cannot protect a secret) are set only by
+  the code that knows them;
+  `TOKEN_DESTINATION_REFUSED` (an OAuth token main would not send to that host)
+  is checked before `AUTH_REFUSED`, which also covers an SMTP sign-in refusal
+  (EAUTH, 535) but never a transient OAuth refresh failure. A renderer file
+  that needs only the class imports `@sarvinbox/core/user-facing-error`; the
+  class is recognised by a `Symbol.for` brand, so two bundled copies agree.
+- `outboxSendFailure(result)` (`apps/desktop/electron/ipc/smtp-handlers.ts`) /
+  `failedActionText(op)` (`apps/desktop/electron/ipc/queue-handlers.ts`). What
+  an Outbox row and a failed server action may say (CASA 6.2.1): a fixed
+  sentence from the send's `cause` (`SendResult.cause`) or the server's reply
+  CODE, never its reply, the command sent or a recipient. `OutgoingMimeError`
+  is a `UserFacingError`; the send queue stores `SEND_ATTEMPT_FAILED_MESSAGE` /
+  `SENT_COPY_PENDING_MESSAGE`, never a thrown error's text. Rows stored before
+  1.5.4 keep their old text until retried or discarded.
 - `urlSchemeForLog(url)` / `setFieldNamesForLog(value)` / `fieldSizesForLog(value)` /
   `valueShapeForLog(value)` — `packages/core/src/utils/log-text.ts` (renderer:
   `@sarvinbox/core/log-text`). What a log line may say about a URL from mail (its
@@ -620,6 +653,53 @@ Established shared helpers (extend this list as you add more):
   sandboxes included, so this 2 GB heap cap is also how much an extension can
   take. Use it wherever Electron is launched with `js-flags`, the sandbox-escape
   harness included, so a test runs under the cap that ships.
+- `errorBoxText(error, { releaseBundle, fixed })` — `apps/desktop/electron/utils/error-box-text.ts`.
+  The text of an error box main shows a person (CASA 6.2.1): in a release
+  (`isReleaseBundle()`) always the caller's fixed plain text, never an error's
+  message; the message only in a dev build. Log `errorDiagnostic(error)` beside
+  it. `calendarFileErrorBox` and `localDataResetErrorBox` are built on it; use
+  it for any new `dialog.showErrorBox` about a caught error. An extension's
+  start/stop failure follows the same split: `ExtensionHost`'s
+  `showErrorDetails` (on only when `!isReleaseBundle()`) shows the extension's
+  own text; a release shows `EXTENSION_COULD_NOT_START` /
+  `EXTENSION_DID_NOT_STOP` with a `failureCause` code.
+- `aiRefusalSentence(reason)` — `apps/desktop/electron/services/ai-provider-config.ts`.
+  The fixed sentence for an AI address or saved key main refused, never the
+  address. `providerErrorCode(raw)` — `packages/core/src/utils/sarv-api-error.ts`.
+  The ONE thing of an AI provider's error body that reaches the window: a known
+  code from `FORWARDED_PROVIDER_CODES`, or nothing (the body can quote the
+  request). `inboxAgentFailureMessage(error)` —
+  `apps/desktop/electron/services/inbox-assistant-failure.ts`. What a failed
+  Inbox Agent request says in its answer, activity line and saved run record.
+- `MANAGED_APP_SETTING_KEYS` / `isManagedAppSettingKey(key)` —
+  `apps/desktop/src/config/managed-app-settings.ts` (pure, main imports it too).
+  The ONE list of settings the window keeps in main's store: the renderer's
+  settings mirror syncs exactly these, and `appSettings:set` / `delete` refuse
+  every other key. Add a key here, never a second list.
+- `signOutGrantUnlessInUse(grant, reason)` — `apps/desktop/electron/services/oauth-grant-sign-out.ts`.
+  The one way an OAuth sign-in nothing needs is ended (removing a mailbox,
+  removing the Sarv AI provider): tokens deleted first, then the grant revoked
+  — unless a configured mailbox still uses it, or the THROWING registry read
+  fails, which keeps it.
+- `AUDITED_SECRET_STORES` / `noteFirstUnseal(log, store, sealed)` —
+  `apps/desktop/electron/services/safe-storage-envelope.ts`. One log line the
+  first time a run opens each sealed secret store, naming the store and its
+  protection, never the secret (CASA 6.7.1). A new store adds its name and calls
+  it after opening; `secret-store-first-unseal.test.ts` fails otherwise.
+- `bodyFetchFailureFlags(error)` — `apps/desktop/electron/services/body-fetch-answer.ts`,
+  read by `isRetryableBodyFetchAnswer` / `mayBeGoneFromServer`
+  (`apps/desktop/src/store/body-fetch-failures.ts`). A failed body fetch's
+  answer carries `retryable` / `maybeGone` flags main decided where the error
+  is, beside a fixed sentence; the window never reads the error's words.
+- `prepareMacKeychain(deps)` / `checkMacKeychainState()` — `apps/desktop/electron/services/secure-storage-startup.ts`
+  / `macos-keychain-access.ts`. How a Mac launch gets its keychain ready: ask the default keychain's state
+  first, with no prompt (the bundled helper's `--check`: status and lock flags only); an OPEN keychain goes
+  straight to the safeStorage round trip, which is the real proof; only a locked one, or a check that
+  fails, is asked to unlock. An unlock refused while the keychain shows open is not a refusal. Use it for
+  any path that needs the keychain before reading a secret (startup, Try again, the access button).
+- `isPermanentDeleteSource(folder)` — `apps/desktop/electron/ipc/email-handlers.ts`.
+  The one Trash rule `emails:delete` and the bulk delete share: a message is
+  deleted forever only from a Trash folder (and with the user's confirmation).
 
 ## Prefer a mature library over hand-rolled / regex logic
 

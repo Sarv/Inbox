@@ -13,6 +13,7 @@ import {
   safeFilename,
   sealBytes,
   SEALED_BYTES_OVERHEAD,
+  UserFacingError,
   type AttachmentRef,
 } from '@sarvinbox/core';
 import { app } from 'electron';
@@ -188,10 +189,24 @@ export function legacyAttachmentDir(emailId: string): string {
  * An attachment request that failed in a way the caller should report verbatim.
  * `status` maps onto the HTTP status the protocol handler answers with; the IPC
  * handlers use only the message.
+ *
+ * A `UserFacingError` (CASA 6.2.1): every message is fixed words written here
+ * for the reader (a size is the only thing built into one, from numbers this
+ * code measured), so `ipcFailure` shows it as written. Never put a caught
+ * error's message, a path or an attachment's name (it comes from the mail) in
+ * one.
  */
-export class AttachmentError extends Error {
-  constructor(message: string, readonly status: number) {
-    super(message);
+/**
+ * What the window is told when the OS has no app for a file we handed it
+ * (shell.openPath's answer is OS text that can quote the path, so it stays in
+ * main). Worded in the module the window's list of host sentences reads too.
+ */
+export { NO_APP_TO_OPEN_MESSAGE } from '../../src/utils/attachment-open-failures';
+
+export class AttachmentError extends UserFacingError {
+  /** `code`: a FAILURE_CODES value the window branches on (the content mismatch), when there is one. */
+  constructor(message: string, readonly status: number, code?: string) {
+    super(message, code ? { code } : {});
     this.name = 'AttachmentError';
   }
 }
@@ -692,18 +707,6 @@ async function reconcileStoredAttachmentSize(
         `${String(stored[index])} -> ${actualBytes} bytes`,
     );
   } catch (error) {
-    logger.warn('[attachment-cache] could not reconcile stored attachment size:', error);
+    logger.warn('[attachment-cache] could not reconcile stored attachment size:', errorDiagnostic(error));
   }
-}
-
-/**
- * Message for a failed attachment request, without leaking internals. The
- * message goes back to the renderer as it is; the log line gets the error's
- * class and code only, because an unexpected failure can quote the
- * attachment's name (which comes from the mail) or other mail text.
- */
-export function attachmentErrorMessage(error: unknown): string {
-  if (error instanceof AttachmentError) return error.message;
-  logger.error('[attachment-cache] unexpected failure:', errorDiagnostic(error));
-  return (error as Error)?.message ?? 'Attachment could not be read';
 }

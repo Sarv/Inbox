@@ -1,7 +1,9 @@
 import { describe, expect, it } from 'vitest';
 
+import { EXPECTED_FUSES } from '../../../../../../scripts/lib/electron-fuses.mjs';
 import {
   isClearedInRelease,
+  isRefusedSecuritySwitch,
   logLevelHint,
   planReleaseDebugGuard,
   RELAUNCHED_WITHOUT_ENV_SWITCH,
@@ -10,6 +12,7 @@ import {
   relaunchVariableSet,
   RELEASE_CLEARED_ENV,
   RELEASE_RELAUNCH_ENV,
+  RELEASE_REFUSED_SECURITY_SWITCHES,
   RELEASE_REFUSED_SWITCHES,
   REFUSAL_DIALOG_TITLE,
   refusalDialog,
@@ -17,14 +20,16 @@ import {
   refusalMessage,
   releaseLogLevel,
 } from '../../../../electron/utils/release-debug-guard';
+import desktopPackageJson from '../../../../package.json';
 
 /**
  * A release build's debug modes (CASA 6.2.1), decided without touching the
  * process. release-debug-boot.test.ts covers applying the plan.
  *
  * What breaks if this goes red: either a shipped app can again be started with
- * a debugger attached, Chromium's or Node's debug output on, or the log level
- * raised to debug — or the dev workflow (`INBOX_DEBUG_PORT`, `SARV_LOG_LEVEL`,
+ * a debugger attached, Chromium's or Node's debug output on, certificate or
+ * same-origin checks off (CASA 4.1.2), or the log level raised to debug — or
+ * the dev workflow (`INBOX_DEBUG_PORT`, `SARV_LOG_LEVEL`,
  * the `SARV_DEBUG_*` switches) stops working.
  */
 
@@ -34,6 +39,7 @@ function switches(...names: string[]): (name: string) => boolean {
 }
 
 const EVERY_SWITCH = Object.keys(RELEASE_REFUSED_SWITCHES);
+const EVERY_SECURITY_SWITCH = Object.keys(RELEASE_REFUSED_SECURITY_SWITCHES);
 const EVERY_RELAUNCH_ENV = Object.fromEntries(Object.keys(RELEASE_RELAUNCH_ENV).map((name) => [name, '1']));
 
 /** A release launch: a first launch may restart itself once, a restart (or the smoke launch) may not. */
@@ -97,6 +103,54 @@ describe('planReleaseDebugGuard: refused switches', () => {
   });
 });
 
+describe('planReleaseDebugGuard: switches that turn a security check off (CASA 4.1.2)', () => {
+  // THE 1.5.4 finding: `open -a "Sarv Inbox" --args --ignore-certificate-errors`
+  // started a release that accepted any certificate for the app window and
+  // every Chromium request main makes (measured on Electron 44.9.3).
+  it.each(EVERY_SECURITY_SWITCH)('refuses --%s in a release, whether or not the launch may restart', (name) => {
+    expect(release(switches(name), {}).refused).toEqual([`--${name}`]);
+    expect(release(switches(name), {}, false).refused).toEqual([`--${name}`]);
+  });
+
+  // Breaks: the list loses one of the switches measured to accept an
+  // untrusted certificate (or another origin's response) in a window or in
+  // Chromium's requests.
+  it('covers every switch measured to skip a certificate or same-origin check', () => {
+    expect(EVERY_SECURITY_SWITCH).toEqual(expect.arrayContaining([
+      'ignore-certificate-errors', 'ignore-certificate-errors-spki-list', 'allow-insecure-localhost', 'disable-web-security',
+    ]));
+  });
+
+  // Breaks: a security switch and a debugging switch are reported apart, and
+  // the user removes one, relaunches and is refused again.
+  it('names a security switch together with a debugging switch, in one refusal', () => {
+    const plan = release(switches('remote-debugging-port', 'ignore-certificate-errors-spki-list'), {});
+    expect(plan.refused).toEqual(['--remote-debugging-port', '--ignore-certificate-errors-spki-list']);
+  });
+
+  // Breaks: a refusal that names a security switch is worded as a debugging
+  // one, or the reverse (what the box and the log line say keys on this).
+  it('tells a security switch from a debugging switch and from a variable', () => {
+    for (const name of EVERY_SECURITY_SWITCH) expect(isRefusedSecuritySwitch(`--${name}`)).toBe(true);
+    expect(isRefusedSecuritySwitch('--remote-debugging-port')).toBe(false);
+    expect(isRefusedSecuritySwitch('ignore-certificate-errors')).toBe(false);
+    expect(isRefusedSecuritySwitch('NODE_DEBUG')).toBe(false);
+    expect(isRefusedSecuritySwitch('--constructor')).toBe(false);
+  });
+
+  // Breaks: one name lands in both lists and the wording of its refusal
+  // depends on which list is read first.
+  it('keeps the two switch lists apart', () => {
+    expect(EVERY_SECURITY_SWITCH.filter((name) => EVERY_SWITCH.includes(name))).toEqual([]);
+  });
+
+  // Breaks: a dev or CI run that passes no such switch is refused.
+  it('refuses nothing for switches that turn no check off', () => {
+    const plan = release(switches('ignore-urlfetcher-cert-requests', 'ignore-ssl-errors', 'user-data-dir', 'proxy-server'), {});
+    expect(plan.refused).toEqual([]);
+  });
+});
+
 describe('planReleaseDebugGuard: variables read when the process starts', () => {
   // THE review finding (1.5.3). Breaks: a variable set machine-wide (by a
   // developer, or an administrator's policy) refuses every launch again —
@@ -143,16 +197,29 @@ describe('planReleaseDebugGuard: variables read when the process starts', () => 
     expect(relaunchVariableSet('NODE_DEBUG', 'tls')).toBe(true);
   });
 
-  // THE user decision (1.5.3 review). Breaks: a machine whose administrator
-  // adds the company's inspection CA machine-wide (Windows GPO, Linux
-  // /etc/environment, macOS launchctl setenv) cannot start Sarv Inbox, or
-  // restarts it for nothing. It is honoured like the OS certificate store.
-  it('honours NODE_EXTRA_CA_CERTS: no refusal, no restart, not cleared', () => {
+  // Changed deliberately (1.5.4): this said the guard "honours"
+  // NODE_EXTRA_CA_CERTS. The guard only leaves it alone; a packaged release
+  // never has it, because Electron removes it under the nodeOptions fuse
+  // before our first line (measured on 44.9.3; see release-debug-guard.ts).
+  // Breaks: the guard starts refusing, restarting for or clearing a variable
+  // that only a fuse-less build (dev) can have, so a developer machine that
+  // sets it machine-wide cannot start a release bundle run from source.
+  it('leaves NODE_EXTRA_CA_CERTS alone: no refusal, no restart, not cleared', () => {
     for (const mayRelaunch of [true, false]) {
       const plan = release(switches(), { NODE_EXTRA_CA_CERTS: '/etc/ssl/corp-ca.pem' }, mayRelaunch);
       expect(plan).toMatchObject({ refused: [], relaunchWithout: [], clearEnv: [] });
     }
     expect(Object.keys(RELEASE_RELAUNCH_ENV)).not.toContain('NODE_EXTRA_CA_CERTS');
+  });
+
+  // Breaks: what release-debug-guard.ts (and the CASA 4.1.2 answer) says a
+  // release does with NODE_EXTRA_CA_CERTS — ignores it — stops being true:
+  // with the nodeOptions fuse on, Electron passes an administrator's CA to
+  // every Node connection (measured on 44.9.3). Turning the fuse on is a
+  // decision that has to update those words too.
+  it('relies on the nodeOptions fuse being off in every packaged build', () => {
+    expect(EXPECTED_FUSES.EnableNodeOptionsEnvironmentVariable).toBe(false);
+    expect(desktopPackageJson.build.electronFuses.enableNodeOptionsEnvironmentVariable).toBe(false);
   });
 });
 
@@ -180,11 +247,12 @@ describe('relaunchOptions', () => {
 describe('planReleaseDebugGuard: a dev build keeps everything', () => {
   // Breaks: `INBOX_DEBUG_PORT=9222 pnpm dev:desktop` (vite.config.ts passes
   // --remote-debugging-port) no longer starts, and every debug variable and
-  // log level stops working in dev.
+  // log level stops working in dev; or a developer can no longer point a dev
+  // run at a test server with --ignore-certificate-errors.
   it('refuses, clears and caps nothing in a dev build', () => {
     const plan = planReleaseDebugGuard({
       releaseBundle: false,
-      hasSwitch: switches(...EVERY_SWITCH),
+      hasSwitch: switches(...EVERY_SWITCH, ...EVERY_SECURITY_SWITCH),
       env: { ...EVERY_RELAUNCH_ENV, SARV_DEBUG_EXTENSIONS: '1', SARV_PROFILE: '1', DEBUG: '*', NODE_TLS_REJECT_UNAUTHORIZED: '0', SARV_LOG_LEVEL: 'trace' },
       mayRelaunch: true,
     });
@@ -295,6 +363,19 @@ describe('what a refusal and the level line say', () => {
     expect(relaunchMessage(['NODE_DEBUG'])).toContain('this variable is read');
   });
 
+  // Breaks: a refused certificate switch is logged as "debugging or
+  // diagnostics switched on", which sends whoever reads app.log looking for
+  // the wrong thing — or a debug-only refusal changes its words, which every
+  // existing bug report and the release workflow's log are read against.
+  it('says a security check was switched off for a security switch, and both when both', () => {
+    expect(refusalMessage(['--ignore-certificate-errors']))
+      .toBe('Refusing to start: a release build does not run with a security check switched off (--ignore-certificate-errors). Start Sarv Inbox without it.');
+    expect(refusalMessage(['--remote-debugging-port']))
+      .toBe('Refusing to start: a release build does not run with debugging or diagnostics switched on (--remote-debugging-port). Start Sarv Inbox without it.');
+    expect(refusalMessage(['--remote-debugging-port', '--allow-insecure-localhost']))
+      .toBe('Refusing to start: a release build does not run with debugging or diagnostics switched on, or with a security check switched off (--remote-debugging-port, --allow-insecure-localhost). Start Sarv Inbox without them.');
+  });
+
   // Breaks: a release's app.log tells a reader to set SARV_LOG_LEVEL=trace,
   // a switch the release ignores.
   it('does not advertise trace or debug in a release', () => {
@@ -320,6 +401,24 @@ describe('refusalDialog', () => {
       .toContain('started with the options --enable-logging, --v and --log-file. Start Sarv Inbox without them.');
   });
 
+  // Breaks: someone whose shortcut carries --ignore-certificate-errors is told
+  // it is a debugging setting, or is not told which option to remove.
+  it('says a certificate switch turns off a security check, and names it', () => {
+    const { title, message } = refusalDialog(['--ignore-certificate-errors']);
+    expect(title).toBe(REFUSAL_DIALOG_TITLE);
+    expect(message).toContain('started with a setting that turns off a security check, which a release of Sarv Inbox does not allow');
+    expect(message).toContain('started with the option --ignore-certificate-errors. Start Sarv Inbox without it.');
+    expect(message).not.toContain('debugging');
+  });
+
+  // Breaks: a launch with both kinds names only one kind, and the box reads
+  // as if removing the debugging option were enough.
+  it('names both kinds when a debugging and a security switch are refused together', () => {
+    const { message } = refusalDialog(['--remote-debugging-port', '--disable-web-security']);
+    expect(message).toContain('a debugging or diagnostic setting and a setting that turns off a security check. A release of Sarv Inbox allows neither');
+    expect(message).toContain('the options --remote-debugging-port and --disable-web-security. Start Sarv Inbox without them.');
+  });
+
   // Breaks: a variable is reported as an option, and the user looks for a
   // switch on a shortcut that has none.
   it('tells a variable to be removed from the computer', () => {
@@ -330,9 +429,10 @@ describe('refusalDialog', () => {
       .toContain('The environment variables ELECTRON_ENABLE_LOGGING and SSLKEYLOGFILE are set on this computer. Remove them');
   });
 
-  // Breaks (1.5.3 review): the box still tells someone behind a company
-  // proxy that Sarv Inbox does not trust their administrator's CA, which it
-  // now honours.
+  // Breaks (1.5.3 review): a refusal about debugging variables talks about
+  // certificate authorities or NODE_EXTRA_CA_CERTS, which the guard does not
+  // refuse (a packaged release never sees that variable: the nodeOptions fuse
+  // makes Electron drop it first).
   it('says nothing about extra certificates', () => {
     expect(refusalDialog(['SSLKEYLOGFILE', 'NODE_DEBUG']).message).not.toMatch(/certificate|NODE_EXTRA_CA_CERTS/);
   });

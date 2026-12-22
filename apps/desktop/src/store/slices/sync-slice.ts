@@ -4,6 +4,7 @@ import { errorDiagnostic } from '@sarvinbox/core/error-diagnostic';
 import { isSentMailFolder } from '@sarvinbox/core/folder-mapping';
 import { folderLogLabel } from '@sarvinbox/core/log-labels';
 import { createLogger } from '@sarvinbox/core/logger';
+import { FAILURE_CODES } from '@sarvinbox/core/user-facing-error';
 import pLimit from 'p-limit';
 
 import { clearCategoryBadgeCache } from '../../components/email-list/CategoryBadges';
@@ -58,6 +59,17 @@ const EMAIL_REFRESH_CONCURRENCY = 8;
  * flicker; two-in-a-row means the server genuinely isn't serving this account.
  */
 const SYNC_TROUBLE_STREAK = 2;
+
+/**
+ * Whether a sync answer is main's "a sync is already running" no-op rather
+ * than a failure: told by its stable code, never by its words. Changed
+ * deliberately (CASA 6.2.1): this used to look for "already in progress" in
+ * `result.error`, which ties the window to the text of an error main may no
+ * longer show.
+ */
+export function isSyncAlreadyRunning(result: { success: boolean; code?: string } | null | undefined): boolean {
+  return !!result && !result.success && result.code === FAILURE_CODES.ALREADY_IN_PROGRESS;
+}
 
 /**
  * Above this many new arrivals in one window, fetch bodies through the batch
@@ -659,7 +671,7 @@ export const createSyncSlice: SliceCreator<SyncSlice> = (set, get) => ({
 
         // Start auto AI categorization timer (30s interval, handles body-not-yet-downloaded retries)
         get().startAutoAICategorization();
-      } else if (typeof result.error === 'string' && result.error.toLowerCase().includes('already in progress')) {
+      } else if (isSyncAlreadyRunning(result)) {
         // Another sync is genuinely running (e.g. the background
         // realtime poller). Not an error — just a no-op. Don't spam
         // the console with a scary "Sync failed" line; the existing
@@ -749,7 +761,7 @@ export const createSyncSlice: SliceCreator<SyncSlice> = (set, get) => ({
         get().noteSyncOk();
         await get().loadFolders();
         await refreshVisibleViewForFolder(get, folderPath);
-      } else if (!(typeof result.error === 'string' && result.error.toLowerCase().includes('already in progress'))) {
+      } else if (!isSyncAlreadyRunning(result)) {
         // A genuine failure (not the benign "another sync running" no-op).
         get().noteSyncFailure(result.error);
       }

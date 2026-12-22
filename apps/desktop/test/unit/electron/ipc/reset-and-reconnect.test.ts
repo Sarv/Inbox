@@ -47,6 +47,8 @@ vi.mock('@sarvinbox/core', async () => ({
   // The real certificate rules (pure): which failures are an untrusted certificate, and the pin options.
   ...(await import('../../../../../../packages/core/src/utils/tls')),
   withTimeout: (p: Promise<unknown>) => p,
+  // The real rule (pure): imap:sync tells a timed-out sync by its class.
+  isTimeoutError: (await import('../../../../../../packages/core/src/utils/timeout')).isTimeoutError,
   accountIdFor: (user: string, host: string) => `acct-${user}-${host}`,
   ImapFlowClient: class {},
   isAuthError: () => false,
@@ -227,5 +229,32 @@ describe('imap:resetAndReconnect — the paths the guard must not shadow', () =>
 
     expect(h.engine.waitUntilConnected).not.toHaveBeenCalled();
     expect(h.engine.forceReconnect).not.toHaveBeenCalled();
+  });
+});
+
+// `imap:sync` while the engine already runs one (registered by the same
+// module, so it shares this file's mocks). Changed deliberately (CASA 6.2.1):
+// the answer used to be the engine's message, which the window searched for
+// "already in progress". What breaks if this fails: the window can no longer
+// tell the no-op from a failure (it reads the code), and every overlapping
+// sync counts toward the "mail is not arriving" banner.
+describe('imap:sync — a duplicate request answers a stable code', () => {
+  it('answers ALREADY_IN_PROGRESS with alreadyRunning, as a no-op', async () => {
+    const { UserFacingError, FAILURE_CODES } = await import('@sarvinbox/core');
+    h.engine.syncAll.mockRejectedValue(new UserFacingError('Sync already in progress', { code: FAILURE_CODES.ALREADY_IN_PROGRESS }));
+
+    const res = await h.handlers.get('imap:sync')!({}, { folders: ['INBOX'] });
+
+    expect(res).toEqual({ success: false, error: 'Sync already in progress', code: 'ALREADY_IN_PROGRESS', alreadyRunning: true });
+  });
+
+  // An uncoded error that merely says the words is NOT the no-op any more.
+  it('does not take the words alone for the no-op', async () => {
+    h.engine.syncAll.mockRejectedValue(new Error('Sync already in progress'));
+
+    const res = await h.handlers.get('imap:sync')!({}, { folders: ['INBOX'] });
+
+    expect(res).not.toHaveProperty('alreadyRunning');
+    expect(res).not.toHaveProperty('code', 'ALREADY_IN_PROGRESS');
   });
 });

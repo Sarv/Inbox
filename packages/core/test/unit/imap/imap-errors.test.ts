@@ -6,7 +6,9 @@ import {
   getSuggestedBackoffMs,
   isAuthError,
   isConnectionError,
+  isConnectionRefusedError,
   isConnectTimeoutError,
+  isNetworkTimeoutError,
   isQuotaError,
   isRateLimited,
   isUpstreamError,
@@ -14,6 +16,7 @@ import {
   isStartTlsUnavailableError,
   STARTTLS_UNAVAILABLE,
 } from '../../../src/imap/imap-errors';
+import { TimeoutError } from '../../../src/utils/timeout';
 import { CERTIFICATE_UNTRUSTED } from '../../../src/utils/tls';
 
 // These classifiers decide whether a failure is RETRIED, RECONNECTED, BACKED OFF
@@ -131,6 +134,59 @@ describe('isConnectTimeoutError', () => {
   });
 });
 
+// The two kinds of connection failure a user is told apart (CASA 6.2.1: the
+// IPC answer is a fixed sentence chosen by kind, never the error's text).
+// Breaks: "check the server name and port" is said for a dead network, or
+// "check your connection" for a server that refused the port.
+describe('isConnectionRefusedError', () => {
+  it.each([
+    ['the code in the message', err('connect ECONNREFUSED 127.0.0.1:993')],
+    ['the code on undici\'s cause', err('fetch failed', { cause: Object.assign(new Error('inner'), { code: 'ECONNREFUSED' }) })],
+  ])('matches %s', (_label, error) => {
+    expect(isConnectionRefusedError(error)).toBe(true);
+    // Still one kind of connection error: the retry decisions are unchanged.
+    expect(isConnectionError(error)).toBe(true);
+  });
+
+  it.each([
+    err('getaddrinfo ENOTFOUND imap.example.test'),
+    err('read ECONNRESET'),
+    err('Invalid credentials (Failure)'),
+  ])('does not match %s', (error) => {
+    expect(isConnectionRefusedError(error)).toBe(false);
+  });
+
+  it('returns false for non-Error values', () => {
+    expect(isConnectionRefusedError('ECONNREFUSED')).toBe(false);
+    expect(isConnectionRefusedError(null)).toBe(false);
+  });
+});
+
+describe('isNetworkTimeoutError', () => {
+  it.each([
+    ['our withTimeout, even without timeout words', new TimeoutError('Sync took too long')],
+    ['ImapFlow\'s connect-phase timeout', err('Failed to establish connection in required time', { code: 'CONNECT_TIMEOUT' })],
+    ['a socket ETIMEDOUT', err('connect ETIMEDOUT 10.0.0.1:993')],
+    ['a command that timed out', err('IMAP STORE timed out after 60000ms')],
+    ['undici\'s cause', err('fetch failed', { cause: Object.assign(new Error('inner'), { code: 'ETIMEDOUT' }) })],
+  ])('matches %s', (_label, error) => {
+    expect(isNetworkTimeoutError(error)).toBe(true);
+  });
+
+  it.each([
+    err('connect ECONNREFUSED 127.0.0.1:993'),
+    err('getaddrinfo ENOTFOUND imap.example.test'),
+    err('Sync already in progress'),
+  ])('does not match %s', (error) => {
+    expect(isNetworkTimeoutError(error)).toBe(false);
+  });
+
+  it('returns false for non-Error values', () => {
+    expect(isNetworkTimeoutError('timed out')).toBe(false);
+    expect(isNetworkTimeoutError(undefined)).toBe(false);
+  });
+});
+
 describe('isUpstreamError', () => {
   // The HTTP round-trip SUCCEEDED — a gateway just couldn't reach the backend.
   // Retry next cycle; do not treat as a dead socket.
@@ -190,6 +246,90 @@ describe('isAuthError', () => {
     expect(isAuthError({ textCode: 'AUTHENTICATIONFAILED' })).toBe(false);
   });
 
+  // ImapFlow's shape for a LOGIN / AUTHENTICATE the server answered NO/BAD:
+  // the bland "Command failed", the reply's text, and its own markers. Before
+  // toImapError kept the markers, only the words decided — and the window,
+  // which now reads main's AUTH_REFUSED instead of its old text match, lost
+  // the re-authentication prompt for wordings outside the list.
+  const signInReply = (responseText: string, extra: Record<string, unknown> = {}) =>
+    err(`Command failed: NO ${responseText} (cmd: A2 AUTHENTICATE XOAUTH2 "(* value hidden *)")`, {
+      authenticationFailed: true, responseStatus: 'NO', responseText, ...extra,
+    });
+
+  // Breaks: a Microsoft 365 mailbox whose token is minted fine but refused
+  // ("NO AUTHENTICATE failed." — IMAP off for the mailbox, a missing scope)
+  // gets no ReauthBanner, its rejected saved config is kept, the connection
+  // manager's latch never fires and the ladder redials it silently.
+  it.each([
+    ['Microsoft 365, refused bearer', 'AUTHENTICATE failed.'],
+    ['a host wording no list knows', 'Sorry, that did not work'],
+  ])('classifies a sign-in the server answered NO by ImapFlow\'s marker (%s)', (_label, text) => {
+    expect(isAuthError(signInReply(text))).toBe(true);
+    expect(isAuthError(signInReply(text, { responseStatus: 'BAD' }))).toBe(true);
+  });
+
+  // The verdict in the bracketed code, which is not in the reply's text.
+  // Breaks: a server answering "[AUTHENTICATIONFAILED] Nope" is taken for
+  // anything but a refused sign-in.
+  it.each(['AUTHENTICATIONFAILED', 'authorizationfailed', 'EXPIRED'])('classifies response code %s as a refused sign-in', (code) => {
+    expect(isAuthError(err('Command failed: NO nope', { serverResponseCode: code }))).toBe(true);
+  });
+
+  // Turned away for now, not refused. Breaks (the costlier way): a server
+  // whose auth backend is briefly down (Dovecot "[UNAVAILABLE] Temporary
+  // authentication failure"), a connection cap or throttling at LOGIN latches
+  // a healthy account into "sign in again", and it stops syncing until the
+  // user re-enters a password that was right all along.
+  it.each([
+    ['[UNAVAILABLE] Temporary authentication failure', 'UNAVAILABLE'],
+    ['[UNAVAILABLE] Login failed: backend down', 'UNAVAILABLE'],
+    ['[INUSE] Mailbox in use', 'INUSE'],
+    ['[LIMIT] Too many connections', 'LIMIT'],
+    ['[SERVERBUG] Internal error occurred', 'SERVERBUG'],
+    ['[THROTTLED] Slow down', 'THROTTLED'],
+    ['[PRIVACYREQUIRED] Use TLS', 'PRIVACYREQUIRED'],
+  ])('does NOT classify a sign-in turned away for now (%s) as refused', (text, code) => {
+    expect(isAuthError(signInReply(text, { serverResponseCode: code }))).toBe(false);
+  });
+
+  it.each([
+    // Gmail's connection cap answers the AUTHENTICATE itself, under [ALERT].
+    'Too many simultaneous connections. (Failure)',
+    'Rate limit exceeded, try again later',
+  ])('does NOT classify a flagged sign-in reply that reads as a cap or throttling (%s) as refused', (text) => {
+    expect(isAuthError(signInReply(text, { serverResponseCode: 'ALERT' }))).toBe(false);
+  });
+
+  // ImapFlow sets the same marker on its own AuthenticationFailure when a
+  // connect we force-closed (our connect timeout) reaches the sign-in step.
+  // Breaks: a timeout latches the account into "sign in again".
+  it('does NOT classify ImapFlow\'s own "Already logged out" (no server reply) as refused', () => {
+    expect(isAuthError(err('Already logged out', { authenticationFailed: true }))).toBe(false);
+    expect(isAuthError(err('No password configured', { authenticationFailed: true }))).toBe(false);
+  });
+
+  // The wordings the window's old text match caught (auth…fail, invalid
+  // login, unauthorized), for an error that lost ImapFlow's marker (a pooled
+  // or wrapped one). Breaks: those refusals stop flagging re-authentication.
+  it.each([
+    'NO AUTHENTICATE failed.',
+    'Invalid login or password',
+    'Unauthorized',
+    'Application-specific password required: https://support.google.com/accounts/answer/185833 (Failure)',
+    '535-5.7.8 Username and Password not accepted',
+  ])('classifies %s as an auth error without the marker', (message) => {
+    expect(isAuthError(err(message))).toBe(true);
+  });
+
+  // The looser words never outrank throttling or a cap. Breaks: a throttled
+  // or capped reply that happens to say one of them latches a healthy account.
+  it.each([
+    'Unauthorized: rate limit exceeded, try again later',
+    'invalid login attempt — too many simultaneous connections',
+  ])('does NOT take a looser word in a throttled or capped reply (%s) for a refusal', (message) => {
+    expect(isAuthError(err(message))).toBe(false);
+  });
+
   // THE reconnect storm (2026-09-08). A connect that cannot MINT a bearer
   // because the OAuth session is revoked never reaches the server, so none of
   // the substrings above appear — and the ladder, seeing no auth error, dialled
@@ -239,6 +379,18 @@ describe('isAuthError', () => {
     expect(isAuthError(refreshFailed(err('Token refresh failed (400): {"error":"invalid_grant"}', { code: 'TOKEN_REFRESH_FAILED' })))).toBe(true);
     expect(isAuthError(refreshFailed(err('needs sign-in', { code: 'REAUTH_REQUIRED' })))).toBe(true);
     expect(isAuthError(refreshFailed(err('refused for host', { code: 'TOKEN_DESTINATION_REFUSED' })))).toBe(true);
+  });
+
+  // The added words must never reach a token failure: the OAuth branch
+  // decides those by code, first. Breaks: a refresh cut short by the network
+  // whose message says "Unauthorized" or "invalid login" signs a healthy
+  // account out.
+  it.each([
+    ['TOKEN_REFRESH_NETWORK_ERROR', 'Cannot reach OAuth server: proxy said 401 Unauthorized'],
+    ['TOKEN_REFRESH_TIMEOUT', 'token request timed out after an invalid login page'],
+  ])('does NOT latch a transient token failure whose words read as a refusal (%s)', (code, message) => {
+    expect(isAuthError(err(message, { code }))).toBe(false);
+    expect(isAuthError(refreshFailed(err(message, { code })))).toBe(false);
   });
 
   // Breaks: a wrapped blip latches the account into "sign in again".

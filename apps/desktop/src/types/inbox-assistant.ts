@@ -400,12 +400,10 @@ export interface InboxAssistantAPI {
   rewindChat(request: { chatId: string; exchangeId: string }): Promise<InboxAssistantResult<InboxAssistantRewind>>;
   restoreRewindChat(request: { chatId: string }): Promise<InboxAssistantResult<InboxAssistantChat>>;
   draftEmail(request: InboxAssistantDraftRequest): Promise<InboxAssistantResult<InboxAssistantDraft>>;
-  history(): Promise<InboxAssistantResult<InboxAssistantExchange[]>>;
   ask(request: InboxAssistantRequest): Promise<InboxAssistantResult<InboxAssistantExchange>>;
   /** Approve, cancel or undo one of the agent's change sets. */
   changeSet(request: InboxAgentChangeSetRequest): Promise<InboxAssistantResult<InboxAssistantExchange>>;
   cancel(requestId: string): Promise<InboxAssistantResult<InboxAssistantCancellation>>;
-  clearHistory(): Promise<InboxAssistantResult<null>>;
   onActivity(listener: (activity: InboxAssistantActivity) => void): () => void;
   source(request: Pick<InboxAssistantSource, 'accountId' | 'emailId' | 'filename'>): Promise<InboxAssistantResult<{ emailId: string; threadId: string; filename?: string }>>;
 }

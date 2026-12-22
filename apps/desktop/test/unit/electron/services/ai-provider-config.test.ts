@@ -1,3 +1,4 @@
+import { AI_ENDPOINT_REFUSALS, AI_KEY_ORIGIN_MISMATCH_MESSAGE, AI_KEY_REENTRY_MESSAGE, AI_KEY_UNAVAILABLE_MESSAGE } from '@sarvinbox/core';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 /**
@@ -19,7 +20,7 @@ vi.mock('../../../../electron/services/oauth-service', () => ({
   attachOAuthBearer: (c: Record<string, unknown>) => (c.authMethod === 'oauth' ? { ...c, resolveBearer: 'attached' } : c),
 }));
 
-import { prepareAIProviderConfig } from '../../../../electron/services/ai-provider-config';
+import { AI_REFUSED_FALLBACK_MESSAGE, aiRefusalSentence, isAIEndpointRefusedError, prepareAIProviderConfig } from '../../../../electron/services/ai-provider-config';
 
 beforeEach(() => {
   h.resolveAiKey.mockReset().mockResolvedValue({ status: 'found', key: 'sk-1' });
@@ -36,18 +37,37 @@ describe('prepareAIProviderConfig', () => {
     expect(out).toMatchObject({ apiKey: 'sk-1', providerId: 'p1' });
   });
 
-  // THE leak through main's own calls.
-  it('leaves the key out when the endpoint is not the one it was saved for', async () => {
+  // THE leak through main's own calls. Changed deliberately (CASA
+  // revalidation, fail closed): the config used to come back without the key,
+  // and the background categorizer then sent the mail there unauthenticated.
+  // Breaks: the key goes to an address it was not saved for, or mail does.
+  it('refuses, so nothing is sent, when the endpoint is not the one the key was saved for', async () => {
     h.resolveAiKey.mockResolvedValue({ status: 'origin-mismatch', boundOrigin: 'https://api.openai.com' });
-    const out = await prepareAIProviderConfig({ type: 'custom', apiKey: '', providerId: 'p1', baseUrl: 'https://evil.example/v1' });
+    const error = await prepareAIProviderConfig({ type: 'custom', apiKey: '', providerId: 'p1', baseUrl: 'https://evil.example/v1' }).catch((e: unknown) => e);
     expect(h.resolveAiKey).toHaveBeenCalledWith('p1', 'https://evil.example/v1', 'custom');
-    expect(out.apiKey).toBe('');
+    expect(isAIEndpointRefusedError(error)).toBe(true);
+    expect(error).toMatchObject({ reason: 'key-origin-mismatch', message: AI_KEY_ORIGIN_MISMATCH_MESSAGE });
   });
 
-  // A locked keychain is transient: no crash, just no key this time.
-  it('survives an unreadable vault', async () => {
-    h.resolveAiKey.mockRejectedValue(new Error('keychain locked'));
-    expect((await prepareAIProviderConfig({ type: 'openai', apiKey: '', providerId: 'p1' })).apiKey).toBe('');
+  // A locked keychain is transient, but an unreadable vault is not one with no
+  // key. Changed deliberately (fail closed): the config used to come back
+  // without the key and the mail went out unauthenticated. Breaks: a locked
+  // keychain sends mail without the key, or its error text is shown.
+  it('refuses, so nothing is sent, while the vault cannot be read', async () => {
+    h.resolveAiKey.mockRejectedValue(new Error('keychain locked at /Users/sentinel'));
+    const error = await prepareAIProviderConfig({ type: 'openai', apiKey: '', providerId: 'p1' }).catch((e: unknown) => e);
+    expect(error).toMatchObject({ name: 'AIEndpointRefusedError', reason: 'key-unavailable', message: AI_KEY_UNAVAILABLE_MESSAGE });
+    expect((error as Error).message).not.toContain('sentinel');
+    // Transient: the next try, with the keychain open again, works.
+    h.resolveAiKey.mockResolvedValue({ status: 'found', key: 'sk-1' });
+    await expect(prepareAIProviderConfig({ type: 'openai', apiKey: '', providerId: 'p1' })).resolves.toMatchObject({ apiKey: 'sk-1' });
+  });
+
+  // Breaks: a keyless local or Custom server (no key was ever saved) stops working.
+  it('sends unauthenticated when no key is saved at all', async () => {
+    h.resolveAiKey.mockResolvedValue({ status: 'none' });
+    await expect(prepareAIProviderConfig({ type: 'custom', apiKey: '', providerId: 'p1', baseUrl: 'http://localhost:11434/v1' }))
+      .resolves.toMatchObject({ apiKey: '' });
   });
 
   // Breaks: a key the user just typed is replaced, or OAuth configs hit the vault.
@@ -57,5 +77,23 @@ describe('prepareAIProviderConfig', () => {
       .toMatchObject({ resolveBearer: 'attached' });
     expect(await prepareAIProviderConfig({ type: 'openai', apiKey: '' })).toMatchObject({ apiKey: '' });
     expect(h.resolveAiKey).not.toHaveBeenCalled();
+  });
+});
+
+// Breaks if a refused saved key answers the window with `error: undefined`:
+// the pipeline and the categorizer answer every refusal through this lookup,
+// and the key reasons are not in AI_ENDPOINT_REFUSALS.
+describe('aiRefusalSentence', () => {
+  it('gives the fixed sentence for every address and key refusal', () => {
+    expect(aiRefusalSentence('invalid')).toBe(AI_ENDPOINT_REFUSALS.invalid);
+    expect(aiRefusalSentence('insecure')).toBe(AI_ENDPOINT_REFUSALS.insecure);
+    expect(aiRefusalSentence('credentials')).toBe(AI_ENDPOINT_REFUSALS.credentials);
+    expect(aiRefusalSentence('key-origin-mismatch')).toBe(AI_KEY_ORIGIN_MISMATCH_MESSAGE);
+    expect(aiRefusalSentence('key-reentry-required')).toBe(AI_KEY_REENTRY_MESSAGE);
+    expect(aiRefusalSentence('key-unavailable')).toBe(AI_KEY_UNAVAILABLE_MESSAGE);
+  });
+
+  it('falls back to a fixed sentence for a reason that has none', () => {
+    expect(aiRefusalSentence('a-reason-added-later' as unknown as 'invalid')).toBe(AI_REFUSED_FALLBACK_MESSAGE);
   });
 });

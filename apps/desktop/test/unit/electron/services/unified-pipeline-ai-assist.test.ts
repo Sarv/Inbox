@@ -192,7 +192,7 @@ function mirror(): Record<string, unknown> {
  * Start the main process: fresh module state (a new process), the launch config
  * built exactly as main.ts builds it, and the real agent IPC handlers.
  */
-async function launch(): Promise<Session> {
+async function launch(beforeInit?: (core: Core) => void): Promise<Session> {
   vi.resetModules();
   h.handlers.clear();
   const store = await import('../../../../electron/services/agent-config-store');
@@ -200,6 +200,8 @@ async function launch(): Promise<Session> {
   const svc = await import('../../../../electron/services/unified-pipeline-service');
   const { registerAgentHandlers } = await import('../../../../electron/ipc/agent-handlers');
   const core = await import('@sarvinbox/core');
+  // A test that captures this process's log attaches here, before the startup line.
+  beforeInit?.(core);
   svc.initializeUnifiedPipeline(bootPipelineConfig(store.loadAgentConfig(), ME));
   registerAgentHandlers();
   running = {
@@ -727,11 +729,39 @@ describe('the poll’s per-email line (CASA L-7)', () => {
 
   // Breaks if the line is lost entirely rather than moved to TRACE — and
   // proves the INFO test above really exercised the poll's phase-2 path.
-  it('still writes it at TRACE, for debugging', async () => {
+  // Changed deliberately (log privacy): the TRACE line named the sender
+  // (`from=sender@example.test`); it now names the email's id only, since a
+  // user can switch TRACE on and then attach the log to a bug report.
+  it('still writes it at TRACE, for debugging, without the sender', async () => {
     const lines = await pollOneAt('trace');
     expect(lines).toHaveLength(1);
     expect(lines[0]).toContain('[TRACE]');
-    expect(lines[0]).toContain('P2 start: a-poll from=sender@example.test');
+    expect(lines[0]).toContain('P2 start: a-poll');
+    expect(lines[0]).not.toContain('sender@example.test');
+  });
+});
+
+// CLAUDE.md, Logging: the owner's address is not log text. Breaks: the startup
+// line (`userEmail="<address>"`) or the post-sync backfill line (`Post-sync
+// userEmail: <address>`) writes it to app.log again, at INFO, on every launch.
+describe('the pipeline does not log the user\'s address', () => {
+  it('says only whether it is known, at startup and after the first sync', async () => {
+    seedMirror(established(true));
+    let logs: ReturnType<typeof captureLogs> | null = null;
+    try {
+      await launch((core) => { logs = captureLogs(core, { level: 'trace' }); });
+      const s = running!;
+      await deliver(s, 'acct-a', 'a-learn', 'poll');
+      // The one-time learning pass (3 s) and the post-sync backfill check (10 s).
+      await vi.advanceTimersByTimeAsync(10_000);
+      const captured = logs!;
+      expect(captured.containing('[Pipeline] Initialized')).toEqual([expect.stringContaining('userEmail=known')]);
+      expect(captured.containing("Post-sync: the account's address is known now")).toHaveLength(1);
+      expect(captured.containing(ME)).toEqual([]);
+      expect(captured.containing('@example.test')).toEqual([]);
+    } finally {
+      (logs as ReturnType<typeof captureLogs> | null)?.stop();
+    }
   });
 });
 

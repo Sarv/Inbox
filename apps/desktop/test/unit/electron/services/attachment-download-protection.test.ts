@@ -2,10 +2,15 @@ import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
+import { isTimeoutError, isUserFacingError } from '@sarvinbox/core';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import { AttachmentScanBlockedError } from '../../../../electron/services/antivirus-scan-service';
 import {
   AttachmentDownloadProtection,
+  AttachmentDownloadTimeoutError,
+  DOWNLOAD_CANCELLED_MESSAGE,
+  downloadCancelled,
   getAttachmentOperationProtection,
   readUnscannedAttachment,
   setAttachmentOperationProtection,
@@ -286,9 +291,15 @@ describe('attachment download protection', () => {
     const pending = Array.from({ length: 4 }, (_, index) =>
       f.service.download('message', 'account', 'sample.txt', `bounded-${index}`)
     );
+    // Breaks: the fifth download is refused with the generic sentence (no
+    // UserFacingError) or without a code the window can tell from a failure.
     await expect(
       f.service.download('message', 'account', 'sample.txt', 'too-many')
-    ).rejects.toThrow(/Too many/);
+    ).rejects.toMatchObject({
+      name: 'UserFacingError',
+      message: 'Too many attachment downloads. Wait for a download to finish.',
+      code: 'RATE_LIMITED',
+    });
     for (let index = 0; index < 4; index++) f.service.cancel(`bounded-${index}`);
     expect(
       (await Promise.allSettled(pending)).every((result) => result.status === 'rejected')
@@ -792,5 +803,32 @@ describe('scanner summaries for the Security page', () => {
       }),
     } as unknown as Parameters<typeof downloadScanners>[0];
     expect(enabledScannerSummaries(manager, () => null)[0]).toMatchObject({ name: 'N'.repeat(80), granted: false });
+  });
+});
+
+// CASA 6.2.1: the attachment handlers answer with ipcFailure, which shows only
+// a UserFacingError's sentence. Breaks: a cancel loses its CANCELLED code (the
+// window reports the user's own Cancel as a failure), the download deadline
+// stops being a timeout to the scanner (it is then recorded as the user's
+// cancel), or a scan refusal is replaced by the generic sentence.
+describe('the sentences an attachment failure may show', () => {
+  it('codes a cancel CANCELLED', () => {
+    const cancel = downloadCancelled();
+    expect(isUserFacingError(cancel)).toBe(true);
+    expect(cancel).toMatchObject({ message: DOWNLOAD_CANCELLED_MESSAGE, code: 'CANCELLED' });
+  });
+
+  it('keeps the deadline a timeout and a sentence the window may show', () => {
+    const deadline = new AttachmentDownloadTimeoutError();
+    expect(isTimeoutError(deadline)).toBe(true);
+    expect(isUserFacingError(deadline)).toBe(true);
+    expect(deadline).toMatchObject({ message: 'Attachment download timed out.', code: 'NETWORK_TIMEOUT', name: 'AttachmentDownloadTimeoutError' });
+  });
+
+  it('makes a scan refusal a coded UserFacingError with its fixed sentence', () => {
+    const blocked = new AttachmentScanBlockedError('busy');
+    expect(isUserFacingError(blocked)).toBe(true);
+    expect(blocked.code).toBe('busy');
+    expect(blocked.message).toMatch(/^Download blocked: /);
   });
 });

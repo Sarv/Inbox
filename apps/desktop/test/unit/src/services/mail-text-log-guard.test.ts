@@ -1,8 +1,10 @@
-import { readFileSync } from 'fs';
-import { resolve } from 'path';
+import { readdirSync, readFileSync } from 'fs';
+import { relative, resolve } from 'path';
 
 import * as ts from 'typescript';
 import { describe, expect, it } from 'vitest';
+
+import { heavyTestTimeout } from '../../../../../../packages/core/src/test-support/heavy-test-timeout';
 
 /**
  * A static guard over the renderer files whose AI features handle mail and the
@@ -62,13 +64,25 @@ const METADATA_CALLS = new Set([
   'Array.isArray', 'errorDiagnostic',
   'setFieldNamesForLog', 'fieldSizesForLog', 'valueShapeForLog', 'urlSchemeForLog',
   'confidenceLabel',
+  'accountLogLabel', 'oauthSignInLogLabel', 'hostForLog',
 ]);
 
-/** `console.x(…)`, `logger.x(…)`, `log.x(…)` or `<something>Log.x(…)`. */
+/** The names our code gives an address, a mail login (which is an address) or an account id (which spells one out). */
+const ADDRESS_NAMES = [
+  'email', 'username', 'userEmail', 'accountEmail', 'emailAddress', 'senderEmail', 'ownerEmail', 'loginEmail',
+  'fromAddress', 'from_address',
+  'accountId', 'activeAccountId', 'targetAccountId', 'accountKey', 'acctId',
+];
+
+/** Every folder whose code writes to app.log, from {@link DESKTOP}. */
+const LOGGING_ROOTS = ['electron', 'src', '../../packages/core/src', '../../packages/storage-node/src'];
+
+/** `console.x(…)`, `logger.x(…)`, `log.x(…)`, `<something>Log.x(…)`, or one of those as a field (`this.logger.x(…)`). */
 function isLogCall(node: ts.CallExpression): boolean {
   const callee = node.expression;
   if (!ts.isPropertyAccessExpression(callee) || !LOG_METHODS.has(callee.name.text)) return false;
-  return ts.isIdentifier(callee.expression) && /^console$|log(?:ger)?$/i.test(callee.expression.text);
+  const target = ts.isPropertyAccessExpression(callee.expression) ? callee.expression.name : callee.expression;
+  return ts.isIdentifier(target) && /^console$|log(?:ger)?$/i.test(target.text);
 }
 
 /**
@@ -96,8 +110,13 @@ function isMetadataUse(node: ts.Node): boolean {
   return false;
 }
 
-/** Every log call in `source` that prints one of `names` as a value, as `line: text`. */
-function findMailTextInLogCalls(fileName: string, source: string, names: string[]): string[] {
+/**
+ * Every log call in `source` that prints one of `names` as a value, as `line: text`.
+ * `fieldsCarry` says whether a field of such a variable holds the text too: a field
+ * of `parsed` does, but `email.id` is a record's id and not the address `email` names
+ * elsewhere (`email.fromAddress` is still found, by its own name).
+ */
+function findMailTextInLogCalls(fileName: string, source: string, names: string[], { fieldsCarry = true } = {}): string[] {
   const file = ts.createSourceFile(fileName, source, ts.ScriptTarget.Latest, true, fileName.endsWith('x') ? ts.ScriptKind.TSX : ts.ScriptKind.TS);
   const forbidden = new Set(names);
   const found: string[] = [];
@@ -108,7 +127,8 @@ function findMailTextInLogCalls(fileName: string, source: string, names: string[
         const value = ts.isPropertyAccessExpression(node.parent) && node.parent.name === node ? node.parent : node;
         // A property NAME in an object literal (`{ query: 1 }`) is not a read.
         const isKey = ts.isPropertyAssignment(node.parent) && node.parent.name === node;
-        if (!isKey && !isMetadataUse(value)) {
+        const isBase = ts.isPropertyAccessExpression(node.parent) && node.parent.expression === node;
+        if (!isKey && (fieldsCarry || !isBase) && !isMetadataUse(value)) {
           const { line } = file.getLineAndCharacterOfPosition(call.getStart());
           found.push(`${line + 1}: ${call.getText().replace(/\s+/g, ' ').slice(0, 160)}`);
         }
@@ -153,6 +173,24 @@ describe('log calls in the AI feature files print no mail or user text', () => {
   it.each(LOGGER_ONLY)('%s logs through the shared logger only', (path) => {
     expect(findConsoleCalls(path, readFileSync(resolve(DESKTOP, path), 'utf8'))).toEqual([]);
   });
+});
+
+describe('no log call anywhere prints an address', () => {
+  const files = LOGGING_ROOTS.flatMap((root) => readdirSync(resolve(DESKTOP, root), { recursive: true, encoding: 'utf8' })
+    .filter((name) => /\.tsx?$/.test(name) && !/\.(test|d)\.tsx?$/.test(name))
+    .map((name) => resolve(DESKTOP, root, name)));
+
+  // Breaks: a startup, connect or notification line writes the user's address,
+  // or their account id (`acct-<local part>-<domain>--<host>`),
+  // (or a sender's) to app.log again, in the clear, on every launch. The user
+  // attaches that file to bug reports, and the 1.5.4 notes and the security
+  // assessment say no such line exists. The account's label is accountLogLabel.
+  it('in the main process, the window, core and storage', () => {
+    expect(files.length).toBeGreaterThan(500);
+    const found = files.flatMap((path) => findMailTextInLogCalls(path, readFileSync(path, 'utf8'), ADDRESS_NAMES, { fieldsCarry: false })
+      .map((line) => `${relative(DESKTOP, path).split('\\').join('/')}:${line}`));
+    expect(found).toEqual([]);
+  }, heavyTestTimeout(3_000));
 });
 
 /** The `onAICompleteRequest(…)` call in App.tsx: the extension AI bridge. */
@@ -205,6 +243,20 @@ describe('the guard itself', () => {
       "log.info(`fields=${Object.keys(parsed).join(',')}`);",
     ].join('\n');
     expect(findMailTextInLogCalls('bad.ts', source, ['responseText', 'parsed', 'senderEmail', 'htmlSelector', 'query', ...CAUGHT])).toHaveLength(11);
+  });
+
+  // Breaks: the address guard stops seeing the lines it was written against.
+  it('flags a logged address, through a template, an object or a logger field', () => {
+    const source = [
+      "logger.info(`[Main] Pipeline userEmail: \"${userEmail || '(none)'}\"`);",
+      "console.log('[App] IMAP Config:', imapConfig ? { host: imapConfig.host, username: imapConfig.username } : 'null');",
+      'this.logger.trace(`from=${m.fromAddress}`);',
+      "log.info(`registered for ${account.email}`);",
+      'logger.info(`adopted for ${accountKey}`, m.accountId);',
+    ].join('\n');
+    expect(findMailTextInLogCalls('bad.ts', source, ADDRESS_NAMES, { fieldsCarry: false })).toHaveLength(5);
+    const ok = "log.info(`${userEmail ? 'known' : 'not known yet'} ${accountLogLabel(account.email)} ${email.id}`, { email: 1 });";
+    expect(findMailTextInLogCalls('ok.ts', ok, ADDRESS_NAMES, { fieldsCarry: false })).toEqual([]);
   });
 
   // Breaks: the guard flags the metadata forms the fixed lines use, and gets

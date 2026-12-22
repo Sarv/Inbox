@@ -1,5 +1,7 @@
+import { UserFacingError } from '@sarvinbox/core';
+
 import type { LocalCalendarEvent, LocalCalendarOccurrence, LocalCalendarRange } from '../../src/types/local-calendar';
-import { addLocalDays, dateInTimeZone, instantToWallClock, localDateDifference, localWeekDay, startOfLocalDate, wallClockToInstant } from '../../src/utils/local-calendar';
+import { addLocalDays, dateInTimeZone, instantToWallClock, localDateDifference, localWeekDay, startOfLocalDate, wallClockToInstant, isNonexistentLocalTimeError } from '../../src/utils/local-calendar';
 
 import { MAX_OCCURRENCES, validateRange } from './local-calendar-model';
 
@@ -13,7 +15,7 @@ export function expandLocalEvent(event: LocalCalendarEvent, range: LocalCalendar
   const append = (startMs: number, endMs: number) => {
     if (startMs < range.endMs && endMs > range.startMs && (includeExcluded || !event.excludedStarts?.includes(startMs))) {
       result.push({ occurrenceId: `${event.parentEventId ?? event.id}:${event.originalStartMs ?? startMs}`, eventId: event.parentEventId ?? event.id, startMs, endMs, event });
-      if (result.length > MAX_OCCURRENCES) throw new Error('Too many calendar occurrences to check safely. Narrow the date range.');
+      if (result.length > MAX_OCCURRENCES) throw new UserFacingError('Too many calendar occurrences to check safely. Narrow the date range.');
     }
   };
   const rule = event.recurrence;
@@ -33,8 +35,8 @@ export function expandLocalEvent(event: LocalCalendarEvent, range: LocalCalendar
   const overlapStart = dateInTimeZone(range.startMs - (event.endMs - event.startMs) - 3 * 86_400_000, event.timeZone);
   const firstDate = rule.count === undefined && overlapStart > anchor ? overlapStart : anchor;
   for (let date = firstDate; date <= endDate; date = addLocalDays(date, 1)) {
-    if (budget && --budget.remaining < 0) throw new Error('Too many calendar dates to check safely. Narrow the range or shorten old recurring series.');
-    if (++steps > MAX_EXPANSION_STEPS) throw new Error('Recurring event history is too long to check safely. Shorten or replace the series.');
+    if (budget && --budget.remaining < 0) throw new UserFacingError('Too many calendar dates to check safely. Narrow the range or shorten old recurring series.');
+    if (++steps > MAX_EXPANSION_STEPS) throw new UserFacingError('Recurring event history is too long to check safely. Shorten or replace the series.');
     if (rule.until && date > rule.until) break;
     const days = localDateDifference(anchor, date);
     const months = (Number(date.slice(0, 4)) - Number(anchor.slice(0, 4))) * 12 + Number(date.slice(5, 7)) - Number(anchor.slice(5, 7));
@@ -50,11 +52,11 @@ export function expandLocalEvent(event: LocalCalendarEvent, range: LocalCalendar
       if (event.allDay && dateInTimeZone(startMs, event.timeZone) !== date) continue;
       endMs = event.allDay ? startOfLocalDate(addLocalDays(date, daySpan), event.timeZone) : startMs + event.endMs - event.startMs;
     } catch (error) {
-      if ((error as Error).message.includes('does not exist')) continue;
+      if (isNonexistentLocalTimeError(error)) continue;
       throw error;
     }
     matched++;
-    if (matched > MAX_OCCURRENCES) throw new Error('Recurring event history is too long to check safely. Shorten or replace the series.');
+    if (matched > MAX_OCCURRENCES) throw new UserFacingError('Recurring event history is too long to check safely. Shorten or replace the series.');
     append(startMs, endMs);
     if (rule.count !== undefined && matched >= rule.count) break;
   }

@@ -8,7 +8,7 @@ import {
   BODY_FETCH_FAILURE_TTL_MS,
   UNSELECTABLE_FOLDER_TTL_MS,
 } from '../../../src/imap/sync-engine';
-import { BODY_FETCH_DEFERRED } from '../../../src/utils/deferred-fetch-error';
+import { BODY_FETCH_DEFERRED, BODY_FETCH_QUEUE_FULL } from '../../../src/utils/deferred-fetch-error';
 import { TimeoutError } from '../../../src/utils/timeout';
 
 
@@ -558,5 +558,27 @@ describe('SyncEngine body-fetch queue — slow transfer vs hung socket', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+// What breaks if this fails: a body fetch the engine shed from a full queue
+// (to make room for a user-started one) rejects with a bare Error again, and
+// the desktop can no longer tell "never asked" from a real failure without
+// reading the message — so the window parks that email as body-less.
+describe('a full body-fetch queue', () => {
+  it('rejects the fetch it drops with the queue-full code', async () => {
+    const { engine, fetchBody } = makeEngine();
+    fetchBody.mockReturnValue(new Promise(() => {})); // the new fetch never finishes
+    (engine as any).MAX_BODY_FETCH_QUEUE = 1;
+    const reject = vi.fn();
+    const waiting = { emailId: 'old', folderPath: 'INBOX', uid: 1, listeners: [{ resolve: vi.fn(), reject }], onStart: [] };
+    (engine as any).bodyFetchQueue = [waiting];
+    (engine as any).bodyFetchQueueIndex = new Map([['old', waiting]]);
+
+    void engine.fetchBody('new', 'INBOX', 2).catch(() => {});
+
+    expect(reject).toHaveBeenCalledTimes(1);
+    expect(reject.mock.calls[0][0]).toMatchObject({ code: BODY_FETCH_QUEUE_FULL, message: 'Queue full' });
+    expect((engine as any).bodyFetchQueueIndex.has('old')).toBe(false);
   });
 });

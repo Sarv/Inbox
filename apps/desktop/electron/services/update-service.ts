@@ -22,7 +22,7 @@
 import { existsSync, readFileSync, writeFileSync, renameSync, unlinkSync } from 'fs';
 import { join } from 'path';
 
-import { createLogger, isTimeoutError, withTimeout } from '@sarvinbox/core';
+import { createLogger, errorDiagnostic, failureCause, isConnectionError, isNetworkTimeoutError, isTimeoutError, withTimeout } from '@sarvinbox/core';
 import { app, Notification } from 'electron';
 import { autoUpdater, type Logger as UpdaterLogger } from 'electron-updater';
 
@@ -78,6 +78,27 @@ const updaterLogger: UpdaterLogger = {
   info: (message) => electronUpdaterLog.info(describeUpdaterMessage(message)),
   warn: (message) => electronUpdaterLog.warn(describeUpdaterMessage(message)),
   error: (message) => electronUpdaterLog.error(describeUpdaterMessage(message)),
+};
+
+/**
+ * What the window is told when a check or a download failed (CASA 6.2.1):
+ * fixed words, never electron-updater's message, which quotes the feed's URL,
+ * the server's reply and the cache's path. The detail is in app.log, where
+ * electron-updater's own logger already writes it (home folder as `~`).
+ */
+export const UPDATE_FAILURE_MESSAGES = Object.freeze({
+  unreachable: 'The update server could not be reached.',
+  timeout: `The update server did not respond within ${Math.round(UPDATE_CHECK_TIMEOUT_MS / 1000)} seconds.`,
+  download: 'The update could not be downloaded.',
+  check: 'The update check could not be completed.',
+});
+
+/** The fixed sentence for an updater failure; `downloading` when the user was fetching one. */
+export const updateFailureMessage = (error: unknown, downloading: boolean): string => {
+  if (downloading) return UPDATE_FAILURE_MESSAGES.download;
+  if (isNetworkTimeoutError(error)) return UPDATE_FAILURE_MESSAGES.timeout;
+  if (isConnectionError(error) || failureCause(error).startsWith('net::ERR_')) return UPDATE_FAILURE_MESSAGES.unreachable;
+  return UPDATE_FAILURE_MESSAGES.check;
 };
 
 const PREFS_FILE_NAME = 'update-prefs.json';
@@ -178,7 +199,7 @@ const savePrefs = (next: UpdatePrefs): void => {
   } catch (error) {
     // Losing a preference is a nuisance (the prompt comes back); failing the
     // press is worse. Log and carry on.
-    logger.warn('[Update] Could not persist update preferences:', error);
+    logger.warn('[Update] Could not persist update preferences:', errorDiagnostic(error));
     try { unlinkSync(temp); } catch { /* best effort */ }
   }
 };
@@ -199,7 +220,7 @@ const broadcast = (): void => {
   try {
     window.webContents.send('updater:state', state);
   } catch (error) {
-    logger.warn('[Update] Could not push update state to the renderer:', error);
+    logger.warn('[Update] Could not push update state to the renderer:', errorDiagnostic(error));
   }
 };
 
@@ -270,7 +291,7 @@ const notifyUpdateReady = (version: string): void => {
     notice.on('click', openUpdateDialog);
     notice.show();
   } catch (error) {
-    logger.warn('[Update] Could not show the update-ready notification:', error);
+    logger.warn('[Update] Could not show the update-ready notification:', errorDiagnostic(error));
   }
 };
 
@@ -409,11 +430,14 @@ const wireEvents = (): void => {
     // for this platform. Never surfaced for a quiet background cycle — `prompt`
     // stays false unless the user asked or is waiting on a download they
     // started — so it cannot become a recurring popup.
-    logger.warn(`[Update] Update check failed after ${checkDurationMs()}ms:`, error);
+    // The class and code only: electron-updater's own logger has already
+    // written its message (feed URL, reply) to app.log.
+    logger.warn(`[Update] Update check failed after ${checkDurationMs()}ms:`, errorDiagnostic(error));
+    const downloading = state.phase === 'downloading';
     if (keepStagedUpdate('Check failed')) return;
     setState({
       phase: 'error',
-      error: error instanceof Error ? error.message : String(error),
+      error: updateFailureMessage(error, downloading),
       checkedAt: Date.now(),
     });
   });
@@ -494,7 +518,7 @@ export const checkForUpdates = async (trigger: UpdateTrigger): Promise<UpdateSta
     await withTimeout(
       autoUpdater.checkForUpdates(),
       UPDATE_CHECK_TIMEOUT_MS,
-      `The update server did not respond within ${Math.round(UPDATE_CHECK_TIMEOUT_MS / 1000)} seconds.`,
+      UPDATE_FAILURE_MESSAGES.timeout,
     );
     // An update found is verified before the check counts as finished (the
     // verification bounds its own requests and never throws).
@@ -509,12 +533,12 @@ export const checkForUpdates = async (trigger: UpdateTrigger): Promise<UpdateSta
       if (!keepStagedUpdate('Check timed out')) {
         setState({
           phase: 'error',
-          error: error.message,
+          error: UPDATE_FAILURE_MESSAGES.timeout,
           checkedAt: Date.now(),
         });
       }
     } else {
-      logger.warn('[Update] Check rejected:', error);
+      logger.warn('[Update] Check rejected:', errorDiagnostic(error));
     }
   } finally {
     // THE latch must be released on every path, including the timeout. It used
@@ -562,7 +586,7 @@ function startVerifiedDownload(): void {
   // The rejection path is the 'error' event, which is already wired; this
   // catch only stops an unhandled rejection from reaching the process.
   void autoUpdater.downloadUpdate().catch((error) => {
-    logger.warn('[Update] Download rejected:', error);
+    logger.warn('[Update] Download rejected:', errorDiagnostic(error));
   });
 }
 

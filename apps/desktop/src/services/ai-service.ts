@@ -7,6 +7,7 @@ import { fieldSizesForLog } from '@sarvinbox/core/log-text';
 import { createLogger } from '@sarvinbox/core/logger';
 import { truncateMiddle } from '@sarvinbox/core/truncate-middle';
 
+import type { AccountRevocation } from '../../electron/services/account-revocation';
 // Canonical AI feature defaults live in settings/types (a types+consts
 // leaf module — safe to import here, no component code, no cycle).
 import { DEFAULT_AI_FEATURES } from '../components/settings/types';
@@ -590,6 +591,74 @@ export function removeProvider(id: string): void {
 }
 
 /**
+ * What removing an AI provider did about the Sarv sign-in it ran on, when it
+ * was the last provider using it: the address, and what main said happened to
+ * the grant (the outcomes `accounts:remove` reports).
+ */
+export interface EndedAISignIn {
+  email: string;
+  revocation: AccountRevocation;
+}
+
+/**
+ * The Remove button in Settings → AI providers (CASA 2.2.1). Removes the
+ * provider (synchronously, before this first awaits, exactly as
+ * `removeProvider`), then, if it ran on a Sarv sign-in that no other AI
+ * provider uses, asks main to end that sign-in: delete its tokens and revoke
+ * the grant at Sarv, as removing a Sarv mailbox does. Main keeps a grant a
+ * configured mailbox still signs in with ('skipped'), so a Sarv mailbox and its
+ * AI on the same sign-in stay signed in.
+ *
+ * Resolves null when no sign-in was asked to end: an API-key provider, one
+ * already removed (a second click), or another AI provider still on the same
+ * sign-in. A main that could not be asked reads as 'failed' — the grant may
+ * still be live, so the user is told.
+ *
+ * Only the user's Remove comes here: account removal signs its grant out in
+ * main itself, and the startup self-heal must never revoke on a guess.
+ */
+export async function removeProviderAndEndSignIn(id: string): Promise<EndedAISignIn | null> {
+  const provider = loadAISettings().providers.find((p) => p.id === id);
+  if (!provider) return null;
+  removeProvider(id);
+  const email = (provider.oauthEmail ?? '').trim();
+  if (provider.authMethod !== 'oauth' || provider.oauthProvider !== 'sarv' || !email) return null;
+  if (aiProvidersUsingSignIn('sarv', email).length > 0) return null;
+  return { email, revocation: await askMainToEndSignIn('sarv', email) };
+}
+
+/** A provider whose sign-in main can end (`oauth:signOut`). */
+export type SignInProviderId = 'gmail' | 'microsoft' | 'yahoo' | 'sarv';
+
+/** Ask main to end the sign-in `provider` + `email`; a main that could not be asked reads as 'failed'. */
+async function askMainToEndSignIn(provider: SignInProviderId, email: string): Promise<AccountRevocation> {
+  try {
+    const result = await window.electronAPI.oauth.signOut(provider, email);
+    if (result?.success && result.data?.revocation) return result.data.revocation;
+  } catch {
+    // Stays 'failed': nothing confirms the sign-in ended.
+  }
+  return 'failed';
+}
+
+/**
+ * Ask main again to end a sign-in it could not check the first time
+ * ('unchecked': the account list could not be read, so the grant was kept and
+ * is still live). The Settings notice's "End sign-in": the removed mailbox, or
+ * the removed AI provider, was the sign-in's only entry in Settings. Null when
+ * an AI provider uses the sign-in again (added back since), so it is not ended
+ * under it; main keeps one a mailbox signs in with again ('skipped').
+ */
+export async function endUncheckedSignIn(provider: SignInProviderId, email: string): Promise<AccountRevocation | null> {
+  const address = (email ?? '').trim();
+  if (!address || aiProvidersUsingSignIn(provider, address).length > 0) return null;
+  return askMainToEndSignIn(provider, address);
+}
+
+/** {@link endUncheckedSignIn} for the Sarv sign-in an AI provider ran on. */
+export const endUncheckedSarvSignIn = (email: string): Promise<AccountRevocation | null> => endUncheckedSignIn('sarv', email);
+
+/**
  * Remove every AI provider backed by a now-deleted OAuth MAIL account (Sarv is
  * both mailbox AND LLM). Matched by `oauthProvider` + `oauthEmail` (case-
  * insensitive). Returns the count removed so the caller can re-sync the main
@@ -625,21 +694,31 @@ export function aiProvidersUsingSignIn(oauthProvider: string, oauthEmail: string
 }
 
 /**
- * Startup self-heal: remove any OAuth AI provider whose backing mail account is
- * no longer present. `removeOAuthProvidersForAccount` handles the live-removal
- * path, but an account deleted by an OLDER build (or a crash mid-removal) leaves
- * an orphan behind — and on next launch getDefaultProvider() returns it and the
- * extraction loop beachballs the app again. Comparing the surviving accounts to
- * the OAuth providers on startup clears that orphan. Returns the count removed.
+ * Startup self-heal: remove any OAuth AI provider whose sign-in is gone.
+ * `removeOAuthProvidersForAccount` handles the live-removal path, but an account
+ * deleted by an OLDER build (or a crash mid-removal) leaves an orphan behind —
+ * and on next launch getDefaultProvider() returns it and the extraction loop
+ * beachballs the app again. Returns the count removed.
+ *
+ * A provider is kept while a mail account signs in with it, or while main still
+ * holds its sign-in (`signedIn`, from `oauth:listAccounts`): a Sarv sign-in made
+ * only for AI has no mailbox, and pruning by mailbox alone removed its provider
+ * at every launch and left its tokens behind with nothing in Settings to sign
+ * them out (CASA 2.2.1). Without `signedIn`, only mailbox-backed providers are
+ * kept. App runs it through `pruneOrphanedOAuthProvidersAtStartup`.
  */
 export function pruneOrphanedOAuthProviders(
   accounts: Array<{ email?: string; imapConfig?: { oauthProvider?: string } | null }>,
+  signedIn?: ReadonlyArray<{ provider: string; email: string }>,
 ): number {
-  const backed = new Set(
-    accounts
+  const backed = new Set([
+    ...accounts
       .filter((a) => a.imapConfig?.oauthProvider && a.email)
       .map((a) => `${a.imapConfig!.oauthProvider}\u0000${a.email!.trim().toLowerCase()}`),
-  );
+    ...(signedIn ?? [])
+      .filter((s) => s.provider && s.email)
+      .map((s) => `${s.provider}\u0000${s.email.trim().toLowerCase()}`),
+  ]);
   const orphans = loadAISettings().providers.filter(
     (p) =>
       p.authMethod === 'oauth' &&
@@ -649,6 +728,30 @@ export function pruneOrphanedOAuthProviders(
   );
   orphans.forEach((p) => removeProvider(p.id));
   return orphans.length;
+}
+
+/**
+ * The startup self-heal as App runs it: with main's list of the sign-ins it
+ * holds, so a Sarv sign-in made only for AI keeps its provider. It deletes
+ * providers, so its keep-set must come from a read that can fail loudly: when
+ * main's list cannot be read (a locked keychain, an error answer, no bridge)
+ * nothing is pruned this launch — an unreadable list is not an empty one.
+ */
+export async function pruneOrphanedOAuthProvidersAtStartup(
+  accounts: Array<{ email?: string; imapConfig?: { oauthProvider?: string } | null }>,
+): Promise<number> {
+  let signedIn: Array<{ provider: string; email: string }> | null = null;
+  try {
+    const listed = await window.electronAPI?.oauth?.listAccounts?.();
+    if (listed?.success && Array.isArray(listed.data)) signedIn = listed.data;
+  } catch {
+    // Stays null: not read.
+  }
+  if (!signedIn) {
+    llmLog.warn('Orphaned AI provider check skipped: the signed-in accounts could not be read');
+    return 0;
+  }
+  return pruneOrphanedOAuthProviders(accounts, signedIn);
 }
 
 // Set provider as default

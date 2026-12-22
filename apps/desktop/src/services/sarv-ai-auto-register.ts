@@ -14,6 +14,9 @@
 // finishes whatever screen is open. App runs it on boot and both sign-in
 // surfaces run it right after a Sarv sign-in; it is safe to call any time.
 
+import { errorDiagnostic } from '@sarvinbox/core/error-diagnostic';
+import { createLogger } from '@sarvinbox/core/logger';
+
 import { askAiConsent, getAiConsent, type AiConsent } from './ai-consent';
 import { getDefaultProvider } from './ai-service';
 import {
@@ -28,6 +31,8 @@ import {
   registerSarvProvider,
   type SarvProviderDraftResult,
 } from './sarv-llm-provider';
+
+const log = createLogger('SarvAIAutoRegister');
 
 /** The signed-in Sarv account plus the URLs its catalog lives at. */
 export interface SarvAccountEndpoints {
@@ -141,17 +146,17 @@ export async function runEnsureSarvAiProvider(
     if (consent !== 'granted') return 'declined';
     const drafted = await deps.resolveDraft(account);
     if (!drafted.ok) {
-      console.warn(`[sarv-ai-auto-register] nothing to register for ${account.email}: ${drafted.reason}`);
+      log.warn(`Nothing to register for the signed-in Sarv account: ${drafted.reason}`);
       return drafted.reason;
     }
     // The catalog walk is async: a provider added meanwhile (onboarding's
     // Continue, Settings) wins, so re-check before registering.
     if (deps.hasDefaultProvider()) return 'has-default';
     deps.register(drafted.draft);
-    console.info(`[sarv-ai-auto-register] registered ${drafted.draft.name} for ${account.email}`);
+    log.info(`Registered ${drafted.draft.name} for the signed-in Sarv account`);
     return 'registered';
   } catch (err) {
-    console.warn('[sarv-ai-auto-register] failed (will retry on next boot/sign-in):', (err as Error)?.message);
+    log.warn('Failed (will retry on next boot/sign-in):', errorDiagnostic(err));
     return 'failed';
   }
 }

@@ -3,7 +3,7 @@ import { useEffect, useRef, useState } from 'react';
 
 import { useMountedTimeout } from '../../../hooks/useMountedTimeout';
 import {
-  loadAISettings, PROVIDER_CONFIGS, removeProvider, setDefaultProvider, syncAIProviderToMain,
+  endUncheckedSarvSignIn, loadAISettings, PROVIDER_CONFIGS, removeProviderAndEndSignIn, setDefaultProvider, syncAIProviderToMain,
   testProvider, type AIProvider,
 } from '../../../services/ai-service';
 import { AISetupStep, type AISetupStage } from '../../onboarding/AISetupStep';
@@ -11,6 +11,7 @@ import { ProviderIcon } from '../../onboarding/ProviderIcon';
 import { SavedAIKeyStorageNotice } from '../../SavedAIKeyStorageNotice';
 import { SetupDialog } from '../../SetupDialog';
 import { IconButton } from '../../Tooltip';
+import { useSignInEndingNotices } from '../useSignInEndingNotices';
 
 interface ProvidersTabProps {
   aiProviders: AIProvider[];
@@ -24,6 +25,10 @@ export function ProvidersTab({ aiProviders, setAiProviders }: ProvidersTabProps)
   const [testResult, setTestResult] = useState<{ id: string; success: boolean; message: string } | null>(null);
   const [keyStorageWarning, setKeyStorageWarning] = useState(false);
   const [saving, setSaving] = useState(false);
+  // The last AI provider on a Sarv sign-in was removed, but Sarv did not
+  // confirm the sign-in ended, or main could not read the account list, so it
+  // ended nothing and the sign-in is still active.
+  const signInNotices = useSignInEndingNotices((signIn) => endUncheckedSarvSignIn(signIn.email));
   const testRequest = useRef(0);
   const schedule = useMountedTimeout();
   useEffect(() => () => { testRequest.current++; }, []);
@@ -31,6 +36,16 @@ export function ProvidersTab({ aiProviders, setAiProviders }: ProvidersTabProps)
   const refresh = () => {
     setAiProviders(loadAISettings().providers);
     void syncAIProviderToMain();
+  };
+
+  // Removing the last provider on a Sarv sign-in also ends that sign-in (CASA
+  // 2.2.1). The provider leaves the list at once; the user hears back only if
+  // Sarv could not confirm, as when a Sarv mailbox is removed.
+  const handleRemove = async (provider: AIProvider) => {
+    const ending = removeProviderAndEndSignIn(provider.id);
+    refresh();
+    const ended = await ending;
+    if (ended) signInNotices.report({ email: ended.email, provider: 'sarv', removed: `${provider.name} for ${ended.email}` }, ended.revocation);
   };
 
   const openFlow = (editing?: AIProvider) => {
@@ -56,6 +71,7 @@ export function ProvidersTab({ aiProviders, setAiProviders }: ProvidersTabProps)
         <button type="button" onClick={() => openFlow()} className="flex shrink-0 items-center gap-2 rounded-xl bg-primary px-4 py-2.5 text-sm font-medium text-primary-foreground hover:bg-primary/90"><Plus className="h-4 w-4" />Add provider</button>
       </div>
       {keyStorageWarning && <SavedAIKeyStorageNotice className="rounded-xl border border-amber-500/30 bg-amber-500/10 p-3 text-sm" />}
+      {signInNotices.notices}
       {aiProviders.length === 0 ? (
         <div className="rounded-2xl border border-dashed border-border p-8 text-center"><p className="font-medium">No AI providers connected</p><p className="mt-2 text-sm text-muted-foreground">Add Sarv AI, OpenAI, Google Gemini or your own AI server.</p></div>
       ) : (
@@ -76,7 +92,7 @@ export function ProvidersTab({ aiProviders, setAiProviders }: ProvidersTabProps)
                 <button type="button" aria-label={`Test ${provider.name}`} onClick={() => { void handleTestProvider(provider); }} disabled={testingProviderId === provider.id} className="flex items-center gap-1.5 rounded-lg border border-border px-3 py-1.5 text-sm hover:bg-accent disabled:opacity-50">{testingProviderId === provider.id && <Loader2 className="h-4 w-4 animate-spin" />}Test</button>
                 <IconButton onClick={() => openFlow(provider)} icon={<Pencil className="h-4 w-4" />} tooltip={`Edit ${provider.name}`} size="sm" />
                 {!provider.isDefault && <button type="button" onClick={() => { setDefaultProvider(provider.id); refresh(); }} className="rounded-lg border border-border px-3 py-1.5 text-sm hover:bg-accent">Make default</button>}
-                <IconButton onClick={() => { removeProvider(provider.id); refresh(); }} icon={<Trash2 className="h-4 w-4" />} tooltip={`Remove ${provider.name}`} className="text-destructive hover:bg-destructive/10" size="sm" />
+                <IconButton onClick={() => { void handleRemove(provider); }} icon={<Trash2 className="h-4 w-4" />} tooltip={`Remove ${provider.name}`} className="text-destructive hover:bg-destructive/10" size="sm" />
               </div>
             </div>
           ))}

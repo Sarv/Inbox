@@ -75,11 +75,8 @@ interface FailedOperation {
   uid: number;
   status: string;
   retryCount: number;
+  /** What failed, in fixed words: main never sends the server's reply or the command (CASA 6.2.1). */
   lastError: string | null;
-  /** The IMAP command we sent (dead-lettered ops); null on connection failures. */
-  attemptedCommand?: string | null;
-  /** The server's raw NO/BAD reply; null when there was no server response. */
-  serverResponse?: string | null;
   data?: any;
   createdAt: number;
 }
@@ -805,20 +802,9 @@ export function OutboxTab() {
                       {/* A delete queued by Message-ID alone carries no UID (its key is negative). */}
                       {op.type} · {op.uid > 0 ? `UID ${op.uid}` : 'by Message-ID'} · {op.retryCount} retries · {fmtDate(op.createdAt)}
                     </div>
-                    {/* What we sent → what the server said. For a pure connection
-                        failure there's no command/response, so the message
-                        ("Connection not available") is shown on its own. */}
-                    {op.attemptedCommand && (
-                      <p className="text-xs mt-1 break-all">
-                        <span className="text-muted-foreground">Sent: </span>
-                        <code className="text-foreground/80">{op.attemptedCommand}</code>
-                      </p>
-                    )}
-                    {op.serverResponse ? (
-                      <p className="text-xs text-destructive mt-1 break-all">
-                        <span className="text-muted-foreground">Server: </span>{op.serverResponse}
-                      </p>
-                    ) : op.lastError && (
+                    {/* What failed, in main's fixed words (the IMAP response
+                        code when the server named one), never its reply. */}
+                    {op.lastError && (
                       <p className="text-xs text-destructive mt-1 break-all" title={op.lastError}>
                         {op.lastError}
                       </p>

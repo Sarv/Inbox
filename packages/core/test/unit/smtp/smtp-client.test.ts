@@ -753,7 +753,9 @@ describe('SMTPClient.sendEmail — outgoing MIME transform', () => {
     const permanent = await client.sendEmail(send(), async () => {
       throw new OutgoingMimeError('No key for to@example.com', false);
     });
-    expect(permanent).toEqual({ success: false, error: 'No key for to@example.com', transient: false, failure: 'OutgoingMimeError' });
+    // Changed deliberately (CASA 6.2.1): the thrown error rides along as `cause`
+    // (in this process only), for the caller to word for the user.
+    expect(permanent).toEqual({ success: false, error: 'No key for to@example.com', transient: false, failure: 'OutgoingMimeError', cause: expect.any(OutgoingMimeError) });
     const transient = await client.sendEmail(send(), async () => {
       throw new OutgoingMimeError('Key lookup timed out', true);
     });

@@ -59,6 +59,7 @@ import {
   requireAccountStorage,
   requireNamedOrActiveStorage,
   requireTargetAccountId,
+  TARGET_ACCOUNT_UNAVAILABLE_MESSAGE,
   resolveNamedOrActiveAccountTarget,
   ACCOUNT_UNAVAILABLE,
   ACCOUNT_UNAVAILABLE_MESSAGE,
@@ -101,6 +102,11 @@ describe('attachment download account identity', () => {
   it('rejects unavailable identities and propagates unreadable registry failures', () => {
     expect(() => requireTargetAccountId('')).toThrow(/unavailable/);
     expect(() => requireTargetAccountId('acct-gone')).toThrow(/unavailable/);
+    // CASA 6.2.1: an AccountUnavailableError, so the window gets the sentence
+    // and the ACCOUNT_UNAVAILABLE code, never a generic failure.
+    expect(() => requireTargetAccountId('acct-gone')).toThrow(expect.objectContaining({
+      message: TARGET_ACCOUNT_UNAVAILABLE_MESSAGE, code: 'ACCOUNT_UNAVAILABLE',
+    }));
     h.current = null;
     expect(() => requireTargetAccountId()).toThrow(/unavailable/);
     h.registryError = new Error('Encrypted registry is unavailable');
@@ -316,5 +322,23 @@ describe('the refusal for an account that cannot be resolved', () => {
     expect(isAccountUnavailableError(error)).toBe(false);
     expect(isAccountUnavailableError(null)).toBe(false);
     expect(isAccountUnavailableError(new AccountUnavailableError('The account this message is sent from is not available right now.'))).toBe(true);
+  });
+
+  // CASA 6.2.1: an IPC failure answer shows only a sentence written for the
+  // user. This one is (fixed words, no account id), so it is a UserFacingError
+  // and reaches the window as written, with its code. Breaks: "This account is
+  // not available right now." — or the Outbox's own wording — turns into a
+  // handler's generic fallback, and the renderer loses ACCOUNT_UNAVAILABLE.
+  it('is a UserFacingError, shown as written with its code', async () => {
+    const { isUserFacingError } = await import('@sarvinbox/core');
+    const { ipcFailureAnswer } = await import('../../../../electron/utils/ipc-failure');
+    expect(isUserFacingError(unavailable)).toBe(true);
+    expect(ipcFailureAnswer(unavailable, 'Could not load your contacts.')).toEqual({
+      success: false, error: ACCOUNT_UNAVAILABLE_MESSAGE, code: ACCOUNT_UNAVAILABLE,
+    });
+    const outbox = new AccountUnavailableError('The account this message is sent from is not available right now.');
+    expect(ipcFailureAnswer(outbox, 'Could not retry the message.')).toMatchObject({
+      error: 'The account this message is sent from is not available right now.', code: ACCOUNT_UNAVAILABLE,
+    });
   });
 });

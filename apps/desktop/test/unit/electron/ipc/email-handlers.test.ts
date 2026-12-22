@@ -1,4 +1,4 @@
-import { getLogLevel, setLogLevel, setLogSink } from '@sarvinbox/core';
+import { createDeferredFetchError, createQueueFullError, getLogLevel, setLogLevel, setLogSink, TimeoutError } from '@sarvinbox/core';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 // emails:fetchBodiesBatch prefetches bodies for the visible rows. The behaviour
@@ -76,14 +76,21 @@ vi.mock('../../../../electron/services/accounts-registry', () => {
 
 import { captureLogs } from '../../../../../../packages/core/src/test-support/log-capture';
 import {
+  bulkActionForLog,
   CID_REPAIR_MEMORY,
+  BODY_AWAITING_UID_MESSAGE,
+  isPermanentDeleteSource,
+  BODY_FETCH_FAILED_MESSAGE,
   claimCidRepairAttempt,
+  DELETE_FOLDER_UNKNOWN_MESSAGE,
+  PERMANENT_DELETE_UNCONFIRMED_MESSAGE,
   registerEmailHandlers,
+  SEARCH_FOLDER_UNAVAILABLE_MESSAGE,
   restoreEmailsFromTrash,
 } from '../../../../electron/ipc/email-handlers';
 import { ACCOUNT_UNAVAILABLE_MESSAGE } from '../../../../electron/services/account-target';
 import { ensureAccountRuntime } from '../../../../electron/services/accounts-runtime';
-import { isRetryableBodyFetchError, looksGoneFromServer } from '../../../../src/store/body-fetch-failures';
+import { isRetryableBodyFetchAnswer, mayBeGoneFromServer } from '../../../../src/store/body-fetch-failures';
 
 const fetchBodiesBatch = () => h.handlers.get('emails:fetchBodiesBatch')!;
 const fetchBody = () => h.handlers.get('emails:fetchBody')!;
@@ -357,7 +364,10 @@ describe('emails:fetchBodiesBatch', () => {
     const warns = batchWarns();
     expect(warns).toHaveLength(1);
     expect(warns[0]).not.toContain('connection lost');
-    expect(warns[0]).toContain('parse failed'); // the first real reason is surfaced
+    // Changed deliberately (log privacy): the first reason is surfaced as its
+    // cause (code or class), never its message, which can quote the server.
+    expect(warns[0]).not.toContain('parse failed');
+    expect(warns[0]).toContain(': Error');
   });
 
   it('no warn at all when every body fetches cleanly', async () => {
@@ -818,10 +828,139 @@ describe('manual mail actions teach from the captured mailbox and successful cha
   it('refuses to teach or remove a directly deleted message when its queue request is rejected', async () => {
     seed([row('e1', { folderId: 'trash', tags: '|Trash|' })]);
     h.syncEngine.operationQueue.delete.mockResolvedValue('failed');
-    const result = await h.handlers.get('emails:delete')!(null, 'e1');
+    const result = await h.handlers.get('emails:delete')!(null, 'e1', undefined, true);
     expect(result.success).toBe(false);
+    expect(h.syncEngine.operationQueue.delete).toHaveBeenCalledWith('Trash', 11); // it got as far as the queue
     expect(h.logUserAction).not.toHaveBeenCalled();
     expect(h.storage.deleteEmail).not.toHaveBeenCalled();
+  });
+});
+
+/**
+ * emails:delete — a permanent delete needs Trash AND the user's confirmation.
+ *
+ * This channel used to expunge any row it was named, in any folder, with no
+ * confirmation flag at all: one renderer bug (or a stale `inTrash`) away from
+ * destroying live mail with no Undo. It now matches the bulk path: the row's
+ * own folder must BE Trash, and `allowPermanent` must say the user confirmed.
+ */
+describe('emails:delete — only from Trash, only when confirmed', () => {
+  const folders = [
+    { id: 'inbox', path: 'INBOX' },
+    { id: 'trash', path: 'Trash', specialUse: '\\Trash' },
+  ];
+  const seed = (email: Record<string, unknown> | undefined) => {
+    h.storage.getFolder.mockImplementation(async (id: string) => folders.find((folder) => folder.id === id));
+    h.storage.getEmail.mockResolvedValue(email);
+  };
+  const del = (...args: unknown[]) => h.handlers.get('emails:delete')!(null, ...args);
+  const expectNothingDeleted = () => {
+    expect(h.syncEngine.operationQueue.delete).not.toHaveBeenCalled();
+    expect(h.storage.deleteEmail).not.toHaveBeenCalled();
+    expect(h.logUserAction).not.toHaveBeenCalled();
+  };
+
+  // Breaks: a caller that forgets (or never had) the user's confirmation
+  // expunges mail — the old behaviour of this channel.
+  it.each([[undefined], [false], ['true'], [1]])('refuses without an explicit allowPermanent === true (%s)', async (flag) => {
+    seed({ id: 'e1', uid: 5, folderId: 'trash', tags: '|Trash|' });
+    expect(await del('e1', undefined, flag)).toEqual({ success: false, error: PERMANENT_DELETE_UNCONFIRMED_MESSAGE });
+    expectNothingDeleted();
+  });
+
+  /**
+   * A confirmed "delete forever" of a row whose own folder is not Trash. The
+   * renderer asks it for every row it SHOWS in Trash: a Trash conversation's
+   * message still filed in Inbox or Sent (the Trash view lists whole threads),
+   * and a Gmail row tagged Trash by another client before sync re-points its
+   * folder. Behaviour changed (R3 review): this used to be refused, and the
+   * window had already taken the row off the screen, so it vanished and came
+   * back on the next reload with nothing said. Now it gets the bulk path's
+   * outcome for the same row: moved to Trash, never expunged from its folder.
+   */
+  describe('a confirmed row filed outside Trash is moved to Trash instead', () => {
+    const withTrash = () => h.storage.getFolders.mockResolvedValue(folders);
+    const expectMovedNotExpunged = (tags: string) => {
+      expect(h.syncEngine.operationQueue.delete).not.toHaveBeenCalled();
+      expect(h.storage.deleteEmail).not.toHaveBeenCalled();
+      expect(h.storage.updateEmail).toHaveBeenCalledExactlyOnceWith('e1', { folderId: 'trash', tags });
+      expect(h.syncEngine.operationQueue.moveToTrash).toHaveBeenCalledExactlyOnceWith('INBOX', 5, 'e1');
+      expect(h.logUserAction).toHaveBeenCalledExactlyOnceWith('e1', 'delete', expect.objectContaining({ actionValue: JSON.stringify({ destination: 'Trash' }) }), h.storage);
+    };
+
+    // Breaks: deleting an Inbox sibling from an open Trash conversation expunges
+    // it from Inbox (1.5.3) or silently does nothing (the refusal).
+    it('a Trash conversation\'s sibling still filed in Inbox', async () => {
+      seed({ id: 'e1', uid: 5, folderId: 'inbox', tags: '|INBOX|' });
+      withTrash();
+      expect(await del('e1', undefined, true)).toEqual({ success: true, movedToTrash: true });
+      expectMovedNotExpunged('|Trash|');
+    });
+
+    // Breaks: a Gmail row another client trashed (Trash tag first, folder
+    // re-pointed later) is expunged from INBOX, or refused with nothing said.
+    it('a Gmail row tagged Trash before its folder is re-pointed', async () => {
+      seed({ id: 'e1', uid: 5, folderId: 'inbox', tags: '|INBOX|Trash|' });
+      withTrash();
+      expect(await del('e1', undefined, true)).toEqual({ success: true, movedToTrash: true });
+      expectMovedNotExpunged('|Trash|');
+    });
+
+    // Breaks: the fallback reports success when the account has no Trash to
+    // move to, so the window tells the user it was moved when nothing changed.
+    it('passes the move\'s own refusal through when the account has no Trash', async () => {
+      seed({ id: 'e1', uid: 5, folderId: 'inbox', tags: '|INBOX|' });
+      h.storage.getFolders.mockResolvedValue([folders[0]]);
+      expect(await del('e1', undefined, true)).toEqual({ success: false, error: 'Trash folder not found' });
+      expect(h.storage.updateEmail).not.toHaveBeenCalled();
+      expectNothingDeleted();
+    });
+  });
+
+  // Breaks: an id sync removed meanwhile is answered like any refusal, and the
+  // window puts a row the mailbox no longer holds back on screen.
+  it.each(['emails:delete', 'emails:moveToTrash'])('%s answers `gone` for an email the mailbox no longer holds', async (channel) => {
+    seed(undefined);
+    expect(await h.handlers.get(channel)!(null, 'e1', undefined, true)).toEqual({ success: false, error: 'Email not found', gone: true });
+    expectNothingDeleted();
+  });
+
+  // Breaks: a row whose folder row is gone is treated as deletable, or the
+  // user is told to move to Trash an email that cannot be moved either.
+  it('refuses a row whose folder is unknown, and says to refresh', async () => {
+    seed({ id: 'e1', uid: 5, folderId: 'vanished', tags: '' });
+    expect(await del('e1', undefined, true)).toEqual({ success: false, error: DELETE_FOLDER_UNKNOWN_MESSAGE });
+    expect(DELETE_FOLDER_UNKNOWN_MESSAGE).toBe("This email's folder is not known yet. Refresh the folder and try again.");
+    expectNothingDeleted();
+  });
+
+  // Breaks: emptying one message from Trash stops working at all.
+  it('deletes a confirmed row in Trash through the operation queue, then locally', async () => {
+    seed({ id: 'e1', uid: 5, folderId: 'trash', tags: '|Trash|', threadId: 't1', fromAddress: 'a@example.test' });
+    expect(await del('e1', undefined, true)).toEqual({ success: true });
+    expect(h.syncEngine.operationQueue.delete).toHaveBeenCalledWith('Trash', 5);
+    expect(h.storage.deleteEmail).toHaveBeenCalledWith('e1');
+    expect(h.logUserAction).toHaveBeenCalledOnce();
+  });
+
+  // Breaks: a uid-less Trash row (never reached the server) can no longer be
+  // removed — it has nothing to expunge, so only the local row goes.
+  it('removes a confirmed uid-less Trash row locally without a server request', async () => {
+    seed({ id: 'e1', uid: null, folderId: 'trash', tags: '|Trash|' });
+    expect(await del('e1', undefined, true)).toEqual({ success: true });
+    expect(h.syncEngine.operationQueue.delete).not.toHaveBeenCalled();
+    expect(h.storage.deleteEmail).toHaveBeenCalledWith('e1');
+  });
+
+  // MULTI-ACCOUNT. Breaks: the confirmation check runs before the account is
+  // resolved and a named-but-unavailable account reads the active mailbox.
+  it('refuses an unavailable named account before reading any mailbox, flag or not', async () => {
+    for (const flag of [true, undefined]) {
+      const res = await del('e1', 'other-account', flag);
+      expect(res).toMatchObject({ success: false, error: ACCOUNT_UNAVAILABLE_MESSAGE, code: 'ACCOUNT_UNAVAILABLE' });
+    }
+    expect(h.storage.getEmail).not.toHaveBeenCalled();
+    expectNothingDeleted();
   });
 });
 
@@ -937,18 +1076,19 @@ describe('emails:fetchBody — row awaiting its UID after a move', () => {
     const res = await fetchBody()(null, 'moved-1');
 
     expect(res.success).toBe(false);
-    expect(isRetryableBodyFetchError(res.error)).toBe(true);
+    expect(isRetryableBodyFetchAnswer(res)).toBe(true);
     expect(h.syncEngine.fetchBody).not.toHaveBeenCalled();
   });
 
-  // Breaks: the renderer reads the error as "gone from server" and asks the
-  // guarded deletion reconcile to look at live mail.
-  it('never words the deferral like a server-side deletion', async () => {
+  // Breaks: the renderer reads the answer as "gone from server" and asks the
+  // guarded deletion reconcile to look at live mail. (Was a check on the words;
+  // the window now decides from main's flags, CASA 6.2.1.)
+  it('never flags the deferral as gone from the server', async () => {
     h.storage.getEmail.mockResolvedValue(moved());
 
     const res = await fetchBody()(null, 'moved-1');
 
-    expect(looksGoneFromServer(res.error)).toBe(false);
+    expect(mayBeGoneFromServer(res)).toBe(false);
   });
 
   // Breaks: a folder row that genuinely vanished gets retried forever instead
@@ -960,7 +1100,7 @@ describe('emails:fetchBody — row awaiting its UID after a move', () => {
     const res = await fetchBody()(null, 'moved-1');
 
     expect(res).toEqual({ success: false, error: 'Cannot determine folder/UID' });
-    expect(isRetryableBodyFetchError(res.error)).toBe(false);
+    expect(isRetryableBodyFetchAnswer(res)).toBe(false);
   });
 
   // Breaks: once the destination sync stamps the UID the body still never loads.
@@ -1198,7 +1338,8 @@ describe('row actions on a named account that cannot be resolved — an error, n
     const getQuota = vi.fn(async () => ({ used: 1, limit: 2 }));
     (h.syncEngine as unknown as { getQuota: typeof getQuota }).getQuota = getQuota;
     const res = await h.handlers.get('account:getQuota')!({}, 'other-account');
-    expect(res).toEqual({ success: false, error: ACCOUNT_UNAVAILABLE_MESSAGE });
+    // Changed deliberately (CASA 6.2.1): ipcFailure adds the refusal's code.
+    expect(res).toEqual({ success: false, error: ACCOUNT_UNAVAILABLE_MESSAGE, code: 'ACCOUNT_UNAVAILABLE' });
     expect(getQuota).not.toHaveBeenCalled();
     // The single-account path still works.
     expect(await h.handlers.get('account:getQuota')!({}, undefined)).toEqual({ success: true, data: { used: 1, limit: 2 } });
@@ -1282,5 +1423,252 @@ describe('emails:bulkAction — moves send each row id with its server UID', () 
     await bulk()(null, ['a', 'local-only', 'b'], 'notspam');
     await vi.waitFor(() => expect(h.syncEngine.bulkMove).toHaveBeenCalled());
     expect(h.syncEngine.bulkMove).toHaveBeenCalledExactlyOnceWith('Spam', [31, 32], 'INBOX', ['a', 'b']);
+  });
+});
+
+/**
+ * One rule for what may be deleted forever (owner decision, 1.5.4): emails:delete
+ * and emails:bulkAction both ask isPermanentDeleteSource of the email's own
+ * folder. What breaks if this fails: one path expunges a row the other refuses
+ * (a Gmail message whose Trash is only a label, filed in INBOX).
+ */
+describe('a permanent delete: the one Trash rule both paths share', () => {
+  const folders = [
+    { id: 'inbox', path: 'INBOX' },
+    { id: 'trash', path: '[Gmail]/Trash', specialUse: '\\Trash' },
+  ];
+
+  it('is Trash by the folder\'s own classification, never a label or a missing folder', () => {
+    expect(isPermanentDeleteSource(folders[1] as never)).toBe(true);
+    expect(isPermanentDeleteSource(folders[0] as never)).toBe(false);
+    expect(isPermanentDeleteSource(undefined)).toBe(false);
+    expect(isPermanentDeleteSource(null)).toBe(false);
+  });
+
+  // Breaks: the bulk path expunges a Gmail row filed in INBOX whose Trash is a
+  // label, which emails:delete moves to Trash (its test above): so does bulk.
+  it('bulk: moves a row with only a Trash label instead of expunging it', async () => {
+    const rows = [{ id: 'g1', uid: 7, folderId: 'inbox', tags: '|INBOX|[Gmail]/Trash|', threadId: 't', fromAddress: 'a@example.test' }];
+    h.storage.getFolders.mockResolvedValue(folders);
+    h.storage.getFolder.mockImplementation(async (id: string) => folders.find((folder) => folder.id === id));
+    h.storage.getEmailsByIds.mockResolvedValue(rows);
+
+    await h.handlers.get('emails:bulkAction')!(null, ['g1'], 'delete', undefined, true);
+
+    expect(h.syncEngine.bulkDelete).not.toHaveBeenCalled();
+  });
+
+  // Log privacy. Breaks: whatever string the window sent as the action is
+  // written to app.log verbatim (it is text from the window, not ours).
+  it('logs a known action by name and anything else as a fixed word', () => {
+    expect(bulkActionForLog('markRead')).toBe('markRead');
+    expect(bulkActionForLog('delete')).toBe('delete');
+    expect(bulkActionForLog('sentinel\nFAKE LOG LINE')).toBe('unknown-action');
+    expect(bulkActionForLog(undefined)).toBe('unknown-action');
+  });
+});
+
+/**
+ * emails:searchServer — a named folder this account does not have.
+ *
+ * It used to run the search on the account's INBOX instead, and pull INBOX
+ * matches into the local database as if they answered a search of the folder
+ * the user was looking at (a stale folder id, or another account's).
+ */
+describe('emails:searchServer — the folder it searches', () => {
+  const search = (params: Record<string, unknown>) => h.handlers.get('emails:searchServer')!({}, { query: { textQuery: 'invoice' }, ...params });
+  let serverSearch: ReturnType<typeof vi.fn>;
+  beforeEach(() => {
+    serverSearch = vi.fn(async () => ({ matched: 1, alreadyLocal: 0, inserted: 1 }));
+    (h.syncEngine as unknown as { serverSearch: typeof serverSearch }).serverSearch = serverSearch;
+  });
+
+  // Breaks: a stale or foreign folder id is searched as INBOX.
+  it.each([['an unknown id', 'gone-folder'], ['an empty id', '']])('refuses %s without searching', async (_label, folderId) => {
+    h.storage.getFolder.mockResolvedValue(undefined);
+    expect(await search({ folderId })).toEqual({ success: false, error: SEARCH_FOLDER_UNAVAILABLE_MESSAGE });
+    expect(serverSearch).not.toHaveBeenCalled();
+  });
+
+  // Breaks: the documented default (no folder named → INBOX) stops working.
+  it('searches INBOX when no folder is named', async () => {
+    const res = await search({});
+    expect(serverSearch).toHaveBeenCalledWith('INBOX', { text: 'invoice' }, { maxFetch: undefined });
+    expect(res).toMatchObject({ success: true, data: { folderPath: 'INBOX', inserted: 1 } });
+  });
+
+  // Breaks: a known folder is searched somewhere else.
+  it("searches a known folder at its own path", async () => {
+    h.storage.getFolder.mockResolvedValue({ path: 'Receipts' });
+    await search({ folderId: 'f-receipts' });
+    expect(serverSearch).toHaveBeenCalledWith('Receipts', { text: 'invoice' }, { maxFetch: undefined });
+  });
+
+  // CASA 6.2.1. Breaks: the server's reply (it can quote the query) reaches the window.
+  it('answers a failed search with the fixed sentence', async () => {
+    serverSearch.mockRejectedValue(new Error('BAD [CLIENTBUG] SEARCH TEXT "sentinel words" too long'));
+    const res = await search({});
+    expect(res).toEqual({ success: false, error: 'Could not search the mail server.' });
+    expect(JSON.stringify(res)).not.toContain('sentinel');
+  });
+});
+
+/**
+ * emails:fetchBody — the window's retry-vs-gone decision, carried as flags.
+ *
+ * The renderer used to decide from the error's words whether to ask again and
+ * whether the message might be gone, which meant sending the server's reply to
+ * the window (CASA 6.2.1). Main decides now; these pin each case.
+ */
+describe('emails:fetchBody — transient vs permanent failures', () => {
+  const email = { id: 'e1', rawBody: null, folderId: 'f', uid: 7, hasAttachments: false };
+  beforeEach(() => { h.storage.getEmail.mockResolvedValue(email); });
+  const fetchWithLogs = async () => {
+    const logs = captureLogs({ setLogSink, setLogLevel, getLogLevel });
+    try {
+      return { res: await fetchBody()(null, 'e1'), lines: logs.lines, containing: (text: string) => logs.containing(text) };
+    } finally {
+      logs.stop();
+    }
+  };
+
+  // TRANSIENT. Breaks: a folder that would not open, or an email cooling down,
+  // parks the email as body-less until restart. No log line: it repeats per open.
+  it('flags an engine deferral retryable, with the fixed sentence and no log line', async () => {
+    h.syncEngine.fetchBody.mockRejectedValue(createDeferredFetchError('folder "sentinel-folder" would not open'));
+    const { res, containing } = await fetchWithLogs();
+    expect(res).toEqual({ success: false, error: BODY_FETCH_FAILED_MESSAGE, retryable: true });
+    expect(JSON.stringify(res)).not.toContain('sentinel');
+    expect(containing('emails:fetchBody')).toEqual([]);
+  });
+
+  // TRANSIENT. Breaks: a fetch the engine shed for a user-started one is parked.
+  it('flags a fetch shed from a full queue retryable', async () => {
+    h.syncEngine.fetchBody.mockRejectedValue(createQueueFullError());
+    expect((await fetchWithLogs()).res).toEqual({ success: false, error: BODY_FETCH_FAILED_MESSAGE, retryable: true });
+  });
+
+  // TRANSIENT, the move window. Breaks: a mail the spam filter just filed can't be opened.
+  it('answers a row awaiting its UID with its own sentence, retryable', async () => {
+    h.storage.getEmail.mockResolvedValue({ ...email, uid: null });
+    expect(await fetchBody()(null, 'e1')).toEqual({ success: false, error: BODY_AWAITING_UID_MESSAGE, retryable: true });
+  });
+
+  // PERMANENT-looking. Breaks: a message deleted on the server is never
+  // reconciled, or the server's reply (folder, UID) reaches the window.
+  it('flags a reply that reads like the message left the folder as maybe gone, logging one line without it', async () => {
+    h.syncEngine.fetchBody.mockRejectedValue(Object.assign(new Error('Message not found: UID 7 in sentinel-folder'), { code: 'NOTFOUND' }));
+    const { res, containing } = await fetchWithLogs();
+    expect(res).toEqual({ success: false, error: BODY_FETCH_FAILED_MESSAGE, maybeGone: true });
+    expect(JSON.stringify(res)).not.toContain('sentinel');
+    expect(containing('[IPC] emails:fetchBody failed')).toHaveLength(1);
+    expect(containing('sentinel')).toEqual([]);
+  });
+
+  // PERMANENT. Breaks: a local row that no longer exists stops asking for a reconcile.
+  it('flags a missing local row as maybe gone', async () => {
+    h.storage.getEmail.mockResolvedValue(undefined);
+    expect(await fetchBody()(null, 'e1')).toEqual({ success: false, error: 'Email not found', maybeGone: true });
+  });
+
+  // A network timeout is recognised (its own sentence and code) but carries no
+  // flag: as before, the window parks it for the session.
+  it('answers a timeout with the classified sentence and no flags', async () => {
+    h.syncEngine.fetchBody.mockRejectedValue(new TimeoutError('Body fetch timeout after 30000ms'));
+    const res = (await fetchWithLogs()).res;
+    expect(res).toMatchObject({ success: false, code: 'NETWORK_TIMEOUT' });
+    expect(res).not.toHaveProperty('retryable');
+    expect(res).not.toHaveProperty('maybeGone');
+  });
+
+  // MULTI-ACCOUNT. Breaks: another account's body fetch reads the active
+  // mailbox, or its refusal reads as retryable and loops.
+  it('refuses an unavailable named account without flags', async () => {
+    const res = await fetchBody()(null, 'e1', 'other-account');
+    expect(res).toEqual({ success: false, error: ACCOUNT_UNAVAILABLE_MESSAGE, code: 'ACCOUNT_UNAVAILABLE' });
+    expect(h.storage.getEmail).not.toHaveBeenCalled();
+  });
+
+  // IDEMPOTENT RE-RUN. Breaks: a retry after a deferral double-applies or
+  // never succeeds once the engine answers.
+  it('succeeds on the next attempt after a deferral', async () => {
+    h.syncEngine.fetchBody
+      .mockRejectedValueOnce(createDeferredFetchError('3 consecutive timeouts'))
+      .mockResolvedValueOnce({ rawBody: 'r', cleanBody: 'c', contentType: 'text/html' });
+    expect((await fetchBody()(null, 'e1')).retryable).toBe(true);
+    h.storage.getEmail.mockResolvedValueOnce(email).mockResolvedValueOnce({ ...email, rawBody: 'r' });
+    expect(await fetchBody()(null, 'e1')).toEqual({ success: true, data: { ...email, rawBody: 'r' } });
+    expect(h.syncEngine.fetchBody).toHaveBeenCalledTimes(2);
+  });
+});
+
+// emails:fetchBodiesBatch. Breaks: one slow body's deadline is read as a dead
+// connection and skips the rest of the batch (they would all have loaded).
+describe('emails:fetchBodiesBatch — a timeout is not a dead connection', () => {
+  it('keeps fetching the rest after one body times out', async () => {
+    h.storage.getEmail.mockImplementation(async (id: string) => ({ id, rawBody: null, folderId: 'f', uid: 1 }));
+    h.syncEngine.fetchBody
+      .mockRejectedValueOnce(new TimeoutError('timed out after 30000ms'))
+      .mockResolvedValue({ rawBody: 'r', cleanBody: 'c', contentType: 'text/html' });
+    const res = await fetchBodiesBatch()(null, ['a', 'b']);
+    expect(res.data).toEqual(['b']);
+    expect(batchWarns()[0]).not.toContain('connection lost');
+  });
+});
+
+// Removed (CASA revalidation): `threads:rebuild` had no caller in the window.
+// Breaks: it is registered again, or a preload binding names it again (a
+// binding for a channel main no longer registers fails only when clicked).
+describe('removed channels', () => {
+  it('registers no threads:rebuild handler and the preload names none', async () => {
+    expect(h.handlers.has('threads:rebuild')).toBe(false);
+    expect(h.handlers.has('threads:repair')).toBe(true); // the walk is real
+    const { readFileSync } = await import('node:fs');
+    const { join } = await import('node:path');
+    expect(readFileSync(join(__dirname, '../../../../electron/preload.ts'), 'utf8')).not.toContain("'threads:rebuild'");
+  });
+});
+
+// CASA 6.2.1: a sample of the converted catch blocks, each with a sentinel
+// (a path + a server reply) in the thrown error. Breaks: a handler goes back
+// to `(error as Error).message`, or logs the error object whole.
+describe('email handlers answer a fixed sentence, never the error text', () => {
+  const SENTINEL = 'SQLITE_ERROR: no such table: sentinel_emails in /Users/sentinel/Library/sarvinbox-1.db';
+  const broken = () => Promise.reject(Object.assign(new Error(SENTINEL), { code: 'SQLITE_ERROR' }));
+  it.each([
+    ['emails:list', () => { h.storage.getEmailsByFolder.mockImplementation(broken); }, ['f1'], 'Could not load the emails in this folder.'],
+    ['emails:get', () => { h.storage.getEmail.mockImplementation(broken); }, ['e1'], 'Could not load this email.'],
+    ['emails:markRead', () => { h.storage.getEmail.mockImplementation(broken); }, ['e1', true], 'Could not change the read state of this email.'],
+    ['emails:delete', () => { h.storage.getEmail.mockImplementation(broken); }, ['e1', undefined, true], 'Could not delete the email.'],
+    ['emails:bulkAction', () => { h.storage.getEmailsByIds.mockImplementation(broken); }, [['e1'], 'markRead'], 'Could not apply that action to the selected emails.'],
+  ] as const)('%s', async (channel, arrange, args, sentence) => {
+    arrange();
+    const logs = captureLogs({ setLogSink, setLogLevel, getLogLevel });
+    let res: unknown;
+    try {
+      res = await h.handlers.get(channel)!(null, ...args);
+    } finally {
+      logs.stop();
+    }
+    expect(res).toEqual({ success: false, error: sentence });
+    expect(JSON.stringify(res)).not.toContain('sentinel');
+    expect(logs.containing(`[IPC] ${channel} failed`)).toHaveLength(1);
+    expect(logs.containing("code: 'SQLITE_ERROR'").length).toBeGreaterThan(0);
+    expect(logs.containing('sentinel')).toEqual([]);
+  });
+
+  // Search keeps its own log line (it names no query words) and adds no second one.
+  it('emails:search answers its sentence and logs its one line', async () => {
+    h.storage.searchEmails.mockImplementation(broken);
+    const logs = captureLogs({ setLogSink, setLogLevel, getLogLevel });
+    let res: unknown;
+    try {
+      res = await h.handlers.get('emails:search')!(null, 'invoice');
+    } finally {
+      logs.stop();
+    }
+    expect(res).toEqual({ success: false, error: 'Could not search your emails.' });
+    expect(logs.lines).toHaveLength(1);
+    expect(logs.containing('sentinel')).toEqual([]);
   });
 });

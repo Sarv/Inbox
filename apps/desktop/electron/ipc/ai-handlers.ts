@@ -10,7 +10,6 @@ import {
   accountLogLabel,
   conversationSenders,
   createLogger,
-  errorDiagnostic,
   setFieldNamesForLog,
   type FirstSplitClearAllResult,
   type FirstSplitClearCounts,
@@ -29,6 +28,7 @@ import { setAIProviderConfigured, setBackgroundSplitEnabled } from '../services/
 import { clearPipelineAIConfig } from '../services/pipeline-ai-config-store';
 import { onCategoryDefinitionUpserted } from '../services/unified-pipeline-service';
 import { requireStorage } from '../shared';
+import { ipcFailure, ipcFailureAnswer } from '../utils/ipc-failure';
 const logger = createLogger('ai-handlers');
 
 /** The search fields the 'Executing structured query' line reports itself (as set/none, or a number). */
@@ -208,18 +208,19 @@ export function registerAIHandlers(): void {
     try {
       return { success: true, data: await listAiSecretIds(), encrypted: isSecureStorageAvailable() };
     } catch (error) {
-      return { success: false, error: (error as Error).message };
+      return ipcFailure('aiSecrets:list', error, 'Could not read your saved API keys.');
     }
   });
   ipcMain.handle('aiSecrets:set', async (_event, providerId: string, apiKey: string, baseUrl?: string) => {
     try {
-      if (typeof providerId !== 'string' || !providerId) throw new Error('providerId required');
+      if (typeof providerId !== 'string' || !providerId) return { success: false, error: 'Choose an AI provider for this API key.' };
       // Bound to the endpoint the user configured it for: main only ever sends
-      // it to that origin.
+      // it to that origin. A refused address or an unreadable vault answers its
+      // own sentence (UserFacingError); anything else the fallback.
       const writeId = await setAiSecret(providerId, typeof apiKey === 'string' ? apiKey : '', typeof baseUrl === 'string' ? baseUrl : undefined);
       return { success: true, encrypted: isSecureStorageAvailable(), writeId };
     } catch (error) {
-      return { success: false, error: (error as Error).message };
+      return ipcFailure('aiSecrets:set', error, 'Could not save the API key.');
     }
   });
   // Undo one set/delete of this provider's key (by the writeId it returned) —
@@ -229,7 +230,7 @@ export function registerAIHandlers(): void {
       await revertAiSecret(providerId, writeId);
       return { success: true };
     } catch (error) {
-      return { success: false, error: (error as Error).message };
+      return ipcFailure('aiSecrets:revert', error, 'Could not restore the saved API key.');
     }
   });
   ipcMain.handle('aiSecrets:delete', async (_event, providerId: string) => {
@@ -237,7 +238,7 @@ export function registerAIHandlers(): void {
       const writeId = await deleteAiSecret(providerId);
       return { success: true, writeId };
     } catch (error) {
-      return { success: false, error: (error as Error).message };
+      return ipcFailure('aiSecrets:delete', error, 'Could not remove the saved API key.');
     }
   });
   // A request to an AI provider that needs its SAVED key or a Sarv sign-in:
@@ -259,8 +260,7 @@ export function registerAIHandlers(): void {
         const emails = await storage.getEmailsByDynamicCategory(category, { limit, offset, folderId });
         return { success: true, data: emails };
       } catch (error) {
-        logger.error('AI getByCategory error:', errorDiagnostic(error));
-        return { success: false, error: (error as Error).message };
+        return ipcFailure('ai:getByCategory', error, 'Could not load the emails in this category.');
       }
     }
   );
@@ -274,8 +274,7 @@ export function registerAIHandlers(): void {
       const counts = storage.getDynamicCategoryCounts(folderId, mode);
       return { success: true, data: counts };
     } catch (error) {
-      logger.error('AI getCategoryCounts error:', errorDiagnostic(error));
-      return { success: false, error: (error as Error).message };
+      return ipcFailure('ai:getCategoryCounts', error, 'Could not count the emails in each category.');
     }
   });
 
@@ -288,8 +287,7 @@ export function registerAIHandlers(): void {
       const defs = storage.getCategoryDefinitions();
       return { success: true, data: defs };
     } catch (error) {
-      logger.error('AI getCategoryDefinitions error:', errorDiagnostic(error));
-      return { success: false, error: (error as Error).message };
+      return ipcFailure('ai:getCategoryDefinitions', error, 'Could not load your categories.');
     }
   });
 
@@ -316,8 +314,7 @@ export function registerAIHandlers(): void {
       }
       return { success: true, data: merged };
     } catch (error) {
-      logger.error('AI getEmailCategoriesBatch error:', errorDiagnostic(error));
-      return { success: false, error: (error as Error).message };
+      return ipcFailure('ai:getEmailCategoriesBatch', error, 'Could not load the categories of these emails.');
     }
   });
 
@@ -336,8 +333,7 @@ export function registerAIHandlers(): void {
       void onCategoryDefinitionUpserted(oldName, def?.name);
       return { success: true };
     } catch (error) {
-      logger.error('AI upsertCategoryDefinition error:', errorDiagnostic(error));
-      return { success: false, error: (error as Error).message };
+      return ipcFailure('ai:upsertCategoryDefinition', error, 'Could not save the category.');
     }
   });
 
@@ -350,8 +346,7 @@ export function registerAIHandlers(): void {
       const deleted = storage.deleteCategoryDefinition(slug);
       return { success: true, data: { deleted } };
     } catch (error) {
-      logger.error('AI deleteCategoryDefinition error:', errorDiagnostic(error));
-      return { success: false, error: (error as Error).message };
+      return ipcFailure('ai:deleteCategoryDefinition', error, 'Could not delete the category.');
     }
   });
 
@@ -364,8 +359,7 @@ export function registerAIHandlers(): void {
       storage.toggleCategoryDefinition(slug, enabled);
       return { success: true };
     } catch (error) {
-      logger.error('AI toggleCategoryDefinition error:', errorDiagnostic(error));
-      return { success: false, error: (error as Error).message };
+      return ipcFailure('ai:toggleCategoryDefinition', error, 'Could not save the category.');
     }
   });
 
@@ -384,8 +378,7 @@ export function registerAIHandlers(): void {
       const summary = await storage.getThreadSummary(threadId);
       return { success: true, data: summary };
     } catch (error) {
-      logger.error('AI getThreadSummary error:', errorDiagnostic(error));
-      return { success: false, error: (error as Error).message };
+      return ipcFailure('ai:getThreadSummary', error, 'Could not load the conversation summary.');
     }
   });
 
@@ -400,8 +393,7 @@ export function registerAIHandlers(): void {
       await storage.upsertThreadSummary(summary);
       return { success: true };
     } catch (error) {
-      logger.error('AI saveThreadSummary error:', errorDiagnostic(error));
-      return { success: false, error: (error as Error).message };
+      return ipcFailure('ai:saveThreadSummary', error, 'Could not save the conversation summary.');
     }
   });
 
@@ -414,7 +406,7 @@ export function registerAIHandlers(): void {
         return { success: true, data: readFirstSplit(storage, threadId, !!options?.withSource) };
       } catch (error) {
         logger.warn(`firstSplit:get failed acct=${accountLogLabel(accountId)} thread=${threadId}: ${failureCause(error)}`);
-        return { success: false, error: (error as Error).message };
+        return ipcFailureAnswer(error, 'Could not load the saved split for this conversation.');
       }
     },
   );
@@ -430,7 +422,7 @@ export function registerAIHandlers(): void {
       return { success: true, data: result };
     } catch (error) {
       logger.warn(`firstSplit:save failed acct=${accountLogLabel(accountId)} thread=${request?.key?.threadId ?? '?'}: ${failureCause(error)}`);
-      return { success: false, error: (error as Error).message };
+      return ipcFailureAnswer(error, 'Could not save the split for this conversation.');
     }
   });
 
@@ -443,24 +435,16 @@ export function registerAIHandlers(): void {
     } catch (error) {
       // Only the registry read can throw here: which accounts exist is unknown,
       // so nothing may be reported as cleared.
+      // The renderer shows it after "Could not clear the cache: ".
       logger.warn(`firstSplit:clearAll could not read the account list: ${failureCause(error)}`);
-      return { success: false, error: `Could not read the account list: ${(error as Error)?.message ?? String(error)}` };
+      return ipcFailureAnswer(error, 'Sarv Inbox could not read the list of accounts.');
     }
   });
 
-  /**
-   * Save email AI category
-   */
-  ipcMain.handle('ai:saveCategory', async (_event, category: any) => {
-    try {
-      const storage = requireStorage();
-      await storage.upsertEmailAICategory(category);
-      return { success: true };
-    } catch (error) {
-      logger.error('AI saveCategory error:', errorDiagnostic(error));
-      return { success: false, error: (error as Error).message };
-    }
-  });
+  // `ai:saveCategory`, `ai:getUnprocessedEmails`, `ai:saveCategoriesBatch` and
+  // `ai:getBacklogCap` were removed in 1.5.4: nothing in the app called them
+  // (the categorizers write in main), and an unused channel is surface the
+  // window could still reach.
 
   /**
    * Remove AI category for an email
@@ -471,36 +455,7 @@ export function registerAIHandlers(): void {
       await storage.removeEmailAICategory(emailId);
       return { success: true };
     } catch (error) {
-      logger.error('AI removeCategory error:', errorDiagnostic(error));
-      return { success: false, error: (error as Error).message };
-    }
-  });
-
-  /**
-   * Get emails without AI category (for batch processing)
-   */
-  ipcMain.handle('ai:getUnprocessedEmails', async (_event, limit = 100) => {
-    try {
-      const storage = requireStorage();
-      const emails = await storage.getEmailsWithoutAICategory(limit);
-      return { success: true, data: emails };
-    } catch (error) {
-      logger.error('AI getUnprocessedEmails error:', errorDiagnostic(error));
-      return { success: false, error: (error as Error).message };
-    }
-  });
-
-  /**
-   * Batch save AI categories (transactional)
-   */
-  ipcMain.handle('ai:saveCategoriesBatch', async (_event, categories: any[]) => {
-    try {
-      const storage = requireStorage();
-      const saved = storage.upsertCategoryBatch(categories);
-      return { success: true, data: { saved } };
-    } catch (error) {
-      logger.error('AI saveCategoriesBatch error:', errorDiagnostic(error));
-      return { success: false, error: (error as Error).message };
+      return ipcFailure('ai:removeCategory', error, 'Could not remove the category from this email.');
     }
   });
 
@@ -513,8 +468,7 @@ export function registerAIHandlers(): void {
       const count = await storage.getUnprocessedEmailCount(limit, skipRead);
       return { success: true, data: count };
     } catch (error) {
-      logger.error('AI getUnprocessedEmailCount error:', errorDiagnostic(error));
-      return { success: false, error: (error as Error).message };
+      return ipcFailure('ai:getUnprocessedEmailCount', error, 'Could not count the emails waiting for AI.');
     }
   });
 
@@ -533,7 +487,7 @@ export function registerAIHandlers(): void {
     try {
       const storage = requireStorage() as any;
       const db = storage.db;
-      if (!db?.prepare) return { success: false, error: 'DB not available' };
+      if (!db?.prepare) return { success: false, error: 'Your mail is not available yet. Try again in a moment.' };
 
       // The whole breakdown lives in storage-node beside the eligibility clauses
       // it is built from, so this handler cannot drift from what the worker
@@ -544,7 +498,7 @@ export function registerAIHandlers(): void {
       const data = processingBreakdown(db, { recentWindow: getAutoBacklogCap() });
       return { success: true, data };
     } catch (error) {
-      return { success: false, error: (error as Error).message };
+      return ipcFailure('ai:getProcessingBreakdown', error, 'Could not load the AI processing breakdown.');
     }
   });
 
@@ -561,17 +515,7 @@ export function registerAIHandlers(): void {
     try {
       return { success: true, data: { cap: setAutoBacklogCap(cap) } };
     } catch (error) {
-      logger.error('AI setBacklogCap error:', errorDiagnostic(error));
-      return { success: false, error: (error as Error).message };
-    }
-  });
-
-  /** The window the background pipeline is currently using. */
-  ipcMain.handle('ai:getBacklogCap', async () => {
-    try {
-      return { success: true, data: { cap: getAutoBacklogCap() } };
-    } catch (error) {
-      return { success: false, error: (error as Error).message };
+      return ipcFailure('ai:setBacklogCap', error, 'Could not save the AI processing limit.');
     }
   });
 
@@ -608,23 +552,21 @@ export function registerAIHandlers(): void {
       const repo = (storage as any).getRepositories?.()?.prompts;
       return { success: true, data: repo?.list?.() || [] };
     } catch (error) {
-      logger.error('AI listPromptTemplates error:', errorDiagnostic(error));
-      return { success: false, error: (error as Error).message };
+      return ipcFailure('ai:listPromptTemplates', error, 'Could not load the agent prompts.');
     }
   });
 
   ipcMain.handle('ai:updatePromptTemplate', async (_event, id: string, content: string) => {
     try {
       if (!id || typeof content !== 'string') {
-        return { success: false, error: 'id and content are required' };
+        return { success: false, error: 'Choose a prompt and enter its text.' };
       }
       const storage = requireStorage();
       const repo = (storage as any).getRepositories?.()?.prompts;
       const updated = repo?.update?.(id, content) || false;
       return { success: updated };
     } catch (error) {
-      logger.error('AI updatePromptTemplate error:', errorDiagnostic(error));
-      return { success: false, error: (error as Error).message };
+      return ipcFailure('ai:updatePromptTemplate', error, 'Could not save the prompt.');
     }
   });
 
@@ -635,8 +577,7 @@ export function registerAIHandlers(): void {
       const reset = repo?.reset?.(id) || false;
       return { success: reset };
     } catch (error) {
-      logger.error('AI resetPromptTemplate error:', errorDiagnostic(error));
-      return { success: false, error: (error as Error).message };
+      return ipcFailure('ai:resetPromptTemplate', error, 'Could not reset the prompt.');
     }
   });
 
@@ -686,8 +627,7 @@ export function registerAIHandlers(): void {
         return { success: true, data: emails };
       } catch (error) {
         // A full-text search error names the query's tokens: class and code only.
-        logger.error('[AI Search] Error:', errorDiagnostic(error));
-        return { success: false, error: (error as Error).message };
+        return ipcFailure('ai:search', error, 'Could not search your mail.');
       }
     }
   );
@@ -706,8 +646,7 @@ export function registerAIHandlers(): void {
         return { success: true, data: total };
       } catch (error) {
         // The same query as ai:search, so the same rule: class and code only.
-        logger.error('[AI Search] Count error:', errorDiagnostic(error));
-        return { success: false, error: (error as Error).message };
+        return ipcFailure('ai:searchCount', error, 'Could not count the search results.');
       }
     }
   );
@@ -721,7 +660,7 @@ export function registerAIHandlers(): void {
       const terms = storage.getSearchSuggestions(partial);
       return { success: true, data: terms };
     } catch (error) {
-      return { success: false, error: (error as Error).message };
+      return ipcFailure('search:suggest', error, 'Could not load search suggestions.');
     }
   });
 }

@@ -30,7 +30,7 @@ import { createLogger } from '@sarvinbox/core';
 import { app } from 'electron';
 
 import { getBlob, setBlob, deleteBlob } from './core-db';
-import { sealJson, openJson, type EnvelopeErrors } from './safe-storage-envelope';
+import { noteFirstUnseal, sealJson, openJson, type EnvelopeErrors } from './safe-storage-envelope';
 import { createWriteQueue } from './write-queue';
 
 const logger = createLogger('pipeline-ai-config-store');
@@ -90,7 +90,11 @@ const ENVELOPE_ERRORS: EnvelopeErrors = {
 };
 
 function deserialize(buf: Buffer): PersistedPipelineAIConfig {
-  return openJson<PersistedPipelineAIConfig>(buf, ENVELOPE_ERRORS);
+  const config = openJson<PersistedPipelineAIConfig>(buf, ENVELOPE_ERRORS);
+  // CASA 6.7.1: it can hold a third-party API key (older builds kept one here),
+  // so its first opening in a run is recorded like every sealed store's.
+  noteFirstUnseal(logger, 'background AI provider config', buf);
+  return config;
 }
 
 const writeQueue = createWriteQueue();

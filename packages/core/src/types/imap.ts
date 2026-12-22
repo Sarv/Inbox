@@ -694,6 +694,16 @@ export interface IMAPEvent {
  * IMAP error
  */
 export class IMAPError extends Error {
+  /**
+   * ImapFlow's marker on a LOGIN / AUTHENTICATE that failed (a server's NO or
+   * BAD to the sign-in, or ImapFlow's own AuthenticationFailure), kept so
+   * `isAuthError` can tell a refused sign-in by it rather than by the
+   * server's wording.
+   */
+  authenticationFailed?: boolean;
+  /** The bracketed response code of that reply (`AUTHENTICATIONFAILED`, `UNAVAILABLE`, …), upper-cased. */
+  serverResponseCode?: string;
+
   constructor(
     message: string,
     public code: string,

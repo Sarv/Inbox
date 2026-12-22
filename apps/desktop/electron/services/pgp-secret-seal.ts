@@ -19,7 +19,7 @@ import { safeStorage } from 'electron';
 
 import { isOsBackedEncryption } from './os-encryption';
 import type { OwnKeyProtection } from './pgp-key-store';
-import { encryptProtectedString } from './safe-storage-envelope';
+import { encryptProtectedString, noteFirstUnseal } from './safe-storage-envelope';
 
 const logger = createLogger('pgp-secret-seal');
 
@@ -112,5 +112,10 @@ export function unseal(keychain: Keychain, sealed: Buffer): SealedSecret {
     logger.warn(`The OS keychain would not open an OpenPGP private key (${errorClassName(error)})`);
     throw new SealError('keychain-unavailable');
   }
+  // CASA 6.7.1: the first key the OS key store opens in a run is recorded, by
+  // the store's name and protection only — never the key, its id or its user
+  // id (which names the owner). A passphrase envelope above never reaches the
+  // OS key store, so it records nothing.
+  noteFirstUnseal(logger, 'OpenPGP private key store', sealed);
   return { protection: 'keychain', armoredPrivateKey };
 }

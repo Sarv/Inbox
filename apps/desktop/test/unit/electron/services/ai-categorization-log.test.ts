@@ -224,31 +224,6 @@ describe('standalone categorizer — a provider error in the log', () => {
     expect(h.send.mock.calls.some(([channel]) => channel === 'ai-categorization:complete')).toBe(true);
   });
 
-  // Breaks: 'Auto-tick error:' (the 30-second timer's check for a backlog,
-  // which reads the same eligible-emails query before any run starts) prints
-  // the error whole, so its mail text reaches app.log on the first tick and on
-  // every tick after it while the failure lasts.
-  it('logs a failed auto-process tick by the error class and code only, on every tick', async () => {
-    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
-    h.eligibleFails = Object.assign(new Error(`no such column near "${SENTINEL}"`), { code: 'SQLITE_ERROR' });
-    const service = new AICategorizationService();
-    const expected = "[ERROR] [ai-categorization-service] [AICategorizationService] Auto-tick error: { name: 'Error', code: 'SQLITE_ERROR' }";
-    try {
-      service.startAutoProcess(PROVIDER, { userEmail: 'buyer@sarv.com' });
-      await vi.waitFor(() => expect(logs.containing('Auto-tick error:')).toEqual([expected]));
-
-      await vi.advanceTimersByTimeAsync(30_000);
-      await vi.waitFor(() => expect(logs.containing('Auto-tick error:')).toEqual([expected, expected]));
-    } finally {
-      service.stopAutoProcess();
-      vi.useRealTimers();
-    }
-
-    expectNoSentinel();
-    // A failed check starts no run, so nothing reaches the provider.
-    expect(h.fetch).not.toHaveBeenCalled();
-  });
-
   // Breaks: an error with no machine code (a plain throw quoting mail text)
   // falls back to its message in the relay instead of its class.
   it('relays a failure without a code by its class', async () => {

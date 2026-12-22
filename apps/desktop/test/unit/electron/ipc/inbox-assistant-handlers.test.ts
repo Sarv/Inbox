@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 
-import { effectiveAIBaseUrl } from '@sarvinbox/core';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { classifyAIError, effectiveAIBaseUrl, getLogLevel, setLogLevel, setLogSink, UserFacingError } from '@sarvinbox/core';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 type HandlerResult = { success: boolean; data?: unknown; error?: string };
 type Handler = (event: unknown, value?: unknown) => Promise<HandlerResult>;
@@ -24,7 +24,7 @@ const h = vi.hoisted(() => ({
   requireStorage: vi.fn(),
   ensureRuntime: vi.fn(),
   serviceDeps: undefined as unknown as InboxAssistantServiceDeps,
-  service: { accounts: vi.fn(), chats: vi.fn(), chat: vi.fn(), createChat: vi.fn(), renameChat: vi.fn(), updateChat: vi.fn(), deleteChat: vi.fn(), rewindChat: vi.fn(), restoreRewindChat: vi.fn(), draftEmail: vi.fn(), history: vi.fn(), ask: vi.fn(), decideChangeSet: vi.fn(), cancel: vi.fn(), clearHistory: vi.fn() },
+  service: { accounts: vi.fn(), chats: vi.fn(), chat: vi.fn(), createChat: vi.fn(), renameChat: vi.fn(), updateChat: vi.fn(), deleteChat: vi.fn(), rewindChat: vi.fn(), restoreRewindChat: vi.fn(), draftEmail: vi.fn(), ask: vi.fn(), decideChangeSet: vi.fn(), cancel: vi.fn() },
 }));
 
 vi.mock('electron', () => ({ ipcMain: { handle: (channel: string, handler: Handler) => h.handlers.set(channel, handler) } }));
@@ -73,16 +73,16 @@ vi.mock('../../../../electron/services/inbox-assistant-service', () => ({
     rewindChat(value: unknown) { return h.service.rewindChat(value); }
     restoreRewindChat(value: unknown) { return h.service.restoreRewindChat(value); }
     draftEmail(value: unknown, progress: (activity: InboxAssistantActivity) => void) { return h.service.draftEmail(value, progress); }
-    history() { return h.service.history(); }
     ask(value: unknown, progress: (activity: InboxAssistantActivity) => void) { return h.service.ask(value, progress); }
     decideChangeSet(value: unknown, progress?: (activity: InboxAssistantActivity) => void) { return h.service.decideChangeSet(value, progress); }
     cancel(value: string) { return h.service.cancel(value); }
-    clearHistory() { return h.service.clearHistory(); }
   },
 }));
 
+import { captureLogs, type CapturedLogs } from '../../../../../../packages/core/src/test-support/log-capture';
 import { registerInboxAssistantHandlers } from '../../../../electron/ipc/inbox-assistant-handlers';
 import { fetchAssistantMessageBody } from '../../../../electron/services/assistant-mailbox-download';
+import { INBOX_AGENT_FAILURE_MESSAGE } from '../../../../electron/services/inbox-assistant-failure';
 import type { InboxAssistantServiceDeps } from '../../../../electron/services/inbox-assistant-service';
 import { callInboxAssistantAI, INBOX_ASSISTANT_SYSTEM_PROMPT } from '../../../../electron/services/inbox-assistant-usage';
 import { getPipelineAIConfig } from '../../../../electron/services/unified-pipeline-service';
@@ -113,7 +113,6 @@ beforeEach(() => {
   h.salesEngine.bulkMarkAsRead.mockResolvedValue('queued'); h.salesEngine.bulkMarkAsUnread.mockResolvedValue('success');
   h.setReadFlag.mockResolvedValue(true);
   h.service.accounts.mockReturnValue(h.registered);
-  h.service.history.mockReturnValue([]);
   h.service.ask.mockResolvedValue({ id: 'answer' });
   registerInboxAssistantHandlers();
 });
@@ -197,7 +196,9 @@ describe('Inbox Agent trusted IPC and source ownership', () => {
     expect(fetchAssistantMessageBody).toHaveBeenCalledExactlyOnceWith('sales-account', ref.emailId, signal, { force: true });
   });
 
-  it.each(['accounts', 'dashboard', 'chats', 'chat', 'createChat', 'renameChat', 'updateChat', 'deleteChat', 'rewindChat', 'restoreRewindChat', 'draftEmail', 'history', 'ask', 'changeSet', 'cancel', 'clearHistory', 'source'])('accepts %s only from the app main frame', async channel => {
+  // Changed deliberately (CASA 6.2.1): `history` and `clearHistory` left the
+  // list with their channels, removed in 1.5.4 (nothing in the app called them).
+  it.each(['accounts', 'dashboard', 'chats', 'chat', 'createChat', 'renameChat', 'updateChat', 'deleteChat', 'rewindChat', 'restoreRewindChat', 'draftEmail', 'ask', 'changeSet', 'cancel', 'source'])('accepts %s only from the app main frame', async channel => {
     for (const event of [{ sender: h.sender, senderFrame: {} }, { sender: { mainFrame: h.frame }, senderFrame: h.frame }, {}]) {
       expect(await call(channel, ref, event)).toEqual({ success: false, error: 'Inbox Agent requests must come from the main app window.' });
     }
@@ -288,7 +289,6 @@ describe('Inbox Agent trusted IPC and source ownership', () => {
   it('forwards questions and conversation commands through the validated service', async () => {
     const request = { requestId: 'ask-1', chatId: 'chat-1', question: 'What quote did I send to TCS?', accountIds: ['sales-account'] };
     expect(await call('accounts')).toEqual({ success: true, data: h.registered });
-    expect(await call('history')).toEqual({ success: true, data: [] });
     expect(await call('ask', request)).toEqual({ success: true, data: { id: 'answer' } });
     expect(h.service.ask).toHaveBeenCalledExactlyOnceWith(request, expect.any(Function));
     await call('cancel', 'ask-1');
@@ -296,8 +296,13 @@ describe('Inbox Agent trusted IPC and source ownership', () => {
     await call('cancel', { requestId: 'ask-1' });
     expect(h.service.cancel).toHaveBeenCalledTimes(2);
     expect(h.service.cancel).toHaveBeenLastCalledWith({ requestId: 'ask-1' });
-    expect(await call('clearHistory')).toEqual({ success: true, data: null });
-    expect(h.service.clearHistory).toHaveBeenCalledOnce();
+  });
+
+  // Removed in 1.5.4 (no caller). Breaks: an unused channel the window could
+  // still reach comes back.
+  it('no longer registers the history channels', () => {
+    expect(h.handlers.has('inboxAssistant:history')).toBe(false);
+    expect(h.handlers.has('inboxAssistant:clearHistory')).toBe(false);
   });
 
   it('lists chat summaries and loads or renames only the explicitly selected chat', async () => {
@@ -313,7 +318,6 @@ describe('Inbox Agent trusted IPC and source ownership', () => {
     expect(await call('createChat')).toMatchObject({ success: true, data: { id: 'chat-2' } });
     expect(await call('renameChat', { chatId: summary.id, title: 'Final TCS quote' })).toMatchObject({ success: true, data: { title: 'Final TCS quote' } });
     expect(h.service.renameChat).toHaveBeenCalledExactlyOnceWith({ chatId: summary.id, title: 'Final TCS quote' });
-    expect(h.service.history).not.toHaveBeenCalled();
   });
 
   it('pins, deletes and drafts only through their validated service methods', async () => {
@@ -426,12 +430,52 @@ describe('Inbox Agent trusted IPC and source ownership', () => {
     expect(h.requireStorage).not.toHaveBeenCalled();
   });
 
+  // Changed deliberately (CASA 6.2.1): a caught error's text no longer reaches
+  // the window. The registry failure answers the fixed sentence, and a service
+  // error answers its text only when the service wrote it for the user.
   it('surfaces registry and service errors as failures instead of attempting another account', async () => {
     h.registryError = true;
-    expect(await call('source', ref)).toEqual({ success: false, error: 'Account registry unavailable.' });
-    h.service.ask.mockRejectedValue(new Error('Choose an AI provider.'));
+    expect(await call('source', ref)).toEqual({ success: false, error: INBOX_AGENT_FAILURE_MESSAGE });
+    h.service.ask.mockRejectedValue(new UserFacingError('Choose an AI provider.'));
     expect(await call('ask', {})).toEqual({ success: false, error: 'Choose an AI provider.' });
     expect(h.requireStorage).not.toHaveBeenCalled();
+  });
+
+  // CASA 6.2.1. Breaks: a provider's reply, a mailbox's or a database's error
+  // text reaches the Inbox Agent window or app.log, or a failed provider call
+  // loses the AI classifier's sentence.
+  describe('what a failure may say', () => {
+    const SENTINEL = 'SQLITE_ERROR near "sentinel_inbox_agent" in /Users/sentinel/sarvinbox-1.db';
+    let logs: CapturedLogs;
+    beforeEach(() => { logs = captureLogs({ setLogSink, setLogLevel, getLogLevel }); });
+    afterEach(() => logs.stop());
+
+    it('answers the fixed sentence for an unrecognised error and logs it by class only', async () => {
+      h.service.ask.mockRejectedValue(Object.assign(new Error(SENTINEL), { code: 'SQLITE_ERROR' }));
+      const answer = await call('ask', {});
+      expect(answer).toEqual({ success: false, error: INBOX_AGENT_FAILURE_MESSAGE });
+      const lines = logs.containing('[IPC] inboxAssistant:ask failed');
+      expect(lines).toHaveLength(1);
+      expect(lines[0]).toContain("code: 'SQLITE_ERROR'");
+      expect(logs.containing('sentinel')).toEqual([]);
+    });
+
+    it('answers the AI classifier\'s sentence for a failed provider call, never its body', async () => {
+      const providerError = Object.assign(new Error(`AI API error (401): {"error":{"message":"bad key ${SENTINEL}"}}`), { status: 401 });
+      h.service.ask.mockRejectedValue(providerError);
+      const answer = await call('ask', {});
+      expect(answer).toEqual({ success: false, error: classifyAIError(providerError).reason });
+      expect(JSON.stringify(answer)).not.toContain('sentinel');
+      expect(logs.containing('sentinel')).toEqual([]);
+    });
+
+    it('answers a recognised network failure with its fixed sentence', async () => {
+      h.service.chats.mockImplementation(() => { throw Object.assign(new Error(`connect ECONNREFUSED ${SENTINEL}`), { code: 'ECONNREFUSED' }); });
+      const answer = await call('chats');
+      expect(answer.success).toBe(false);
+      expect(answer.error).not.toBe(INBOX_AGENT_FAILURE_MESSAGE);
+      expect(JSON.stringify(answer)).not.toContain('sentinel');
+    });
   });
 });
 

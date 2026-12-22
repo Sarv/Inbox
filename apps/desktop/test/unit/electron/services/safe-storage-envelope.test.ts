@@ -1,3 +1,4 @@
+import { isUserFacingError } from '@sarvinbox/core';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 /**
@@ -24,6 +25,7 @@ vi.mock('electron', () => ({
   },
 }));
 
+import { FAILURE_CODES } from '../../../../../../packages/core/src/utils/user-facing-error';
 import {
   envelopeProtection,
   isEncryptedEnvelope,
@@ -89,6 +91,49 @@ describe('round trips', () => {
   it('rejects a Linux encryption operation that unexpectedly returns legacy weak v10 bytes', () => {
     h.encryptsWeakly = true;
     expect(() => asPlatform('linux', () => sealString('secret'))).toThrow('Linux secure storage did not protect this secret');
+  });
+});
+
+/**
+ * R4 review, finding 6. The refusals are fixed, actionable words, so every IPC
+ * answer shows them as written (UserFacingError) with a code. Breaks: Gmail or
+ * Sarv sign-in on Linux without a keyring (or with macOS Keychain refused)
+ * answers the channel's "Sign-in could not be completed. Try again.", which no
+ * retry can ever fix, and the reduced-security state is never named.
+ */
+describe('a refusal to save a secret is shown as written', () => {
+  const refusalOf = (run: () => unknown): unknown => {
+    try { run(); } catch (error) { return error; }
+    throw new Error('expected a refusal');
+  };
+
+  it.each([
+    ['darwin', /^macOS Keychain is unavailable\./],
+    ['win32', /^Windows secure storage is unavailable\./],
+    ['linux', /^A system keyring is required to save secrets securely\./],
+  ] as const)('on %s it is a UserFacingError with the secure-storage code', (platform, sentence) => {
+    h.available = false;
+    const error = refusalOf(() => asPlatform(platform, () => sealString('secret')));
+    expect(isUserFacingError(error)).toBe(true);
+    expect(error).toMatchObject({ code: FAILURE_CODES.SECURE_STORAGE_UNAVAILABLE, message: expect.stringMatching(sentence) });
+    // Fixed words only: nothing of the secret.
+    expect(String((error as Error).message)).not.toContain('secret"');
+  });
+
+  it('the Linux weak-encryption refusal too', () => {
+    h.encryptsWeakly = true;
+    const error = refusalOf(() => asPlatform('linux', () => sealString(FAKE_SECRET)));
+    expect(isUserFacingError(error)).toBe(true);
+    expect(error).toMatchObject({ code: FAILURE_CODES.SECURE_STORAGE_UNAVAILABLE });
+    expect((error as Error).message).not.toContain(FAKE_SECRET);
+  });
+
+  // A store's own "cannot open" wording is internal and stays a plain Error:
+  // only the save refusal is written for the person at the screen.
+  it('leaves the open-side failures as plain errors', () => {
+    const sealed = sealString('secret');
+    h.available = false;
+    expect(isUserFacingError(refusalOf(() => openString(sealed, errors)))).toBe(false);
   });
 });
 

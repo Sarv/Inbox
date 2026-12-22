@@ -15,6 +15,7 @@ import { EventBus } from '../pipeline/event-bus';
 import type { PipelineEvent, EventHandler, Unsubscribe, WorkflowResult } from '../pipeline/types';
 import type { EmailRecord } from '../types/models';
 import { logger } from '../utils/logger';
+import { UserFacingError } from '../utils/user-facing-error';
 
 import { MAX_MESSAGE_BYTES, messageBytes } from './runtime/flood-budget';
 import { networkResponseFrom } from './runtime/protocol';
@@ -51,9 +52,16 @@ import type {
 /**
  * Creates a permission error
  */
-function permissionError(permission: ExtensionPermission, operation: string): Error {
-  return new Error(
-    `Permission denied: Extension requires '${permission}' permission for operation '${operation}'`
+/**
+ * The refusal of a call the extension holds no grant for. Our own words, built
+ * from a permission id and the operation's name (CASA 6.2.1: a
+ * `UserFacingError`), so a panel is still told which grant it lacks when the
+ * host answers it — the one thing an extension's author needs from it.
+ */
+function permissionError(permission: ExtensionPermission, operation: string): UserFacingError {
+  return new UserFacingError(
+    `Permission denied: Extension requires '${permission}' permission for operation '${operation}'`,
+    { code: 'PERMISSION_DENIED' }
   );
 }
 
@@ -618,15 +626,21 @@ export class ExtensionContextImpl implements ExtensionContext {
     return this.options.networkBackend.fetch(this.manifest.id, url, networkRequestFrom(options));
   }
 
+  /**
+   * Its refusals are our own fixed words (`UserFacingError`), as
+   * `permissionError` is, so a scanner panel the host answers
+   * (`servePanelRequest`) is still told why — a stale target, revoked access,
+   * missing consent — instead of the host's generic sentence (CASA 6.2.1).
+   */
   private createSecurity(): ExtensionSecurity {
     const backend = (operation: string): ExtensionSecurityBackend => {
       this.requirePermission('security:scan-attachments', operation);
-      if (!this.securityAccessEnabled) throw new Error('Extension scanner access has been revoked');
-      if (!this.options.securityBackend) throw new Error('Antivirus scanning is unavailable');
+      if (!this.securityAccessEnabled) throw new UserFacingError('Extension scanner access has been revoked');
+      if (!this.options.securityBackend) throw new UserFacingError('Antivirus scanning is unavailable');
       return this.options.securityBackend;
     };
     const requireJobId = (jobId: string): void => {
-      if (typeof jobId !== 'string' || !jobId) throw new Error('A scan job id is required');
+      if (typeof jobId !== 'string' || !jobId) throw new UserFacingError('A scan job id is required');
     };
     return {
       getTargets: () => backend('security.getTargets').getTargets(this.manifest.id),
@@ -637,11 +651,11 @@ export class ExtensionContextImpl implements ExtensionContext {
         if (!Array.isArray(targetIds) || targetIds.length === 0 ||
             targetIds.some((id) => typeof id !== 'string' || !id) ||
             new Set(targetIds).size !== targetIds.length) {
-          throw new Error('Select distinct scan target ids');
+          throw new UserFacingError('Select distinct scan target ids');
         }
         if (options !== undefined && (!options || typeof options !== 'object' ||
             (options.includeBodyConsent !== undefined && typeof options.includeBodyConsent !== 'boolean'))) {
-          throw new Error('Invalid scan submission options');
+          throw new UserFacingError('Invalid scan submission options');
         }
         if (options?.includeBodyConsent === true) {
           this.requirePermission('security:scan-body', 'security.submit');
@@ -649,13 +663,15 @@ export class ExtensionContextImpl implements ExtensionContext {
         // Resolve target kinds from the trusted host, never from request data.
         const available = await service.getTargets(this.manifest.id);
         const selected = targetIds.map((id) => available.find((target) => target.targetId === id));
-        if (selected.some((target) => !target)) throw new Error('A scan target is unavailable or stale');
-        const unavailable = selected.find((target) => target?.unavailableReason);
-        if (unavailable) throw new Error(unavailable.unavailableReason);
+        if (selected.some((target) => !target)) throw new UserFacingError('A scan target is unavailable or stale');
+        // The trusted host's own sentence for a target it cannot scan ("Connect
+        // this account to select exact attachment parts."), never request data.
+        const unavailableReason = selected.find((target) => target?.unavailableReason)?.unavailableReason;
+        if (unavailableReason) throw new UserFacingError(unavailableReason);
         if (selected.some((target) => target?.kind === 'email-body')) {
           this.requirePermission('security:scan-body', 'security.submit');
           if (options?.includeBodyConsent !== true) {
-            throw new Error('Email body scanning requires explicit consent for this submission');
+            throw new UserFacingError('Email body scanning requires explicit consent for this submission');
           }
         }
         return backend('security.submit').submit(this.manifest.id, [...targetIds], {
@@ -775,7 +791,7 @@ export class ExtensionContextImpl implements ExtensionContext {
 
     /** Fail loudly rather than silently doing nothing when nothing is wired. */
     const require_ = (operation: string): ExtensionMailBackend => {
-      if (!backend) throw new Error(`mail.${operation} is not available in this host`);
+      if (!backend) throw new UserFacingError(`mail.${operation} is not available in this host`);
       return backend;
     };
 

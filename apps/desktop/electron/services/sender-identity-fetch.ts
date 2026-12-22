@@ -198,17 +198,42 @@ function refused(url: string, reason: SenderIdentityRefusal): FetchResponse {
   return { ok: false, status: 0, url, headers: { get: () => null }, arrayBuffer: async () => new ArrayBuffer(0) };
 }
 
-/** Send one GET to an already-checked destination and wait for its status line and headers. */
-function sendRequest(send: HttpsRequest, target: Extract<DestinationCheck, { ok: true }>, lookup: LookupFunction): {
+/** What one request sends: the brand lookups' GET, or another caller's request (the one-click unsubscribe POST). */
+export interface RequestShape {
+  method: 'GET' | 'POST';
+  headers: Record<string, string>;
+  /** Sent whole, with its Content-Length; none for a GET. */
+  body?: string;
+}
+
+const BRAND_GET: RequestShape = {
+  method: 'GET',
+  headers: { Accept: '*/*', 'Accept-Encoding': 'identity', 'User-Agent': USER_AGENT },
+};
+
+/**
+ * Send one request to an already-checked destination (`checkPublicHttpsUrl`)
+ * through `lookup` (`publicOnlyLookup`), and wait for its status line and
+ * headers. The body, if any, is the caller's to read.
+ */
+export function sendRequest(
+  send: HttpsRequest,
+  target: Extract<DestinationCheck, { ok: true }>,
+  lookup: LookupFunction,
+  shape: RequestShape = BRAND_GET,
+): {
   req: ClientRequest;
   response: Promise<IncomingMessage>;
 } {
+  const headers = shape.body === undefined
+    ? shape.headers
+    : { ...shape.headers, 'Content-Length': String(Buffer.byteLength(shape.body)) };
   const req = send({
     hostname: target.host,
     port: 443,
     path: `${target.url.pathname}${target.url.search}`,
-    method: 'GET',
-    headers: { Accept: '*/*', 'Accept-Encoding': 'identity', 'User-Agent': USER_AGENT },
+    method: shape.method,
+    headers,
     lookup,
     // A private socket per request: a pooled one could have been connected by
     // some other code without this lookup.
@@ -220,7 +245,7 @@ function sendRequest(send: HttpsRequest, target: Extract<DestinationCheck, { ok:
     // because an 'error' event with no listener would crash the main process.
     req.on('error', reject);
   });
-  req.end();
+  req.end(shape.body);
   return { req, response };
 }
 

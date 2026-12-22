@@ -1,56 +1,112 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import {
   MAX_FAILED_BODIES,
-  isRetryableBodyFetchError,
-  looksGoneFromServer,
+  isRetryableBodyFetchAnswer,
+  mayBeGoneFromServer,
   withFailedBody,
 } from '../../../../src/store/body-fetch-failures';
+
+// Changed deliberately (CASA 6.2.1): these decisions used to be made here from
+// the error's WORDS ('queue full', 'body fetch deferred', 'not found', …),
+// which meant the server's reply had to reach the window. Main now makes them
+// where the error is (electron/services/body-fetch-answer.ts, whose test keeps
+// every wording these tests used to pin) and sends two flags. These read them.
 
 // `failedBodies` is a permanent-for-the-session skip list: every later fetch
 // attempt for an id in it is dropped. So a retryable error landing in there is
 // exactly the "Unable to load email content" that only an app restart clears.
-describe('isRetryableBodyFetchError', () => {
-  it('treats the engine’s deferred signal as retryable', () => {
-    // Breaks if the wording of createDeferredFetchError changes without this
-    // matcher: a folder that would not open, or an email cooling down after
-    // timeouts, would be parked instead of retried.
-    expect(isRetryableBodyFetchError('Body fetch deferred (3 consecutive timeouts) — will retry')).toBe(true);
-    expect(isRetryableBodyFetchError('Body fetch deferred (folder "INBOX" would not open) — will retry')).toBe(true);
+describe('isRetryableBodyFetchAnswer', () => {
+  // Breaks: a deferred or shed fetch is parked instead of retried.
+  it('is true only when main flags the answer retryable', () => {
+    expect(isRetryableBodyFetchAnswer({ retryable: true })).toBe(true);
   });
 
-  it('treats a shed queue as retryable', () => {
-    expect(isRetryableBodyFetchError('Queue full')).toBe(true);
-  });
-
-  it('does NOT treat a real failure as retryable', () => {
-    // The skip list still has a job: an endless retry loop on a genuinely dead
-    // row is what it was introduced to stop.
-    expect(isRetryableBodyFetchError('No message found for UID 42')).toBe(false);
-    expect(isRetryableBodyFetchError('IMAP authentication failed')).toBe(false);
-    expect(isRetryableBodyFetchError(undefined)).toBe(false);
-    expect(isRetryableBodyFetchError('')).toBe(false);
+  // Breaks: the skip list stops doing its job — an endless retry loop on a
+  // genuinely dead row is what it was introduced to stop.
+  it('is false without the flag, whatever else the answer says', () => {
+    expect(isRetryableBodyFetchAnswer({})).toBe(false);
+    expect(isRetryableBodyFetchAnswer({ retryable: false, maybeGone: true })).toBe(false);
+    expect(isRetryableBodyFetchAnswer(undefined)).toBe(false);
+    expect(isRetryableBodyFetchAnswer(null)).toBe(false);
   });
 });
 
-describe('looksGoneFromServer', () => {
-  it('recognises the wordings that ask for a reconcile', () => {
-    for (const text of ['Not Found', 'message deleted', 'MOVED to Archive', 'no such message', 'Invalid UID']) {
-      expect(looksGoneFromServer(text)).toBe(true);
-    }
+describe('mayBeGoneFromServer', () => {
+  // Breaks: a message deleted elsewhere is never reconciled out of the list.
+  it('is true when main flags the message as maybe gone', () => {
+    expect(mayBeGoneFromServer({ maybeGone: true })).toBe(true);
   });
 
-  it('never fires on a deferred fetch', () => {
-    // A defer that read as "gone" would hand a live message to the deletion
-    // reconcile. The two classifications must not overlap.
-    const deferred = 'Body fetch deferred (folder "INBOX" would not open) — will retry';
-    expect(looksGoneFromServer(deferred)).toBe(false);
-    expect(isRetryableBodyFetchError(deferred)).toBe(true);
+  // Breaks: a defer that read as "gone" would hand a live message to the
+  // deletion reconcile. The two must not overlap even if both flags arrive.
+  it('never fires on a retryable answer', () => {
+    expect(mayBeGoneFromServer({ retryable: true, maybeGone: true })).toBe(false);
   });
 
-  it('is false for an unrelated error and for no message at all', () => {
-    expect(looksGoneFromServer('Body fetch timeout')).toBe(false);
-    expect(looksGoneFromServer(undefined)).toBe(false);
+  it('is false without the flag and for no answer at all', () => {
+    expect(mayBeGoneFromServer({})).toBe(false);
+    expect(mayBeGoneFromServer(undefined)).toBe(false);
+  });
+});
+
+/**
+ * The real store's fetchEmailBody against a scripted emails:fetchBody answer:
+ * the flags decide, and the sentence beside them is never read.
+ */
+describe('fetchEmailBody decides from the answer flags', () => {
+  afterEach(() => { vi.unstubAllGlobals(); });
+
+  async function run(answer: unknown, opts: { throws?: boolean } = {}) {
+    const fetchBody = vi.fn(async () => {
+      if (opts.throws) throw new Error('ipc broke');
+      return answer;
+    });
+    vi.stubGlobal('window', { electronAPI: { emails: { fetchBody } } });
+    const { createEmailsSlice } = await import('../../../../src/store/slices/emails-slice');
+    const syncEmails = vi.fn(async () => {});
+    const state: Record<string, any> = {
+      loadingBodies: new Set(), failedBodies: new Set(),
+      emails: [{ id: 'e1', rawBody: null, folderId: 'f1', accountId: 'a1' }],
+      threadEmails: [], searchResults: [], sectionData: {},
+      folders: [{ id: 'f1', path: 'INBOX' }], selectedFolderId: 'f1', viewAccountId: 'a1', syncEmails,
+    };
+    const set = (patch: Record<string, any>) => { Object.assign(state, patch); };
+    const slice = createEmailsSlice(set as any, (() => state) as any, {} as any);
+    await slice.fetchEmailBody('e1');
+    return { state, syncEmails };
+  }
+
+  // Breaks: a just-moved or deferred email shows "Unable to load email content"
+  // until restart (transient condition treated as permanent).
+  it('leaves a retryable failure free to be asked again', async () => {
+    const { state, syncEmails } = await run({ success: false, error: 'Queue full', retryable: true, maybeGone: true });
+    expect(state.failedBodies.has('e1')).toBe(false);
+    expect(syncEmails).not.toHaveBeenCalled();
+    expect(state.loadingBodies.has('e1')).toBe(false);
+  });
+
+  // Breaks: a dead row is fetched again on every render (retry loop), and a
+  // sentence that merely says "not found" starts a reconcile without the flag.
+  it('parks a permanent failure without reconciling unless maybeGone is set', async () => {
+    const { state, syncEmails } = await run({ success: false, error: 'Email not found' });
+    expect(state.failedBodies.has('e1')).toBe(true);
+    expect(syncEmails).not.toHaveBeenCalled();
+  });
+
+  // Breaks: a message deleted on the server stays in the list forever.
+  it('parks a maybe-gone failure and asks the guarded folder sync to reconcile', async () => {
+    const { state, syncEmails } = await run({ success: false, error: 'Could not load this message\'s content.', maybeGone: true });
+    expect(state.failedBodies.has('e1')).toBe(true);
+    expect(syncEmails).toHaveBeenCalledWith({ folders: ['INBOX'] });
+  });
+
+  // Breaks: a failed IPC call (no answer, so no flags) loops forever.
+  it('parks the email when the IPC call itself throws', async () => {
+    const { state, syncEmails } = await run(undefined, { throws: true });
+    expect(state.failedBodies.has('e1')).toBe(true);
+    expect(syncEmails).not.toHaveBeenCalled();
+    expect(state.loadingBodies.has('e1')).toBe(false);
   });
 });
 

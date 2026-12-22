@@ -40,6 +40,7 @@ import {
   buildCatalog,
   createLogger,
   errorDiagnostic,
+  failureCause,
   isNewerCompatibleRelease,
   isTrustedRegistryUrl,
   mergeRegistries,
@@ -58,6 +59,7 @@ import { app } from 'electron';
 import * as tar from 'tar';
 
 import { getExtensionManager } from '../shared';
+import { publicErrorMessage } from '../utils/ipc-failure';
 import { logPath } from '../utils/log-path';
 
 import { isAllowedArchiveEntry } from './extension-archive-rules.mjs';
@@ -113,6 +115,29 @@ export interface MarketplaceCatalog {
   registries: RegistryStatus[];
   fetchedAt: number;
 }
+
+/**
+ * The install refusals the user must be told about, as stable codes on the
+ * thrown error. The messages stay diagnostic (they name ids, versions and
+ * digests the registry supplied, so they are for app.log and tests only);
+ * `extensions:installFromRegistry` answers each code with a fixed sentence.
+ */
+export const INSTALL_REFUSAL = Object.freeze({
+  /** The registry (or the archive) asks for other permissions than the ones the user approved. */
+  PERMISSIONS_CHANGED: 'EXTENSION_PERMISSIONS_CHANGED',
+  /** The archive is not the extension or version the registry listed. */
+  ARCHIVE_MISMATCH: 'EXTENSION_ARCHIVE_MISMATCH',
+  /** The archive's bytes do not match the published checksum. */
+  CHECKSUM_MISMATCH: 'EXTENSION_CHECKSUM_MISMATCH',
+} as const);
+
+/** An install refusal carrying its {@link INSTALL_REFUSAL} code. */
+function installRefusal(code: (typeof INSTALL_REFUSAL)[keyof typeof INSTALL_REFUSAL], message: string): Error {
+  return Object.assign(new Error(message), { code });
+}
+
+/** What the Browse tab says about a registry it could not refresh (CASA 6.2.1: never the error's text). */
+export const REGISTRY_REFRESH_FAILED = 'Could not refresh this registry. Showing the last copy Sarv Inbox saved.';
 
 interface CachedRegistry {
   fetchedAt: number;
@@ -191,7 +216,7 @@ async function persistCache(): Promise<void> {
       await fsp.writeFile(temporary, JSON.stringify(cache), 'utf-8');
       await fsp.rename(temporary, target);
     } catch (error) {
-      logger.warn('Could not persist the registry cache:', error);
+      logger.warn('Could not persist the registry cache:', errorDiagnostic(error));
       // Best-effort: a leftover temp file would otherwise sit there forever.
       await fsp.rm(temporary, { force: true }).catch(() => undefined);
     }
@@ -294,7 +319,7 @@ async function fetchMirrorFirst<T>(
   try {
     return await fetchFrom(mirror);
   } catch (error) {
-    logger.warn(`Mirror ${mirror} failed (${(error as Error).message}); trying ${url}`);
+    logger.warn(`Mirror ${mirror} failed (${failureCause(error)}); trying ${url}`);
     return fetchFrom(url);
   }
 }
@@ -406,7 +431,7 @@ async function refreshStats(sourceRepo: string): Promise<StatsCacheEntry | null>
     writeCache();
     return entry;
   } catch (error) {
-    logger.debug(`Could not refresh GitHub stats for ${sourceRepo}: ${(error as Error).message}`);
+    logger.debug(`Could not refresh GitHub stats for ${sourceRepo}:`, errorDiagnostic(error));
     return cached ?? null;
   }
 }
@@ -452,13 +477,14 @@ async function loadRegistry(
     return { parsed, status: registryStatus(url, parsed, false) };
   } catch (error) {
     // Fail open: a registry we cannot reach falls back to whatever we last saw,
-    // however old. An offline user keeps their catalogue.
-    const message = (error as Error).message;
-    logger.warn(`Could not fetch registry ${url}: ${message}`);
+    // however old. An offline user keeps their catalogue. The window gets a
+    // fixed sentence (a recognised network failure's, or ours), never the
+    // error's text, which can quote a server's reply.
+    logger.warn(`Could not fetch registry ${url}:`, errorDiagnostic(error));
     const parsed = parseRegistryDocument(cached?.document ?? null, url);
     return {
       parsed,
-      status: { ...registryStatus(url, parsed, true), ok: false, error: message },
+      status: { ...registryStatus(url, parsed, true), ok: false, error: publicErrorMessage(error, REGISTRY_REFRESH_FAILED) },
     };
   }
 }
@@ -605,7 +631,8 @@ async function downloadVerified(entry: InstallableEntry): Promise<Buffer> {
   const bytes = Buffer.concat(chunks);
   const digest = createHash('sha256').update(bytes).digest('hex');
   if (digest !== entry.download.sha256) {
-    throw new Error(
+    throw installRefusal(
+      INSTALL_REFUSAL.CHECKSUM_MISMATCH,
       `${entry.id}: checksum mismatch — expected ${entry.download.sha256}, got ${digest}. Nothing was installed.`
     );
   }
@@ -682,7 +709,7 @@ async function restoreReaderChoices(
   } catch (error) {
     // The new version is installed and working; losing a preference is worth
     // recording but not worth failing the update the reader asked for.
-    logger.warn(`${previous.id}: could not carry settings across the update: ${String(error)}`);
+    logger.warn(`${previous.id}: could not carry settings across the update:`, errorDiagnostic(error));
   }
 }
 
@@ -708,7 +735,8 @@ export async function installFromRegistry(
   const offered = [...listed.permissions].sort();
   const approved = [...new Set(confirmedPermissions)].sort();
   if (offered.length !== approved.length || offered.some((permission, index) => permission !== approved[index])) {
-    throw new Error(
+    throw installRefusal(
+      INSTALL_REFUSAL.PERMISSIONS_CHANGED,
       `${extensionId} now asks for different permissions than the ones shown (${offered.join(', ')}). Review them again.`
     );
   }
@@ -733,14 +761,15 @@ export async function installFromRegistry(
     // the archive is what the host will actually load. If they disagree, the
     // user approved something other than what is about to run.
     if (manifest.id !== entry.id) {
-      throw new Error(`Archive contains "${manifest.id}", not "${entry.id}"`);
+      throw installRefusal(INSTALL_REFUSAL.ARCHIVE_MISMATCH, `Archive contains "${manifest.id}", not "${entry.id}"`);
     }
     if (manifest.version !== entry.version) {
-      throw new Error(`Archive is version ${manifest.version}, the registry offered ${entry.version}`);
+      throw installRefusal(INSTALL_REFUSAL.ARCHIVE_MISMATCH, `Archive is version ${manifest.version}, the registry offered ${entry.version}`);
     }
     const inArchive = [...(manifest.permissions ?? [])].sort();
     if (inArchive.length !== offered.length || inArchive.some((permission, index) => permission !== offered[index])) {
-      throw new Error(
+      throw installRefusal(
+        INSTALL_REFUSAL.PERMISSIONS_CHANGED,
         `Archive asks for different permissions (${inArchive.join(', ')}) than the registry listed. Nothing was installed.`
       );
     }
@@ -825,14 +854,14 @@ export async function installSystemExtensions(): Promise<void> {
       seeded.push({ id, version: installed.version });
       logger.info(`System extension "${id}" v${installed.version} installed from the bundled copy`);
     } catch (error) {
-      logger.warn(`Could not install the bundled copy of "${id}": ${(error as Error).message}`);
+      logger.warn(`Could not install the bundled copy of "${id}":`, errorDiagnostic(error));
       fromNetwork.push(id);
     }
   }
 
   // Only ask the network once, for what was not seeded and what was seeded old.
-  const catalog = await fetchCatalog().catch((error: Error) => {
-    logger.warn(`Could not reach a registry to install system extensions: ${error.message}`);
+  const catalog = await fetchCatalog().catch((error: unknown) => {
+    logger.warn('Could not reach a registry to install system extensions:', errorDiagnostic(error));
     return null;
   });
   if (!catalog) return;
@@ -850,7 +879,7 @@ export async function installSystemExtensions(): Promise<void> {
     } catch (error) {
       // One failure must not stop the rest: a first run that cannot reach
       // GitHub should still start, and try again next launch.
-      logger.warn(`Could not install system extension "${id}": ${(error as Error).message}`);
+      logger.warn(`Could not install system extension "${id}":`, errorDiagnostic(error));
     }
   }
 
@@ -865,7 +894,7 @@ export async function installSystemExtensions(): Promise<void> {
     } catch (error) {
       // The bundled copy is still installed and running; the Update button
       // offers the newer release once the registry can be reached.
-      logger.warn(`Could not upgrade the bundled copy of "${id}" to v${entry.version}: ${(error as Error).message}`);
+      logger.warn(`Could not upgrade the bundled copy of "${id}" to v${entry.version}:`, errorDiagnostic(error));
     }
   }
 }

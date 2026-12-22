@@ -19,6 +19,7 @@ import {
   windowOfSender,
   type ExternalLinkOutcome,
 } from '../services/external-link-gate';
+import { ipcFailure } from '../utils/ipc-failure';
 
 const logger = createLogger('app-handlers');
 
@@ -79,8 +80,8 @@ export function registerAppHandlers(): void {
       logger.info(`[Diagnostics] crash reports ${enabled ? 'enabled' : 'disabled'}`);
       return { success: true };
     } catch (error) {
-      logger.warn('[Diagnostics] crash-report preference not saved:', (error as Error).message);
-      return { success: false, error: (error as Error).message };
+      // The write error's text names the file it could not write.
+      return ipcFailure('diagnostics:setCrashReports', error, 'Your crash-report choice could not be saved. Try again.');
     }
   });
 

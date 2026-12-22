@@ -5,7 +5,16 @@ import { pathToFileURL } from 'node:url';
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { ExternalOpenService, MAX_EXTERNAL_ICS_BYTES, MAX_EXTERNAL_OPEN_QUEUE, parseExternalMailto, readExternalCalendarFile } from '../../../../electron/services/external-open-service';
+import {
+  CALENDAR_FILE_ERROR_MESSAGE,
+  CALENDAR_FILE_ERROR_TITLE,
+  calendarFileErrorBox,
+  ExternalOpenService,
+  MAX_EXTERNAL_ICS_BYTES,
+  MAX_EXTERNAL_OPEN_QUEUE,
+  parseExternalMailto,
+  readExternalCalendarFile,
+} from '../../../../electron/services/external-open-service';
 import { relaunchOptions } from '../../../../electron/utils/release-debug-guard';
 
 const ics = 'BEGIN:VCALENDAR\r\nVERSION:2.0\r\nEND:VCALENDAR\r\n';
@@ -73,6 +82,40 @@ describe('bounded local .ics reading', () => {
   });
 });
 
+// CASA 6.2.1: the box for a calendar file that could not be opened. What
+// breaks if this block fails: a release shows the user an error's own text —
+// which for a file the system could not read quotes the file's full path, and
+// so the user's name — or a developer loses the real reason in a dev build.
+describe('the calendar file error box', () => {
+  const pathError = Object.assign(new Error("EACCES: permission denied, open '/Users/alice-sentinel/Downloads/board.ics'"), { code: 'EACCES' });
+
+  // THE finding: main.ts showed `error.message` in a release.
+  it('shows one fixed sentence in a release, whatever the error says', () => {
+    for (const error of [pathError, new Error('The calendar file must contain valid UTF-8 text.'), 'thrown string', null]) {
+      const box = calendarFileErrorBox(error, true);
+      expect(box).toEqual({ title: CALENDAR_FILE_ERROR_TITLE, message: CALENDAR_FILE_ERROR_MESSAGE });
+      expect(box.message).not.toContain('alice-sentinel');
+    }
+    expect(CALENDAR_FILE_ERROR_MESSAGE).toBe('Sarv Inbox could not open this calendar file. Choose a valid .ics calendar file on this computer, smaller than 1 MB.');
+  });
+
+  // A real refusal from the reader, end to end: still the fixed sentence.
+  it('shows the fixed sentence for a file the reader refused', async () => {
+    const error = await readExternalCalendarFile('/tmp/alice-sentinel.txt').catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(Error);
+    expect(calendarFileErrorBox(error, true).message).toBe(CALENDAR_FILE_ERROR_MESSAGE);
+  });
+
+  // Breaks: a developer opening a broken .ics in a dev build is told only
+  // that it failed, not why.
+  it("shows the error's own text in a dev build, and the fixed sentence when there is none", () => {
+    expect(calendarFileErrorBox(pathError, false).message).toBe(pathError.message);
+    expect(calendarFileErrorBox(new Error(''), false).message).toBe(CALENDAR_FILE_ERROR_MESSAGE);
+    expect(calendarFileErrorBox('thrown string', false).message).toBe(CALENDAR_FILE_ERROR_MESSAGE);
+    expect(calendarFileErrorBox(pathError, false).title).toBe('Calendar file could not be opened');
+  });
+});
+
 describe('OS launch request queue', () => {
   let next: number;
   const create = () => new ExternalOpenService({ createId: () => `request-${++next}`, readCalendarFile: vi.fn().mockResolvedValue({ text: ics, filename: 'meeting.ics' }) });
@@ -91,6 +134,14 @@ describe('OS launch request queue', () => {
     const intent = service.getPendingOpen(); if (intent?.kind === 'compose') intent.to.push('injected@example.com');
     expect(service.getPendingOpen()).toMatchObject({ to: ['a@example.com'] });
     service.acknowledgeOpen(intent!.id); expect(service.enqueueUrl('mailto:a@example.com')).toBe(true);
+  });
+
+  // Breaks: a bad id from the window clears a pending request, or the refusal
+  // is not worded for the user (a UserFacingError keeps its words over IPC).
+  it.each([undefined, '', 7, 'x'.repeat(201)])('refuses an invalid acknowledgement %j without touching the queue', (id) => {
+    const service = create(); service.enqueueUrl('mailto:a@example.com');
+    expect(() => service.acknowledgeOpen(id)).toThrow(expect.objectContaining({ name: 'UserFacingError', message: 'Choose a valid pending application request.' }));
+    expect(service.getPendingOpen()).toMatchObject({ id: 'request-1' });
   });
 
   it('keeps the request if a closed/loading renderer cannot receive notification', () => {

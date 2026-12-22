@@ -12,9 +12,11 @@
  * touching a database (see apps/desktop/electron/services/smoke-test.ts). That
  * Electron must be the exact version apps/desktop/package.json pins.
  *
- * It is then launched a second time with `--remote-debugging-port=0`, which a
- * release must refuse (exit 78, release-debug-boot.ts; CASA 6.2.1): a build
- * that starts with a debugger port open fails the release here.
+ * It is then launched once more for each switch in REFUSED_LAUNCHES
+ * (`--remote-debugging-port=0`, CASA 6.2.1; `--ignore-certificate-errors`,
+ * CASA 4.1.2), which a release must refuse (exit 78, release-debug-boot.ts):
+ * a build that starts with a debugger port open, or with certificate checks
+ * off, fails the release here.
  *
  * Usage:
  *   node scripts/smoke-launch.mjs <path-to-app-binary> [--timeout=120]
@@ -33,11 +35,12 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import {
+  REFUSED_LAUNCHES,
   SMOKE_TEST_OK_MARKER,
-  debugRefusalLaunchArgs,
-  evaluateDebugRefusalRun,
+  evaluateRefusalRun,
   evaluateSmokeRun,
   expectedElectronVersion,
+  refusalLaunchArgs,
   smokeLaunchArgs,
 } from './lib/smoke-run.mjs';
 
@@ -113,18 +116,21 @@ async function run(binary, timeoutMs) {
     }
     console.log(`OK: ${reason} (${SMOKE_TEST_OK_MARKER})`);
 
-    // CASA 6.2.1: the packaged release must refuse to start with a debugging
-    // switch (apps/desktop/electron/release-debug-boot.ts). Proven here, on
-    // each platform's own build, rather than assumed from a unit test.
-    const refusal = await launch(binary, debugRefusalLaunchArgs(process.platform), join(scratch, 'refusal'), timeoutMs);
-    const refused = evaluateDebugRefusalRun(refusal);
-    if (!refused.ok) {
-      reportFailure(binary, refused.reason, refusal.output);
-      console.error('Do not publish this build: a release that accepts --remote-debugging-port');
-      console.error('hands a debugger the window that holds the whole IPC bridge.');
-      return 1;
+    // CASA 6.2.1 and 4.1.2: the packaged release must refuse to start with a
+    // debugging switch, and with a switch that turns certificate checks off
+    // (apps/desktop/electron/release-debug-boot.ts). Proven here, on each
+    // platform's own build, rather than assumed from a unit test.
+    for (const [index, refusedLaunch] of REFUSED_LAUNCHES.entries()) {
+      const refusal = await launch(binary, refusalLaunchArgs(process.platform, refusedLaunch), join(scratch, `refusal-${index}`), timeoutMs);
+      const refused = evaluateRefusalRun(refusal, refusedLaunch);
+      if (!refused.ok) {
+        reportFailure(binary, refused.reason, refusal.output);
+        console.error(`Do not publish this build: a release that accepts ${refusedLaunch.name}`);
+        console.error(`${refusedLaunch.risk}.`);
+        return 1;
+      }
+      console.log(`OK: ${refused.reason}`);
     }
-    console.log(`OK: ${refused.reason}`);
     return 0;
   } finally {
     rmSync(scratch, { recursive: true, force: true });

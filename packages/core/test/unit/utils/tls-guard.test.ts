@@ -28,13 +28,15 @@ import { describe, expect, it } from 'vitest';
 //     (which can accept a certificate Chromium refused) — nowhere;
 //   - Chromium switches that skip verification (`ignore-certificate-errors`,
 //     its `-spki-list` form, `allow-insecure-localhost`, `ignore-ssl-errors`)
-//     or lower the protocol floor (`ssl-version-min`) — nowhere;
+//     or lower the protocol floor (`ssl-version-min`) — nowhere, except NAMED
+//     as an entry of the release guard's refused list (1.5.4), never passed;
 //   - extra trust anchors for the whole process (`NODE_EXTRA_CA_CERTS`,
 //     `SSL_CERT_FILE` / `SSL_CERT_DIR`, `tls.setDefaultCACertificates`,
-//     `addCACert`) — nowhere, the release guard included: a NODE_EXTRA_CA_CERTS
-//     the machine's administrator set is honoured like the OS store (1.5.3,
-//     release-debug-guard.ts), but the app never names or sets one of its
-//     own; and a `ca` option (`ca:`, `ca =`) only in tls.ts,
+//     `addCACert`) — nowhere, the release guard included. (A packaged release
+//     ignores an administrator's NODE_EXTRA_CA_CERTS anyway: with the
+//     nodeOptions fuse off, Electron drops it before the app's first line —
+//     measured, see release-debug-guard.ts.) And a `ca` option (`ca:`, `ca =`)
+//     only in tls.ts,
 //     where it is the user's approved certificate and nothing else. (The
 //     certificate inspection needs none: it verifies nothing by design.);
 //   - the TLS version: `minVersion` / `maxVersion` only ever 'TLSv1.2' or
@@ -52,14 +54,27 @@ const INSPECTION = 'packages/core/src/utils/certificate-inspection.ts';
  * The release guard (CASA 6.2.1) NAMES `NODE_TLS_REJECT_UNAUTHORIZED` because
  * its job is to clear it: listing that name is allowed there, setting it is
  * not. Changed deliberately (1.5.3 review): it also used to name
- * `NODE_EXTRA_CA_CERTS`, to refuse to start with it; a release now honours an
- * administrator's NODE_EXTRA_CA_CERTS, so no product line names it at all.
+ * `NODE_EXTRA_CA_CERTS`, to refuse to start with it; it no longer does, so no
+ * product line names it at all (a packaged release never sees that variable:
+ * the nodeOptions fuse makes Electron drop it).
+ * Changed deliberately (1.5.4, CASA 4.1.2): the release guard now also NAMES
+ * the Chromium switches that skip verification, because its job is to refuse
+ * a launch that carries one — as keys of RELEASE_REFUSED_SECURITY_SWITCHES and
+ * nowhere else in it; passing one is still forbidden there too.
  */
 const RELEASE_GUARD = 'apps/desktop/electron/utils/release-debug-guard.ts';
 /** A line that writes an environment variable (`process.env.X = …`, `process.env['X'] = …`). */
 const ASSIGNS_ENV = /process\.env\s*(?:\.|\[)[^=]*=(?!=)/;
 /** Only the release guard may name a variable, and only without writing it. */
 const namesOnlyInReleaseGuard = (rel: string, line: string): boolean => rel === RELEASE_GUARD && !ASSIGNS_ENV.test(line);
+/**
+ * An entry of a switch-to-description list, and nothing else on the line:
+ * `  'ignore-certificate-errors': 'Chromium accepts …',`. A call that passes a
+ * switch (`appendSwitch('…')`, `args.push('--…')`) never starts this way.
+ */
+const LIST_ENTRY = /^\s*'[a-z0-9-]+':\s*['"`]/;
+/** Only the release guard may name a verification-skipping switch, and only as an entry of its refused list. */
+const listsRefusedSwitchInReleaseGuard = (rel: string, line: string): boolean => rel === RELEASE_GUARD && LIST_ENTRY.test(line);
 
 function sourceFiles(dir: string): string[] {
   const out: string[] = [];
@@ -135,7 +150,8 @@ const RULES: readonly GuardRule[] = [
   },
   {
     name: 'no Chromium switch that skips verification or lowers the protocol floor',
-    offends: (_rel, line) => /ignore-certificate-errors|allow-insecure-localhost|ignore-ssl-errors|ssl-version-min/.test(line),
+    offends: (rel, line) => /ignore-certificate-errors|allow-insecure-localhost|ignore-ssl-errors|ssl-version-min/.test(line)
+      && !listsRefusedSwitchInReleaseGuard(rel, line),
   },
   {
     name: 'no process-wide extra trust anchors',
@@ -285,15 +301,47 @@ describe('the guard recognises every forbidden form', () => {
   });
 
   // Changed deliberately (1.5.3 review): the release guard used to be allowed
-  // to name NODE_EXTRA_CA_CERTS, to refuse it. A release now honours the
-  // administrator's variable, so the exception is gone. Breaks: product code —
-  // the release guard included — reads, lists or sets an extra trust anchor
-  // of its own again.
+  // to name NODE_EXTRA_CA_CERTS, to refuse it; the exception is gone (a
+  // packaged release never has the variable: the nodeOptions fuse makes
+  // Electron drop it). Breaks: product code — the release guard included —
+  // reads, lists or sets an extra trust anchor of its own again.
   it('lets no file name the extra-trust-anchor variables, the release guard included', () => {
     expect(offences(RELEASE_GUARD, "  NODE_EXTRA_CA_CERTS: 'a CA every connection then trusts',")).not.toEqual([]);
     expect(offences(RELEASE_GUARD, "  if (variables.includes('NODE_EXTRA_CA_CERTS')) {")).not.toEqual([]);
     expect(offences(RELEASE_GUARD, "process.env['NODE_EXTRA_CA_CERTS'] = caPath;")).not.toEqual([]);
     expect(offences(RELEASE_GUARD, "const bundle = process.env.SSL_CERT_FILE;")).not.toEqual([]);
+  });
+
+  // THE 1.5.4 exception (CASA 4.1.2): the release guard refuses a launch with
+  // --ignore-certificate-errors and its kin, so it must be able to list them.
+  // Breaks: the guard cannot name the switches it refuses — or the exception
+  // grows into a way to PASS one, from the guard or from any other file.
+  it('lets only the release guard list a verification-skipping switch, and only as a list entry', () => {
+    for (const line of [
+      "  'ignore-certificate-errors': 'Chromium accepts any certificate',",
+      "  'ignore-certificate-errors-spki-list': \"Chromium accepts any certificate whose key is listed\",",
+      "  'allow-insecure-localhost': 'a window accepts any certificate from this computer',",
+    ]) {
+      expect(offences(RELEASE_GUARD, line)).toEqual([]);
+      expect(offences(ELSEWHERE, line)).not.toEqual([]);
+    }
+    for (const line of [
+      "app.commandLine.appendSwitch('ignore-certificate-errors');",
+      "  app.commandLine.appendSwitch('allow-insecure-localhost'); // 'x': 'y'",
+      "args.push('--ignore-certificate-errors');",
+      "const refused = ['ignore-certificate-errors'];",
+      "  ignoreCertificateErrors: 'ignore-certificate-errors',",
+    ]) {
+      expect(offences(RELEASE_GUARD, line), line).not.toEqual([]);
+    }
+  });
+
+  // Breaks: the exception names a file that moved, and the guard's real list
+  // entries start failing the scan — or the scan stops looking at that file.
+  it('sees the release guard list the certificate switches it refuses', () => {
+    const guardLines = productLines().filter(({ rel }) => rel === RELEASE_GUARD).map(({ line }) => line);
+    expect(guardLines.some((line) => line.includes("'ignore-certificate-errors':"))).toBe(true);
+    expect(guardLines.some((line) => line.includes("'allow-insecure-localhost':"))).toBe(true);
   });
 
   // A comment that names a forbidden form (as this file's header does) is not code.

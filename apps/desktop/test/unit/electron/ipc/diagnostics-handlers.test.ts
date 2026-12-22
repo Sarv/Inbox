@@ -22,7 +22,9 @@ vi.mock('fs', async () => {
   return { ...actual, readFileSync: (p: string, ...rest: unknown[]) =>
     (String(p).endsWith('package.json') ? '{"version":"0.0.0"}' : (actual.readFileSync as any)(p, ...rest)) };
 });
-vi.mock('@sarvinbox/core', () => ({
+vi.mock('@sarvinbox/core', async () => ({
+  // The real error helpers: a failure's answer and its log line are built from them.
+  ...(await import('../../../helpers/core-log-helpers')),
   createLogger: () => ({ info: () => {}, warn: () => {}, error: () => {}, debug: () => {} }),
 }));
 vi.mock('../../../../electron/sentry', () => ({
@@ -69,7 +71,8 @@ describe('diagnostics IPC', () => {
   // after the failed save (write-then-flip), not just the error reply.
   it('reports a failed save instead of claiming success', () => {
     h.writeThrows = true;
-    expect(call('diagnostics:setCrashReports', false)).toEqual({ success: false, error: 'EACCES' });
+    // Changed deliberately (CASA 6.2.1): this used to return the error's message ("EACCES", which can name the file).
+    expect(call('diagnostics:setCrashReports', false)).toEqual({ success: false, error: 'Your crash-report choice could not be saved. Try again.' });
     expect(call('diagnostics:getCrashReports')).toEqual({ success: true, data: 'unasked' });
   });
 });

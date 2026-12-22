@@ -11,6 +11,16 @@ import type { EmailThread } from '../utils/thread-utils';
 /** Why a connect was refused before any credential was sent. */
 export type SecurityRefusalCode = 'STARTTLS_UNAVAILABLE' | 'CERTIFICATE_UNTRUSTED' | 'PLAINTEXT_NOT_ALLOWED';
 
+/** A password main's vault refused to save (see ConnectionSlice.secretsNotSaved). */
+export interface SecretNotSaved {
+  accountId: string;
+  kind: 'imap' | 'smtp';
+  /** Main's own sentence when the refusal named a cause (a locked keychain), else null. */
+  detail: string | null;
+  /** Refused while the account was being added: a retry may sign in again to renew main's add proof. */
+  adding: boolean;
+}
+
 export type ComposeMode = 'new' | 'reply' | 'replyAll' | 'forward';
 
 export interface ComposeState {
@@ -122,6 +132,17 @@ export interface ConnectionSlice {
   /** Set when a removal FAILS: `{ id, message }`. The row re-enables and shows
    *  the message; cleared when that account's removal is retried or succeeds. */
   accountActionError: { id: string; message: string } | null;
+  /**
+   * Passwords main's vault did not take this session:
+   * the account works until the app quits, then asks for it again. One entry
+   * per account and kind; a later successful save removes it. Never the
+   * password itself — `retrySecretSaves` takes it from the in-memory config.
+   */
+  secretsNotSaved: SecretNotSaved[];
+  /** Ask main's vault again for every entry above; resolves true once all are saved. */
+  retrySecretSaves: () => Promise<boolean>;
+  /** Stop showing the entries above (the passwords stay unsaved). */
+  dismissSecretsNotSaved: () => void;
   checkingConnection: boolean;
   connectionStatus: ConnectionStatus;
   showConnectedMessage: boolean;
@@ -416,6 +437,11 @@ export interface PendingDelete {
   folderId: string | null;
   timeoutId: number;
   inTrash: boolean;
+  /**
+   * The view the row was taken out of: a delete main refuses after the undo
+   * window puts the row back only while that same view is still showing.
+   */
+  viewKey?: string;
 }
 
 export interface EmailActionsSlice {
@@ -501,6 +527,8 @@ export interface SearchAISlice {
   aiBoxActiveTab: string;
   aiProcessing: boolean;
   aiProcessingProgress: AIProcessingProgress | null;
+  /** Why the last manual run did not start: main's sentence, shown under "Start Processing". */
+  aiProcessingError: string | null;
   aiCategoryCountsLastUpdate: number;
 
   /** Active quick-filter applied to the sectioned inbox (unread / read / starred /

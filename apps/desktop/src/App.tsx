@@ -1,5 +1,6 @@
 import { errorDiagnostic } from '@sarvinbox/core/error-diagnostic';
 import { escapeHtml } from '@sarvinbox/core/html-escape';
+import { hostForLog } from '@sarvinbox/core/log-text';
 import { createLogger } from '@sarvinbox/core/logger';
 import { useEffect, useState, useCallback, useRef } from 'react';
 import { useShallow } from 'zustand/react/shallow';
@@ -33,6 +34,7 @@ import { InAppNotification } from './components/InAppNotification';
 import { NoAccountEmptyState } from './components/NoAccountEmptyState';
 import { OAuthSessionBanner } from './components/OAuthSessionBanner';
 import { Onboarding } from './components/onboarding/Onboarding';
+import { PasswordNotSavedBanner } from './components/PasswordNotSavedBanner';
 import { ReauthBanner } from './components/ReauthBanner';
 import { Security } from './components/security/Security';
 import { SecurityStatusBanner } from './components/SecurityStatusBanner';
@@ -53,7 +55,7 @@ import { useAssistantShortcutGate } from './hooks/useAssistantShortcutGate';
 import { useKeyboardShortcuts } from './hooks/useKeyboardShortcuts';
 import { useNotificationBridge } from './hooks/useNotificationBridge';
 import { AI_ASSIST_CHANGED_EVENT, loadAgentSettings, pushAgentSettingsToBackend, pushCategoryLabelSetting } from './services/agent-settings';
-import { makeAICompletion, hydrateAiSecrets, syncAIProviderToMain, pruneOrphanedOAuthProviders } from './services/ai-service';
+import { makeAICompletion, hydrateAiSecrets, syncAIProviderToMain, pruneOrphanedOAuthProvidersAtStartup } from './services/ai-service';
 import { installEnrichmentBatchListener } from './services/contact-enrichment-service';
 import { removeFirstSplitJob, startFirstSplitJob } from './services/first-split/job';
 import { suspendOnboardingAI } from './services/onboarding-ai-choice';
@@ -61,7 +63,7 @@ import { isOnboardingPending } from './services/onboarding-progress';
 import { ensureSarvAiProvider } from './services/sarv-ai-auto-register';
 import { requestConfirm } from './store/confirm-service';
 import { useEmailStore } from './store/email-store';
-import { migrateCredentialsToVault, canonicalizeAccountIds } from './store/helpers';
+import { migrateCredentialsToVault, canonicalizeAccountIds, isSignInRefused } from './store/helpers';
 import { refreshVisibleViewForFolder } from './store/slices/sync-slice';
 import type { InboxAssistantSource } from './types/inbox-assistant';
 import type { LocalCalendarOpenEvent } from './types/local-calendar';
@@ -388,8 +390,9 @@ function App() {
     console.log('[App] Component mounted');
     console.log('[App] Connected:', connected);
     console.log('[App] Checking Connection:', checkingConnection);
-    console.log('[App] IMAP Config exists:', !!imapConfig);
-    console.log('[App] IMAP Config:', imapConfig ? { host: imapConfig.host, username: imapConfig.username } : 'null');
+    // The server only: the user name is the user's own address, and a release
+    // forwards this line to app.log.
+    connectionLog.info(`Saved IMAP config: ${imapConfig ? hostForLog(imapConfig.host) : 'none'}`);
 
     // Auto-connect on mount if credentials exist
     const autoConnect = async () => {
@@ -449,8 +452,10 @@ function App() {
       // an account deleted by an older build leaves the provider behind and the
       // extraction/body-rewrite loop retries a dead OAuth session forever, locking
       // up the UI. Re-sync the main pipeline gate only when something was pruned.
+      // A provider whose sign-in main still holds is kept: a Sarv sign-in made
+      // only for AI has no mailbox.
       try {
-        const pruned = pruneOrphanedOAuthProviders(useEmailStore.getState().accounts);
+        const pruned = await pruneOrphanedOAuthProvidersAtStartup(useEmailStore.getState().accounts);
         if (pruned > 0) void syncAIProviderToMain();
       } catch (e) {
         console.warn('[App] orphaned AI provider prune failed (continuing):', (e as Error)?.message ?? e);
@@ -481,8 +486,8 @@ function App() {
           // forced a full re-login on the next launch after any flaky
           // connect. For transient errors we keep the creds; the
           // focus/online/IDLE reconnect paths retry on their own.
-          const msg = String((error as Error)?.message || error).toLowerCase();
-          const authRejected = /authenticationfailed|invalid credentials|invalid login|password not accepted|application-specific password|invalid_grant|unauthorized|\b40[13]\b|auth\w*\s*fail/.test(msg);
+          // Told by main's code (AUTH_REFUSED), never the error's words.
+          const authRejected = isSignInRefused(error);
           // NEVER delete the saved credentials. On a genuine auth rejection
           // flag for re-auth (shows the dialog, pre-fillable); on a transient
           // failure just keep them and let the reconnect paths retry — the
@@ -513,13 +518,11 @@ function App() {
             console.log('[App] No saved credentials found, showing connection dialog');
           }
         } catch (error) {
-          const msg = String((error as Error)?.message || error).toLowerCase();
-          const authRejected = /authenticationfailed|invalid credentials|invalid login|password not accepted|application-specific password|invalid_grant|unauthorized|\b40[13]\b|auth\w*\s*fail/.test(msg);
-          if (authRejected) {
+          if (isSignInRefused(error)) {
             console.warn('[App] Recovered credentials rejected — clearing them');
             window.electronAPI.imap.clearSavedConfig?.().catch(() => {});
           } else {
-            console.log('[App] Recovery connect failed transiently — will retry:', msg);
+            console.log('[App] Recovery connect failed transiently — will retry');
           }
         }
       }
@@ -1007,6 +1010,9 @@ function App() {
         {/* Security warning — only shows if the OS keychain is unavailable and
             credentials can't be encrypted at rest (never on macOS/Windows). */}
         <SecurityStatusBanner />
+        {/* A password typed this session that the vault refused to save: it
+            works until the app quits, then is asked for again. */}
+        <PasswordNotSavedBanner />
         {/* AI inactive banner — "Fix" jumps to AI provider settings, where a
             passing Test reactivates AI. */}
         <AIStatusBanner onFix={() => requestSection('ai-settings', () => setAiSettingsInitialTab('providers'))} />

@@ -1,4 +1,4 @@
-import { addTag, hasTag, removeTag, setEmailReadFlag } from '@sarvinbox/core';
+import { addTag, hasTag, removeTag, setEmailReadFlag, UserFacingError } from '@sarvinbox/core';
 
 type QueueResult = 'success' | 'queued' | 'failed';
 type ReadStorage = Parameters<typeof setEmailReadFlag>[0] & {
@@ -51,7 +51,7 @@ async function changeAssistantFlag(
   target: AssistantReadTarget, emailIds: string[], flag: 'read' | 'starred', read: boolean,
 ): Promise<AssistantReadReceipt> {
   if (typeof read !== 'boolean' || !Array.isArray(emailIds) || emailIds.length > 2_000
-    || emailIds.some(id => typeof id !== 'string' || !id || id.length > 500)) throw new Error(`Invalid ${flag === 'read' ? 'read' : 'star'} action.`);
+    || emailIds.some(id => typeof id !== 'string' || !id || id.length > 500)) throw new UserFacingError(`Invalid ${flag === 'read' ? 'read' : 'star'} action.`);
   await target.assertCurrent();
   const receipt: AssistantReadReceipt = { appliedIds: [], queuedIds: [], failedIds: [] };
   const groups = new Map<string, Array<{ id: string; uid: number }>>();
@@ -74,13 +74,13 @@ async function changeAssistantFlag(
   for (const [path, items] of groups) {
     try {
       await target.assertCurrent();
-      if (!target.engine) throw new Error('This account is not ready to save changes for sync.');
+      if (!target.engine) throw new UserFacingError('This account is not ready to save changes for sync.');
       const uids = items.map(item => item.uid);
       const engine = target.engine;
       const queue = flag === 'read' ? (read ? engine.bulkMarkAsRead : engine.bulkMarkAsUnread) : (read ? engine.bulkStar : engine.bulkUnstar);
-      if (!queue) throw new Error('This account cannot save star changes for sync.');
+      if (!queue) throw new UserFacingError('This account cannot save star changes for sync.');
       const result = await queue.call(engine, path, uids);
-      if (result === 'failed') throw new Error('Could not save the change for sync.');
+      if (result === 'failed') throw new UserFacingError('Could not save the change for sync.');
       await target.assertCurrent();
       for (const item of items) {
         try {

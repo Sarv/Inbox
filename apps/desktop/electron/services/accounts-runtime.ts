@@ -13,7 +13,7 @@ import { createHash } from 'crypto';
 import { existsSync, readdirSync, readFileSync, renameSync, unlinkSync, statSync, openSync, readSync, closeSync } from 'fs';
 import { join } from 'path';
 
-import { accountLogLabel, failureCause, redactAccountIds, SyncEngine, createLogger } from '@sarvinbox/core';
+import { accountLogLabel, failureCause, redactAccountIds, SyncEngine, createLogger, UserFacingError } from '@sarvinbox/core';
 import { SHARED_CONTACTS_FILE, SQLiteStorage } from '@sarvinbox/storage-node';
 import { app } from 'electron';
 
@@ -425,10 +425,10 @@ export async function rekeyAccount(oldId: string, newId: string): Promise<void> 
   const from = mailLocation(oldId, primary);
   const to = mailLocation(newId, primary);
   if (from !== 'none' && to !== 'none') {
-    throw new Error('Both ids already have a mail database, so neither was moved.');
+    throw new UserFacingError('Both ids already have a mail database, so neither was moved.');
   }
   if (from === 'file' && getAccountRuntime(oldId)?.storage) {
-    throw new Error('The account is open; its id changes at the next start.');
+    throw new UserFacingError('The account is open; its id changes at the next start.');
   }
 
   registerRekeyedAccount(source, newId);

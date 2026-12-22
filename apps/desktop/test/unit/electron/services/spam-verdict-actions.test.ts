@@ -216,6 +216,29 @@ describe('applyUserSpamVerdict — what reaches the log', () => {
   });
 });
 
+describe('applyUserSpamVerdict — failures of the verdict store and the server move', () => {
+  // Breaks: the stored-verdict failure or the IMAP move's failure is logged with
+  // the error itself, whose message can quote the server's reply or the mail
+  // (the subject in a refused COPY, the sender). Its class and code instead.
+  it('logs them by class and code, without the error text', async () => {
+    const SENTINEL = 'sentinel-server-reply';
+    const h = harness(email());
+    (h.storage.setSpamUserVerdict as ReturnType<typeof vi.fn>).mockRejectedValue(new Error(`${SENTINEL} store`));
+    h.queue.moveToSpam.mockRejectedValue(Object.assign(new Error(`NO [TRYCREATE] ${SENTINEL}`), { code: 'TRYCREATE' }));
+    const logs = captureLogs({ setLogSink, setLogLevel, getLogLevel });
+    try {
+      expect(await applyUserSpamVerdict(h.deps, 'e1', 'spam')).toMatchObject({ success: true });
+      await new Promise((resolve) => setImmediate(resolve));
+
+      expect(logs.containing(SENTINEL)).toEqual([]);
+      expect(logs.containing('could not store the verdict for e1')).toHaveLength(1);
+      expect(logs.containing('IMAP move (spam) failed')).toEqual([expect.stringContaining('TRYCREATE')]);
+    } finally {
+      logs.stop();
+    }
+  });
+});
+
 describe('trust — "I trust this sender" and its undoing', () => {
   // Regression: reporting a sender you had trusted is a change of mind. If
   // the trust stayed, their next message would bypass the filter again —

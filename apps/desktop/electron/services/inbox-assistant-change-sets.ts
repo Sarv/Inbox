@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 
-import { classifyFolder, existingCategoryClassification, hasTag, parseAttachmentNames, type AiActionKind, type ContactRecord, type EmailRecord, type FolderRecord } from '@sarvinbox/core';
+import { classifyFolder, existingCategoryClassification, hasTag, parseAttachmentNames, UserFacingError, type AiActionKind, type ContactRecord, type EmailRecord, type FolderRecord } from '@sarvinbox/core';
 
 import type { InboxAssistantActionMode } from '../../src/types/inbox-assistant';
 import type {
@@ -532,7 +532,8 @@ async function grouped(
   return outcome;
 }
 
-export class InboxAgentChangeError extends Error {
+/** A refusal written for the user: shown as it is (CASA 6.2.1, `UserFacingError`). */
+export class InboxAgentChangeError extends UserFacingError {
   constructor(message: string) {
     super(message);
     this.name = 'InboxAgentChangeError';

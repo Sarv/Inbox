@@ -1,5 +1,5 @@
 import { authenticationFailed } from '@sarv-in/mailguard';
-import { accountLogLabel, classifyFolder, createLogger, getEventBus, hasTag, sanitizeIcsText, type EmailRecord } from '@sarvinbox/core';
+import { accountLogLabel, classifyFolder, createLogger, errorDiagnostic, getEventBus, hasTag, sanitizeIcsText, UserFacingError, type EmailRecord } from '@sarvinbox/core';
 import type Database from 'better-sqlite3';
 
 import { findStorageForEmail, getAccountIdForStorage, getAllAccountRuntimes, getMainWindow, getSyncEngineFor } from '../shared';
@@ -53,9 +53,9 @@ export class CalendarMailSync {
 
   async process(accountId: string, emailId: string, fetchIfNeeded = false): Promise<void> {
     const target = await this.deps.resolve(accountId, emailId);
-    if (!target) throw new Error('The invitation account is not available yet.');
+    if (!target) throw new UserFacingError('The invitation account is not available yet.');
     const { email, folder } = target;
-    if (!folder) throw new Error('The invitation folder is not available yet.');
+    if (!folder) throw new UserFacingError('The invitation folder is not available yet.');
     const kind = classifyFolder(folder);
     if (kind === 'spam' || kind === 'trash' || kind === 'sent' || kind === 'drafts' || hasTag(email.tags || '', 'spam')) {
       throw new BlockedCalendarMail('Invitations in Spam, Trash, Sent or Drafts do not update your calendar.');
@@ -94,7 +94,7 @@ export class CalendarMailSync {
           const state = error instanceof BlockedCalendarMail ? 'blocked' : error instanceof InvalidCalendarMail ? 'ignored' : 'pending';
           this.database().prepare('UPDATE local_calendar_mail_work SET state=?,attempts=attempts+1,next_attempt=? WHERE account_id=? AND email_id=?')
             .run(state, this.clock() + Math.min(30 * 60_000, 30_000 * 2 ** Math.min(row.attempts, 6)), row.accountId, row.emailId);
-          log.debug('Calendar invitation deferred or ignored', accountLogLabel(row.accountId), row.emailId, error instanceof Error ? error.message : 'Unavailable');
+          log.debug('Calendar invitation deferred or ignored', accountLogLabel(row.accountId), row.emailId, errorDiagnostic(error));
         }
       }
     } finally { this.draining = false; }
@@ -103,8 +103,9 @@ export class CalendarMailSync {
   stop(): void { this.stopped = true; }
 }
 
-class InvalidCalendarMail extends Error {}
-class BlockedCalendarMail extends Error {}
+// Fixed sentences for the user (the invitation card shows them, CASA 6.2.1).
+class InvalidCalendarMail extends UserFacingError {}
+class BlockedCalendarMail extends UserFacingError {}
 let singleton: CalendarMailSync | undefined;
 export function getCalendarMailSync(): CalendarMailSync {
   if (!singleton) singleton = new CalendarMailSync({
@@ -121,7 +122,7 @@ export function getCalendarMailSync(): CalendarMailSync {
       return { accountEmail, email, folder,
         fetchIcs: async () => {
           const engine = getSyncEngineFor(accountId);
-          if (!engine?.isConnected() || !folder || !email.uid) throw new Error('Waiting for the invitation account to connect.');
+          if (!engine?.isConnected() || !folder || !email.uid) throw new UserFacingError('Waiting for the invitation account to connect.');
           return engine.getCalendarIcs(emailId, folder.path, email.uid);
         },
         storeIcs: async ics => { await storage.updateEmail(emailId, { calendarIcs: ics }); },
@@ -151,7 +152,7 @@ async function catchUp(): Promise<void> {
       scanned.add(accountId);
     }
     await getCalendarMailSync().drain();
-  } catch (error) { log.warn('Calendar mail catch-up will retry', error instanceof Error ? error.message : 'Unavailable'); }
+  } catch (error) { log.warn('Calendar mail catch-up will retry', errorDiagnostic(error)); }
   finally { catchupRunning = false; }
 }
 

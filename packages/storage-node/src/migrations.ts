@@ -6,6 +6,7 @@ import { basename, join } from 'path';
 
 import {
   logger,
+  accountLogLabel,
   isRoleAddress,
   isNoReplyAddress,
   contactNameForAddress,
@@ -13,6 +14,7 @@ import {
   parseSpamReasons,
   addTag, removeTag, hasTag, parseCategorySelection, detectProvider,
   GMAIL_NON_AUTHORITATIVE_CATEGORY_SLUGS,
+  SEND_ATTEMPT_FAILED_MESSAGE, SEND_NOT_SENT_MESSAGE, SENT_COPY_PENDING_MESSAGE,
 } from '@sarvinbox/core';
 import type Database from 'better-sqlite3';
 
@@ -2707,7 +2709,7 @@ export const unifiedContactDirectory: Migration = {
     ).n;
     logger.info(
       `Unified contact directory (v77): adopted ${localCount} contacts from account ` +
-      `${accountKey}; directory now holds ${directoryCount}`,
+      `${accountLogLabel(accountKey)}; directory now holds ${directoryCount}`,
     );
   },
 
@@ -4423,6 +4425,57 @@ export const pendingOperationIdentity: Migration = {
   },
 };
 
+/**
+ * v108: what an Outbox row says about its failure, in this version's words.
+ *
+ * Up to 1.5.3 a failed send kept the SMTP client's or the server's own text on
+ * its pending_sends row ("550 5.1.1 <bob@…>: no such user", a connection error
+ * naming the host, an IMAP reply about the Sent copy) and the Outbox showed it
+ * as is. From 1.5.4 a row only ever holds a sentence our code wrote (CASA
+ * 6.2.1), but a row that failed before the upgrade kept its old text until it
+ * was retried or discarded. Each such text becomes the sentence for its row's
+ * state, as the send queue words it today:
+ *  - SMTP took the message and only its copy in Sent is owed (the v55
+ *    markers, or the 'append_pending' status the same write sets):
+ *    SENT_COPY_PENDING_MESSAGE. First, so a delivered message never reads as
+ *    failed.
+ *  - given up on ('failed', waiting for the user's Retry):
+ *    SEND_NOT_SENT_MESSAGE, which promises no retry.
+ *  - anything else is still waiting for its next attempt:
+ *    SEND_ATTEMPT_FAILED_MESSAGE.
+ * A row with no error (NULL or empty) is left as it is, and so is a row that
+ * already says its sentence. Nothing else on the row moves (status, retries,
+ * times, payload). The IMAP queue's rows (pending_operations) are not touched:
+ * the window is told a fixed sentence for them at read time (failedActionText
+ * in the desktop's queue-handlers), and the queue still uses what they hold.
+ */
+export const outboxErrorText: Migration = {
+  version: 108,
+  name: 'outbox_error_text',
+  up: (db) => {
+    const columns = new Set(
+      (db.prepare('PRAGMA main.table_info(pending_sends)').all() as Array<{ name: string }>).map((c) => c.name),
+    );
+    // No outbox in this database (one the chain did not build): nothing to reword.
+    if (!columns.has('last_error')) return;
+    // Read off the columns present, so a table without the v55 markers is still
+    // reworded by its status instead of stopping the chain on "no such column".
+    const delivered = ["status = 'append_pending'", ...['smtp_accepted', 'sent_append_pending']
+      .filter((column) => columns.has(column))
+      .map((column) => `COALESCE(${column}, 0) = 1`)].join(' OR ');
+    const sentence = `CASE WHEN ${delivered} THEN @copyPending WHEN status = 'failed' THEN @notSent ELSE @willRetry END`;
+    const { changes } = db.prepare(`
+      UPDATE main.pending_sends SET last_error = ${sentence}
+       WHERE last_error IS NOT NULL AND last_error <> '' AND last_error <> ${sentence}
+    `).run({ copyPending: SENT_COPY_PENDING_MESSAGE, notSent: SEND_NOT_SENT_MESSAGE, willRetry: SEND_ATTEMPT_FAILED_MESSAGE });
+    // The count only: the text it replaced is what must not be written anywhere.
+    if (changes > 0) logger.info(`Outbox error text (v108): ${changes} row(s) reworded`);
+  },
+  // Nothing to undo: the old text is gone on purpose, and an older build shows
+  // the fixed sentence as it would any other error text.
+  down: () => {},
+};
+
 export function createMigrationManager(
   db: Database.Database,
   context: MigrationContext = {},
@@ -4512,5 +4565,6 @@ export function createMigrationManager(
   manager.register(durableSenderBehavior);
   manager.register(emailAiActions);
   manager.register(pendingOperationIdentity);
+  manager.register(outboxErrorText);
   return manager;
 }

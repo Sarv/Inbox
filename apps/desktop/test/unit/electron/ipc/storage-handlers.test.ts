@@ -32,6 +32,9 @@ const h = vi.hoisted(() => ({
   currentAccountId: 'acct-gmail' as string | null,
   compactCalls: [] as string[],
   compactRejects: null as string | null,
+  /** A plain (not user-facing) failure from the rebuild: a SQLite or worker error. */
+  compactFails: null as Error | null,
+  logs: [] as string[],
   handlers: new Map<string, (event: unknown, ...args: unknown[]) => unknown>(),
 }));
 
@@ -43,9 +46,14 @@ vi.mock('electron', () => ({
   },
 }));
 
-vi.mock('@sarvinbox/core', () => ({
-  createLogger: () => ({ info: () => {}, warn: () => {}, error: () => {}, debug: () => {} }),
-}));
+vi.mock('@sarvinbox/core', async () => {
+  // The real error helpers and log labels: the failure answer and its log
+  // line are built from them. Every logger line is recorded as app.log would
+  // get it (message and its fields).
+  const helpers = await import('../../../helpers/core-log-helpers');
+  const record = (...parts: unknown[]) => void h.logs.push(parts.map((p) => (typeof p === 'string' ? p : JSON.stringify(p))).join(' '));
+  return { ...helpers, createLogger: () => ({ info: record, warn: record, error: record, debug: record }) };
+});
 
 vi.mock('../../../../electron/services/accounts-registry', () => ({
   listRegistryAccounts: () => h.registry,
@@ -55,7 +63,9 @@ vi.mock('../../../../electron/services/db-compact', () => ({
   estimateCompaction: (accountId: string) => h.estimates[accountId] ?? null,
   compactAccountDatabase: async (accountId: string) => {
     h.compactCalls.push(accountId);
-    if (h.compactRejects) throw new Error(h.compactRejects);
+    // db-compact's refusals are UserFacingErrors (fixed words for the user).
+    if (h.compactRejects) throw new (await import('../../../helpers/core-log-helpers')).UserFacingError(h.compactRejects);
+    if (h.compactFails) throw h.compactFails;
     return { accountId, beforeBytes: 10_000, afterBytes: 2_000, reclaimedBytes: 8_000, elapsedMs: 1_000 };
   },
 }));
@@ -76,6 +86,8 @@ beforeEach(() => {
   h.currentAccountId = 'acct-gmail';
   h.compactCalls = [];
   h.compactRejects = null;
+  h.compactFails = null;
+  h.logs = [];
 });
 
 describe('storage:usage', () => {
@@ -171,6 +183,35 @@ describe('storage:compact', () => {
     const result = (await invoke('storage:compact', 'acct-gmail')) as { success: boolean; error: string };
 
     expect(result).toEqual({ success: false, error: h.compactRejects });
+  });
+
+  // Breaks (CASA 6.2.1): a SQLite or worker error's text (it can name the
+  // database file, and so the user) reaches Settings, or the log line names
+  // the account by its id (which spells out the address).
+  it('answers any other failure with a fixed sentence and logs the account by its label', async () => {
+    h.compactFails = Object.assign(new Error('SENTINEL SQLITE_FULL in /Users/sentinel/Library/sarvinbox-acct.db'), { code: 'SQLITE_FULL' });
+
+    const result = await invoke('storage:compact', 'acct-someone-sarv.com--imap.sarv.com');
+
+    expect(result).toEqual({ success: false, error: 'The database could not be compressed. Try again.' });
+    const lines = h.logs.filter((line) => line.includes('storage:compact'));
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toContain('SQLITE_FULL');
+    expect(h.logs.join('\n')).not.toContain('SENTINEL');
+    expect(h.logs.join('\n')).not.toContain('someone');
+  });
+
+  // Breaks (CASA 6.2.1): an unreadable registry's error text reaches the
+  // Advanced tab instead of a fixed sentence.
+  it('answers a failed usage read with a fixed sentence', async () => {
+    const original = h.registry;
+    Object.defineProperty(h, 'registry', { get: () => { throw new Error('SENTINEL no such table: accounts'); }, configurable: true });
+    try {
+      expect(await invoke('storage:usage')).toEqual({ success: false, error: 'Could not measure the mail databases.' });
+      expect(h.logs.join('\n')).not.toContain('SENTINEL');
+    } finally {
+      Object.defineProperty(h, 'registry', { value: original, writable: true, configurable: true });
+    }
   });
 
   // Breaks: the success banner cannot report what was actually freed.

@@ -3,6 +3,7 @@ import { tmpdir } from 'os';
 import { join } from 'path';
 import { format } from 'util';
 
+import { isUserFacingError } from '@sarvinbox/core';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
 
@@ -189,6 +190,60 @@ describe('legacy ai-secrets.json migration', () => {
     await expect(getAllAiSecrets()).resolves.toEqual({});
   });
 
+  /**
+   * Handing a key OUT (`resolveAiKey`) must tell "this
+   * install's legacy file cannot be opened right now" from "no key saved".
+   * Breaks: an install still holding the pre-core-DB `ai-secrets.json` reads
+   * as 'none' while the keychain is locked, and the provider request — with
+   * the mail in it — goes out unauthenticated instead of being refused.
+   */
+  describe('a legacy file that cannot be opened right now', () => {
+    const lockedLegacy = () => writeFileSync(join(h.userData, LEGACY), Buffer.from(`ENC1:enc(${JSON.stringify({ openai: { key: 'sk-legacy', origin: 'https://api.openai.com' } })})`, 'utf8'));
+
+    it('makes resolveAiKey throw (the caller refuses) while the keychain is locked, never answer none', async () => {
+      lockedLegacy();
+      h.encAvailable = false;
+      await expect(resolveAiKey('openai', OPENAI_URL, 'openai')).rejects.toThrow();
+      // Nothing migrated, nothing renamed: the keys are still there for later.
+      expect(dbState.blobs.has(BLOB_KEY)).toBe(false);
+      expect(existsSync(join(h.userData, LEGACY))).toBe(true);
+    });
+
+    // Transient: the same file opens once the keychain does (re-run).
+    it('finds the key once the keychain unlocks', async () => {
+      lockedLegacy();
+      h.encAvailable = false;
+      await expect(resolveAiKey('openai', OPENAI_URL, 'openai')).rejects.toThrow();
+      h.encAvailable = true;
+      await expect(resolveAiKey('openai', OPENAI_URL, 'openai')).resolves.toEqual({ status: 'found', key: 'sk-legacy' });
+      expect(existsSync(join(h.userData, `${LEGACY}.premigrated`))).toBe(true);
+    });
+
+    it('makes resolveAiKey throw on a read error other than "no file"', async () => {
+      mkdirSync(join(h.userData, LEGACY)); // EISDIR
+      await expect(resolveAiKey('openai', OPENAI_URL, 'openai')).rejects.toThrow();
+    });
+
+    // No file at all is still "no key" (a keyless local server keeps working).
+    it('still answers none with no blob and no file', async () => {
+      await expect(resolveAiKey('openai', OPENAI_URL, 'openai')).resolves.toEqual({ status: 'none' });
+    });
+
+    // The write-side sibling. Breaks: saving another provider's key while the
+    // legacy file is locked writes a blob holding only the new key, which then
+    // shadows (and lets the cleanup delete) every key in the file.
+    it('refuses a write rather than shadow the locked file\'s keys', async () => {
+      lockedLegacy();
+      h.encAvailable = false;
+      const refusal = await setAiSecret('gemini', '', GEMINI_URL).catch((error: unknown) => error);
+      expect(isUserFacingError(refusal)).toBe(true);
+      expect(dbState.blobs.has(BLOB_KEY)).toBe(false);
+      h.encAvailable = true;
+      await setAiSecret('gemini', 'gm-1', GEMINI_URL);
+      await expect(getAllAiSecrets()).resolves.toEqual({ openai: 'sk-legacy', gemini: 'gm-1' });
+    });
+  });
+
   it.skipIf(process.platform === 'win32')(
     'still migrates when the rename fails',
     async () => {
@@ -277,6 +332,32 @@ describe('origin binding', () => {
     // Still unbound: binds on its first use at its provider's own address, as
     // any older key does.
     await expect(resolveAiKey('legacy', 'https://api.openai.com/v1', 'openai')).resolves.toEqual({ status: 'found', key: 'sk-old' });
+  });
+
+  // CASA revalidation GAP-1. `https://u:p@host` has the origin `https://host`,
+  // an address main does call. Breaks: an unbound key is pinned to an address
+  // a compromised window chose, and the proxy then sends it there.
+  it('does not pin a pre-binding key to an address with a username or password in it', async () => {
+    dbState.blobs.set(BLOB_KEY, plainEnvelope({ legacy: 'sk-old' }));
+    await pinAiSecretOrigin('legacy', 'https://user:pw@attacker.example/v1');
+    await pinAiSecretOrigin('legacy', 'https://user@attacker.example/v1');
+    await expect(resolveAiKey('legacy', 'https://attacker.example/v1/chat/completions')).resolves.toEqual({ status: 'reentry-required' });
+    // Still unbound, so it still binds only at its provider's own address.
+    await expect(resolveAiKey('legacy', 'https://api.openai.com/v1', 'openai')).resolves.toEqual({ status: 'found', key: 'sk-old' });
+  });
+
+  // Fail closed (CLAUDE.md: an unreadable store and an empty store are opposite
+  // facts). Breaks: a locked keychain reads as "no key", and a caller sends the
+  // request — with the mail in it — without the key.
+  it('throws, rather than answering none, while the saved keys cannot be read', async () => {
+    await setAiSecret('p1', 'sk-1', OPENAI_URL);
+    h.encAvailable = false;
+    await expect(resolveAiKey('p1', OPENAI_URL, 'openai')).rejects.toThrow();
+    h.encAvailable = true;
+    await expect(resolveAiKey('p1', OPENAI_URL, 'openai')).resolves.toEqual({ status: 'found', key: 'sk-1' });
+    dbState.fail.add('blob-read');
+    await expect(resolveAiKey('p1', OPENAI_URL, 'openai')).rejects.toThrow();
+    dbState.fail.delete('blob-read');
   });
 
   it('is none for an unknown provider, a missing id, or a URL that is not one', async () => {
@@ -385,9 +466,16 @@ describe('writes while the keychain is unavailable', () => {
     const refusal = await setAiSecret('p2', 'sk-2', OPENAI_URL).catch((error: Error) => error);
     expect(refusal).toBeInstanceOf(Error);
     expect((refusal as Error).message).toMatch(/cannot be read right now/);
+    // CASA 6.2.1: fixed words for the window (a UserFacingError), no envelope error text.
+    expect(isUserFacingError(refusal)).toBe(true);
     expect(`${(refusal as Error).message}\n${(refusal as Error).stack}`).not.toContain(secret);
     const lines = h.logs.map((args) => format(...args));
-    expect(lines).toEqual([expect.stringContaining('blob decode failed')]);
+    // Changed deliberately (CASA 6.2.1): the refusal no longer carries the
+    // envelope error's text, so it writes its own line, class only.
+    expect(lines).toEqual([
+      expect.stringContaining('blob decode failed'),
+      expect.stringContaining('cannot be read right now; not overwriting them'),
+    ]);
     lines.forEach((line) => expect(line).not.toContain(secret));
   });
 

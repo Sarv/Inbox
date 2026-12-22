@@ -133,6 +133,15 @@ export interface SendResult {
    */
   failure?: string;
   /**
+   * On a failure that was THROWN (by nodemailer, the server, a MIME
+   * transform): the error itself, in this process only, so the caller can
+   * word it for the user (`error` is its raw message, which can quote the
+   * server's reply). Never stored, logged or sent anywhere. Undefined for the
+   * failures the client words itself (not connected, no or invalid
+   * recipients, an unsendable part).
+   */
+  cause?: unknown;
+  /**
    * On success: the exact raw MIME that was submitted to SMTP. Reused verbatim
    * to APPEND a copy into the IMAP Sent folder so the Message-ID matches (no
    * rebuild / drift). Undefined on failure.

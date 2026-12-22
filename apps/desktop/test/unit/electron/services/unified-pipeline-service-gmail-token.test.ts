@@ -1,4 +1,4 @@
-import { accountLogLabel, addTag, GMAIL_CLASSIFICATION_CATEGORY_SLUGS, SARV_LABEL_PARENT } from '@sarvinbox/core';
+import { accountLogLabel, addTag, GMAIL_CLASSIFICATION_CATEGORY_SLUGS, LogAggregator, SARV_LABEL_PARENT } from '@sarvinbox/core';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 /**
@@ -405,7 +405,10 @@ describe.each(PASSES)('$name with two Gmail accounts', (pass) => {
     expect(names(b)).toEqual(sorted(pass.expected(b)));
     expect(coloured(b)).toEqual([]);
     expect(writesTo(b)).toBe(0);
-    expect(h.log.warn.some((l) => l.includes('token fetch failed for b@gmail.com'))).toBe(true);
+    // Changed deliberately (log privacy): the line names B by its account
+    // label, not its address.
+    expect(h.log.warn.some((l) => l.includes(`token fetch failed for acct=${accountLogLabel('acct-b')}`))).toBe(true);
+    expect(h.log.warn.filter((l) => l.includes('@gmail.com'))).toEqual([]);
 
     h.refreshFailing.clear();
     await pass.run();
@@ -554,15 +557,18 @@ describe('token trace logging', () => {
     });
     await provisionCategoryLabels();
     await mirrorCategoryLabels(legacy.storage, legacy.emails[0], ['invoices']);
+    // Changed deliberately (log privacy): every account is written as its
+    // label (these lines used to carry the grant's address), and no line
+    // carries an address at all.
     expect(h.log.trace).toEqual(expect.arrayContaining([
-      expect.stringContaining('token=yes (a@gmail.com)'),
-      expect.stringContaining('no gmail OAuth grant for b@gmail.com'),
-      // Changed deliberately (log privacy): the account id is written as its label.
+      expect.stringContaining(`token=yes (acct=${accountLogLabel('acct-a')})`),
+      expect.stringContaining(`no gmail OAuth grant for acct=${accountLogLabel('acct-b')}`),
       expect.stringContaining(`no address for acct=${accountLogLabel('acct-c')}`),
-      expect.stringContaining('token=no (d@gmail.com)'),
+      expect.stringContaining(`token=no (acct=${accountLogLabel('acct-d')})`),
       expect.stringContaining('no address for acct=default'),
     ]));
-    expect(h.log.trace.some((l) => l.includes('token=yes') && !l.includes('(a@gmail.com)'))).toBe(false);
+    expect(h.log.trace.some((l) => l.includes('token=yes') && !l.includes(`(acct=${accountLogLabel('acct-a')})`))).toBe(false);
+    expect([...h.log.trace, ...h.log.warn].filter((l) => l.includes('@gmail.com'))).toEqual([]);
   });
 });
 
@@ -588,6 +594,24 @@ describe('mirrorCategoryLabels (a freshly categorized mail)', () => {
       expect(writesTo(a)).toBe(0);
     },
   );
+
+  // A mirror for an account whose engine is not connected yet is deferred and
+  // summed up in one line per 30 s, keyed by account. Breaks: that summary
+  // keys (and so writes) the raw account id, which spells out the address
+  // (`acct=acct-<local part>-<domain>--<host>`), instead of its label.
+  it('keys a deferred mirror by the account label, never its id', async () => {
+    const id = 'acct-sentinel-gmail-com--imap-gmail-com';
+    const b = addAccount({ id, email: 'sentinel@gmail.com', auth: 'oauth', connected: false, mail: [[201, 'travel']] });
+    const note = vi.spyOn(LogAggregator.prototype, 'note');
+    try {
+      await mirrorCategoryLabels(b.storage, b.emails[0], ['travel']);
+      expect(note).toHaveBeenCalledWith(accountLogLabel(id), 201);
+      expect(note.mock.calls.flat().filter((arg) => String(arg).includes('sentinel'))).toEqual([]);
+      expect(writesTo(b)).toBe(0);
+    } finally {
+      note.mockRestore();
+    }
+  });
 
   // Every re-categorization and every drain tick mirrors again: a repeat must
   // leave the mailbox as it is and make no Gmail API writes.
@@ -625,7 +649,9 @@ describe('mirrorCategoryLabels (a freshly categorized mail)', () => {
     await mirrorCategoryLabels(b.storage, b.emails[0], ['travel']);
     expect(names(b)).toEqual([PARENT, label('Travel')]);
     expect(coloured(b)).toEqual([]);
-    expect(h.log.warn.some((l) => l.includes('token fetch failed for b@gmail.com') && l.includes('string'))).toBe(true);
+    // Changed deliberately (log privacy): B by its account label, not its address.
+    expect(h.log.warn.some((l) => l.includes(`token fetch failed for acct=${accountLogLabel('acct-b')}`) && l.includes('string'))).toBe(true);
+    expect(h.log.warn.filter((l) => l.includes('b@gmail.com'))).toEqual([]);
 
     h.refreshFailing.clear();
     await mirrorCategoryLabels(b.storage, b.emails[0], ['travel']);

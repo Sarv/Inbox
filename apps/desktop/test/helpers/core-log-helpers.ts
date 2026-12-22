@@ -9,8 +9,30 @@
  *     ...(await import('../../../helpers/core-log-helpers')),
  *     createLogger: () => quietLogger,
  *   }));
+ *
+ * It also carries what a handler's failure answer is built from
+ * (`ipcFailure` / `publicErrorMessage` in electron/utils/ipc-failure.ts, and
+ * the IPC safety net): `UserFacingError` and its codes, and the classifiers
+ * that pick the fixed sentence. A stand-in for those would let a test pass
+ * an answer the real classifier words differently — or one that quotes the
+ * error.
  */
 export * from '../../../../packages/core/src/utils/error-diagnostic';
 export * from '../../../../packages/core/src/utils/log-labels';
 export * from '../../../../packages/core/src/utils/log-paths';
 export { hostForLog, toOneLine } from '../../../../packages/core/src/utils/log-text';
+export * from '../../../../packages/core/src/utils/user-facing-error';
+export {
+  isAuthError,
+  isConnectionError,
+  isConnectionRefusedError,
+  isNetworkTimeoutError,
+  isQuotaError,
+  isRateLimited,
+  isStartTlsUnavailableError,
+} from '../../../../packages/core/src/imap/imap-errors';
+export { isAttachmentSizeLimitError } from '../../../../packages/core/src/imap/attachment-size-limit';
+export { isAuthTokenError, isStarttlsRefusedError } from '../../../../packages/core/src/smtp/smtp-errors';
+export { oauthTokenErrorOf } from '../../../../packages/core/src/oauth/oauth-errors';
+export { isPlaintextNotAllowedError, PLAINTEXT_NOT_ALLOWED_MESSAGE } from '../../../../packages/core/src/utils/connection-security';
+export { isCertificateUntrustedError } from '../../../../packages/core/src/utils/tls';

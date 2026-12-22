@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 
-import { AttachmentSizeLimitError, errorDiagnostic, getLogLevel, setLogLevel, setLogSink } from '@sarvinbox/core';
+import { AttachmentSizeLimitError, errorDiagnostic, getLogLevel, setLogLevel, setLogSink, UserFacingError } from '@sarvinbox/core';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { captureLogs } from '../../../../../../packages/core/src/test-support/log-capture';
@@ -1052,5 +1052,48 @@ describe('verdicts and tickets that end without a clean result', () => {
     const [target] = await panel.service.getTargets('clamav-scan');
     const job = await panel.service.submit('clamav-scan', [target!.targetId]);
     expect(await completed(panel.service, job.id)).toMatchObject({ state: 'error', error: 'The scanner cancelled this scan.' });
+  });
+});
+
+// CASA 6.2.1: a panel scan job's `error`, which the extension panel shows, is a
+// sentence our code wrote for the user or a fixed one, never a caught error's
+// text. Breaks if a store's or a library's message reaches the panel again.
+describe('what a panel is told about a failed scan', () => {
+  it('shows a sentence written for the user, and a fixed one for anything else', async () => {
+    const worded = fixture(); const [target] = await worded.service.getTargets('clamav-scan');
+    worded.cap.operator.privacyTermsVersion = 'changed';
+    const job = await worded.service.submit('clamav-scan', [target!.targetId]);
+    expect((await completed(worded.service, job.id)).error).toBe('The scanner policy changed. Review setup before uploading.');
+
+    // Changed deliberately (CASA 6.2.1): a scanner protocol violation (here a
+    // mismatched ticket) used to read the fixed fallback; it is now our own
+    // fixed sentence for it (a ScannerError), so the panel says what went wrong.
+    const mismatched = fixture({ changeTicket: ticket => { ticket.ticketId = 'U'.repeat(43); } });
+    const [other] = await mismatched.service.getTargets('clamav-scan');
+    const failed = await mismatched.service.submit('clamav-scan', [other!.targetId]);
+    expect(await completed(mismatched.service, failed.id)).toMatchObject({ state: 'error', error: 'The scanner returned a mismatched ticket.' });
+    expect(mismatched.service.lastScanFailure('clamav-scan')).toMatchObject({ reason: 'scanner-error' });
+
+    // A plain Error (here the account list failing inside the run: submit's own
+    // check is the first read, the run's the second) is not worded for the panel.
+    const plain = fixture(); const [third] = await plain.service.getTargets('clamav-scan');
+    const accounts = plain.deps.accounts; let reads = 0;
+    plain.deps.accounts = () => { if (++reads === 2) throw new Error('SQLITE_CORRUPT sentinel /Users/sentinel/core.db'); return accounts(); };
+    const hidden = await plain.service.submit('clamav-scan', [third!.targetId]);
+    const fallback = await completed(plain.service, hidden.id);
+    expect(fallback).toMatchObject({ state: 'error', error: 'The scan could not be completed.' });
+    expect(JSON.stringify(fallback)).not.toContain('sentinel');
+  });
+
+  it('never passes an unreadable store\'s own text through, but keeps its user-facing sentence', async () => {
+    const f = fixture(); const [target] = await f.service.getTargets('clamav-scan');
+    const job = await f.service.submit('clamav-scan', [target!.targetId]);
+    await completed(f.service, job.id);
+    f.deps.readConfiguration = async () => { throw new Error('SQLITE_CORRUPT sentinel /Users/sentinel/core.db'); };
+    const hidden = await f.service.get('clamav-scan', job.id).catch((error: unknown) => error);
+    expect(hidden).toMatchObject({ reason: 'setup-unreadable', message: 'Scanner configuration cannot be securely read.' });
+    expect(JSON.stringify(hidden)).not.toContain('sentinel');
+    f.deps.readConfiguration = async () => { throw new UserFacingError('The saved scanner sign-in could not be opened.'); };
+    await expect(f.service.get('clamav-scan', job.id)).rejects.toThrow('The saved scanner sign-in could not be opened.');
   });
 });

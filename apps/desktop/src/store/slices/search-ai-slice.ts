@@ -1,6 +1,7 @@
 import { errorDiagnostic } from '@sarvinbox/core/error-diagnostic';
 import { setFieldNamesForLog } from '@sarvinbox/core/log-text';
 import { createLogger } from '@sarvinbox/core/logger';
+import { FAILURE_CODES } from '@sarvinbox/core/user-facing-error';
 
 import { shouldAutoEscalateToServer, describeServerSearchResult, hasServerSearchableParsedQuery, needsFullQuerySearch } from '../../components/server-search';
 import { INBOX_QUICK_FILTERS } from '../../config/search-suggestions';
@@ -76,6 +77,7 @@ export const createSearchAISlice: SliceCreator<SearchAISlice> = (set, get) => ({
   aiBoxActiveTab: 'dashboard',
   aiProcessing: false,
   aiProcessingProgress: null,
+  aiProcessingError: null,
   aiCategoryCountsLastUpdate: 0,
 
   // Single source for "the category badge counts are stale, refetch now". The
@@ -590,28 +592,51 @@ export const createSearchAISlice: SliceCreator<SearchAISlice> = (set, get) => ({
 
     const maxAIEmails = getMaxAIProcessingEmails();
 
-    set({ aiProcessing: true });
+    set({ aiProcessing: true, aiProcessingError: null });
 
     log.info('starting AI categorization in the main process');
-    await window.electronAPI.aiCategorization.start(
-      {
-        type: provider.type,
-        // Empty for a saved key — main fills it in from the vault by providerId.
-        apiKey: provider.apiKey,
-        providerId: provider.id,
-        model: provider.model,
-        baseUrl: provider.baseUrl,
-        authMethod: provider.authMethod,
-        oauthProvider: provider.oauthProvider,
-        oauthEmail: provider.oauthEmail,
-      },
-      'bulk',
-      {
-        userEmail,
-        maxEmails: maxAIEmails,
-        skipRead: true,
-      }
-    );
+    // A start main refused or could not make sends no progress, complete or
+    // error event (only a refused provider address raises the Fix banner), so
+    // the answer itself has to end "processing" here, or the panel waits for a
+    // run that never began. Main's answer is a fixed sentence (CASA 6.2.1).
+    let answer: { success: boolean; error?: string; code?: string } | undefined;
+    try {
+      answer = await window.electronAPI.aiCategorization.start(
+        {
+          type: provider.type,
+          // Empty for a saved key — main fills it in from the vault by providerId.
+          apiKey: provider.apiKey,
+          providerId: provider.id,
+          model: provider.model,
+          baseUrl: provider.baseUrl,
+          authMethod: provider.authMethod,
+          oauthProvider: provider.oauthProvider,
+          oauthEmail: provider.oauthEmail,
+        },
+        'bulk',
+        {
+          userEmail,
+          maxEmails: maxAIEmails,
+          skipRead: true,
+        }
+      );
+    } catch (error) {
+      log.warn('AI categorization could not be started', errorDiagnostic(error));
+    }
+    if (answer?.success) return;
+    // A run is already going in main (this window was reloaded under it, so it
+    // offered Start again): keep showing "processing" — its progress events
+    // and its complete or error event end it — never a red "already running".
+    if (answer?.code === FAILURE_CODES.ALREADY_IN_PROGRESS) {
+      log.info('AI categorization is already running in the main process');
+      return;
+    }
+    if (answer) log.warn('AI categorization did not start');
+    set({
+      aiProcessing: false,
+      aiProcessingProgress: null,
+      aiProcessingError: answer?.error || 'Could not start categorizing your emails.',
+    });
   },
 
   startAutoAICategorization: () => {

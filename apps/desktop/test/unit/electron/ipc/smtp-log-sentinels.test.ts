@@ -1,4 +1,4 @@
-import { getLogLevel, setLogLevel, setLogSink } from '@sarvinbox/core';
+import { getLogLevel, SEND_NOT_SENT_MESSAGE, setLogLevel, setLogSink } from '@sarvinbox/core';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 // What breaks if this file fails: the sender's address, or what a mail or OAuth
@@ -70,8 +70,10 @@ vi.mock('../../../../electron/services/pgp-service', () => ({ sendTransformFor: 
 vi.mock('../../../../electron/ipc/follow-up-handlers', () => ({ recordFollowUpForSend: vi.fn() }));
 
 import { captureLogs, type CapturedLogs } from '../../../../../../packages/core/src/test-support/log-capture';
+import { UserFacingError } from '../../../../../../packages/core/src/utils/user-facing-error';
 import { registerSmtpHandlers, sendEmailFromMain } from '../../../../electron/ipc/smtp-handlers';
 import { oauthSignInLogLabel } from '../../../../electron/services/oauth-log-label';
+import { FAILURE_MESSAGES } from '../../../../electron/utils/ipc-failure';
 
 /** The sender's address and what a server's refusal quotes: none may reach a log line. */
 const ADDRESS = 'jane.sentinel@gmail.com';
@@ -131,6 +133,60 @@ describe('the SMTP send retry after an expired OAuth token', () => {
     expect(failed[0]).toContain('error=invalid_grant');
   });
 
+  // The first send failed EAUTH because the cached token expired; the forced
+  // refresh then failed for a network reason. Breaks: the Outbox row is worded
+  // from the FIRST attempt's EAUTH and tells an OAuth user "the server did not
+  // accept the sign-in, check the password" after a Wi-Fi blip — the send is
+  // retried either way, only the words were wrong.
+  it.each([
+    ['the token endpoint being unreachable', () => Object.assign(
+      new Error('Cannot reach OAuth server [ENOTFOUND] at https://oauth2.googleapis.com/token: getaddrinfo ENOTFOUND oauth2.googleapis.com'),
+      { code: 'TOKEN_REFRESH_NETWORK_ERROR' },
+    ), FAILURE_MESSAGES.NETWORK_UNREACHABLE, 'TOKEN_REFRESH_NETWORK_ERROR'],
+    ['the token request timing out', () => Object.assign(
+      new Error('OAuth token request to https://oauth2.googleapis.com/token timed out after 8000ms'),
+      { code: 'TOKEN_REFRESH_TIMEOUT' },
+    ), FAILURE_MESSAGES.NETWORK_TIMEOUT, 'TOKEN_REFRESH_TIMEOUT'],
+  ])('words the row from a forced refresh that failed transiently (%s), not from the expired token', async (_label, make, sentence, failure) => {
+    const sendEmail = vi.fn(async () => ({ success: false, error: smtpRefusal().message, transient: false, failure: 'EAUTH', cause: smtpRefusal() }));
+    h.smtpClient = { isConnected: () => true, getConfig: () => GMAIL, connect: vi.fn(), sendEmail };
+    h.refresh.mockRejectedValue(make());
+
+    const result = await sendEmailFromMain({ to: ['bob@example.org'], subject: 'hi', body: 'b' } as never);
+
+    expect(result).toMatchObject({ success: false, transient: true, error: sentence, failure });
+    expect(result.error).not.toBe(FAILURE_MESSAGES.AUTH_REFUSED);
+    expect(sendEmail).toHaveBeenCalledTimes(1);
+    expectNoAddress();
+  });
+
+  // The other half: a refresh the provider REFUSED (the grant is gone) is a
+  // sign-in problem. Breaks: it stops reading "sign in again", so the user is
+  // never told why the mail keeps waiting in the Outbox.
+  it('still words a forced refresh the provider refused as a refused sign-in', async () => {
+    const sendEmail = vi.fn(async () => ({ success: false, error: smtpRefusal().message, transient: false, failure: 'EAUTH', cause: smtpRefusal() }));
+    h.smtpClient = { isConnected: () => true, getConfig: () => GMAIL, connect: vi.fn(), sendEmail };
+    h.refresh.mockRejectedValue(Object.assign(new Error('needs an interactive sign-in'), { code: 'REAUTH_REQUIRED' }));
+
+    const result = await sendEmailFromMain({ to: ['bob@example.org'], subject: 'hi', body: 'b' } as never);
+
+    expect(result).toMatchObject({ success: false, transient: true, error: FAILURE_MESSAGES.AUTH_REFUSED, failure: 'REAUTH_REQUIRED' });
+  });
+
+  // A refresh that worked but whose retried send failed is worded from the
+  // RETRY. Breaks: the refresh path's cause overwrites a later, real reply.
+  it('words the row from the retried send when the refresh itself worked', async () => {
+    const reply = `550 5.1.1 <${ADDRESS}>: ${SERVER_TEXT}`;
+    const sendEmail = vi.fn()
+      .mockResolvedValueOnce({ success: false, error: smtpRefusal().message, transient: false, failure: 'EAUTH', cause: smtpRefusal() })
+      .mockResolvedValueOnce({ success: false, error: reply, transient: false, failure: 'EENVELOPE', cause: Object.assign(new Error(reply), { code: 'EENVELOPE', responseCode: 550 }) });
+    h.smtpClient = { isConnected: () => true, getConfig: () => GMAIL, connect: vi.fn(async () => {}), sendEmail };
+
+    const result = await sendEmailFromMain({ to: ['bob@example.org'], subject: 'hi', body: 'b' } as never);
+
+    expect(result).toMatchObject({ success: false, transient: true, error: 'The server did not accept this message (reply code 550).', failure: 'EENVELOPE' });
+  });
+
   // Breaks: the refresh that WORKED still names the sender in its first line.
   it('keeps the address out when the refresh and the retried send succeed', async () => {
     const sendEmail = vi.fn()
@@ -156,9 +212,13 @@ describe('a failed SMTP connect', () => {
     const result = await h.handlers.get('smtp:connect')!({}, GMAIL);
 
     // The window still gets the reason (it is not a log line).
-    expect(result).toMatchObject({ success: false, error: expect.stringContaining('Invalid login') });
+    // Changed deliberately (CASA 6.2.1): this used to return the error's message
+    // (the server's reply, address and all); the refused sign-in's fixed
+    // sentence and code now. The log line is the shared failure line.
+    expect(result).toEqual({ success: false, error: FAILURE_MESSAGES.AUTH_REFUSED, code: 'AUTH_REFUSED' });
+    expect(JSON.stringify(result)).not.toContain(ADDRESS);
     expectNoAddress();
-    const line = logs.containing('SMTP connect error');
+    const line = logs.containing('smtp:connect failed (AUTH_REFUSED)');
     expect(line).toHaveLength(1);
     expect(line[0]).toContain('EAUTH');
   });
@@ -169,10 +229,81 @@ describe('a failed SMTP connect', () => {
 
     const result = await h.handlers.get('smtp:connectFor')!({}, ME, GMAIL);
 
-    expect(result).toMatchObject({ success: false });
+    // Changed deliberately (CASA 6.2.1), as above.
+    expect(result).toEqual({ success: false, error: FAILURE_MESSAGES.AUTH_REFUSED, code: 'AUTH_REFUSED' });
     expectNoAddress();
-    const line = logs.containing('[SMTP] connectFor error');
+    const line = logs.containing('failed (AUTH_REFUSED)');
     expect(line).toHaveLength(1);
     expect(line[0]).toContain('EAUTH');
+  });
+});
+
+describe('a failed SMTP disconnect', () => {
+  // CASA 6.2.1. Changed deliberately: the answer was the error's message (the
+  // server's reply to QUIT). Breaks: that text reaches the window again.
+  it('answers a fixed sentence and logs one line without the reply', async () => {
+    // Changed deliberately (CASA 6.2.1): a reply to QUIT, not the 535 login
+    // refusal this test borrowed — the shared classifier now reads that one as
+    // AUTH_REFUSED for every handler (it knows nodemailer's EAUTH / 535).
+    const quitReply = Object.assign(new Error(`421 ${ADDRESS} ${SERVER_TEXT}`), {
+      response: `421 ${ADDRESS} ${SERVER_TEXT}`,
+      responseCode: 421,
+      command: 'QUIT',
+    });
+    h.smtpClient = { isConnected: () => true, disconnect: vi.fn(async () => { throw quitReply; }) };
+
+    const result = await h.handlers.get('smtp:disconnect')!({});
+
+    expect(result).toEqual({ success: false, error: 'Could not disconnect from the outgoing mail server.' });
+    expect(JSON.stringify(result)).not.toContain(ADDRESS);
+    expectNoAddress();
+    expect(logs.containing('smtp:disconnect failed')).toHaveLength(1);
+  });
+});
+
+describe('what a failed send leaves on its Outbox row', () => {
+  const PASSWORD_ACCOUNT = { host: 'smtp.example.org', port: 465, secure: true, username: ADDRESS, authMethod: 'password' };
+  const failingWith = (result: Record<string, unknown>) => {
+    h.smtpClient = { isConnected: () => true, getConfig: () => PASSWORD_ACCOUNT, connect: vi.fn(), sendEmail: vi.fn(async () => ({ success: false, ...result })) };
+  };
+
+  // CASA 6.2.1. Breaks: the server's reply (it names the rejected recipient and
+  // says whatever the server chose) is stored on the row and shown in the Outbox.
+  it('says the server did not accept it, with the reply code, never the reply', async () => {
+    const reply = `Can't send mail - all recipients were rejected: 550 5.1.1 <${ADDRESS}>: ${SERVER_TEXT}`;
+    failingWith({ error: reply, transient: false, failure: 'EENVELOPE', cause: Object.assign(new Error(reply), { code: 'EENVELOPE', responseCode: 550 }) });
+
+    const result = await sendEmailFromMain({ to: ['bob@example.org'], subject: 'hi', body: 'b' } as never);
+
+    expect(result).toMatchObject({ success: false, transient: false, error: 'The server did not accept this message (reply code 550).' });
+    expect(JSON.stringify(result)).not.toContain(SERVER_TEXT);
+  });
+
+  // Breaks: a refused password on the sending server reads as an unexplained
+  // failure instead of the sign-in sentence, or quotes the 535 reply.
+  it('words a refused sign-in as one', async () => {
+    failingWith({ error: smtpRefusal().message, transient: false, failure: 'EAUTH', cause: smtpRefusal() });
+
+    const result = await sendEmailFromMain({ to: ['bob@example.org'], subject: 'hi', body: 'b' } as never);
+
+    expect(result.error).toBe(FAILURE_MESSAGES.AUTH_REFUSED);
+  });
+
+  // Breaks: a sentence our code wrote for the user (an OpenPGP refusal, which
+  // says what to do) is replaced by a generic one.
+  it('keeps a sentence written for the user, and the client\'s own refusals', async () => {
+    const sentence = 'Unlock your key in Settings → Encryption, then retry.';
+    failingWith({ error: sentence, transient: false, failure: 'locked', cause: new UserFacingError(sentence, { code: 'locked' }) });
+    expect((await sendEmailFromMain({ to: ['bob@example.org'], subject: 'hi', body: 'b' } as never)).error).toBe(sentence);
+
+    failingWith({ error: 'Invalid recipient address(es): not-an-address', transient: false, failure: 'invalid-recipient' });
+    expect((await sendEmailFromMain({ to: ['bob@example.org'], subject: 'hi', body: 'b' } as never)).error).toBe('Invalid recipient address(es): not-an-address');
+  });
+
+  // Breaks: a failure with no reply code and no known kind quotes its message.
+  it('falls back to a fixed sentence', async () => {
+    failingWith({ error: SERVER_TEXT, transient: false, failure: 'Error', cause: new Error(SERVER_TEXT) });
+
+    expect((await sendEmailFromMain({ to: ['bob@example.org'], subject: 'hi', body: 'b' } as never)).error).toBe(SEND_NOT_SENT_MESSAGE);
   });
 });

@@ -18,11 +18,13 @@ import {
 
 /**
  * A release build's debug modes, switched off before anything else runs (CASA
- * 6.2.1). main.ts imports this second, right after app-identity.ts, as a bare
- * import: every other module's top level runs after it, so no window, IPC
- * handler, connection or logger sink exists yet, and no module has read a
- * debug variable. What is refused, restarted without, cleared or capped, and
- * the measurements behind each choice, are in utils/release-debug-guard.ts.
+ * 6.2.1), and the switches that turn a certificate or same-origin check off,
+ * refused just as early (CASA 4.1.2). main.ts imports this second, right
+ * after app-identity.ts, as a bare import: every other module's top level
+ * runs after it, so no window, IPC handler, connection or logger sink exists
+ * yet, and no module has read a debug variable. What is refused, restarted
+ * without, cleared or capped, and the measurements behind each choice, are in
+ * utils/release-debug-guard.ts.
  * A dev build is untouched.
  */
 const smokeTest = readSmokeTestRequest(process.env, process.argv).enabled;

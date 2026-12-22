@@ -362,6 +362,21 @@ describe('OutboxTab names the account of the row it acts on', () => {
 
   // Breaks: a refused discard (its account is not available) still drops the
   // row from the list, as if the message had been thrown away.
+  // CASA 6.2.1. Breaks: the failed action shows anything but main's fixed
+  // words (it used to print the command sent and the server's reply, which
+  // main no longer sends).
+  it('shows what failed in main\'s words, and no command or server line', async () => {
+    api.outbox.list.mockResolvedValue({ success: true, data: [] });
+    api.opQueue.failed.mockResolvedValue({ success: true, data: [{ ...failedOp, lastError: 'The server did not accept this change (TRYCREATE).' }] });
+    const view = render(<OutboxTab />);
+    await settle();
+
+    expect(document.body.textContent).toContain('The server did not accept this change (TRYCREATE).');
+    expect(document.body.textContent).not.toContain('Server: ');
+    expect(document.body.textContent).not.toContain('Sent: ');
+    view.unmount();
+  });
+
   it('keeps a row main refused to discard, and says why', async () => {
     api.outbox.delete.mockResolvedValue({ success: false, error: 'The account this message is sent from is not available right now.' } as never);
     const view = await show();

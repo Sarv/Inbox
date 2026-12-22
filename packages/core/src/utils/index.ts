@@ -23,6 +23,7 @@ export * from './tracker-image';
 export * from './address-tokens';
 export * from './error-class-name';
 export * from './error-diagnostic';
+export * from './user-facing-error';
 export * from './bare-origin';
 export * from './bearer-retry';
 export * from './abortable-operation';

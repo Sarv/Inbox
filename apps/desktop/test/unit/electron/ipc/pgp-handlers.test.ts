@@ -1,6 +1,6 @@
 import { inspect } from 'node:util';
 
-import { getLogLevel, setLogLevel, setLogSink } from '@sarvinbox/core';
+import { getLogLevel, setLogLevel, setLogSink, UserFacingError } from '@sarvinbox/core';
 import { PGP_FAILURE_MESSAGE, PgpKeyError, PgpOpenError, readAllKeys } from '@sarvinbox/core/pgp';
 import * as openpgp from 'openpgp';
 import { describe, expect, it, vi } from 'vitest';
@@ -33,6 +33,7 @@ import { captureLogs } from '../../../../../../packages/core/src/test-support/lo
 import {
   createPgpHandlers,
   getPgpReader,
+  PGP_ATTACHMENT_SAVE_FAILED_MESSAGE,
   PGP_FILE_WRITE_FAILED_MESSAGE,
   registerPgpHandlers,
   safeDefaultName,
@@ -43,6 +44,19 @@ import { AttachmentOperationProtection, setAttachmentOperationProtection } from 
 import { PgpKeyringError, type PgpKeyring } from '../../../../electron/services/pgp-keyring';
 import type { PgpReader } from '../../../../electron/services/pgp-reader';
 import { SealError } from '../../../../electron/services/pgp-secret-seal';
+import { ipcFailureAnswer } from '../../../../electron/utils/ipc-failure';
+
+/**
+ * What pgp:saveAttachment answers for a failure the SHARED attachment gate
+ * (attachment-download-protection.ts, and the antivirus setup check behind
+ * it) threw: the CASA 6.2.1 rule — its words when it is a UserFacingError,
+ * otherwise the fixed save sentence. Changed deliberately (CASA 6.2.1): these
+ * cases used to expect the gate's message verbatim ("Download cancelled.",
+ * "Download blocked: …"). The gate is shared with the mail attachment
+ * handlers and converts its own throws; until it throws UserFacingErrors its
+ * plain Errors read as PGP_ATTACHMENT_SAVE_FAILED_MESSAGE — never their text.
+ */
+const gateAnswer = (thrown: unknown) => ipcFailureAnswer(thrown, PGP_ATTACHMENT_SAVE_FAILED_MESSAGE);
 
 /**
  * OpenPGP IPC. What this protects: a private-key backup or a decrypted
@@ -257,7 +271,8 @@ describe('key management', () => {
       expect(logs.lines).toEqual([
         expect.stringContaining("OpenPGP request failed { name: 'Error', code: 'ERR_CRAFTED' }"),
         expect.stringContaining("OpenPGP request failed { name: 'PgpKeyringError', code: 'locked' }"),
-        expect.stringContaining("OpenPGP attachment save failed { name: 'Error', code: 'EACCES' }"),
+        // Changed deliberately (CASA 6.2.1): the save's line is now the shared IPC failure line (still class and code only).
+        expect.stringContaining("[IPC] pgp:saveAttachment failed { name: 'Error', code: 'EACCES' }"),
       ]);
     } finally {
       logs.stop();
@@ -560,10 +575,12 @@ describe('optional setup for decrypted attachment saves', () => {
     const f = setup({
       attachment: { name: 'private.pdf', content: Buffer.from('synthetic private plaintext') }, savePath: options.savePath,
       protectAttachmentSave: (target, consume) => operations.run(target.emailId, target.accountId ?? 'current-account', target.filename,
-        consume, 'pgp-save-test', 'Download blocked: encrypted OpenPGP attachments cannot be scanned.', 'download'),
+        consume, 'pgp-save-test', 'Download blocked: encrypted OpenPGP attachments cannot be scanned.', 'download')
+        .catch((error: unknown) => { gate.thrown = error; throw error; }),
       writeProtectedAttachment: options.atomic === false ? undefined : atomic,
     });
-    return { ...f, current, confirm, scan, openSetup, atomic, operations };
+    const gate: { thrown?: unknown } = {};
+    return { ...f, current, confirm, scan, openSetup, atomic, operations, gate };
   };
 
   it('requires a warning for each plaintext save and uses the atomic guarded writer without uploading', async () => {
@@ -580,14 +597,18 @@ describe('optional setup for decrypted attachment saves', () => {
 
   it.each(['cancel', 'setup'] as const)('does not choose or write a plaintext file after %s', async choice => {
     const f = protectedSetup({ choice });
-    expect(await f.handlers['pgp:saveAttachment']('e1', 'account-b', 0)).toEqual({ success: false, error: 'Download cancelled.' });
+    const answer = await f.handlers['pgp:saveAttachment']('e1', 'account-b', 0);
+    expect(f.gate.thrown).toMatchObject({ message: 'Download cancelled.' });
+    expect(answer).toEqual(gateAnswer(f.gate.thrown));
     expect(f.openSetup).toHaveBeenCalledTimes(choice === 'setup' ? 1 : 0);
     expect(f.chooseSavePath).not.toHaveBeenCalled(); expect(f.atomic).not.toHaveBeenCalled(); expect(f.scan).not.toHaveBeenCalled();
   });
 
   it('blocks configured scanners without warning or plaintext upload', async () => {
     const f = protectedSetup({ missing: false });
-    expect(await f.handlers['pgp:saveAttachment']('e1', 'account-b', 0)).toEqual({ success: false, error: 'Download blocked: encrypted OpenPGP attachments cannot be scanned.' });
+    const answer = await f.handlers['pgp:saveAttachment']('e1', 'account-b', 0);
+    expect(f.gate.thrown).toMatchObject({ message: 'Download blocked: encrypted OpenPGP attachments cannot be scanned.' });
+    expect(answer).toEqual(gateAnswer(f.gate.thrown));
     expect(f.confirm).not.toHaveBeenCalled(); expect(f.chooseSavePath).not.toHaveBeenCalled(); expect(f.scan).not.toHaveBeenCalled();
   });
 
@@ -607,7 +628,9 @@ describe('optional setup for decrypted attachment saves', () => {
   it('blocks a setup change during the destination dialog before committing plaintext', async () => {
     const f = protectedSetup();
     f.chooseSavePath.mockImplementation(async () => { f.current.mockRejectedValue(new Error('Antivirus setup changed. Try again.')); return '/chosen/file'; });
-    expect(await f.handlers['pgp:saveAttachment']('e1', 'account-b', 0)).toEqual({ success: false, error: 'Antivirus setup changed. Try again.' });
+    const answer = await f.handlers['pgp:saveAttachment']('e1', 'account-b', 0);
+    expect(f.gate.thrown).toMatchObject({ message: 'Antivirus setup changed. Try again.' });
+    expect(answer).toEqual(gateAnswer(f.gate.thrown));
     expect(f.atomic).not.toHaveBeenCalled(); expect(f.scan).not.toHaveBeenCalled();
   });
 
@@ -617,8 +640,34 @@ describe('optional setup for decrypted attachment saves', () => {
     const pending = f.handlers['pgp:saveAttachment']('e1', 'account-b', 0);
     await vi.waitFor(() => expect(f.chooseSavePath).toHaveBeenCalled());
     expect(f.operations.cancel('pgp-save-test')).toBe(true);
-    expect(await pending).toEqual({ success: false, error: 'Download cancelled.' });
+    const answer = await pending;
+    expect(f.gate.thrown).toMatchObject({ message: 'Download cancelled.' });
+    expect(answer).toEqual(gateAnswer(f.gate.thrown));
     finish('/late/path'); await Promise.resolve(); expect(f.atomic).not.toHaveBeenCalled();
+  });
+
+  // Breaks (CASA 6.2.1): the gate's guidance ("Download cancelled.") stops
+  // reaching the reader once it is worded for the user, or loses its code.
+  it('answers a user-facing refusal from the gate in its own words and code', async () => {
+    const f = setup({ attachment: { name: 'private.pdf', content: Buffer.from('synthetic') },
+      protectAttachmentSave: async () => { throw new UserFacingError('Download cancelled.', { code: 'CANCELLED' }); } });
+    expect(await f.handlers['pgp:saveAttachment']('e1', 'account-b', 0)).toEqual({ success: false, error: 'Download cancelled.', code: 'CANCELLED' });
+  });
+
+  // Breaks (CASA 6.2.1): a write or gate error's text (it names the folder the
+  // user chose, and so the user) reaches the reader or app.log.
+  it('answers any other save failure with the fixed sentence and logs no message', async () => {
+    const SENTINEL = 'SENTINEL ENOSPC: no space left on device, write /Users/sentinel/Desktop/private.pdf';
+    const logs = captureLogs({ setLogSink, setLogLevel, getLogLevel });
+    try {
+      const f = setup({ attachment: { name: 'private.pdf', content: Buffer.from('synthetic') },
+        protectAttachmentSave: async () => { throw Object.assign(new Error(SENTINEL), { code: 'ENOSPC' }); } });
+      expect(await f.handlers['pgp:saveAttachment']('e1', 'account-b', 0)).toEqual({ success: false, error: PGP_ATTACHMENT_SAVE_FAILED_MESSAGE });
+      expect(logs.containing('SENTINEL')).toEqual([]);
+      expect(logs.lines).toEqual([expect.stringContaining("[IPC] pgp:saveAttachment failed { name: 'Error', code: 'ENOSPC' }")]);
+    } finally {
+      logs.stop();
+    }
   });
 
   it('uses the legacy writer only for a protected operation with no enabled scanner', async () => {
@@ -686,7 +735,11 @@ describe('registerPgpHandlers', () => {
       checkSetup: async () => undefined, scan: vi.fn(), openSetup: vi.fn(), progress: vi.fn(),
     });
     setAttachmentOperationProtection(operations);
-    expect(await save(trusted, 'e1', 'account-b', 0)).toEqual({ success: false, error: 'Download blocked: encrypted OpenPGP attachments cannot be scanned.' });
+    const run = vi.spyOn(operations, 'run');
+    const answer = await save(trusted, 'e1', 'account-b', 0);
+    const thrown = await (run.mock.results.at(-1)!.value as Promise<unknown>).catch((error: unknown) => error);
+    expect(thrown).toMatchObject({ message: 'Download blocked: encrypted OpenPGP attachments cannot be scanned.' });
+    expect(answer).toEqual(gateAnswer(thrown));
     expect(h.requireTarget).toHaveBeenCalledWith('account-b');
     operations.dispose();
     expect(await save(trusted, 'e1', 'account-b', 0)).toMatchObject({ success: false });

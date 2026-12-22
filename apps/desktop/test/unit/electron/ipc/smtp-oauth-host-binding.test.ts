@@ -109,7 +109,11 @@ describe('smtp:connect', () => {
   it('refuses a foreign host without reading the token store or dialling', async () => {
     const res = await h.handlers.get('smtp:connect')!({}, EVIL);
     expect(res.success).toBe(false);
-    expect(res.error).toContain('smtp.evil.example');
+    // Changed deliberately (CASA 6.2.1): the answer used to be the refusal's
+    // message, which named the host; it is a fixed sentence now. (Which
+    // sentence is an open question: see the CASA 1.5.4 g5 report. It must
+    // not echo the host either way.)
+    expect(res.error).not.toContain('smtp.evil.example');
     expect(h.getAccount).not.toHaveBeenCalled();
     expect(h.connect).not.toHaveBeenCalled();
   });

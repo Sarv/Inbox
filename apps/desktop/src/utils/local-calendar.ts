@@ -1,13 +1,33 @@
 /** Calendar date arithmetic is performed in wall time, never the machine's timezone. */
+// Core's own entry point for the class, not the barrel: this file runs in the
+// renderer (which aliases it to the source) and in main (which resolves it
+// through core's package exports). Its brand (`Symbol.for`) is recognised
+// across the copies that makes.
+import { UserFacingError } from '@sarvinbox/core/user-facing-error';
+
+/**
+ * The code on the error for a wall-clock time that a clock change skips. Code
+ * that steps over such times branches on it, never on the sentence.
+ *
+ * Every error this file throws is a fixed sentence for the person choosing a
+ * date or a time (a `UserFacingError`, shown as it is, CASA 6.2.1).
+ */
+export const NONEXISTENT_LOCAL_TIME = 'LOCAL_TIME_NONEXISTENT';
+
+/** Whether `error` is the one {@link wallClockToInstant} throws for a skipped time. */
+export function isNonexistentLocalTimeError(error: unknown): boolean {
+  return (error as { code?: unknown } | null)?.code === NONEXISTENT_LOCAL_TIME;
+}
+
 const formatters = new Map<string, Intl.DateTimeFormat>();
 const validZones = new Set<string>();
 const dailyOffsets = new Map<string, number[]>();
 const dayBoundaries = new Map<string, number>();
 
 export function validateTimeZone(timeZone: string): string {
-  if (typeof timeZone !== 'string' || timeZone.length > 100) throw new Error('Choose a valid timezone.');
+  if (typeof timeZone !== 'string' || timeZone.length > 100) throw new UserFacingError('Choose a valid timezone.');
   if (validZones.has(timeZone)) return timeZone;
-  try { new Intl.DateTimeFormat('en-GB', { timeZone }).format(0); } catch { throw new Error(`Unsupported timezone: ${timeZone}`); }
+  try { new Intl.DateTimeFormat('en-GB', { timeZone }).format(0); } catch { throw new UserFacingError('Unsupported timezone. Choose another timezone.'); }
   validZones.add(timeZone);
   return timeZone;
 }
@@ -29,7 +49,7 @@ export function validLocalDate(date: string): boolean {
 }
 
 export function instantToWallClock(ms: number, timeZone: string): string {
-  if (!Number.isFinite(ms)) throw new Error('Invalid event time.');
+  if (!Number.isFinite(ms)) throw new UserFacingError('Invalid event time.');
   const parts = Object.fromEntries(formatter(timeZone).formatToParts(ms).map(part => [part.type, part.value]));
   return `${parts.year}-${parts.month}-${parts.day}T${parts.hour}:${parts.minute}`;
 }
@@ -40,7 +60,7 @@ export function dateInTimeZone(ms: number, timeZone: string): string {
 
 /** Earliest real boundary of a local date; a skipped date has the next day's boundary. */
 export function startOfLocalDate(date: string, timeZone: string): number {
-  if (!validLocalDate(date)) throw new Error('Invalid calendar date.');
+  if (!validLocalDate(date)) throw new UserFacingError('Invalid calendar date.');
   validateTimeZone(timeZone);
   const cacheKey = `${timeZone}:${date}`;
   const cached = dayBoundaries.get(cacheKey);
@@ -61,19 +81,19 @@ export function startOfLocalDate(date: string, timeZone: string): number {
       dayBoundaries.set(cacheKey, high);
       return high;
     } catch (error) {
-      if (!(error as Error).message.includes('does not exist')) throw error;
+      if (!isNonexistentLocalTimeError(error)) throw error;
     }
   }
-  throw new Error('This local date has no supported timezone boundary.');
+  throw new UserFacingError('This local date has no supported timezone boundary.');
 }
 
 /** Ambiguous fall-back times use the earlier occurrence. Nonexistent spring times are rejected. */
 export function wallClockToInstant(text: string, timeZone: string): number {
   validateTimeZone(timeZone);
-  if (typeof text !== 'string' || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(text) || !validLocalDate(text.slice(0, 10))) throw new Error('Enter a valid date and time.');
+  if (typeof text !== 'string' || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(text) || !validLocalDate(text.slice(0, 10))) throw new UserFacingError('Enter a valid date and time.');
   const hour = Number(text.slice(11, 13));
   const minute = Number(text.slice(14, 16));
-  if (hour > 23 || minute > 59) throw new Error('Enter a valid date and time.');
+  if (hour > 23 || minute > 59) throw new UserFacingError('Enter a valid date and time.');
   const target = Date.parse(`${text}:00Z`);
   const cacheKey = `${timeZone}:${text.slice(0, 10)}`;
   let offsets = dailyOffsets.get(cacheKey);
@@ -90,23 +110,26 @@ export function wallClockToInstant(text: string, timeZone: string): number {
     dailyOffsets.set(cacheKey, offsets);
   }
   const candidates = offsets.map(offset => target - offset).filter(value => instantToWallClock(value, timeZone) === text).sort((a, b) => a - b);
-  if (candidates.length === 0) throw new Error(`That local time does not exist in ${timeZone} because the clocks change. Choose another time.`);
+  // `timeZone` passed validateTimeZone: one of the runtime's own zone names, not free text.
+  if (candidates.length === 0) {
+    throw new UserFacingError(`That local time does not exist in ${timeZone} because the clocks change. Choose another time.`, { code: NONEXISTENT_LOCAL_TIME });
+  }
   return candidates[0]!;
 }
 
 export function addLocalDays(date: string, days: number): string {
-  if (!validLocalDate(date) || !Number.isInteger(days)) throw new Error('Invalid calendar date.');
+  if (!validLocalDate(date) || !Number.isInteger(days)) throw new UserFacingError('Invalid calendar date.');
   const value = new Date(`${date}T00:00:00Z`);
   value.setUTCDate(value.getUTCDate() + days);
   return value.toISOString().slice(0, 10);
 }
 
 export function localDateDifference(start: string, end: string): number {
-  if (!validLocalDate(start) || !validLocalDate(end)) throw new Error('Invalid calendar date.');
+  if (!validLocalDate(start) || !validLocalDate(end)) throw new UserFacingError('Invalid calendar date.');
   return (Date.parse(`${end}T00:00Z`) - Date.parse(`${start}T00:00Z`)) / 86_400_000;
 }
 
 export function localWeekDay(date: string): number {
-  if (!validLocalDate(date)) throw new Error('Invalid calendar date.');
+  if (!validLocalDate(date)) throw new UserFacingError('Invalid calendar date.');
   return new Date(`${date}T00:00Z`).getUTCDay();
 }

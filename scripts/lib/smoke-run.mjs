@@ -37,25 +37,61 @@ export function smokeLaunchArgs(platform) {
 
 /**
  * The exit code of a release that refused to start because it was launched
- * with a debugging switch (CASA 6.2.1). Must stay identical to
- * RELEASE_DEBUG_REFUSED_EXIT_CODE in
+ * with a debugging switch (CASA 6.2.1) or a switch that turns a security check
+ * off (CASA 4.1.2). Must stay identical to RELEASE_DEBUG_REFUSED_EXIT_CODE in
  * apps/desktop/electron/utils/release-debug-guard.ts; a unit test pins the two.
  */
 export const RELEASE_DEBUG_REFUSED_EXIT_CODE = 78;
 
 /**
- * Arguments for the second launch, which proves the packaged release refuses
- * a debugger: the smoke arguments plus `--remote-debugging-port=0`. Port 0, so
- * that if the switch were honoured the OS would pick a free port and nothing
- * on the runner could collide. The launch keeps SARV_SMOKE_TEST, so a build
- * whose guard does NOT refuse still stops at the smoke gate instead of opening
- * databases on the runner -- and is caught by its exit code 0.
+ * @typedef {object} RefusedLaunch
+ * @property {string} name The switch as the app's refusal names it.
+ * @property {string} arg What is added to the smoke arguments.
+ * @property {string} risk What a release that accepted it would hand out,
+ *   for the failure message.
+ */
+
+/**
+ * The switches each packaged release is launched with once more, one launch
+ * per switch, and must refuse (exit {@link RELEASE_DEBUG_REFUSED_EXIT_CODE}):
+ *
+ * - `--remote-debugging-port=0` (CASA 6.2.1). Port 0, so that if the switch
+ *   were honoured the OS would pick a free port and nothing on the runner
+ *   could collide.
+ * - `--ignore-certificate-errors` (CASA 4.1.2), standing for the switches that
+ *   turn a certificate check off (RELEASE_REFUSED_SECURITY_SWITCHES in
+ *   release-debug-guard.ts): honoured, Chromium accepts any certificate
+ *   (measured on Electron 44.9.3).
+ *
+ * Each launch keeps SARV_SMOKE_TEST, so a build whose guard does NOT refuse
+ * still stops at the smoke gate instead of opening databases on the runner --
+ * and is caught by its exit code 0. A unit test pins each name to the app's
+ * refused lists.
+ *
+ * @type {readonly RefusedLaunch[]}
+ */
+export const REFUSED_LAUNCHES = Object.freeze([
+  Object.freeze({
+    name: '--remote-debugging-port',
+    arg: '--remote-debugging-port=0',
+    risk: 'hands a debugger the window that holds the whole IPC bridge',
+  }),
+  Object.freeze({
+    name: '--ignore-certificate-errors',
+    arg: '--ignore-certificate-errors',
+    risk: 'accepts any certificate for the app window and every request main sends through Chromium',
+  }),
+]);
+
+/**
+ * Arguments for one refusal launch: the smoke arguments plus the switch.
  *
  * @param {string} platform A `process.platform` value.
+ * @param {RefusedLaunch} refused One of {@link REFUSED_LAUNCHES}.
  * @returns {string[]}
  */
-export function debugRefusalLaunchArgs(platform) {
-  return [...smokeLaunchArgs(platform), '--remote-debugging-port=0'];
+export function refusalLaunchArgs(platform, refused) {
+  return [...smokeLaunchArgs(platform), refused.arg];
 }
 
 /**
@@ -158,28 +194,30 @@ export function evaluateSmokeRun(outcome) {
 }
 
 /**
- * Whether a packaged release launched with `--remote-debugging-port` refused
- * to start, as release-debug-boot.ts makes it (CASA 6.2.1). Only the exact
- * refusal code passes: a clean exit is a build that STARTED with a debugger
- * port open (the smoke gate is all that stopped it), and any other code is a
- * crash, which proves nothing about the guard.
+ * Whether a packaged release launched with one of {@link REFUSED_LAUNCHES}
+ * refused to start, as release-debug-boot.ts makes it. Only the exact refusal
+ * code passes: a clean exit is a build that STARTED with the switch honoured
+ * (the smoke gate is all that stopped it), and any other code is a crash,
+ * which proves nothing about the guard.
  *
  * @param {Pick<SmokeRunOutcome, 'code' | 'signal' | 'timedOut' | 'output' | 'markerText' | 'timeoutMs'>} outcome
+ * @param {RefusedLaunch} refused The launch this outcome is of.
  * @returns {{ ok: boolean, reason: string }}
  */
-export function evaluateDebugRefusalRun(outcome) {
+export function evaluateRefusalRun(outcome, refused) {
   const { code, signal, timedOut, output, markerText, timeoutMs } = outcome;
+  const { name, risk } = refused;
   if (timedOut) {
-    return { ok: false, reason: `the app launched with --remote-debugging-port did not exit within ${Math.round(timeoutMs / 1000)}s; a release must refuse it at once.` };
+    return { ok: false, reason: `the app launched with ${name} did not exit within ${Math.round(timeoutMs / 1000)}s; a release must refuse it at once.` };
   }
   if (code === RELEASE_DEBUG_REFUSED_EXIT_CODE) {
-    return { ok: true, reason: `the packaged app refused to start with --remote-debugging-port (exit ${RELEASE_DEBUG_REFUSED_EXIT_CODE}).` };
+    return { ok: true, reason: `the packaged app refused to start with ${name} (exit ${RELEASE_DEBUG_REFUSED_EXIT_CODE}).` };
   }
   if (code === 0 || markerText !== null || output.includes(SMOKE_TEST_OK_MARKER)) {
-    return { ok: false, reason: 'the app STARTED with --remote-debugging-port: the release debug guard (release-debug-boot.ts) is not running, so anyone could attach a debugger to the window.' };
+    return { ok: false, reason: `the app STARTED with ${name}: the release guard (release-debug-boot.ts) did not refuse it, and a release that accepts it ${risk}.` };
   }
   return {
     ok: false,
-    reason: `the app launched with --remote-debugging-port exited ${signal === null ? `with code ${code}` : `on signal ${signal}`}, not the refusal code ${RELEASE_DEBUG_REFUSED_EXIT_CODE}: it crashed instead of refusing.`,
+    reason: `the app launched with ${name} exited ${signal === null ? `with code ${code}` : `on signal ${signal}`}, not the refusal code ${RELEASE_DEBUG_REFUSED_EXIT_CODE}: it crashed instead of refusing.`,
   };
 }

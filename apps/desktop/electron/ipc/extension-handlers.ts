@@ -2,24 +2,48 @@
  * Extension IPC Handlers
  *
  * Handles extension management and extension function calls.
+ *
+ * A failure answers with a fixed sentence per channel (`ipcFailure`), never
+ * the caught error's message (CASA 6.2.1): an extension's loader, a registry
+ * or a sandbox can quote a path, a server's reply or the extension's own text.
+ *
+ * Removed in 1.5.4 because nothing in the app called them (less IPC surface):
+ * extension:isAvailable, extensions:capabilities, extensions:getRegistries,
+ * extensions:getWorkflows.
  */
 
 import type { ExtensionUIAction, PanelRequest, PanelResponse } from '@sarvinbox/core';
-import { createLogger, parsePanelRequest, toPanelMessage } from '@sarvinbox/core';
+import { errorDiagnostic, parsePanelRequest, toPanelMessage } from '@sarvinbox/core';
 import { ipcMain, dialog } from 'electron';
 
 import { getAntivirusScanService } from '../services/antivirus-scan-service';
 import { getExtensionCrashGuard } from '../services/extension-crash-guard';
 import {
   fetchCatalog,
-  getExtensionsConfig,
   getRegistryEntry,
+  INSTALL_REFUSAL,
   installFromRegistry,
 } from '../services/extension-marketplace';
 import { takeHeldProblems } from '../services/extension-ui-backend';
 import { getExtensionManager, getMainWindow, getStorage } from '../shared';
+import { ipcFailure, logIpcFailure, publicErrorMessage } from '../utils/ipc-failure';
 
-const logger = createLogger('extension-handlers');
+/** A capability id for a log line: the app's own job names look like `thread.summarize`. */
+const capabilityForLog = (capability: unknown): string =>
+  typeof capability === 'string' && /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(capability) ? capability : '(invalid)';
+
+/** What the install answers for each refusal the user must act on (`INSTALL_REFUSAL` codes). */
+const INSTALL_REFUSAL_SENTENCES: Readonly<Record<string, string>> = {
+  [INSTALL_REFUSAL.PERMISSIONS_CHANGED]:
+    'This extension now asks for different permissions than the ones shown. Review them again. Nothing was installed.',
+  [INSTALL_REFUSAL.ARCHIVE_MISMATCH]:
+    'The downloaded extension is not the one the registry listed, so nothing was installed.',
+  [INSTALL_REFUSAL.CHECKSUM_MISMATCH]:
+    'The downloaded extension did not match its published checksum, so nothing was installed.',
+};
+
+/** What a panel is told when its request failed for a reason the host did not word for the user. */
+export const PANEL_SCANNER_UNAVAILABLE = 'Antivirus scanning is unavailable.';
 
 export function registerExtensionHandlers(): void {
   // ========== Capabilities ==========
@@ -51,25 +75,11 @@ export function registerExtensionHandlers(): void {
       );
       return { success: true, data: result };
     } catch (error) {
-      logger.error(`[Extensions] Capability '${capability}' failed:`, error);
-      return { success: false, error: (error as Error).message };
-    }
-  });
-
-  /**
-   * Every capability an active extension currently serves, so a surface can
-   * decide whether to offer a feature at all before invoking it.
-   */
-  ipcMain.handle('extensions:capabilities', async () => {
-    try {
-      const extensionManager = getExtensionManager();
-      if (!extensionManager) {
-        return { success: true, data: [] };
-      }
-      return { success: true, data: extensionManager.listCapabilities() };
-    } catch (error) {
-      logger.error('[Extensions] List capabilities error:', error);
-      return { success: false, error: (error as Error).message };
+      return ipcFailure(
+        `extensions:invoke ${capabilityForLog(capability)}`,
+        error,
+        'The extension could not complete this request.'
+      );
     }
   });
 
@@ -97,27 +107,10 @@ export function registerExtensionHandlers(): void {
         const delivered = await extensionManager.dispatchNotificationAction(notificationId, action);
         return { success: true, data: delivered };
       } catch (error) {
-        logger.error('[Extensions] Card action error:', error);
-        return { success: false, error: (error as Error).message };
+        return ipcFailure('extensions:cardAction', error, 'The extension could not handle that action.');
       }
     }
   );
-
-  /**
-   * Check if an extension is available and active
-   */
-  ipcMain.handle('extension:isAvailable', async (_event, extensionId: string) => {
-    try {
-      const extensionManager = getExtensionManager();
-      if (!extensionManager) {
-        return { success: true, data: false };
-      }
-      const host = extensionManager.getHost();
-      return { success: true, data: host.isActive(extensionId) };
-    } catch (error) {
-      return { success: false, error: (error as Error).message };
-    }
-  });
 
   // ========== Extension Management Handlers ==========
 
@@ -133,8 +126,7 @@ export function registerExtensionHandlers(): void {
       const extensions = extensionManager.getInstalledExtensions();
       return { success: true, data: extensions };
     } catch (error) {
-      logger.error('[Extensions] List error:', error);
-      return { success: false, error: (error as Error).message };
+      return ipcFailure('extensions:list', error, 'Could not load your extensions.');
     }
   });
 
@@ -153,7 +145,7 @@ export function registerExtensionHandlers(): void {
       const loaded = registry.getLoaded(extensionId);
 
       if (!info && !loaded) {
-        return { success: false, error: `Extension '${extensionId}' not found` };
+        return { success: false, error: 'This extension is not installed.' };
       }
 
       const result = {
@@ -168,8 +160,7 @@ export function registerExtensionHandlers(): void {
 
       return { success: true, data: result };
     } catch (error) {
-      logger.error('[Extensions] Get info error:', error);
-      return { success: false, error: (error as Error).message };
+      return ipcFailure('extensions:getInfo', error, "Could not load this extension's details.");
     }
   });
 
@@ -185,8 +176,7 @@ export function registerExtensionHandlers(): void {
       await extensionManager.enableExtension(extensionId);
       return { success: true };
     } catch (error) {
-      logger.error('[Extensions] Enable error:', error);
-      return { success: false, error: (error as Error).message };
+      return ipcFailure('extensions:enable', error, 'Could not turn on the extension.');
     }
   });
 
@@ -202,8 +192,7 @@ export function registerExtensionHandlers(): void {
       await extensionManager.disableExtension(extensionId);
       return { success: true };
     } catch (error) {
-      logger.error('[Extensions] Disable error:', error);
-      return { success: false, error: (error as Error).message };
+      return ipcFailure('extensions:disable', error, 'Could not turn off the extension.');
     }
   });
 
@@ -219,8 +208,7 @@ export function registerExtensionHandlers(): void {
       await extensionManager.uninstallExtension(extensionId);
       return { success: true };
     } catch (error) {
-      logger.error('[Extensions] Uninstall error:', error);
-      return { success: false, error: (error as Error).message };
+      return ipcFailure('extensions:uninstall', error, 'Could not uninstall the extension.');
     }
   });
 
@@ -251,8 +239,7 @@ export function registerExtensionHandlers(): void {
 
       return { success: true, data: installed };
     } catch (error) {
-      logger.error('[Extensions] Install error:', error);
-      return { success: false, error: (error as Error).message };
+      return ipcFailure('extensions:selectAndInstall', error, 'Could not install the extension from that folder.');
     }
   });
 
@@ -267,8 +254,7 @@ export function registerExtensionHandlers(): void {
       const catalog = await fetchCatalog({ force: options?.force === true });
       return { success: true, data: catalog };
     } catch (error) {
-      logger.error('[Extensions] Browse error:', error);
-      return { success: false, error: (error as Error).message };
+      return ipcFailure('extensions:browse', error, 'Could not read the extension registry.');
     }
   });
 
@@ -287,8 +273,7 @@ export function registerExtensionHandlers(): void {
       const entry = await getRegistryEntry(extensionId);
       return { success: true, data: entry };
     } catch (error) {
-      logger.error('[Extensions] Registry detail error:', error);
-      return { success: false, error: (error as Error).message };
+      return ipcFailure('extensions:registryDetail', error, 'Could not load the details of this extension.');
     }
   });
 
@@ -310,24 +295,19 @@ export function registerExtensionHandlers(): void {
         const installed = await installFromRegistry(extensionId, permissions);
         return { success: true, data: installed };
       } catch (error) {
-        logger.error('[Extensions] Registry install error:', error);
-        return { success: false, error: (error as Error).message };
+        // A refusal the user must act on (permissions changed, wrong or
+        // tampered archive) has its own sentence; its message names registry
+        // data, so only its code is read.
+        const { code } = errorDiagnostic(error);
+        const refusal = code ? INSTALL_REFUSAL_SENTENCES[code] : undefined;
+        if (refusal) {
+          logIpcFailure('extensions:installFromRegistry', error);
+          return { success: false, error: refusal, code };
+        }
+        return ipcFailure('extensions:installFromRegistry', error, 'Could not install the extension.');
       }
     }
   );
-
-  /**
-   * Which registries this build reads, so the panel can name its sources.
-   */
-  ipcMain.handle('extensions:getRegistries', async () => {
-    try {
-      const { registries, systemExtensions } = getExtensionsConfig();
-      return { success: true, data: { registries, systemExtensions } };
-    } catch (error) {
-      logger.error('[Extensions] Get registries error:', error);
-      return { success: false, error: (error as Error).message };
-    }
-  });
 
   // ========== Panels ==========
 
@@ -350,8 +330,7 @@ export function registerExtensionHandlers(): void {
       await getExtensionManager()?.startHeldBack();
       return { success: true };
     } catch (error) {
-      logger.error('[Extensions] Start held-back error:', error);
-      return { success: false, error: (error as Error).message };
+      return ipcFailure('extensions:startHeldBack', error, 'Could not start the extensions that were held back.');
     }
   });
 
@@ -366,8 +345,7 @@ export function registerExtensionHandlers(): void {
       }
       return { success: true, data: extensionManager.listPanels() };
     } catch (error) {
-      logger.error('[Extensions] List panels error:', error);
-      return { success: false, error: (error as Error).message };
+      return ipcFailure('extensions:listPanels', error, 'Could not load the extension panels.');
     }
   });
 
@@ -410,10 +388,9 @@ export function registerExtensionHandlers(): void {
             extensionId, context?.currentMessageId, context?.currentAccountId
           );
         } catch (error) {
-          return {
-            requestId: request.requestId, ok: false,
-            error: error instanceof Error ? error.message : 'Antivirus scanning is unavailable',
-          };
+          // The panel is told in fixed words; what failed goes to app.log.
+          logIpcFailure('extensions:panelRequest security context', error);
+          return { requestId: request.requestId, ok: false, error: publicErrorMessage(error, PANEL_SCANNER_UNAVAILABLE) };
         }
       }
 
@@ -429,21 +406,4 @@ export function registerExtensionHandlers(): void {
       });
     }
   );
-
-  /**
-   * Get active workflow IDs
-   */
-  ipcMain.handle('extensions:getWorkflows', async () => {
-    try {
-      const extensionManager = getExtensionManager();
-      if (!extensionManager) {
-        return { success: true, data: [] };
-      }
-      const workflowIds = extensionManager.getActiveWorkflowIds();
-      return { success: true, data: workflowIds };
-    } catch (error) {
-      logger.error('[Extensions] Get workflows error:', error);
-      return { success: false, error: (error as Error).message };
-    }
-  });
 }

@@ -13,7 +13,7 @@ import {
   MICROSOFT_PERSONAL_CONSENT_URL,
   MICROSOFT_WORK_APPS_URL,
 } from '@sarvinbox/core/app-links';
-import { X } from 'lucide-react';
+import { Loader2, X } from 'lucide-react';
 import type { ReactNode } from 'react';
 
 import { openExternalLink } from '../../utils/open-external';
@@ -24,6 +24,14 @@ import { Tooltip } from '../Tooltip';
 export { GOOGLE_PERMISSIONS_URL, MICROSOFT_PERSONAL_CONSENT_URL, MICROSOFT_WORK_APPS_URL };
 
 const linkClass = 'font-medium text-primary underline underline-offset-2 hover:text-primary/80';
+
+/** Friendly provider names, for the "Signed in with …" badge and these notices. */
+export const OAUTH_PROVIDER_LABELS: Record<string, string> = {
+  gmail: 'Google',
+  microsoft: 'Microsoft',
+  yahoo: 'Yahoo',
+  sarv: 'Sarv',
+};
 
 function ExternalLink({ url, label }: { url: string; label: string }) {
   return <button type="button" onClick={() => openExternalLink(url)} className={linkClass}>{label}</button>;
@@ -74,22 +82,66 @@ export function revokeFailureWorthNoticing(provider: string | null | undefined):
   return provider === 'gmail' || provider === 'sarv';
 }
 
-/** Shown after an account was removed but its provider did not confirm the revocation. */
-export function RevokeFailedNotice({ email, provider, onDismiss }: { email: string; provider: 'gmail' | 'sarv'; onDismiss: () => void }) {
+/**
+ * Shown after an account was removed but its provider did not confirm the
+ * revocation. `removed` names what was removed when it is not the account
+ * itself — the AI provider that was the last one on a Sarv sign-in.
+ */
+export function RevokeFailedNotice({ email, provider, onDismiss, removed }: { email: string; provider: 'gmail' | 'sarv'; onDismiss: () => void; removed?: string }) {
+  const what = removed ?? email;
   return (
     <div role="status" className="flex items-start gap-3 rounded-md border border-amber-500/30 bg-amber-500/10 p-3 text-sm">
       {provider === 'gmail' ? (
         <p className="flex-1">
-          <span className="font-medium">{email}</span> was removed, but Sarv Inbox couldn&apos;t revoke its access at Google.
+          <span className="font-medium">{what}</span> was removed, but Sarv Inbox couldn&apos;t revoke its access at Google.
           Remove it yourself at <ExternalLink url={GOOGLE_PERMISSIONS_URL} label="myaccount.google.com/permissions" />.
         </p>
       ) : (
         <p className="flex-1">
-          <span className="font-medium">{email}</span> was removed and its sign-in deleted from this device, but Sarv Inbox
+          <span className="font-medium">{what}</span> was removed and its sign-in deleted from this device, but Sarv Inbox
           couldn&apos;t confirm that Sarv ended it. Nothing here can use it any more, and it expires on its own at Sarv.
           For help, write to support@sarv.com.
         </p>
       )}
+      <Tooltip content="Dismiss" delayMs={40}>
+        <button type="button" onClick={onDismiss} aria-label="Dismiss" className="p-1 rounded text-muted-foreground hover:bg-muted/60 hover:text-foreground">
+          <X className="h-4 w-4" />
+        </button>
+      </Tooltip>
+    </div>
+  );
+}
+
+/**
+ * Shown after a removal while main could not read the account list
+ * ('unchecked'): it could not tell whether a mailbox still signs in with the
+ * sign-in, so it ended nothing, and the sign-in is still active on this
+ * device. The removed mailbox (or the last AI provider on a Sarv sign-in) was
+ * its only entry in Settings, so this notice is how the user can still end it
+ * (CASA 2.2.1). `providerName` is the sign-in's provider (Google, Sarv, …).
+ */
+export function SignInStillActiveNotice({ removed, providerName, retrying, onRetry, onDismiss }: {
+  removed: string;
+  providerName: string;
+  retrying: boolean;
+  onRetry: () => void;
+  onDismiss: () => void;
+}) {
+  return (
+    <div role="status" className="flex items-start gap-3 rounded-md border border-amber-500/30 bg-amber-500/10 p-3 text-sm">
+      <p className="flex-1">
+        <span className="font-medium">{removed}</span> was removed, but Sarv Inbox could not check whether a mailbox still
+        uses its {providerName} sign-in, so that sign-in is still active on this device. Try again to end it.
+      </p>
+      <button
+        type="button"
+        onClick={onRetry}
+        disabled={retrying}
+        className="flex shrink-0 items-center gap-1.5 rounded border border-amber-500/30 px-2 py-1 text-xs hover:bg-amber-500/20 disabled:opacity-50"
+      >
+        {retrying && <Loader2 className="h-3 w-3 animate-spin" />}
+        {retrying ? 'Ending sign-in…' : 'End sign-in'}
+      </button>
       <Tooltip content="Dismiss" delayMs={40}>
         <button type="button" onClick={onDismiss} aria-label="Dismiss" className="p-1 rounded text-muted-foreground hover:bg-muted/60 hover:text-foreground">
           <X className="h-4 w-4" />

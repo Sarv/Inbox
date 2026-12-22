@@ -23,6 +23,7 @@ export function AIBoxDashboard({ onNavigateToCategory }: { onNavigateToCategory?
   const {
     aiCategoryCountsLastUpdate,
     aiProcessing,
+    aiProcessingError,
     loadAICategoryEmails,
     processEmailsForAICategorization,
   } = useEmailStore();
@@ -213,6 +214,11 @@ export function AIBoxDashboard({ onNavigateToCategory }: { onNavigateToCategory?
           {!aiAssistOn && (
             <p data-testid="ai-assist-off-note" className="text-xs text-muted-foreground mb-3">
               AI Assist is off, so no mail is sent to your AI provider for sorting. Turn it on in AI → Email Agent.
+            </p>
+          )}
+          {aiProcessingError && (
+            <p data-testid="ai-processing-error" role="alert" className="text-xs text-red-500 mb-3">
+              {aiProcessingError}
             </p>
           )}
 

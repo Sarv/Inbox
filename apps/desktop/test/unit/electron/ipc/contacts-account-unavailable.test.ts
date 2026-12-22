@@ -46,7 +46,9 @@ describe('contacts — a named account that is not open', () => {
   it('refuses with the fixed sentence, never the id, and does not use the active account', async () => {
     const result = await h.handlers.get('contacts:get')!({}, 'c-1', SENTINEL_ID);
 
-    expect(result).toEqual({ success: false, error: ACCOUNT_UNAVAILABLE_MESSAGE });
+    // Changed deliberately (CASA 6.2.1): the answer now also carries the
+    // refusal's stable code, which the window may branch on.
+    expect(result).toEqual({ success: false, error: ACCOUNT_UNAVAILABLE_MESSAGE, code: 'ACCOUNT_UNAVAILABLE' });
     expect(h.primary.getContact).not.toHaveBeenCalled();
     expect(logs.containing('sentinel')).toEqual([]);
     expect(logs.containing('storage not available for acct#')).toHaveLength(1);

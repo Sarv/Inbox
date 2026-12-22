@@ -253,7 +253,9 @@ export function describeUpdateStatus(state: UpdateState): string {
     case 'unsupported':
       return state.error ?? 'This build cannot update itself.';
     case 'error':
-      return `The last check failed: ${state.error ?? 'the update server could not be reached.'}`;
+      // Main's reason is a whole sentence of its own (UPDATE_FAILURE_MESSAGES), so
+      // it follows as one rather than after a colon ("failed: The update…").
+      return `The last check failed. ${state.error ?? 'The update server could not be reached.'}`;
     default:
       return state.currentVersion
         ? `${PRODUCT} ${state.currentVersion}. No check has run yet.`

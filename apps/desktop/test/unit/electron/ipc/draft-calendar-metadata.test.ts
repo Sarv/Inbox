@@ -15,18 +15,25 @@ vi.mock('../../../../electron/shared', () => ({
   getMainWindow: () => ({ webContents: h.sender }), getCurrentAccountId: () => 'account-a', getAllAccountIds: () => [...h.accounts.keys()],
   requireStorage: () => { throw new Error('No implicit profile access'); }, sendToWindow: vi.fn(),
 }));
-vi.mock('../../../../electron/services/account-target', () => ({
-  requireTargetAccountId: (id = 'account-a') => { if (!h.accounts.has(id)) throw new Error('Account unavailable'); return id; },
-  requireAccountStorage: async (id: string) => { if (!h.accounts.has(id)) throw new Error('Account unavailable'); return h.accounts.get(id); },
+vi.mock('../../../../electron/services/account-target', async () => {
+  // A UserFacingError with the ACCOUNT_UNAVAILABLE code, as production's
+  // AccountUnavailableError is: the handlers answer its sentence only because
+  // of that (CASA 6.2.1).
+  const { UserFacingError } = await import('@sarvinbox/core');
+  const unavailable = () => new UserFacingError('Account unavailable', { code: 'ACCOUNT_UNAVAILABLE' });
+  return {
+  requireTargetAccountId: (id = 'account-a') => { if (!h.accounts.has(id)) throw unavailable(); return id; },
+  requireAccountStorage: async (id: string) => { if (!h.accounts.has(id)) throw unavailable(); return h.accounts.get(id); },
   // Changed deliberately: the lenient resolver is gone, so this models the one
   // strict resolver — no id is the active account ('account-a'), and an
   // unknown named account throws instead of falling back.
   resolveNamedOrActiveAccountTarget: async (id?: string) => {
     const owner = id || 'account-a';
-    if (!h.accounts.has(owner)) throw new Error('Account unavailable');
+    if (!h.accounts.has(owner)) throw unavailable();
     return { storage: h.accounts.get(owner), accountId: owner, syncEngine: { isConnected: () => h.connected, getClient: () => ({ appendMessage: h.append }) } };
   },
-}));
+  };
+});
 vi.mock('../../../../electron/services/attachment-cache', () => ({ seedAttachmentCache: vi.fn() }));
 vi.mock('../../../../electron/services/read-model-poke', () => ({ pokeReadModel: vi.fn() }));
 vi.mock('../../../../electron/services/pgp-outgoing', () => ({ encryptDraftMime: vi.fn() }));
@@ -104,6 +111,18 @@ describe('local meeting draft metadata storage', () => {
 });
 
 describe('meeting draft save and reopen IPC', () => {
+  // CASA 6.2.1. Changed deliberately: the read answered the caught error's
+  // message (a JSON parser's, which quotes the stored text). Breaks: that
+  // text reaches the composer, or corrupt data reads as an ordinary draft.
+  it('answers corrupt stored metadata with the fixed sentence, quoting nothing', async () => {
+    const db = h.accounts.get('account-a').db;
+    saveDraftCalendarAvailability(db, 'account-a', '<meeting@example.test>', proposal());
+    db.prepare('UPDATE local_draft_calendar_metadata SET data = ?').run('{"sentinel": broken');
+    const res = await h.handlers.get('drafts:get-calendar-availability')!(trusted(), '<meeting@example.test>', 'account-a');
+    expect(res).toEqual({ success: false, error: 'The saved meeting draft could not be read.' });
+    expect(JSON.stringify(res)).not.toContain('sentinel');
+  });
+
   it('keeps metadata alongside the actual saved Message-ID without adding it to IMAP MIME', async () => {
     h.connected = true;
     const result = await saveDraftToIMAP(draft(), { messageId: '<stable-draft@example.test>' });
@@ -129,7 +148,7 @@ describe('meeting draft save and reopen IPC', () => {
 
   it('never falls back to another account when saving or reading meeting evidence', async () => {
     await expect(saveDraftToIMAP({ ...draft(), accountId: 'removed-account' })).rejects.toThrow('Account unavailable');
-    expect(await h.handlers.get('drafts:get-calendar-availability')!(trusted(), '<draft@example.test>', 'removed-account')).toEqual({ success: false, error: 'Account unavailable' });
+    expect(await h.handlers.get('drafts:get-calendar-availability')!(trusted(), '<draft@example.test>', 'removed-account')).toEqual({ success: false, error: 'Account unavailable', code: 'ACCOUNT_UNAVAILABLE' });
     expect(h.accounts.get('account-a').db.prepare('SELECT count(*) AS n FROM emails').get()).toEqual({ n: 0 });
     expect(h.append).not.toHaveBeenCalled();
   });

@@ -4,12 +4,13 @@
  * Handles contact management operations.
  */
 
-import { folderLogLabel, accountLogLabel, classifyDomainPhones, classifyDomainUrls, htmlMiningWindow, htmlToPlainText, isSentMailFolder, mineAttributedPhones, mineContactSignals, phoneDomainOf, parseAddresses, type SenderPhones, type SenderUrls, createLogger } from '@sarvinbox/core';
+import { folderLogLabel, accountLogLabel, classifyDomainPhones, classifyDomainUrls, errorDiagnostic, htmlMiningWindow, htmlToPlainText, isSentMailFolder, mineAttributedPhones, mineContactSignals, phoneDomainOf, parseAddresses, type SenderPhones, type SenderUrls, createLogger } from '@sarvinbox/core';
 import { ipcMain } from 'electron';
 
 import { AccountUnavailableError } from '../services/account-target';
 import { refreshContactClassifications } from '../services/contact-classification-service';
 import { requireStorage, getStorageFor, getAllAccountRuntimes } from '../shared';
+import { ipcFailure } from '../utils/ipc-failure';
 const logger = createLogger('contacts-handlers');
 
 /**
@@ -485,11 +486,7 @@ export function registerContactsHandlers(): void {
       const total = await storage.getContactsCount(options.search, options.contactType);
       return { success: true, data: { contacts, total } };
     } catch (error) {
-      logger.error('Get contacts error:', error);
-      return {
-        success: false,
-        error: (error as Error).message,
-      };
+      return ipcFailure('contacts:list', error, 'Could not load your contacts.');
     }
   });
 
@@ -502,11 +499,7 @@ export function registerContactsHandlers(): void {
       const contact = await storage.getContact(id);
       return { success: true, data: contact };
     } catch (error) {
-      logger.error('Get contact error:', error);
-      return {
-        success: false,
-        error: (error as Error).message,
-      };
+      return ipcFailure('contacts:get', error, 'Could not load this contact.');
     }
   });
 
@@ -520,11 +513,7 @@ export function registerContactsHandlers(): void {
       const updated = await storage.getContact(id);
       return { success: true, data: updated };
     } catch (error) {
-      logger.error('Update contact error:', error);
-      return {
-        success: false,
-        error: (error as Error).message,
-      };
+      return ipcFailure('contacts:update', error, 'Could not save the contact.');
     }
   });
 
@@ -537,11 +526,7 @@ export function registerContactsHandlers(): void {
       await storage.deleteContact(id);
       return { success: true };
     } catch (error) {
-      logger.error('Delete contact error:', error);
-      return {
-        success: false,
-        error: (error as Error).message,
-      };
+      return ipcFailure('contacts:delete', error, 'Could not delete the contact.');
     }
   });
 
@@ -577,8 +562,7 @@ export function registerContactsHandlers(): void {
       }));
       return { success: true, data: trimmed };
     } catch (error) {
-      logger.error('Recent inbound error:', error);
-      return { success: false, error: (error as Error).message };
+      return ipcFailure('contacts:recentInbound', error, "Could not load this contact's recent emails.");
     }
   });
 
@@ -594,8 +578,7 @@ export function registerContactsHandlers(): void {
       const updated = await (storage as any).applyContactEnrichment(input);
       return { success: true, data: updated };
     } catch (error) {
-      logger.error('Apply enrichment error:', error);
-      return { success: false, error: (error as Error).message };
+      return ipcFailure('contacts:applyEnrichment', error, 'Could not save the contact details.');
     }
   });
 
@@ -611,7 +594,7 @@ export function registerContactsHandlers(): void {
       await (storage as any).recordContactEnrichmentWatermark(contactId, throughEmailAt, review);
       return { success: true };
     } catch (error) {
-      return { success: false, error: (error as Error).message };
+      return ipcFailure('contacts:recordEnrichmentWatermark', error, 'Could not save the contact details.');
     }
   });
 
@@ -621,7 +604,7 @@ export function registerContactsHandlers(): void {
       await (storageForAccount(accountId) as any).confirmContactAvatar(contactId);
       return { success: true };
     } catch (error) {
-      return { success: false, error: (error as Error).message };
+      return ipcFailure('contacts:confirmAvatar', error, 'Could not save the photo choice.');
     }
   });
 
@@ -630,24 +613,12 @@ export function registerContactsHandlers(): void {
       await (storageForAccount(accountId) as any).rejectContactAvatar(contactId);
       return { success: true };
     } catch (error) {
-      return { success: false, error: (error as Error).message };
+      return ipcFailure('contacts:rejectAvatar', error, 'Could not save the photo choice.');
     }
   });
 
-  /**
-   * Contact enrichment history — newest first, includes closed rows so
-   * the detail view can render "previously at X" when someone has
-   * switched jobs.
-   */
-  ipcMain.handle('contacts:getEnrichmentHistory', async (_event, contactId: string) => {
-    try {
-      const storage = requireStorage();
-      const history = await (storage as any).getContactEnrichmentHistory(contactId);
-      return { success: true, data: history };
-    } catch (error) {
-      return { success: false, error: (error as Error).message };
-    }
-  });
+  // `contacts:getEnrichmentHistory` was removed in 1.5.4: nothing in the app
+  // called it, and an unused channel is surface the window could still reach.
 
   /**
    * Related contact rows that share a person_id — same human, different
@@ -659,7 +630,7 @@ export function registerContactsHandlers(): void {
       const related = await (storage as any).getContactsRelatedByPerson(contactId);
       return { success: true, data: related };
     } catch (error) {
-      return { success: false, error: (error as Error).message };
+      return ipcFailure('contacts:getRelatedByPerson', error, "Could not load this person's other addresses.");
     }
   });
 
@@ -685,7 +656,7 @@ export function registerContactsHandlers(): void {
         } catch (err) {
           // One mailbox failing (a locked DB mid-sync, usually transient) must
           // not cost the scan every OTHER account's contacts.
-          logger.error(`[Contacts] Scan skipped mailbox ${accountLogLabel(accountId)}:`, err);
+          logger.error(`[Contacts] Scan skipped mailbox ${accountLogLabel(accountId)}:`, errorDiagnostic(err));
         }
       }
 
@@ -700,16 +671,12 @@ export function registerContactsHandlers(): void {
         phonesClassified = await classifyContactPhones(storage);
         logger.info(`[Contacts] Phone classification updated ${phonesClassified} contacts`);
       } catch (err) {
-        logger.error('[Contacts] Phone classification failed:', err);
+        logger.error('[Contacts] Phone classification failed:', errorDiagnostic(err));
       }
 
       return { success: true, data: { scanned: true, totalContacts: total, emailsScanned: totalScanned, phonesClassified } };
     } catch (error) {
-      logger.error('Scan contacts error:', error);
-      return {
-        success: false,
-        error: (error as Error).message,
-      };
+      return ipcFailure('contacts:scan', error, 'Could not scan your mail for contacts.');
     }
   });
 }

@@ -100,6 +100,21 @@ describe('release-debug-boot in a release', () => {
     expect(lines.some((line: string) => line.includes('[ERROR] [release-guard]') && line.includes('--remote-debugging-port'))).toBe(true);
   });
 
+  // THE 1.5.4 finding (CASA 4.1.2): a release launched with
+  // --ignore-certificate-errors accepted any certificate for its window and
+  // Chromium's requests. Breaks: it starts, or its refusal is logged and
+  // shown as a debugging setting.
+  it('exits with the refusal code when launched with a certificate switch, saying a security check was off', async () => {
+    withSwitches('ignore-certificate-errors');
+    await boot();
+    expect(electron.app.exit).toHaveBeenCalledWith(RELEASE_DEBUG_REFUSED_EXIT_CODE);
+    expect(appLog()).toContain('[ERROR] [release-guard] Refusing to start: a release build does not run with a security check switched off (--ignore-certificate-errors)');
+    const [, message] = electron.dialog.showErrorBox.mock.calls[0] as [string, string];
+    expect(message).toContain('turns off a security check');
+    expect(message).toContain('--ignore-certificate-errors');
+    expect(order).toEqual(['box', `exit ${RELEASE_DEBUG_REFUSED_EXIT_CODE}`]);
+  });
+
   // Breaks: a refused start is silent for someone who double-clicked the app.
   it('shows the box naming the switch, before it exits', async () => {
     electron.app.commandLine.hasSwitch.mockImplementation((name) => name === 'remote-debugging-port');
@@ -204,10 +219,13 @@ describe('release-debug-boot in a release', () => {
     expect(electron.dialog.showErrorBox).toHaveBeenCalledTimes(1);
   });
 
-  // THE user decision (1.5.3 review). Breaks: a corporate machine whose
-  // administrator sets NODE_EXTRA_CA_CERTS machine-wide cannot start the app
-  // (or restarts it for nothing); an empty debug variable, which its reader
-  // ignores, costs a restart.
+  // The 1.5.3 review decision, corrected in 1.5.4: the guard leaves
+  // NODE_EXTRA_CA_CERTS alone, but that is not what makes a release ignore
+  // it — a packaged release never has it (the nodeOptions fuse makes Electron
+  // drop it before this module runs; measured, see release-debug-guard.ts).
+  // Breaks: a machine that sets it machine-wide cannot start a build without
+  // the fuse (a release bundle run from source), or restarts it for nothing;
+  // an empty debug variable, which its reader ignores, costs a restart.
   it('starts normally with NODE_EXTRA_CA_CERTS, leaving it in place, and with an empty NODE_DEBUG', async () => {
     process.env['NODE_EXTRA_CA_CERTS'] = '/etc/ssl/corp-ca.pem';
     process.env['NODE_DEBUG'] = '';

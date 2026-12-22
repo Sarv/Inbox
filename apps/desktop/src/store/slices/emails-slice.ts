@@ -14,7 +14,7 @@ import type { InboxSection } from '../../config/inbox-types';
 import { needsAttachmentMetadata } from '../../utils/attachment-metadata';
 import { noteAccountFolders } from '../../utils/remote-images';
 import { buildThreads, threadRowCount, threadRowKey } from '../../utils/thread-utils';
-import { isRetryableBodyFetchError, looksGoneFromServer, withFailedBody } from '../body-fetch-failures';
+import { isRetryableBodyFetchAnswer, mayBeGoneFromServer, withFailedBody } from '../body-fetch-failures';
 import { categoryViewQuery, countCategoryView, pageCategoryView } from '../category-view-query';
 import { getEmailsPerPage, getPageSizeForView, getPageSizeForState, isThreadPagedView, isSecurityRefusal, mergePageWindow, SECTION_FULL_PAGE_SIZE, fetchAICategoryTotal, fetchVirtualFolderTotal, computeSectionFetchLimit, sectionDataUnchanged } from '../helpers';
 import type { EmailsSlice, EmailStore, SliceCreator } from '../types';
@@ -2075,12 +2075,14 @@ export const createEmailsSlice: SliceCreator<EmailsSlice> = (set, get) => ({
         // (stops the retry loop) and, only if it looks gone, let the GUARDED
         // deletion reconcile confirm and remove it — that path has the empty-list /
         // mass-deletion ratio / unlink-or-delete safety nets this one lacks.
-        const retryable = isRetryableBodyFetchError(result.error);
-        const looksGone = looksGoneFromServer(result.error);
+        // Main decides both from the error and sends them as flags; the
+        // sentence beside them is never read for a decision.
+        const retryable = isRetryableBodyFetchAnswer(result);
+        const looksGone = mayBeGoneFromServer(result);
         if (retryable) {
-          console.warn('[Store] fetchEmailBody: no answer yet, will allow retry', emailId, result.error);
+          log.warn(`fetchEmailBody: no answer yet, will allow retry ${emailId}`);
         } else {
-          console.warn(`[Store] fetchEmailBody: body unavailable (${looksGone ? 'maybe removed on server' : 'transient'}) — marking failed, NOT deleting`, result.error);
+          log.warn(`fetchEmailBody: body unavailable (${looksGone ? 'maybe removed on server' : 'transient'}) — marking failed, NOT deleting ${emailId}${result.code ? ` (${result.code})` : ''}`);
         }
         if (!retryable) {
           set({ failedBodies: withFailedBody(get().failedBodies, emailId) });
@@ -2095,22 +2097,11 @@ export const createEmailsSlice: SliceCreator<EmailsSlice> = (set, get) => ({
         }
       }
     } catch (error) {
-      const errMsg = (error as Error)?.message;
-      // Same retryable set as the `{success:false}` path above — a thrown IPC
-      // error used to know only about "queue full", so a deferred fetch that
-      // surfaced as a throw still parked the email.
-      const retryable = isRetryableBodyFetchError(errMsg);
-      const isPermanent = looksGoneFromServer(errMsg);
-      if (retryable) {
-        console.warn('[Store] fetchEmailBody: no answer yet, will allow retry', emailId, errMsg);
-      } else if (!isPermanent) {
-        console.warn('[Store] fetchEmailBody: transient error, marking as failed to prevent retry loop', error);
-      } else {
-        console.error('[Store] fetchEmailBody: permanent error, marking as failed', error);
-      }
-      if (!retryable) {
-        set({ failedBodies: withFailedBody(get().failedBodies, emailId) });
-      }
+      // The handler answers every failure; a throw here is the IPC call itself
+      // failing, so there are no flags to read. Park it like any unexplained
+      // failure, which stops a retry loop for this session.
+      log.warn(`fetchEmailBody: the request failed, marking as failed to prevent retry loop ${emailId}`, errorDiagnostic(error));
+      set({ failedBodies: withFailedBody(get().failedBodies, emailId) });
     } finally {
       const currentLoadingBodies = get().loadingBodies;
       const updatedLoadingBodies = new Set(currentLoadingBodies);

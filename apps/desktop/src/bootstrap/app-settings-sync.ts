@@ -28,32 +28,11 @@ import { senderIdentityPolicyFromSettings } from '@sarvinbox/core/sender-identit
 
 import { defaultSettings } from '../components/settings/types';
 import { SETTINGS_WRITTEN_EVENT } from '../config/inbox-types';
+import { MANAGED_APP_SETTING_KEYS, isManagedAppSettingKey } from '../config/managed-app-settings';
 import { warnIfNotStored } from '../utils/durable-mirror';
 
-// localStorage keys whose values are durable app settings. Deliberately EXCLUDED:
-//   - secrets: 'sarvinbox-credentials', 'sarvinbox-smtp-credentials' (→ vault)
-//   - account registry: 'sarvinbox-accounts', 'sarvinbox-active-account',
-//     'sarvinbox-smtp-configured' (→ account_registry table / per-account)
-const MANAGED_KEYS = [
-  'sarvinbox-settings',              // the big blob: signatures, inbox, images, profile…
-  'sarvinbox-appearance',            // theme, accent, font, density, zoom (src/appearance/)
-  'sarvinbox-view-mode',
-  'sarvinbox-agent-config',          // AI Assist / agent runtime config
-  'sarvinbox-agent-config-version',
-  'sarvinbox-ai-settings',           // AI provider settings (API keys stripped → vault)
-  'sarvinbox-ai-features',           // AI feature toggles
-  'sarvinbox-categorization-prompts',// user's custom AI categorization prompts
-  'sarvinbox-keyboard-shortcuts',    // custom keyboard shortcut overrides
-  'sarvinbox-collapsed-sections',
-  'sarvinbox-skip-discard-confirm',
-  'sarvinbox-onboarding-complete',
-  'sarvinbox-onboarding-pending',
-  'sarvinbox-onboarding-email',
-  'sarvinbox-ai-consent',
-  'sarvinbox-user-email',
-] as const;
-
-const MANAGED = new Set<string>(MANAGED_KEYS);
+// The durable settings (and what is deliberately left out) are listed in
+// config/managed-app-settings.ts — main refuses every other key.
 
 type SettingsApi = {
   getAllSync: () => Record<string, string>;
@@ -79,7 +58,7 @@ function initAppSettingsSync(): void {
   let dbValues: Record<string, string> = {};
   try { dbValues = api.getAllSync() || {}; } catch { dbValues = {}; }
 
-  for (const key of MANAGED_KEYS) {
+  for (const key of MANAGED_APP_SETTING_KEYS) {
     const lsVal = localStorage.getItem(key);
     const dbVal = dbValues[key];
 
@@ -113,7 +92,7 @@ function initAppSettingsSync(): void {
     nativeSet(key, value);
     // A write main did not store is logged; the next boot pushes the value
     // again (it then differs from the DB's copy).
-    if (MANAGED.has(key)) { try { warnIfNotStored('A setting', api.set(key, value)); } catch { /* ignore */ } }
+    if (isManagedAppSettingKey(key)) { try { warnIfNotStored('A setting', api.set(key, value)); } catch { /* ignore */ } }
     if (key === 'sarvinbox-settings') {
       pushBacklogCap(value); pushSenderIdentityPolicy(value);
       // Readers holding a parsed copy (the remote-image mode) re-read it.
@@ -122,7 +101,7 @@ function initAppSettingsSync(): void {
   };
   localStorage.removeItem = function patchedRemoveItem(key: string): void {
     nativeRemove(key);
-    if (MANAGED.has(key)) { try { warnIfNotStored('A setting deletion', api.delete(key)); } catch { /* ignore */ } }
+    if (isManagedAppSettingKey(key)) { try { warnIfNotStored('A setting deletion', api.delete(key)); } catch { /* ignore */ } }
   };
 }
 

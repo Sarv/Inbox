@@ -7,6 +7,221 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+- **Error messages no longer show technical details.** When something fails,
+  Sarv Inbox now says what went wrong in its own words — for example that it
+  could not reach the server, that the server did not accept the sign-in, or
+  that your filters could not be saved — instead of passing on the raw text of
+  the error, which could include a mail server's reply, your address, a
+  rejected recipient, a file's location on your computer, a database table or
+  a server name. This covers the whole app: reading, moving, labelling and
+  searching mail, attachments, connecting, syncing, sending, drafts, the spam
+  filter, image loading, unsubscribing, folders, follow-ups, notifications,
+  calendar, contacts, AI sorting, the Inbox Agent (whose chats no longer save
+  such text either), accounts, sign-in, saved passwords, settings, OpenPGP,
+  storage, data reset, default apps, crash reports, updates, extensions and
+  the antivirus scanner. Messages written for you are still shown as before:
+  why a scan blocked a download, that a label name is already in use, a time
+  that does not exist because the clocks change, a cancelled sign-in, that the
+  other app must be quit first. An AI provider's own reason (a bad key, no
+  credits) is still named, read from a known error code and never from its
+  error page. Sarv Inbox's own log still records what kind of failure it was,
+  without that text.
+- **The Outbox and the list of failed server actions no longer show the mail
+  server's reply.** A message the server refused now says so in a fixed
+  sentence with the server's reply code ("The server did not accept this
+  message (reply code 550).") instead of the reply, which names the rejected
+  recipient; a refused sign-in or a lost connection says that. A failed
+  server action (a move, a delete, a flag) no longer shows the command Sarv
+  Inbox sent, which named the folder and the message, or the server's answer:
+  it says the server did not accept the change, naming the server's code for
+  it when there is one. A meeting response the Outbox could not send says
+  "Your response could not be sent."
+- **A connection problem still tells you what went wrong, in plain words.**
+  Adding or reconnecting an account now says whether the server did not accept
+  the sign-in, the server could not be reached, it took too long to answer,
+  its certificate is not trusted, or it would not encrypt the connection. The
+  same goes for the outgoing mail server, so a wrong sending password reads as
+  a refused sign-in rather than "could not connect". A Google, Microsoft,
+  Yahoo or Sarv sign-in that Sarv Inbox refused to send to a server that is
+  not that provider's own now says that nothing was contacted and to check the
+  server name, instead of asking you to sign in again.
+- **Extensions are told less.** An extension's panel is no longer handed the
+  error text of a request Sarv Inbox could not complete, or of a failed
+  attachment scan; it gets a fixed sentence, or Sarv Inbox's own reason when
+  there is one (for example that a scan target changed, or that scanning a
+  message's text needs your consent). When an extension cannot start or
+  stop, Settings → Extensions shows a fixed sentence with a short code instead
+  of the extension's own error text, which could name a file on your computer
+  or say anything its author chose; development builds still show the full
+  text. An extension registry that cannot be reached says so and keeps the
+  last copy Sarv Inbox saved, and an install whose permissions changed or
+  whose download does not match is refused with a sentence that says which,
+  without quoting the registry's data.
+- **A released Sarv Inbox no longer starts with certificate checks switched
+  off.** If it is launched with an option that makes it accept any
+  certificate (`--ignore-certificate-errors`, its
+  `--ignore-certificate-errors-spki-list` form, or `--allow-insecure-localhost`),
+  or with `--disable-web-security`, it refuses to start, says which option,
+  and records it in its log, the same way it already refuses debugging
+  options. Each release is now checked for this before it is published.
+- **Error messages at startup no longer show technical details.** If Sarv
+  Inbox cannot load the part it needs to open its databases, it now says so in
+  plain words, that nothing was changed or deleted, and to install it again,
+  instead of showing a developer command and the system's error. If a
+  calendar file you open with Sarv Inbox cannot be read, it shows one plain
+  sentence instead of the system's error, which could include the file's
+  full location. If resetting Sarv Inbox's data fails, it says in plain words
+  that it stopped before opening anything, to close other Sarv Inbox windows
+  and try again, and that part of the data may already be erased, instead of
+  the system's error, which could name a folder in your user profile. The
+  details still go to Sarv Inbox's log for support.
+- **One-click unsubscribe can no longer be aimed at your own network.** The
+  address in a message's unsubscribe header is chosen by its sender. Sarv Inbox
+  now sends the one-click request only to a public secure web address on the
+  standard port, for the first address and for every redirect, and refuses a
+  name that leads to your router, this computer or another private address
+  before connecting. A refused link says so and nothing is sent.
+- **Deleting a single email forever now needs Trash and your confirmation.**
+  The app's internal request to permanently delete one message used to work on
+  a message in any folder, with no confirmation attached. It now deletes
+  forever only a message that is itself in Trash, after you confirmed "delete
+  forever". A message shown in the Trash view but still filed elsewhere, such
+  as another message of a conversation in Trash, is moved to Trash instead and
+  Sarv Inbox tells you so, the same rule selecting several messages follows.
+  If a delete cannot be done, the message comes back on screen and Sarv Inbox
+  says why.
+- **Saved mailbox passwords are kept only for accounts that are set up.** A
+  saved mailbox password can only be saved, deleted or revealed for an account
+  that is set up in Sarv Inbox (or the one you are adding right now); if the
+  account list cannot be read, nothing is changed or revealed. Passwords an
+  older version left in the window's own storage for an account that is no
+  longer set up are now deleted when they are moved to secure storage, instead
+  of being kept there. The Touch ID prompt for revealing a saved password now
+  names the account and server it belongs to.
+- **The app window can only store its own settings.** It can store them only
+  as text, and settings Sarv Inbox keeps for itself can no longer be changed
+  from the window.
+- **AI keys are sent more carefully.** A saved AI key is never sent while Sarv
+  Inbox cannot read the key store (for example, a locked keychain): background
+  AI waits, says why and tries again by itself for a while, instead of sending
+  mail to the provider without the key. The same goes for a key an older
+  version saved that cannot be decrypted right now. A saved AI key is moved to
+  a new address only when that address is the same server on https, and never
+  to an address carrying a user name or password. The background AI and the
+  Inbox Agent now reach your AI provider through the same network path as the
+  rest of the app, so a company gateway that works in one place works in all
+  of them.
+- **Removing Sarv AI now signs you out of Sarv.** If you signed in with Sarv
+  only to use its AI, removing that AI provider in Settings → AI now deletes
+  the Sarv sign-in from this computer and ends it at Sarv, the same way
+  removing a Sarv mailbox does. If Sarv can't confirm it, Sarv Inbox tells you.
+  If Sarv Inbox cannot check whether a mailbox still uses that sign-in, it
+  keeps the sign-in, says so, and offers to end it.
+  A sign-in that one of your Sarv mailboxes still uses stays signed in, and so
+  does one another AI provider still uses.
+- **The app's log no longer contains your email address or your
+  correspondents'.** The background AI wrote your own address when it started
+  and after the first sync, a Gmail account's address when it fetched a token
+  for its labels, the address of an AI provider sign-in that was removed, and
+  (with detailed logging on) each sender's address as their mail was sorted;
+  connecting an account or its sending wrote your user name, and finding an
+  account again at startup wrote its address; account-related lines wrote
+  account ids, which spell out your address. Those lines now name the account
+  by a short code instead, so a log you attach to a bug report does not say
+  whose mailbox it is.
+- **The app's log records what kind of failure it was, not the error's text,**
+  for calendar reminders and invitations, the antivirus scanner starting,
+  saving a sender's encryption key from an incoming message, installing and
+  updating extensions, an extension that could not start or stop, a spam
+  report's server move, and a sent message's copy in the Sent folder that
+  could not be saved yet. That text could quote an event, a file's location,
+  a folder name or a mail server's reply.
+- **Each sign-in now also logs the step that asks the provider which account
+  signed in.** As every sign-in and refresh already writes one line saying
+  what was asked and what the provider answered, that step now writes one
+  too: the provider, its answer's status, the outcome and how long it took,
+  never your address, the sign-in token or the provider's reply.
+- **More saved secrets are recorded in the app log when they are opened.** The
+  first time in each run that Sarv Inbox opens your OpenPGP private keys, an
+  antivirus scanner's saved credential or the saved settings of the AI
+  provider used for background sorting, its log now says which one and how it
+  was protected — never the secret itself — as it already did for passwords,
+  sign-in tokens, AI keys and the database key.
+
+### Fixed
+- **Sarv Inbox no longer refuses to start on a Mac whose keychain is open but
+  turns down every request to unlock it.** This can happen when the Mac's
+  keychain password has fallen out of step with its sign-in password: the
+  keychain stays open and usable, yet each launch stopped with "Your operating
+  system's secure storage is unavailable" (macOS Keychain status -25293). Sarv
+  Inbox now first checks, without asking you anything, whether the keychain is
+  already open, and if it is, goes straight to confirming that it can protect
+  your saved data. It asks macOS to unlock the keychain only when it is
+  locked. If secure storage still does not work with the keychain open, the
+  message now says so, and Try again restarts Sarv Inbox to check again,
+  instead of asking for your password or saying that macOS rejected access.
+- **Correction to the 1.5.3 notes:** they said a certificate authority your
+  administrator adds for the whole computer is honoured. That is not so for
+  the `NODE_EXTRA_CA_CERTS` setting: released versions of Sarv Inbox,
+  1.5.3 included, ignore it, so mail and sign-in connections trust only the
+  standard public certificate authorities and any server certificate you
+  approved yourself. Nothing about this changes in this release.
+- **Sarv AI set up without a Sarv mailbox no longer disappears when Sarv Inbox
+  restarts.** It was removed at every start because no mailbox used its
+  sign-in, which also left that sign-in behind with no way to remove it.
+- **A briefly locked keychain no longer makes Sarv Inbox forget your AI
+  provider.** Only a provider address that is not allowed (not HTTPS, not a web
+  address, or one with a password in it) makes the background AI forget the
+  saved provider; any other refusal leaves it in place for the next start.
+- **"Start Processing" in the AI dashboard no longer spins forever when the run
+  cannot start.** The button now comes back with a short sentence saying why.
+- **A refused password or revoked sign-in at startup still asks you to sign
+  in again.** The app used to recognise it from the error's wording; it now
+  goes by the reason the app records, so the prompt keeps appearing when it
+  should (and not for a network blip).
+- **A sign-in the mail server refuses in unusual words is now recognised.**
+  When a server turns down the password or sign-in with a reply Sarv Inbox did
+  not know, such as Microsoft 365's "AUTHENTICATE failed", Sarv Inbox now asks
+  you to sign in again (for a Google, Microsoft, Yahoo or Sarv sign-in, after
+  one try with a fresh token) instead of retrying it in the background
+  forever. A server that is only briefly unable to check the password, or
+  that is limiting connections for now, no longer makes Sarv Inbox ask you to
+  sign in again.
+- **Sarv Inbox tells you when it could not save a password you typed.** If the
+  password cannot be saved (for example while the system keychain is locked),
+  a notice says so and offers to try again; the account keeps working until
+  you quit. Before, the password was silently not saved and Sarv Inbox asked
+  for it again after the next restart. A password an older version saved that
+  could not be moved to the keychain is no longer lost when you add or switch
+  accounts.
+- **Removing an account says when its sign-in is still active.** If Sarv Inbox
+  could not check, right after removing a Google, Microsoft, Yahoo or Sarv
+  account, whether another of your accounts still uses the same sign-in, it
+  keeps that sign-in rather than guess. It used to say nothing; it now tells
+  you the sign-in is still active on this computer and offers to end it.
+- **Attachments that cannot be opened now say why.** Opening an attachment no
+  app on this computer can open, or of a type Sarv Inbox never hands to
+  another app, now says so instead of "The attachment could not be opened.
+  Try again." Opening such a file from Downloads no longer claims it is
+  gone.
+- **"Discard" on a failed server action no longer removes one that is about
+  to be retried.** If you pressed Retry (or the app retried on its own) and
+  then Discard on the same action, for example from an Outbox tab opened
+  earlier, the pending change (a move, a delete, a flag) was dropped for good
+  and never reached the server. Discard now removes an action only while it
+  is still failed.
+- **A server search from a folder that no longer exists no longer searches
+  your Inbox instead.** It now says the folder is not available for a server
+  search, rather than pulling Inbox results into the local copy as if they
+  belonged to that folder.
+- **The update window's reason for a failed check reads as its own
+  sentence.** It showed "The last check failed: The update server…", with a
+  capital letter after the colon.
+
+### Removed
+- Unused internal functions removed. Nothing you use changes.
+
 ## [1.5.3] - 2026-12-19
 
 > **1.5.3 is for macOS and Linux only.** The service that signs the Windows

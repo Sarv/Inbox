@@ -7,8 +7,12 @@ import {
   useAttachmentActions,
   type AttachmentActions,
 } from '../../../../../src/components/attachment-viewer/useAttachmentActions';
+import { ATTACHMENT_DOWNLOAD_IN_PROGRESS_MESSAGE, ATTACHMENT_TYPE_NOT_OPENABLE_MESSAGE, NO_APP_TO_OPEN_MESSAGE } from '../../../../../src/utils/attachment-open-failures';
 import { SCAN_FAILURE_DOWNLOAD_MESSAGES } from '../../../../../src/utils/attachment-scan-failures';
 import { act, render } from '../../../../helpers/render';
+
+// Changed deliberately (CASA 6.2.1): main marks a cancel with code CANCELLED and the
+// window branches on that code, never the words; this fixture mirrors what main sends.
 
 /**
  * The one implementation of "what happens when you touch an attachment".
@@ -163,11 +167,45 @@ describe('error reporting', () => {
   // user changed their mind — and logging it is what trained everyone to ignore
   // the real failures next to it.
   it('does not report a cancelled save as an error', async () => {
-    downloadAttachment.mockResolvedValue({ success: false, error: 'Save cancelled' });
+    downloadAttachment.mockResolvedValue({ success: false, error: 'Save cancelled', code: 'CANCELLED' });
 
     await run(() => actions.saveCopy({ emailId: 'email-1', filename: 'report.pdf' }));
 
     expect(errorSpy).not.toHaveBeenCalled();
+  });
+
+  // Breaks: the window decides "cancelled" from the words again, so any failure
+  // whose text happens to read that way is hidden as a cancel (CASA 6.2.1: the
+  // code decides).
+  it('reports a failure as an error even when its words read like a cancel', async () => {
+    downloadAttachment.mockResolvedValue({ success: false, error: 'Save cancelled' });
+
+    await run(() => actions.saveCopy({ emailId: 'email-1', filename: 'report.pdf' }));
+
+    expect(errorSpy).toHaveBeenCalled();
+  });
+
+  // Breaks (R1 review): main says exactly why it would not hand the file to
+  // another app, and the window replaces it with "Try again", which fails the
+  // same way every time. The sentences come from the module main throws them
+  // from, so the two cannot drift apart.
+  it.each([NO_APP_TO_OPEN_MESSAGE, ATTACHMENT_TYPE_NOT_OPENABLE_MESSAGE])('shows main\'s reason it would not open the file (%s)', async (error) => {
+    previewAttachment.mockResolvedValueOnce({ success: false, error });
+    await run(() => actions.openInSystemApp({ emailId: 'email-1', filename: 'report.pdf' }));
+    expect(actions.getStatus('email-1', 'report.pdf')?.error).toBe(error);
+  });
+
+  // Breaks: a second download of an attachment already downloading (another
+  // window started it) reads as a failure to retry. Told by its code; the
+  // words alone are not trusted (CASA 6.2.1: the code decides).
+  it('says the download is already in progress by code, not by the words', async () => {
+    downloadAttachment.mockResolvedValueOnce({ success: false, error: 'Could not do that.', code: 'ALREADY_IN_PROGRESS' });
+    await run(() => actions.saveCopy({ emailId: 'email-1', filename: 'report.pdf' }));
+    expect(actions.getStatus('email-1', 'report.pdf')?.error).toBe(ATTACHMENT_DOWNLOAD_IN_PROGRESS_MESSAGE);
+
+    downloadAttachment.mockResolvedValueOnce({ success: false, error: ATTACHMENT_DOWNLOAD_IN_PROGRESS_MESSAGE });
+    await run(() => actions.saveCopy({ emailId: 'email-1', filename: 'report.pdf' }));
+    expect(actions.getStatus('email-1', 'report.pdf')?.error).toBe('The attachment could not be saved. Check your connection and try again.');
   });
 
   // Breaks: the ThreadChatView regression — a genuine failure (not connected,
@@ -359,7 +397,7 @@ describe('cancellation and batch failures', () => {
     expect(cancelAttachmentDownload).toHaveBeenCalledExactlyOnceWith(requestId);
     expect(actions.getStatus('email-1', 'report.pdf')?.cancelling).toBe(true);
     expect(actions.isBusy('email-1', 'report.pdf')).toBe(true);
-    release({ success: false, error: 'Download cancelled.' });
+    release({ success: false, error: 'Download cancelled.', code: 'CANCELLED' });
     await act(async () => { await pending; });
     expect(actions.getStatus('email-1', 'report.pdf')).toEqual({ cancelled: true, operation: 'save' });
     expect(errorSpy).not.toHaveBeenCalled();
@@ -378,7 +416,7 @@ describe('cancellation and batch failures', () => {
     expect(actions.getStatus('email-1', 'report.pdf')?.cancelling).toBe(false);
     await run(() => actions.cancelDownload('email-1', 'report.pdf'));
     expect(cancelAttachmentDownload).toHaveBeenCalledTimes(2);
-    release({ success: false, error: 'Download cancelled.' });
+    release({ success: false, error: 'Download cancelled.', code: 'CANCELLED' });
     await act(async () => { await pending; });
   });
 
@@ -415,8 +453,12 @@ describe('cancellation and batch failures', () => {
 
   // Breaks: Save all continues opening dialogs after a threat, lost connection
   // or a deliberate cancel, making an interrupted batch look successful.
-  it.each(['Download blocked: the attachment could not be fully scanned.', 'Download cancelled.', 'Save cancelled'])('stops Save all after %s', async (error) => {
-    downloadAttachment.mockResolvedValueOnce({ success: false, error });
+  it.each([
+    ['Download blocked: the attachment could not be fully scanned.', undefined],
+    ['Download cancelled.', 'CANCELLED'],
+    ['Save cancelled', 'CANCELLED'],
+  ])('stops Save all after %s', async (error, code) => {
+    downloadAttachment.mockResolvedValueOnce({ success: false, error, ...(code ? { code } : {}) });
     await run(() => actions.saveAll('email-1', ['a.pdf', 'b.pdf'], 'acct-2'));
     expect(downloadAttachment).toHaveBeenCalledOnce();
     expect(downloadAttachment.mock.calls[0][1]).toBe('a.pdf');
@@ -557,7 +599,7 @@ describe('protected in-app preview', () => {
     act(() => controller.abort());
     expect(cancelAttachmentDownload).toHaveBeenCalledExactlyOnceWith(prepareAttachmentPreview.mock.calls[0][3]);
     expect(actions.getStatus('email-1', 'report.pdf')?.cancelling).toBe(true);
-    release({ success: false, error: 'Download cancelled.' });
+    release({ success: false, error: 'Download cancelled.', code: 'CANCELLED' });
     await act(async () => { await pending; });
     expect(actions.getStatus('email-1', 'report.pdf')).toEqual({ cancelled: true, operation: 'preview' });
     expect(remove).toHaveBeenCalledWith('abort', expect.any(Function));

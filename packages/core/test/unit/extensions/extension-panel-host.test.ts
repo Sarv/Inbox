@@ -19,7 +19,7 @@ import type {
   ExtensionStorageBackend,
   ExtensionUIBackend,
 } from '../../../src/extensions/extension-api';
-import { ExtensionHost } from '../../../src/extensions/extension-host';
+import { ExtensionHost, PANEL_REQUEST_FAILED } from '../../../src/extensions/extension-host';
 import type { LoadedExtension } from '../../../src/extensions/extension-loader';
 import type { ExtensionRegistry } from '../../../src/extensions/extension-registry';
 import type { PanelRequest } from '../../../src/extensions/panel-bridge';
@@ -30,6 +30,7 @@ import {
   type ExtensionPermission,
 } from '../../../src/extensions/types';
 import { createEventBus } from '../../../src/pipeline/event-bus';
+import { UserFacingError } from '../../../src/utils/user-facing-error';
 
 let workDir: string;
 
@@ -298,7 +299,52 @@ describe('servePanelRequest', () => {
     }));
 
     expect(response.ok).toBe(false);
-    expect(response.error).toContain('exploded');
+    // Changed deliberately (CASA 6.2.1): this used to return the error's message
+    // ('exploded'); a failure not worded for the user now reads a fixed sentence.
+    expect(response.error).toBe(PANEL_REQUEST_FAILED);
+  });
+
+  // CASA 6.2.1: a backend's error can quote a mail server's reply, a path or a
+  // table. Breaks if a panel is handed that text again, or if a sentence our
+  // code wrote for the user (a UserFacingError) stops reaching it.
+  it('never hands a backend error\'s text to the panel, but keeps a user-facing sentence', async () => {
+    const failing = (error: Error): ExtensionStorageBackend => ({
+      ...memoryStorage(),
+      get: async () => { throw error; },
+    });
+    const hostWith = (storageBackend: ExtensionStorageBackend) => new ExtensionHost({
+      registry: fakeRegistry(),
+      eventBus: createEventBus(),
+      storageBackend,
+      settingsBackend: memorySettings(),
+      extensionStoragePath: join(workDir, 'storage'),
+    });
+    const loaded = writeExtension('panels', 'exports.activate = () => {};');
+
+    const leaky = hostWith(failing(new Error('SQLITE_ERROR: no such table sentinel in /Users/sentinel/db')));
+    await leaky.activate(loaded, ['ui:panel', 'storage:local']);
+    const hidden = await leaky.servePanelRequest('panels', request('storage.get', { key: 'k' }));
+    expect(hidden).toEqual({ requestId: 'r1', ok: false, error: PANEL_REQUEST_FAILED });
+    expect(JSON.stringify(hidden)).not.toContain('sentinel');
+
+    const worded = hostWith(failing(new UserFacingError('Select a valid set of attachments to scan.')));
+    await worded.activate(loaded, ['ui:panel', 'storage:local']);
+    const shown = await worded.servePanelRequest('panels', request('storage.get', { key: 'k' }));
+    expect(shown).toEqual({ requestId: 'r1', ok: false, error: 'Select a valid set of attachments to scan.' });
+  });
+
+  // The mail API's refusal in our own words is a UserFacingError, so a panel
+  // on a host with no mail wired is told so. Breaks: it reads only the host's
+  // generic sentence again (the panel cannot tell "not here" from a failure).
+  it('tells a panel the mail API is not available on a host with none wired', async () => {
+    const host = createHost();
+    const loaded = writeExtension('panels', 'exports.activate = () => {};');
+    await host.activate(loaded, ['ui:panel', 'email:flag', 'email:delete']);
+
+    expect(await host.servePanelRequest('panels', request('mail.markRead', { emailId: 'e1' })))
+      .toEqual({ requestId: 'r1', ok: false, error: 'mail.markRead is not available in this host' });
+    expect(await host.servePanelRequest('panels', request('mail.trash', { emailId: 'e1' })))
+      .toEqual({ requestId: 'r1', ok: false, error: 'mail.trash is not available in this host' });
   });
 
   // A panel reads settings under the same grant the extension's own code

@@ -26,7 +26,10 @@ vi.mock('../../../../electron/shared', () => ({
   getMainWindow: () => null,
 }));
 vi.mock('../../../../electron/services/notification-service', () => ({ notifyFollowUpDue: () => {} }));
-vi.mock('@sarvinbox/core', () => ({
+vi.mock('@sarvinbox/core', async () => ({
+  // The real log helpers and failure-answer pieces (errorDiagnostic,
+  // UserFacingError, the classifiers ipcFailure uses).
+  ...(await import('../../../helpers/core-log-helpers')),
   createLogger: () => ({ info: () => {}, warn: () => {}, error: () => {}, debug: () => {} }),
 }));
 
@@ -127,7 +130,8 @@ describe('followUps:list', () => {
   // A failing account reports an error rather than a silently short list.
   it('answers with an error when a store fails', async () => {
     h.active = { listOpenFollowUps: async () => { throw new Error('boom'); } };
-    expect(await invoke('followUps:list')).toEqual({ success: false, error: 'Error: boom' });
+    // Changed deliberately (CASA 6.2.1): this used to return the error's text ('Error: boom').
+    expect(await invoke('followUps:list')).toEqual({ success: false, error: 'Could not load your follow-up reminders.' });
   });
 });
 
@@ -147,7 +151,8 @@ describe('followUps:dismiss', () => {
   it('answers with an error for an unknown account or a failed write', async () => {
     expect(await invoke('followUps:dismiss', 'f1', 'acct-gone')).toEqual({ success: false, error: 'Account not available' });
     h.active = { setFollowUpStatus: async () => { throw new Error('locked'); } };
-    expect(await invoke('followUps:dismiss', 'f1')).toEqual({ success: false, error: 'Error: locked' });
+    // Changed deliberately (CASA 6.2.1): this used to return the error's text ('Error: locked').
+    expect(await invoke('followUps:dismiss', 'f1')).toEqual({ success: false, error: 'Could not dismiss the reminder.' });
   });
 });
 
