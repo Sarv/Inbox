@@ -19,7 +19,7 @@ import type {
 } from '../../types/inbox-assistant';
 import type { InboxAgentChangeSet, InboxAgentChangeSetRequest, InboxAgentSettingChange, InboxAgentUndoRequest } from '../../types/inbox-assistant-changes';
 import type { LocalCalendarAvailabilityRequest, LocalCalendarOpenEvent } from '../../types/local-calendar';
-import { ACTION_MODE_DESCRIPTION } from '../../utils/inbox-assistant-approval';
+import { ACTION_MODE_DESCRIPTION, mailDecisionLabel } from '../../utils/inbox-assistant-approval';
 import { AccountSelectorTrigger } from '../AccountSelectorTrigger';
 
 import { AssistantChangeSetCard } from './AssistantChangeSetCard';
@@ -111,6 +111,7 @@ function coverageWarnings(exchange: InboxAssistantExchange): string[] {
 }
 
 interface WorkInspection {
+  approval?: { id: string; itemIds: string[] };
   requestId?: string;
   kind?: 'question' | 'draft' | 'action';
   question: string;
@@ -279,12 +280,13 @@ function undoTargets(exchange: InboxAssistantExchange, exchanges: InboxAssistant
   });
 }
 
-function Answer({ exchange, onNavigateToSource, onViewActivity, activityExpanded, actionBusy, onChangeSet, onSettingChange, userMessage, compact, undo = [] }: {
+function Answer({ exchange, onNavigateToSource, onViewActivity, activityExpanded, actionBusy, approval, onChangeSet, onSettingChange, userMessage, compact, undo = [] }: {
   exchange: InboxAssistantExchange;
   onNavigateToSource?: InboxAssistantProps['onNavigateToSource'];
   onViewActivity: (exchangeId: string, trigger: HTMLButtonElement) => void;
   activityExpanded: boolean;
   actionBusy: boolean;
+  approval?: WorkInspection['approval'];
   /** `owner`: the exchange whose card it is, when not this one (an undo request's earlier card). */
   onChangeSet: (changeSet: InboxAgentChangeSet, decision: 'approve' | 'cancel' | 'undo', itemIds?: string[], owner?: InboxAssistantExchange) => void;
   onSettingChange: (change: InboxAgentSettingChange, decision: 'approve' | 'cancel' | 'undo', includeExisting?: boolean, owner?: InboxAssistantExchange) => void;
@@ -335,7 +337,7 @@ function Answer({ exchange, onNavigateToSource, onViewActivity, activityExpanded
       {exchange.status && exchange.status !== 'completed' && exchange.status !== 'failed' && <p className="text-xs text-muted-foreground">{exchange.status === 'stopped' ? 'Stopped. Your question and activity have been saved.' : 'In progress…'}</p>}
       {!!exchange.usage?.calls.length && <AssistantUsage usage={exchange.usage} compact={compact} />}
       {reviewCard}
-      {exchange.changeSets?.map(changeSet => <AssistantChangeSetCard key={changeSet.id} changeSet={changeSet} busy={actionBusy} onDecision={(decision, itemIds) => onChangeSet(changeSet, decision, itemIds)} onOpen={source => onNavigateToSource?.(source)} />)}
+      {exchange.changeSets?.map(changeSet => <AssistantChangeSetCard key={changeSet.id} changeSet={changeSet} processingIds={approval?.id === changeSet.id ? approval.itemIds : undefined} busy={actionBusy} onDecision={(decision, itemIds) => onChangeSet(changeSet, decision, itemIds)} onOpen={source => onNavigateToSource?.(source)} />)}
       {exchange.settingChanges?.map(change => <AssistantSettingChangeCard key={change.id} change={change} busy={actionBusy} onDecision={(decision, includeExisting) => onSettingChange(change, decision, includeExisting)} />)}
       {/* The user's Undo here is the earlier card's own, sent for the exchange that card belongs to. */}
       {undo.map(({ request, owner, changeSet, settingChange }) => changeSet && owner
@@ -961,7 +963,8 @@ export function InboxAssistant({ onNavigateToSource, onReplyToSource, sourcePane
     const confirmationKey = `change-confirmation:${changeSet.id}`;
     if (pendingChatMutations.current.has(confirmationKey)) return;
     const chosen = changeSet.items.filter(item => itemIds?.includes(item.id));
-    const guarded = chosen.filter(item => item.protectedReason && item.status === 'pending').length;
+    if (decision === 'approve' && !chosen.length) return;
+    const guarded = chosen.filter(item => item.protectedReason).length;
     // The card is the approval. Two cases ask once more: Trash, as the mail
     // view does, and protected emails the user ticked against the agent's default.
     if (decision === 'approve' && (changeSet.action === 'trash' || guarded > 0)) {
@@ -972,7 +975,7 @@ export function InboxAssistant({ onNavigateToSource, onReplyToSource, sourcePane
       try {
         const emails = `${chosen.length} ${chosen.length === 1 ? 'email' : 'emails'}`;
         confirmed = await requestConfirm(changeSet.action === 'trash'
-          ? { title: 'Move selected emails to Trash?', message: `Move ${emails} to Trash?${guarded ? ` ${guarded} of them ${guarded === 1 ? 'is' : 'are'} protected.` : ''} You can restore them from Trash or undo this here. This does not permanently delete them.`, confirmLabel: 'Move to Trash', destructive: true }
+          ? { title: 'Move selected emails to Trash?', message: `Move ${emails} to Trash?${chosen.length < changeSet.items.length ? ` Only ${chosen.length} of ${changeSet.items.length} proposed emails are included.` : ''}${guarded ? ` ${guarded} of them ${guarded === 1 ? 'is' : 'are'} protected.` : ''} You can restore them from Trash or undo this here. This does not permanently delete them.`, confirmLabel: 'Move to Trash', destructive: true }
           : { title: 'Include protected emails?', message: `${guarded} of the ${emails} you selected ${guarded === 1 ? 'is' : 'are'} protected (for example a security code, a financial record or starred mail). Apply the change to ${guarded === 1 ? 'it' : 'them'} too?`, confirmLabel: 'Apply to selected' });
       } finally {
         pendingChatMutations.current.delete(confirmationKey);
@@ -980,23 +983,23 @@ export function InboxAssistant({ onNavigateToSource, onReplyToSource, sourcePane
       }
       if (!confirmed || !mounted.current || activeChatRef.current !== chatId || request.current) return;
     }
-    await sendDecision(chatId, exchange, { id: changeSet.id, summary: changeSet.summary }, decision, itemIds ? { itemIds } : {});
+    await sendDecision(chatId, exchange, { id: changeSet.id, summary: mailDecisionLabel(changeSet, decision, itemIds) }, decision, itemIds ? { itemIds } : {});
   };
 
   /** A setting-change card's decision. The card itself is the approval: its existing-mail option starts unticked. */
   const decideSettingChange = async (exchange: InboxAssistantExchange, change: InboxAgentSettingChange, decision: 'approve' | 'cancel' | 'undo', includeExisting?: boolean) => {
     const chatId = activeChatRef.current;
     if (!chatId || request.current) return;
-    await sendDecision(chatId, exchange, { id: change.id, summary: change.summary }, decision, includeExisting ? { includeExisting: true } : {});
+    await sendDecision(chatId, exchange, { id: change.id, summary: decision === 'undo' ? `Undoing: ${change.summary}` : decision === 'cancel' ? `Cancelling: ${change.summary}` : change.summary }, decision, includeExisting ? { includeExisting: true } : {});
   };
 
   const sendDecision = async (chatId: string, exchange: InboxAssistantExchange, card: { id: string; summary: string }, decision: 'approve' | 'cancel' | 'undo',
     extra: Pick<InboxAgentChangeSetRequest, 'itemIds' | 'includeExisting'>) => {
     const requestId = globalThis.crypto.randomUUID();
     const chatRevision = chatRevisions.current.get(chatId) ?? 0;
-    const message = decision === 'undo' ? `Undoing: ${card.summary}` : decision === 'cancel' ? `Cancelling: ${card.summary}` : card.summary;
+    const approval = decision === 'approve' && extra.itemIds ? { id: card.id, itemIds: extra.itemIds } : undefined;
     setError(null);
-    const run = startWork(chatId, requestId, { kind: 'action', question: message, activities: [], status: 'running', coverage: [], warnings: [] });
+    const run = startWork(chatId, requestId, { kind: 'action', approval, question: card.summary, activities: [], status: 'running', coverage: [], warnings: [] });
     setActivitySelection('live');
     onCloseSourcePane?.();
     try {
@@ -1304,9 +1307,9 @@ export function InboxAssistant({ onNavigateToSource, onReplyToSource, sourcePane
           {loading ? <p role="status" className="flex items-center gap-2 text-sm text-muted-foreground"><Loader2 className="h-4 w-4 animate-spin" />Loading conversations…</p> : loadError ? <div role="alert" className="rounded-lg border border-destructive/30 bg-destructive/5 p-4 text-sm"><p>{loadError}</p><button onClick={() => void load()} className="mt-3 font-medium underline">Try again</button></div> : chatLoading ? <p role="status" className="flex items-center gap-2 text-sm text-muted-foreground"><Loader2 className="h-4 w-4 animate-spin" />{creating ? 'Creating conversation…' : 'Loading conversation…'}</p> : chatError ? <div role="alert" className="rounded-lg border border-destructive/30 bg-destructive/5 p-4 text-sm"><p>{chatError}</p><button type="button" onClick={() => activeChatId ? void selectChat(activeChatId, true) : void newChat()} className="mt-3 font-medium underline">Try again</button></div> : <>
             {accounts.length === 0 && <p role="status" className="text-sm text-muted-foreground">Connect an email account to ask Inbox Agent about your mail.</p>}
             {exchanges.length === 0 && !liveWork && <div className={`mx-auto flex w-full max-w-3xl flex-col justify-center ${compact ? 'space-y-5 py-3' : 'space-y-6 py-10'}`}><div className="space-y-3"><span className="inline-flex h-11 w-11 items-center justify-center rounded-2xl bg-primary/10 text-primary"><Bot className="h-6 w-6" /></span><h2 className={`${compact ? 'text-xl' : 'text-2xl'} font-semibold tracking-tight`}>Work on your inbox</h2><p className="text-sm text-muted-foreground">Search your mail, review unread conversations, and catch messages that missed categorization.</p></div><div className={`grid gap-2 ${compact ? 'grid-cols-1' : 'sm:grid-cols-2'}`}>{starterActions.map(({ title, description, question: text, Icon }) => <button key={title} type="button" disabled={!accounts.length || !activeChatId} onClick={() => { changeQuestion(text); if (visibleRef.current) questionInput.current?.focus(); }} className={`assistant-surface flex items-start gap-3 rounded-lg border border-border text-left hover:bg-accent disabled:opacity-50 ${compact ? 'p-3' : 'p-4'}`}><Icon className="mt-0.5 h-5 w-5 shrink-0 text-primary" /><span className="space-y-1"><span className="block text-sm font-medium">{title}</span><span className="block text-xs leading-5 text-muted-foreground">{description}</span></span></button>)}</div><div className="flex flex-wrap gap-2">{starterQuestions.map(text => <button key={text} type="button" disabled={!accounts.length || !activeChatId} onClick={() => { changeQuestion(text); if (visibleRef.current) questionInput.current?.focus(); }} className="rounded-full border border-border px-3 py-1.5 text-left text-xs text-muted-foreground hover:bg-accent hover:text-foreground disabled:opacity-50">{text}</button>)}</div></div>}
-            {displayedExchanges.map(exchange => <Answer key={exchange.id} compact={compact} exchange={exchange} onNavigateToSource={onNavigateToSource} onViewActivity={viewActivity} activityExpanded={activityOpen && activitySelection === exchange.id} userMessage={{ visible, onEdit: () => { setEditingExchangeId(exchange.id); setEditQuestion(exchange.question); }, disabled: busy || !!pendingQuestion, ...(editingExchangeId === exchange.id ? { editValue: editQuestion, onEditChange: setEditQuestion, onCancelEdit: () => setEditingExchangeId(null), onSaveEdit: () => void rewindChat(exchange) } : {}) }} actionBusy={busy || !!pendingQuestion || !!editingExchangeId} undo={undoTargets(exchange, exchanges)} onChangeSet={(changeSet, decision, itemIds, owner) => void decideChangeSet(owner ?? exchange, changeSet, decision, itemIds)} onSettingChange={(change, decision, includeExisting, owner) => void decideSettingChange(owner ?? exchange, change, decision, includeExisting)} />)}
+            {displayedExchanges.map(exchange => <Answer key={exchange.id} compact={compact} exchange={exchange} onNavigateToSource={onNavigateToSource} onViewActivity={viewActivity} activityExpanded={activityOpen && activitySelection === exchange.id} userMessage={{ visible, onEdit: () => { setEditingExchangeId(exchange.id); setEditQuestion(exchange.question); }, disabled: busy || !!pendingQuestion, ...(editingExchangeId === exchange.id ? { editValue: editQuestion, onEditChange: setEditQuestion, onCancelEdit: () => setEditingExchangeId(null), onSaveEdit: () => void rewindChat(exchange) } : {}) }} approval={liveWork?.status === 'running' ? liveWork.approval : undefined} actionBusy={busy || !!pendingQuestion || !!editingExchangeId || pendingApproval?.chatId === activeChatId} undo={undoTargets(exchange, exchanges)} onChangeSet={(changeSet, decision, itemIds, owner) => void decideChangeSet(owner ?? exchange, changeSet, decision, itemIds)} onSettingChange={(change, decision, includeExisting, owner) => void decideSettingChange(owner ?? exchange, change, decision, includeExisting)} />)}
             {!!activeChat?.runs?.some(run => run.kind !== 'question' && run.requestId !== runningRequest) && <details aria-label="Drafts and mail actions" className="assistant-surface rounded-xl border border-border p-3"><summary className="cursor-pointer text-xs font-medium text-muted-foreground">Drafts and mail actions</summary><div className="mt-3 space-y-4">{activeChat.runs.filter(run => run.kind !== 'question' && run.requestId !== runningRequest).map(run => <article key={run.requestId} aria-label={`Work record: ${run.question}`} className="space-y-2 border-t border-border pt-3"><p className="text-sm font-medium">{run.question}</p><p className="text-xs text-muted-foreground">{run.status === 'completed' ? 'Completed' : run.status === 'stopped' ? 'Stopped' : run.status === 'failed' ? 'Failed' : 'In progress'}</p>{run.error && <p className="text-xs text-destructive">{run.error}</p>}<div className="flex flex-wrap gap-3"><button type="button" onClick={event => viewActivity(`run:${run.requestId}`, event.currentTarget)} className="text-xs text-primary hover:underline">View activity</button>{run.draft && onOpenDraft && <button type="button" onClick={() => onOpenDraft(run.draft!)} className="text-xs text-primary hover:underline">Open draft</button>}</div><AssistantUsage usage={run.usage} compact={compact} /></article>)}</div></details>}
-            {liveWork && <div className="space-y-5" role={workRunning ? 'status' : undefined}>{liveWork.kind !== 'draft' && liveWork.kind !== 'action' && <UserMessage question={liveWork.question} visible={visible} onEdit={!workRunning && !stoppingRequestId ? () => { changeQuestion(liveWork.question); if (visibleRef.current) questionInput.current?.focus(); } : undefined} />}{!workActive && <button type="button" onClick={event => viewActivity('live', event.currentTarget)} aria-label={workRunning ? 'View current activity' : liveWork.status === 'stopping' ? 'View stopping activity' : liveWork.status === 'done' ? 'View draft activity' : liveWork.status === 'error' ? 'View failed activity' : 'View stopped activity'} aria-expanded={activityOpen && activitySelection === 'live'} aria-controls="assistant-activity-panel" className="flex max-w-full items-center gap-2 rounded-lg border border-border px-3 py-2 text-left text-xs text-muted-foreground hover:bg-accent hover:text-foreground">{workRunning ? <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" /> : <Activity className="h-3.5 w-3.5 shrink-0" />}<span className="truncate">{liveWork.status === 'running' ? liveWork.activities[liveWork.activities.length - 1]?.message || (liveWork.kind === 'draft' ? 'Preparing draft from conversation' : 'Preparing email search') : liveWork.status === 'done' ? 'Draft ready · View activity' : liveWork.status === 'stopping' ? 'Stopping… · View activity' : liveWork.status === 'cancelled' ? 'Stopped · View activity' : 'Failed · View activity'}</span><ChevronDown className="h-3.5 w-3.5 shrink-0 -rotate-90" /></button>}</div>}
+            {liveWork && <div className="space-y-5" role={workRunning ? 'status' : undefined}>{liveWork.kind !== 'draft' && liveWork.kind !== 'action' && <UserMessage question={liveWork.question} visible={visible} onEdit={!workRunning && !stoppingRequestId ? () => { changeQuestion(liveWork.question); if (visibleRef.current) questionInput.current?.focus(); } : undefined} />}{!workActive && <button type="button" onClick={event => viewActivity('live', event.currentTarget)} aria-label={workRunning ? 'View current activity' : liveWork.status === 'stopping' ? 'View stopping activity' : liveWork.status === 'done' ? 'View draft activity' : liveWork.status === 'error' ? 'View failed activity' : 'View stopped activity'} aria-expanded={activityOpen && activitySelection === 'live'} aria-controls="assistant-activity-panel" className="flex max-w-full items-center gap-2 rounded-lg border border-border px-3 py-2 text-left text-xs text-muted-foreground hover:bg-accent hover:text-foreground">{workRunning ? <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" /> : <Activity className="h-3.5 w-3.5 shrink-0" />}<span className="truncate">{liveWork.status === 'running' ? workStatus : liveWork.status === 'done' ? 'Draft ready · View activity' : liveWork.status === 'stopping' ? 'Stopping… · View activity' : liveWork.status === 'cancelled' ? 'Stopped · View activity' : 'Failed · View activity'}</span><ChevronDown className="h-3.5 w-3.5 shrink-0 -rotate-90" /></button>}</div>}
           </>}
         </div>}
         {!overview && error && !errorInSavedAnswer && <p role="alert" className="mx-5 mb-3 shrink-0 rounded-lg bg-destructive/5 p-3 text-sm text-destructive">{error}</p>}

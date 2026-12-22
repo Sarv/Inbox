@@ -20,7 +20,7 @@ import type { FilterRule } from '../types/filters';
 import { IMAPError, type IMAPMessage, type IIMAPClient } from '../types/imap';
 import type { EmailRecord, FolderRecord, PgpStatus } from '../types/models';
 import type { IEmailStorage } from '../types/storage';
-import { hasCalendarMimePart, sanitizeIcsText } from '../utils/calendar';
+import { hasCalendarMimePart, MAX_ICS_CHARS, sanitizeIcsText } from '../utils/calendar';
 import { hasCidRefs, resolveCidImages, type CidImagePart } from '../utils/cid-images';
 import { createDeferredFetchError } from '../utils/deferred-fetch-error';
 import { errorDiagnostic, failureCause } from '../utils/error-diagnostic';
@@ -74,6 +74,9 @@ export interface ParsedBody extends ShapedBody {
 }
 
 /** The first line of a text — where inline PGP armor must stand; see parseBody. */
+/** "BEGIN:VCALENDAR" in base64 (15 bytes, so the encoding never depends on what follows). */
+const BASE64_VCALENDAR = 'QkVHSU46VkNBTEVOREFS';
+
 const firstLine = (text: string): string => text.split('\n', 1)[0].trimEnd();
 
 /** The top-level PGP/MIME shape, or null — never a throw: a message that
@@ -1497,17 +1500,25 @@ export class MessageProcessor {
    * one carries a calendar invite (a `text/calendar` part or a `.ics` file).
    * Returns null when there is none or when the content fails the shared safety
    * guard (size cap + `BEGIN:VCALENDAR` sanity check). Never throws.
+   *
+   * Google sends the same invite twice (inline and as invite.ics), and either
+   * copy can arrive damaged: a mail server that re-encodes parts has delivered
+   * the inline copy as base64 still labelled `7bit`, with the second one cut off
+   * at the end of the message. So every copy is tried, and a complete one wins.
    */
   private extractCalendarIcs(
     attachments: Array<{ content?: unknown; contentType?: string; filename?: string }>
   ): string | null {
-    const part = attachments.find((a) => {
+    const invites = attachments.filter((a) => {
       const ct = (a.contentType || '').toLowerCase();
       const fn = (a.filename || '').toLowerCase();
       return ct.includes('text/calendar') || ct.includes('application/ics') || fn.endsWith('.ics');
-    });
-    const content = part?.content;
-    if (content == null) return null;
+    }).map((part) => this.icsText(part.content)).filter((ics): ics is string => ics !== null);
+    return invites.find((ics) => /END:VCALENDAR$/i.test(ics)) ?? invites[0] ?? null;
+  }
+
+  /** One calendar part's text, through the shared safety guard. */
+  private icsText(content: unknown): string | null {
     let text: string;
     if (typeof content === 'string') {
       text = content;
@@ -1519,6 +1530,11 @@ export class MessageProcessor {
       text = utf8.includes('�') ? content.toString('latin1') : utf8;
     } else {
       return null;
+    }
+    // Still base64 because the part's Content-Transfer-Encoding is wrong: the
+    // prefix is exactly how "BEGIN:VCALENDAR" encodes. Size-checked first.
+    if (text.length <= 2 * MAX_ICS_CHARS && text.trimStart().startsWith(BASE64_VCALENDAR)) {
+      text = Buffer.from(text, 'base64').toString('utf8');
     }
     return sanitizeIcsText(text);
   }

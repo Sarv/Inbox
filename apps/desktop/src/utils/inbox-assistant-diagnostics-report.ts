@@ -158,7 +158,7 @@ function rejectedText(rejected: Record<string, number>): string {
 
 const AGENT_TOOL_LABELS: Record<string, string> = {
   search_mail: 'searched mail', count_mail: 'counted mail', read_message: 'read emails', read_thread: 'read conversations',
-  read_attachment: 'read attachments', deep_search: 'searched in depth', classify_messages: 'sorted emails',
+  read_attachment: 'read attachments', deep_search: 'searched in depth', search_server: 'searched the mail server', list_events: 'checked the calendar', classify_messages: 'sorted emails',
   list_accounts: 'listed accounts', list_folders: 'listed folders', list_categories: 'listed categories',
   change_mail: 'prepared mail changes', undo_change: 'undid or asked to undo a change',
 };
@@ -194,6 +194,8 @@ export function inboxAssistantDiagnosticsSummary(exchange: Pick<InboxAssistantEx
   const broadened = Array.isArray(diagnostics.searchBroadened) ? diagnostics.searchBroadened : [];
   if (broadened.includes('required_topics')) lines.push('No email mentioned every topic in the question, so the closest matches were used.');
   if (broadened.includes('model_topics')) lines.push('No email matched the AI\'s search exactly, so emails mentioning its key names were used.');
+  if (broadened.includes('event_dates')) lines.push('Nothing matched in the weeks around the event\'s date, so mail of every date was searched.');
+  if (broadened.includes('meeting_words')) lines.push('Mail about the subject read as no meeting, call or invitation, so the closest matches were shown.');
   const accounts = Array.isArray(diagnostics.accounts) ? diagnostics.accounts.map(object).filter((item): item is Json => !!item) : [];
   if (accounts.length) {
     const total = (key: string) => accounts.reduce((sum, account) => sum + (count(account[key]) ?? 0), 0);

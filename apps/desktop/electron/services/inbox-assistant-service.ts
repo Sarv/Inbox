@@ -5,6 +5,7 @@ import { createLogger, errorDiagnostic, waitForAbortableOperation, type AIChatRe
 import type { InboxAssistantAccount, InboxAssistantActionMode, InboxAssistantActivity, InboxAssistantAIUsage, InboxAssistantAIWorkload, InboxAssistantCancellation, InboxAssistantChat, InboxAssistantChatList, InboxAssistantChatSummary, InboxAssistantDraft, InboxAssistantDraftRequest, InboxAssistantExchange, InboxAssistantProgress, InboxAssistantRequest, InboxAssistantRewind, InboxAssistantRunRecord, InboxAssistantAIPurpose, InboxAssistantRunDiagnostics } from '../../src/types/inbox-assistant';
 import type { InboxAgentChangeSetRequest, InboxAgentUndoRequest } from '../../src/types/inbox-assistant-changes';
 import type { LocalCalendarAvailability, LocalCalendarAvailabilityRequest, LocalCalendarPreferences } from '../../src/types/local-calendar';
+import { mailDecisionLabel } from '../../src/utils/inbox-assistant-approval';
 import { readInboxAssistantAIWorkload } from '../../src/utils/inbox-assistant-workload';
 
 import { isMeetingDraft, meetingAvailabilityRequests, recheckMeetingAvailability } from './assistant-calendar';
@@ -614,7 +615,7 @@ export class InboxAssistantService {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(new Error('Mail action took too long.')), 300_000);
     timeout.unref?.();
-    const label = request.decision === 'approve' ? held.set.summary : request.decision === 'undo' ? `Undo: ${held.set.summary}` : `Cancel: ${held.set.summary}`;
+    const label = mailDecisionLabel(held.set, request.decision, request.itemIds);
     const run = this.beginRequest(request.requestId, request.chatId, controller, 'action', label, [...exchange.accountIds], exchange.id);
     const saved = (): InboxAssistantExchange => ({ ...exchange, changeSets: exchange.changeSets!.map(set => set.id === held.set.id ? structuredClone(held.set) : set) });
     try {
@@ -867,7 +868,7 @@ export class InboxAssistantService {
             const plan = await planInboxAssistantSearch(question, prompt => {
               assertCurrent();
               return this.callRunAI(run, prompt, controller.signal, INBOX_ASSISTANT_OUTPUT_TOKENS.plan, undefined, 'plan');
-            }, { nowMs, timeZone, diagnostics,
+            }, { nowMs, timeZone, diagnostics, askedQuestion: request.question,
               // A follow-up (by the user's own words) keeps the earlier topic, people and
               // direction, however the model phrased its search.
               ...(context.isFollowUp ? { historyContext, topicTerms: context.topicTerms, participantTerms: context.participantTerms, intent: context.intent } : {}) });

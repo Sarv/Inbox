@@ -569,6 +569,44 @@ describe('parseBody — attachments and invites', () => {
     expect(parsed.attachments.map((a) => a.name)).not.toContain('attachment');
   });
 
+  /** Google's two copies of one invite: inline text/calendar, then invite.ics. */
+  const twoCopies = (inline: string[], attached: string[], end = ['--MIX--', '']) => crlf([
+    'Message-ID: <two@test.local>', 'Subject: Booked', 'From: host@test.local', 'MIME-Version: 1.0',
+    'Content-Type: multipart/mixed; boundary=MIX', '',
+    '--MIX', 'Content-Type: multipart/alternative; boundary=ALT', '',
+    '--ALT', 'Content-Type: text/plain; charset=utf-8', '', 'Booked.',
+    '--ALT', 'Content-Type: text/calendar; charset="UTF-8"; method=REQUEST', ...inline,
+    '--ALT--',
+    '--MIX', 'Content-Type: application/ics; name="invite.ics"', 'Content-Disposition: attachment; filename="invite.ics"', ...attached, ...end,
+  ]);
+  const base64 = (text: string) => Buffer.from(text, 'utf8').toString('base64').replace(/(.{76})/g, '$1\r\n');
+
+  // Breaks: the 2026-12-22 report. The server delivered the inline copy as base64
+  // still labelled 7bit and cut the message off inside invite.ics; the first
+  // part had no BEGIN:VCALENDAR, so the booking never reached the calendar.
+  it('reads an invite whose base64 is labelled 7bit, in a message cut off in the second copy', async () => {
+    const parsed = await mp.parseBody(twoCopies(
+      ['Content-Transfer-Encoding: 7bit', '', base64(ICS)],
+      ['Content-Transfer-Encoding: base64', '', base64(ICS).slice(0, 60)], []));
+    expect(parsed.calendarIcs).toBe(ICS.trim());
+  });
+
+  // Breaks: only the first calendar part is ever looked at, so a damaged inline
+  // copy hides the good invite.ics next to it.
+  it('uses the complete copy when the first one is unreadable or cut short', async () => {
+    const good = ['Content-Transfer-Encoding: base64', '', base64(ICS)];
+    expect((await mp.parseBody(twoCopies(['', 'not a calendar'], good))).calendarIcs).toBe(ICS.trim());
+    expect((await mp.parseBody(twoCopies(['', ICS.slice(0, 60)], good))).calendarIcs).toBe(ICS.trim());
+  });
+
+  // Breaks: base64 of anything, or of an oversized calendar, is stored as an invite.
+  it('still refuses base64 that is no calendar or is over the size cap', async () => {
+    const none = ['', 'nothing here'];
+    expect((await mp.parseBody(twoCopies(['Content-Transfer-Encoding: 7bit', '', base64('hello there, no calendar')], none))).calendarIcs).toBeNull();
+    const huge = ICS.replace('SUMMARY:Standup', `SUMMARY:${'x'.repeat(300 * 1024)}`);
+    expect((await mp.parseBody(twoCopies(['Content-Transfer-Encoding: 7bit', '', base64(huge)], none))).calendarIcs).toBeNull();
+  });
+
   it('returns no invite for a plain message', async () => {
     const parsed = await mp.parseBody(crlf(['Content-Type: text/plain', '', 'no invite here', '']));
 

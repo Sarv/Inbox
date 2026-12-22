@@ -57,6 +57,29 @@ describe('validated incoming iTIP invitations', () => {
     expect(calendar.snapshot(range).occurrences).toEqual([]); expect(lookup('bad')).toBeNull();
   });
 
+  // Breaks: invitations from Outlook and Teams, which name the zone the Windows
+  // way, never reach the calendar (most of a mailbox's, seen live 2026-12-22).
+  it('adds an Outlook invitation at the time its Windows zone means', () => {
+    const zone = ['BEGIN:VTIMEZONE', 'TZID:India Standard Time', 'BEGIN:STANDARD', 'DTSTART:16010101T000000', 'TZOFFSETFROM:+0530', 'TZOFFSETTO:+0530', 'END:STANDARD', 'END:VTIMEZONE'].join('\r\n');
+    const text = ics({ times: ['DTSTART;TZID=India Standard Time:20260105T153000', 'DTEND;TZID=India Standard Time:20260105T160000'] }).replace('BEGIN:VEVENT', `${zone}\r\nBEGIN:VEVENT`);
+    expect(ingest('outlook', text).status).toBe('added');
+    expect(calendar.snapshot(range).occurrences[0]!.event).toMatchObject({ startMs: Date.parse('2026-01-05T10:00Z'), endMs: Date.parse('2026-01-05T10:30Z') });
+  });
+
+  // Breaks: the Inbox Agent cannot tell which email a meeting came from, or one
+  // damaged record hides every other meeting from it.
+  it('lists the email each event came from, the latest one first in line', () => {
+    ingest('first'); ingest('update', ics({ sequence: 1, stamp: '20260105T073000Z' }));
+    ingest('other', ics({ uid: 'other-uid' }));
+    const [event, other] = ['first', 'other'].map(id => lookup(id)!.eventId!);
+    expect(invitations.eventSources()).toEqual(new Map([
+      [event, { accountId: 'account-1', emailId: 'update', organizer: 'organizer@example.com', organizerName: 'Organizer', response: 'needs-action' }],
+      [other, expect.objectContaining({ emailId: 'other' })],
+    ]));
+    db.prepare("UPDATE local_calendar_invitations SET data = '{' WHERE uid = 'other-uid'").run();
+    expect([...invitations.eventSources().keys()]).toEqual([event]);
+  });
+
   it('does not accept a forwarded organizer invitation as a direct request', () => {
     expect(() => ingest('forwarded', ics(), { fromAddress: 'forwarder@example.com' })).toThrow('organizer does not match');
     expect(calendar.snapshot(range).occurrences).toEqual([]);

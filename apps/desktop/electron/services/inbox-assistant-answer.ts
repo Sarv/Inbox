@@ -2,11 +2,11 @@
 
 import { classifyAIError } from '@sarvinbox/core';
 
-import type { InboxAssistantAccountCoverage, InboxAssistantAIPurpose, InboxAssistantEvidence, InboxAssistantFactRejectionReason, InboxAssistantPlanField, InboxAssistantRunDiagnostics } from '../../src/types/inbox-assistant';
+import type { InboxAssistantAccountCoverage, InboxAssistantAIPurpose, InboxAssistantEvidence, InboxAssistantFactRejectionReason, InboxAssistantNumberCheck, InboxAssistantPlanField, InboxAssistantQuoteCheck, InboxAssistantRunDiagnostics } from '../../src/types/inbox-assistant';
 import { dateInTimeZone } from '../../src/utils/local-calendar';
 
 import { INBOX_ASSISTANT_FOLLOWUP_SEPARATOR, inboxAssistantExplicitIntent, inboxAssistantParticipantTerms, inboxAssistantTopicTerms } from './inbox-assistant-context';
-import { matchesAllInboxAssistantWords, meaningfulInboxAssistantTerms, matchesInboxAssistantTerm, resolveInboxAssistantSearchScope, type InboxAssistantSearchScope } from './inbox-assistant-search-scope';
+import { inboxAssistantWrittenDates, matchesAllInboxAssistantWords, meaningfulInboxAssistantTerms, matchesInboxAssistantTerm, resolveInboxAssistantSearchScope, type InboxAssistantSearchScope } from './inbox-assistant-search-scope';
 
 export interface InboxAssistantSearchPlan {
   queries: string[];
@@ -79,7 +79,9 @@ export const MAX_FACT_SOURCES = 6;
 /** Two per source: a receipt's amount and its date or reference are usually on separate lines. */
 export const MAX_FACT_QUOTES = 12;
 export const OMITTED_WARNING = 'Some AI statements were omitted because their source references or excerpts could not be verified.';
-export type FactRejection = { index: number; reason: InboxAssistantFactRejectionReason };
+export type FactRejection = { index: number; reason: InboxAssistantFactRejectionReason; check?: InboxAssistantNumberCheck;
+  /** For `missing_exact_quote`: the cited id without a usable quote, what was wrong, and the id that does hold the text. */
+  quote?: { check: InboxAssistantQuoteCheck; sourceId: string; foundIn?: string } };
 const STOP_WORDS = new Set('a an all am and are as at be been by can could did do does email emails find for from get had has have how i in is it me my of on or our please sent show tell that the their them there these they this to us was we were what when where which who why will with would you your'.split(' '));
 
 function record(value: unknown): Record<string, unknown> | null {
@@ -225,6 +227,7 @@ export function buildInboxAssistantSearchPlanPrompt(question: string, today?: st
     'Collective "we sent" or team submissions can exist as received/CC copies and use intent "all". Reserve strict "sent" for personal "I/my outgoing" or an explicitly requested Sent folder. Preserve the actual author and original sending date in the eventual evidence.',
     'Set quoteIntent for quotation/proposal/pricing questions. Only include filters explicitly requested by the user. Omit absent optional filters; use "filters":{} when the user requested none.',
     `Today (${timeZone} calendar date for interpreting relative date requests): ${localToday}. before is exclusive; after is inclusive. The host enforces local-day bounds independently.`,
+    'after/before filter the date an EMAIL was sent or received. A date that belongs to an event the mail is about (a meeting, call or appointment "yesterday" or "on 21 December") is not a mail date: its invitation and reminders arrived earlier. Omit after/before for it; the host searches around the event date itself.',
     `USER_QUESTION_JSON: ${JSON.stringify(question.trim().slice(0, MAX_QUESTION))}`,
   ].join('\n');
 }
@@ -338,6 +341,18 @@ export function inboxAssistantEvidenceText(source: InboxAssistantEvidence): stri
   ].filter(Boolean).join('\n');
 }
 
+/** Shown under an answer that found nothing to rest on, after a search that could not see all the mail. */
+export const INCOMPLETE_SEARCH_WARNING = 'Not all mail could be searched, so not finding an email here does not mean it is not in your mailbox.';
+
+/**
+ * Whether an account's search could not see all of its mail: unavailable, cut
+ * at a result limit, or with older mail still synchronizing. A "not found"
+ * from such a search is not proof of absence.
+ */
+export function coverageIncomplete(coverage: InboxAssistantAccountCoverage): boolean {
+  return coverage.status === 'unavailable' || coverage.truncated || coverage.syncIncomplete === true;
+}
+
 export function inboxAssistantCoverageWarnings(coverage: InboxAssistantAccountCoverage[]): string[] {
   const warnings: string[] = [];
   const unavailable = coverage.filter((account) => account.status === 'unavailable').map((account) => account.email);
@@ -352,6 +367,27 @@ export function inboxAssistantCoverageWarnings(coverage: InboxAssistantAccountCo
 
 export function normalizeExcerpt(value: string): string {
   return value.normalize('NFKC').replace(/\s+/g, ' ').trim();
+}
+
+/**
+ * Typographic look-alikes a model writes back in their plain form when it
+ * copies a line: Google Calendar's "Monday Dec 7 ⋅ 5:35pm – 5:55pm" comes back
+ * with "·" and "-", so the exact-quote check refused a correct time and the
+ * repair made the same swap. Folded on both sides of the comparison, with
+ * invisible characters dropped; letters, digits and every other mark still
+ * have to match, so a quote can still only be what the source says.
+ */
+const QUOTE_LOOKALIKES: ReadonlyArray<readonly [RegExp, string]> = [
+  [/[\u00AD\u200B-\u200D\u2060\uFEFF]/g, ''],
+  [/[\u2010-\u2015\u2212\uFE58\uFE63]/g, '-'],
+  [/[\u00B7\u2022\u2027\u2219\u22C5\u2E31\u30FB]/g, '\u00B7'],
+  [/[\u2018\u2019\u201A\u201B\u2032]/g, "'"],
+  [/[\u201C\u201D\u201E\u201F\u2033]/g, '"'],
+];
+
+/** A quote or source text as the exact-quote check compares it. */
+export function quoteComparisonText(value: string): string {
+  return normalizeExcerpt(QUOTE_LOOKALIKES.reduce((text, [pattern, plain]) => text.replace(pattern, plain), normalizeExcerpt(value)));
 }
 
 function safeFactText(value: unknown): string | null {
@@ -545,8 +581,89 @@ function crossSourceTotals(quotes: Array<{ sourceId: string; text: string }>): A
   return totals;
 }
 
-/** A copied quote alone must not let the model invent an unrelated price, tax or reference number. */
-function numericClaimsSupported(fact: string, quotes: Array<{ sourceId: string; text: string }>): boolean {
+const CLOCK_PATTERN = /(?<!\d)(?:[01]?\d|2[0-3]):[0-5]\d(?::[0-5]\d)?(?:\s*[ap]m)?\b/gi;
+const CLOCK_RANGE_JOIN = /^\s*(?:[-–—]|to|until|till)\s*$/i;
+type ClockValue = { hour: number; minute: string; second: string | undefined };
+
+function clockValue(value: string): ClockValue | undefined {
+  const parsed = value.match(/^(\d{1,2}):(\d{2})(?::(\d{2}))?\s*([ap]m)?$/i);
+  if (!parsed) return undefined;
+  let hour = Number(parsed[1]);
+  if (parsed[4]) {
+    if (hour < 1 || hour > 12) return undefined;
+    hour = hour % 12 + (/pm/i.test(parsed[4]) ? 12 : 0);
+  }
+  return { hour, minute: parsed[2]!, second: parsed[3] };
+}
+
+/**
+ * Every clock time the evidence states. In a range written "3:30 – 3:50pm" (as
+ * calendars and booking pages write one) the first time shares the second's
+ * am/pm, so it stands for 15:30, not 3:30 am; "11:30 – 12:30pm" starts at 11:30 am.
+ */
+function evidenceClockValues(evidence: string): ClockValue[] {
+  const matches = [...evidence.matchAll(CLOCK_PATTERN)];
+  const values: ClockValue[] = [];
+  for (const [index, match] of matches.entries()) {
+    const value = clockValue(match[0]);
+    const next = matches[index + 1];
+    const meridiem = next?.[0].match(/[ap]m$/i)?.[0];
+    if (!next || !meridiem || /[ap]m$/i.test(match[0])
+      || !CLOCK_RANGE_JOIN.test(evidence.slice(match.index! + match[0].length, next.index))) {
+      if (value) values.push(value);
+      continue;
+    }
+    // In the range the first time means only the shared am/pm, never the bare reading.
+    const end = clockValue(next[0]);
+    let start = clockValue(`${match[0]} ${meridiem}`);
+    const minutes = (clock: ClockValue) => clock.hour * 60 + Number(clock.minute);
+    if (start && end && minutes(start) > minutes(end)) start = clockValue(`${match[0]} ${/pm/i.test(meridiem) ? 'am' : 'pm'}`);
+    if (start) values.push(start);
+  }
+  return values;
+}
+
+/**
+ * The year of a month and day written without one, as the mail meant it: the
+ * year that puts that day nearest the date the mail was sent, if within about
+ * six months. "Monday Dec 21" in mail of 2026-12-17 is 2026-12-21.
+ */
+function nearestYear(month: number, day: number, sentSeconds: number | undefined): number | undefined {
+  if (sentSeconds === undefined || !Number.isFinite(sentSeconds)) return undefined;
+  const sent = sentSeconds * 1000;
+  const year = new Date(sent).getUTCFullYear();
+  let best: { year: number; distance: number } | undefined;
+  for (const candidate of [year - 1, year, year + 1]) {
+    const at = Date.UTC(candidate, month - 1, day);
+    if (new Date(at).getUTCDate() !== day) continue;
+    const distance = Math.abs(at - sent);
+    if (!best || distance < best.distance) best = { year: candidate, distance };
+  }
+  return best && best.distance <= 183 * 86_400_000 ? best.year : undefined;
+}
+
+/**
+ * Years a fact adds to a date its quote writes without one: "December 21,
+ * 2026" from a quote "Monday Dec 21" in mail sent days before. Only that year
+ * is accepted, and only for that month and day.
+ */
+function inferredYearSpans(fact: string, quotes: Array<{ sourceId: string; text: string }>, sentAt: Map<string, number>): Array<{ start: number; end: number }> {
+  const spans: Array<{ start: number; end: number }> = [];
+  for (const date of inboxAssistantWrittenDates(fact)) {
+    if (date.year === undefined) continue;
+    if (quotes.some(quote => inboxAssistantWrittenDates(quote.text).some(written => written.year === undefined
+      && written.month === date.month && written.day === date.day
+      && nearestYear(date.month, date.day, sentAt.get(quote.sourceId)) === date.year))) spans.push({ start: date.yearStart!, end: date.yearEnd! });
+  }
+  return spans;
+}
+
+/**
+ * A copied quote alone must not let the model invent an unrelated price, tax
+ * or reference number. Answers which check refused, or undefined when every
+ * number and currency is supported.
+ */
+function unsupportedNumberCheck(fact: string, quotes: Array<{ sourceId: string; text: string }>, sentAt: Map<string, number>): InboxAssistantNumberCheck | undefined {
   const evidence = quotes.map(quote => quote.text).join('\n');
   const evidenceNumbers = new Set(numbers(evidence));
   const factAmounts = quotedAmounts(fact);
@@ -558,35 +675,34 @@ function numericClaimsSupported(fact: string, quotes: Array<{ sourceId: string; 
     // reader can see what was added: a reminder or a refund counted as a
     // payment is then visible instead of hidden inside one verified figure.
     && !totals.some(total => amount.currency && total.value === amount.value && sameCurrency(amount.currency, total.currency)
-      && total.parts.every(part => factAmounts.some(stated => stated !== amount && stated.value === part && sameCurrency(stated.currency, total.currency))))))) return false;
+      && total.parts.every(part => factAmounts.some(stated => stated !== amount && stated.value === part && sameCurrency(stated.currency, total.currency))))))) return 'amount';
   // Only numbers inside verified amounts may use a different unit/format.
   // Dates, tax percentages and quotation references still require their exact value.
   const timestamps = equivalentTimestampSpans(fact, evidence);
-  if (!timestamps) return false;
+  if (!timestamps) return 'timestamp';
   for (const date of fact.matchAll(/\b\d{4}-\d{2}-\d{2}(?![T\d])/g)) {
-    if (!validDate(date[0]) || !evidence.includes(date[0])) return false;
+    if (!validDate(date[0]) || !evidence.includes(date[0])) return 'date';
   }
-  const clocks = /(?<!\d)(?:[01]?\d|2[0-3]):[0-5]\d(?::[0-5]\d)?(?:\s*[ap]m)?\b/gi;
-  const clock = (value: string) => {
-    const parsed = value.match(/^(\d{1,2}):(\d{2})(?::(\d{2}))?\s*([ap]m)?$/i)!;
-    let hour = Number(parsed[1]);
-    if (parsed[4]) {
-      if (hour < 1 || hour > 12) return undefined;
-      hour = hour % 12 + (/pm/i.test(parsed[4]) ? 12 : 0);
-    }
-    return { hour, minute: parsed[2], second: parsed[3] };
-  };
-  const evidenceClocks = [...evidence.matchAll(clocks)].map(match => clock(match[0])).filter(value => value !== undefined);
-  for (const match of fact.matchAll(clocks)) {
+  const evidenceClocks = evidenceClockValues(evidence);
+  // A time the clock check verified may be written another way ("15:30" for
+  // "3:30pm"), so its digits are not checked again as bare numbers below.
+  const clockSpans: Array<{ start: number; end: number }> = [];
+  for (const match of fact.matchAll(CLOCK_PATTERN)) {
     if (timestamps.some(span => match.index! >= span.start && match.index! < span.end)) continue;
-    const value = clock(match[0]);
+    const value = clockValue(match[0]);
     if (!value || !evidenceClocks.some(original => original.hour === value.hour && original.minute === value.minute
-      && (value.second === undefined || original.second === value.second))) return false;
+      && (value.second === undefined || original.second === value.second))) return 'clock';
+    clockSpans.push({ start: match.index!, end: match.index! + match[0].length });
   }
+  const years = inferredYearSpans(fact, quotes, sentAt);
   const otherClaims = [...fact.matchAll(/\d+(?:[,.]\d+)*/g)]
     .filter(match => !factAmounts.some(amount => match.index! >= amount.start && match.index! < amount.end)
-      && !timestamps.some(span => match.index! >= span.start && match.index! < span.end));
-  if (otherClaims.some(match => numbers(match[0]).some(number => !evidenceNumbers.has(number)))) return false;
+      && !timestamps.some(span => match.index! >= span.start && match.index! < span.end)
+      && !clockSpans.some(span => match.index! >= span.start && match.index! < span.end));
+  const unsupported = otherClaims.filter(match => numbers(match[0]).some(number => !evidenceNumbers.has(number)));
+  if (unsupported.some(match => !years.some(span => match.index === span.start && match.index + match[0].length === span.end))) {
+    return unsupported.every(match => /^\d{4}$/.test(match[0])) ? 'year' : 'number';
+  }
   const currencies = fact.match(/\b(?:USD|INR|Rs\.?|rupees?|EUR|GBP|JPY|CAD|AUD|AED|CHF|SGD)\b|[$€£₹]/gi) ?? [];
   return currencies.every((currency) => {
     if (amountCurrency(currency) === 'INR') return /₹|\bINR\b|\bRs\.?\s*\d|\brupees?\b/i.test(evidence);
@@ -594,7 +710,7 @@ function numericClaimsSupported(fact: string, quotes: Array<{ sourceId: string; 
     if (currency === '£' || currency.toUpperCase() === 'GBP') return /£|\bGBP\b/i.test(evidence);
     if (currency === '$') return /\$|\b(?:USD|CAD|AUD|SGD)\b/i.test(evidence);
     return new RegExp(`\\b${currency}\\b`, 'i').test(evidence);
-  });
+  }) ? undefined : 'currency';
 }
 
 /** Only complete offset-bearing timestamps can use equivalent timezone formatting. */
@@ -618,6 +734,14 @@ export function verifyInboxAssistantFacts(
 ): { facts: InboxAssistantGroundedFact[]; rejectedFacts: FactRejection[] } {
   const facts: InboxAssistantGroundedFact[] = [];
   const rejectedFacts: FactRejection[] = [];
+  const sentAt = new Map(sources.map(source => [source.id, source.date]));
+  const folded = new Map<string, string>();
+  const comparable = (id: string): string | undefined => {
+    const shown = context.get(id);
+    if (shown === undefined) return undefined;
+    if (!folded.has(id)) folded.set(id, quoteComparisonText(shown));
+    return folded.get(id);
+  };
   for (const [index, item] of items.entries()) {
     const fact = record(item);
     const factText = fact && safeFactText(fact.text);
@@ -637,15 +761,23 @@ export function verifyInboxAssistantFacts(
       const quoteText = quote && text(quote.text, MAX_QUOTE);
       if (!quote || !quoteText || typeof quote.sourceId !== 'string' || !sourceIds.includes(quote.sourceId)
         || !onlyKeys(quote, ['sourceId', 'text']) || normalizeExcerpt(quoteText).length < 4
-        || !context.get(quote.sourceId)?.includes(normalizeExcerpt(quoteText))) continue;
+        || !comparable(quote.sourceId)?.includes(quoteComparisonText(quoteText))) continue;
       quotes.push({ sourceId: quote.sourceId, text: quoteText });
     }
-    if (sourceIds.some((id) => !quotes.some((quote) => quote.sourceId === id))) {
-      rejectedFacts.push({ index: index + 1, reason: 'missing_exact_quote' });
+    const unquoted = sourceIds.find((id) => !quotes.some((quote) => quote.sourceId === id));
+    if (unquoted) {
+      const given = fact.quotes.map(candidate => record(candidate)).filter(quote => quote?.sourceId === unquoted)
+        .map(quote => quoteComparisonText(text(quote!.text, MAX_QUOTE) ?? '')).filter(quote => quote.length >= 4);
+      const foundIn = [...context.keys()].find(id => id !== unquoted && given.some(quote => comparable(id)!.includes(quote)));
+      rejectedFacts.push({ index: index + 1, reason: 'missing_exact_quote',
+        quote: { check: !given.length ? 'no_quote' : foundIn ? 'other_source' : 'not_found', sourceId: unquoted, ...(foundIn ? { foundIn } : {}) } });
       continue;
     }
-    if (!numericClaimsSupported(factText, quotes)) {
-      rejectedFacts.push({ index: index + 1, reason: 'unsupported_number_or_currency' });
+    // Numbers are read from the quotes as compared above, so a mark folded
+    // there ("5:35\u200bpm") cannot hide a time or an amount here.
+    const check = unsupportedNumberCheck(factText, quotes.map(quote => ({ ...quote, text: quoteComparisonText(quote.text) })), sentAt);
+    if (check) {
+      rejectedFacts.push({ index: index + 1, reason: 'unsupported_number_or_currency', check });
       continue;
     }
     if (/\b(?:you|i|we)\s+(?:have\s+)?sent\b/i.test(factText) && !sources.some((source) => sourceIds.includes(source.id) && source.sent)) {
@@ -662,6 +794,8 @@ export async function planInboxAssistantSearch(
   question: string,
   callAI: InboxAssistantAICall,
   options: { today?: string; nowMs?: number; now?: Date; timeZone?: string; historyContext?: string; topicTerms?: string[]; participantTerms?: string[]; intent?: 'sent' | 'all';
+    /** The user's own question, when `question` is the agent's rewording of it: it decides whose date a date is. */
+    askedQuestion?: string;
     /** Filled with where the plan came from and what it searches for. */
     diagnostics?: InboxAssistantRunDiagnostics } = {},
 ): Promise<InboxAssistantSearchPlan> {
@@ -682,7 +816,9 @@ export async function planInboxAssistantSearch(
     const topics = options.topicTerms ?? fallback.topicTerms;
     const participants = options.participantTerms ?? fallback.participantTerms;
     const filters = { ...plan.filters };
-    if (!dateRequested) { delete filters.after; delete filters.before; }
+    // A date the question gives an EVENT ("the meeting yesterday") is not the
+    // date of the mail about it: the host searches around it instead.
+    if (!dateRequested || scope.dateSubject === 'event') { delete filters.after; delete filters.before; }
     if (!requestedAddress('from', filters.from)) delete filters.from;
     if (!requestedAddress('to', filters.to)) delete filters.to;
     if (requestedFrom.length === 1) filters.from = requestedFrom[0];
@@ -726,6 +862,7 @@ function recordPlan(diagnostics: InboxAssistantRunDiagnostics | undefined, plan:
     source: failed ? 'fallback' : 'model', ...failed, followUp, intent: plan.intent, quoteIntent: plan.quoteIntent,
     meetingIntent: plan.scope?.meetingIntent === true, invitationIntent: plan.scope?.invitationIntent === true,
     timeWindow: !!plan.scope?.timeWindow,
+    ...(plan.scope?.dateSubject ? { dateSubject: plan.scope.dateSubject } : {}),
     filters: Object.entries(plan.filters).filter(([, value]) => value !== undefined).map(([key]) => key).sort(),
     queryCount: plan.queries.length, topicTermCount: plan.topicTerms?.length ?? 0,
     participantTermCount: plan.participantTerms?.length ?? 0, requiredGroupCount: plan.requiredTopicGroups?.length ?? 0,
@@ -733,6 +870,7 @@ function recordPlan(diagnostics: InboxAssistantRunDiagnostics | undefined, plan:
       queries: [...plan.queries], entityTerms: [...plan.entityTerms], topicTerms: [...(plan.topicTerms ?? [])],
       participantTerms: [...(plan.participantTerms ?? [])], requiredTopicGroups: (plan.requiredTopicGroups ?? []).map(group => [...group]),
       ...(plan.scope?.timeWindow ? { timeWindow: plan.scope.timeWindow.label } : {}),
+      ...(plan.scope?.eventWindow ? { eventWindow: plan.scope.eventWindow.label } : {}),
     },
   };
 }

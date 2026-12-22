@@ -22,6 +22,8 @@ interface StoredInvitation extends Revision {
   seriesCancelled: boolean; versionToken: string; deliveryToken?: string; fingerprint: string; replyTemplate: string; replyTimeZone?: string;
   method: 'REQUEST' | 'CANCEL' | null;
 }
+/** The email an event came from, and who sent the invitation. */
+export interface InvitationSource { accountId: string; emailId: string; organizer: string; organizerName?: string; response: LocalCalendarInvitationParticipation }
 interface InvitationRow { id: string; account_id: string; organizer: string; uid: string; data: string }
 interface SourceRow { invitation_id: string; original_start: number | null }
 interface OccurrenceRow { original_start: number; original_date: string | null; sequence: number; dtstamp_ms: number; fingerprint: string }
@@ -107,6 +109,19 @@ export class LocalCalendarInvitationService {
     const value = this.byId(row.invitation_id);
     if (!value || value.accountId !== request.accountId) throw new Error('The saved invitation link is invalid.');
     return this.metadata(value, row.original_start ?? undefined);
+  }
+
+  /** Every event that came from a mail invitation, by event id, with the latest email about it. */
+  eventSources(): Map<string, InvitationSource> {
+    const rows = this.database().prepare('SELECT i.*, e.email_id FROM local_calendar_invitation_emails e JOIN local_calendar_invitations i ON i.id = e.invitation_id AND i.account_id = e.account_id ORDER BY e.rowid').all() as Array<InvitationRow & { email_id: string }>;
+    const sources = new Map<string, InvitationSource>();
+    for (const row of rows) {
+      let value: StoredInvitation | undefined;
+      // One damaged record must not hide every other meeting.
+      try { value = this.decode(row); } catch { continue; }
+      if (value?.eventId) sources.set(value.eventId, { accountId: value.accountId, emailId: row.email_id, organizer: value.organizer, ...(value.organizerName ? { organizerName: value.organizerName } : {}), response: value.response });
+    }
+    return sources;
   }
 
   ingest(input: LocalCalendarInvitationIngestInput): LocalCalendarInvitationIngestResult {

@@ -5,6 +5,7 @@ import ICAL from 'ical.js';
 
 import type { LocalCalendarEvent } from '../../src/types/local-calendar';
 import { validateTimeZone } from '../../src/utils/local-calendar';
+import { calendarTimeZone } from '../../src/utils/windows-time-zones';
 
 import { parseLocalCalendarIcs, readLocalCalendarIcsTime } from './local-calendar-ics';
 
@@ -53,7 +54,7 @@ function parseInvitation(input: { ics: string; fromAddress: string; accountEmail
   const method = String(root.getFirstPropertyValue('method')).toUpperCase();
   if (method !== 'REQUEST' && method !== 'CANCEL') throw new Error('Only meeting requests and organizer cancellations can update the local calendar.');
   if (root.getAllSubcomponents().some(component => !['vevent', 'vtimezone'].includes(component.name))) throw new Error('This invitation contains unsupported calendar entries.');
-  for (const zone of root.getAllSubcomponents('vtimezone')) validateTimeZone(String(zone.getFirstPropertyValue('tzid') ?? ''));
+  for (const zone of root.getAllSubcomponents('vtimezone')) calendarTimeZone(String(zone.getFirstPropertyValue('tzid') ?? ''));
   const events = root.getAllSubcomponents('vevent');
   if (events.length !== 1) throw new Error('Only one meeting or series per invitation is supported.');
   const component = events[0]!;

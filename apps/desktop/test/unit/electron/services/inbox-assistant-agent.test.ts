@@ -120,17 +120,51 @@ describe('answers grounded in what the tools showed', () => {
       },
       turn => {
         expect(lastToolResult(turn)).toContain('fact 1: missing exact quote');
+        // Breaks: the repair is told only "missing exact quote" and retypes the same line.
+        expect(lastToolResult(turn)).toContain('copy a shorter piece of one line exactly as shown');
         return answer([fact('The price is INR 12,000.', ['S1'], [['S1', 'Total price INR 12,000.']])]);
       },
     );
     const exchange = await ask('What is the price?');
     expect(exchange.answer.text).toBe('The price is INR 12,000. [S1]');
     expect(exchange.diagnostics?.answer).toMatchObject({
-      first: { format: 'valid', factsReturned: 1, factsVerified: 0, rejected: { missing_exact_quote: 1 } },
+      first: { format: 'valid', factsReturned: 1, factsVerified: 0, rejected: { missing_exact_quote: 1 }, quoteChecks: { not_found: 1 } },
       repair: { reason: 'rejected_facts', pass: { factsVerified: 1 }, factsRecovered: 1 }, factsFinal: 1,
     });
     // The first turn asked to read an id no tool had returned yet.
     expect(harness.agentTurns[1]!.messages.at(-1)!.content).toContain('S1 is not an email id from this conversation');
+  });
+
+  // Breaks: a fact citing two emails with a quote for one is refused as "missing
+  // exact quote"; the repair is not told which id lacks one and repeats it.
+  it('tells the repair which cited email has no quote, or which one holds it', async () => {
+    await mail('primary', 'one', { cleanBody: 'Total price INR 12,000.' });
+    await mail('primary', 'two', { cleanBody: 'The offer is valid until Friday.' });
+    const ids: string[] = [];
+    script(
+      call('search_mail', {}),
+      turn => {
+        const rows = lastToolResult(turn).split('\n');
+        const idOf = (text: string) => /^(S\d+)/.exec(rows[rows.findIndex(row => row.includes(text)) - 1]!)![1]!;
+        ids.push(idOf('INR 12,000'), idOf('until Friday'));
+        return answer([
+          fact('The price is INR 12,000.', [ids[0]!, ids[1]!], [[ids[0]!, 'Total price INR 12,000.']]),
+          fact('The offer is valid until Friday.', [ids[0]!], [[ids[0]!, 'The offer is valid until Friday.']]),
+        ]);
+      },
+      turn => {
+        expect(lastToolResult(turn)).toContain(`fact 1: missing exact quote (no quote for ${ids[1]}`);
+        expect(lastToolResult(turn)).toContain(`fact 2: missing exact quote (the quote given for ${ids[0]} is in ${ids[1]}, not in ${ids[0]}: cite ${ids[1]})`);
+        return answer([fact('The price is INR 12,000.', [ids[0]!], [[ids[0]!, 'Total price INR 12,000.']])]);
+      },
+    );
+    const exchange = await ask('What is the price?');
+    expect(exchange.answer.sourceStatus).toBe('verified');
+    expect(exchange.diagnostics?.answer?.first?.quoteChecks).toEqual({ no_quote: 1, other_source: 1 });
+    // The log line names the problem and nothing from the mail.
+    const line = inboxAssistantRunSummary('r', 'completed', exchange.diagnostics!);
+    expect(line).toContain(' quote_checks=no_quote:1,other_source:1');
+    expect(line).not.toContain('Friday');
   });
 
   // Breaks: two bad answers leave the user with an invented fact instead of an honest "not verified".

@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { AssistantChangeSetCard, type AssistantChangeSetCardProps } from '../../../../../src/components/assistant/AssistantChangeSetCard';
 import type { InboxAgentChangeItem, InboxAgentChangeSet } from '../../../../../src/types/inbox-assistant-changes';
-import { act, cleanup, fire, render, toggle } from '../../../../helpers/render';
+import { act, cleanup, fire, render, toggle, typeInto } from '../../../../helpers/render';
 
 // The card is where the user approves what the Inbox Agent prepared. A
 // regression here is a protected email ticked by default, an Approve that sends
@@ -46,7 +46,7 @@ describe('Inbox Agent change set card', () => {
     expect(box(view, 'c1-1').checked).toBe(true);
     expect(box(view, 'c1-3').checked).toBe(false);
     expect(view.container.textContent).toContain('Protected: Starred');
-    expect(view.container.textContent).toContain('1 email is protected and left unticked.');
+    expect(view.container.textContent).toContain('1 email is protected and left unticked by default.');
     expect(view.container.textContent).toContain('A promotion');
     expect(view.container.textContent).toContain('2 emails selected');
   });
@@ -95,6 +95,7 @@ describe('Inbox Agent change set card', () => {
       item('c1-1', { status: 'applied' }), item('c1-2', { status: 'queued' }), item('c1-3', { status: 'unchanged' }), item('c1-4', { status: 'skipped', detail: 'Not selected.' }),
     ] }));
     expect(view.container.textContent).toContain('Applied for you · 2 emails changed · 1 will sync when the account is online · 1 already as asked');
+    expect(view.container.textContent).toContain('1 left out');
     expect(view.container.textContent).toContain('Not selected.');
     expect(button(view, 'Approve')).toBeNull();
     expect(box(view, 'c1-1').disabled).toBe(true);
@@ -190,17 +191,44 @@ describe('Inbox Agent change set card', () => {
     expect(view.byLabel('Change actions')).toBeNull();
   });
 
+  it('filters the full batch, preserves hidden choices and never bulk-selects protected mail', () => {
+    const items = Array.from({ length: 65 }, (_, i) => item(`c1-${i + 1}`, {
+      from: i >= 60 ? 'Weekend offers' : 'News',
+      protectedReason: i === 64 ? 'Starred' : undefined,
+    }));
+    const { view, props } = mount(set({ action: 'trash', items }));
+    fire(button(view, 'Expand list'), 'click');
+    expect(view.byLabel('Emails in this change')?.dataset.expanded).toBe('true');
+    typeInto(view.byLabel('Search emails in this change'), 'WEEKEND');
+    expect(view.all('li')).toHaveLength(5);
+    fire(button(view, 'Deselect all matches'), 'click');
+    expect(view.container.textContent).toContain('Includes 60 selected outside this view');
+    fire(button(view, 'Select all unprotected matches'), 'click');
+    expect(box(view, 'c1-65').checked).toBe(false);
+    const filter = view.byLabel('Filter emails in this change') as HTMLSelectElement;
+    filter.value = 'Protected';
+    fire(filter, 'change');
+    expect(view.all('li')).toHaveLength(1);
+    toggle(box(view, 'c1-65'));
+    expect(view.container.textContent).toContain('65 emails selected · 1 protected');
+    typeInto(view.byLabel('Search emails in this change'), 'missing');
+    expect(view.container.textContent).toContain('No emails match');
+    fire(button(view, 'Clear filters'), 'click');
+    fire(button(view, 'Move 65 emails to Trash'), 'click');
+    expect(props.onDecision).toHaveBeenCalledExactlyOnceWith('approve', items.map(row => row.id));
+  });
+
   // Breaks: a busy card accepts a second decision, or a large set renders every row at once.
   it('ignores input while busy and pages long sets', () => {
     const many = set({ items: Array.from({ length: 60 }, (_, index) => item(`c1-${index + 1}`)) });
     const { view, props } = mount(many, { busy: true });
-    expect(view.all('li')).toHaveLength(25);
+    expect(view.all('li')).toHaveLength(50);
     toggle(box(view, 'c1-1'));
     expect(box(view, 'c1-1').checked).toBe(true);
     fire(button(view, 'Approve'), 'click');
     fire(button(view, 'Cancel'), 'click');
     expect(props.onDecision).not.toHaveBeenCalled();
-    fire(button(view, 'Show 35 more of 60'), 'click');
+    fire(button(view, 'Show 10 more of 60'), 'click');
     expect(view.all('li')).toHaveLength(60);
   });
 });

@@ -212,6 +212,19 @@ eval passes. Tests and the whole suite with every phase, as CLAUDE.md requires.
   (today's tuned plan + retrieval, as a tool), `classify_messages`,
   `list_accounts`, `list_folders`, `list_categories`. A request to change mail
   is answered with what was found and a note that changing mail comes later.
+- **Server search** (`search_server`, `assistant-server-search.ts`): offered
+  when the host passes `searchServer`. It runs the search box's engine search
+  (IMAP SEARCH, then download of the matches' headers) over Inbox, Sent, Archive
+  and the largest folders, at most 4 times per question; `read_message` then
+  downloads a body. A server that refuses a text search is asked for the subject
+  and sender instead. An answer without facts is sent back once to use it while
+  an account's older mail is not downloaded.
+- **Calendar** (`list_events`, `assistant-calendar-events.ts`): offered when the
+  host passes `calendarEvents`. Only events that came from a mail invitation in
+  a selected account, never entries the user typed: what the agent reads goes
+  to the AI provider. Each line is also citable under its invitation email's id.
+- **Attachments in `deep_search`** never raise the "not scanned" question; the
+  files left closed are named, and `read_attachment` asks for the one needed.
 - **Grounding**: every email or document a tool shows gets an id (`S…`), every
   tool result one too (`T…`). `answer` takes the existing grounded-fact format;
   `verifyInboxAssistantFacts` (shared with the one-shot answer) keeps a fact

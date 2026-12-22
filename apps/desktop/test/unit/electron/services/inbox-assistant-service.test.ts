@@ -1024,8 +1024,9 @@ describe('Inbox Agent with real account databases', () => {
         kind: 'attachment', filename: TEAM_PRICE_FILE, attachmentId: 'epfo-price-attachment', location: 'Cost Summary!A17:B17', sent: false }),
     ]));
     expect(followUp.answer.sources.every(source => !['epfo-draft', 'epfo-trash', 'unrelated-latest'].includes(source.emailId))).toBe(true);
+    // Changed 2026-12-22: a search never stops to ask about a file it chose itself; read_attachment asks.
     expect(deps.readAttachment).toHaveBeenCalledWith({ accountId: 'secondary', emailId: 'epfo-latest', filename: TEAM_PRICE_FILE },
-      expect.objectContaining({ allowSecurityPrompt: true, signal: expect.any(AbortSignal) }));
+      expect.objectContaining({ allowSecurityPrompt: false, signal: expect.any(AbortSignal) }));
     expect(followUp.answer.warnings.join(' ')).toMatch(/formulas were not recalculated/i);
     expect(await primary.storage.getEmail('epfo-latest')).toEqual(beforePrimary);
     expect(await secondary.storage.getEmail('epfo-latest')).toEqual(beforeSecondary);

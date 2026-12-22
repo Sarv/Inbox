@@ -9,6 +9,13 @@ import { getCoreDb } from './core-db';
 import { CalendarInvitationValidationError, getLocalCalendarInvitationService } from './local-calendar-invitations';
 
 const log = createLogger('calendar-mail-sync');
+/**
+ * Raise when the app learns to read invitations it used to refuse. A refusal is
+ * final for the reader that made it, so mail refused by an older one is tried
+ * once more. 2: base64 calendar parts labelled 7bit. 3: Outlook's Windows
+ * time zone names.
+ */
+const READER_VERSION = 3;
 interface Candidate { accountId: string; emailId: string; attempts: number }
 export interface CalendarMailTarget {
   accountEmail: string;
@@ -40,6 +47,9 @@ export class CalendarMailSync {
         account_id TEXT NOT NULL, email_id TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'pending',
         attempts INTEGER NOT NULL DEFAULT 0, next_attempt INTEGER NOT NULL DEFAULT 0,
         PRIMARY KEY(account_id, email_id));`);
+      const columns = db.prepare('PRAGMA table_info(local_calendar_mail_work)').all() as Array<{ name: string }>;
+      if (!columns.some(column => column.name === 'reader_version')) db.exec('ALTER TABLE local_calendar_mail_work ADD COLUMN reader_version INTEGER NOT NULL DEFAULT 1');
+      db.prepare("UPDATE local_calendar_mail_work SET state='pending',attempts=0,next_attempt=0,reader_version=@version WHERE state='ignored' AND reader_version<@version").run({ version: READER_VERSION });
       this.initialized = db;
     }
     return db;
@@ -47,8 +57,8 @@ export class CalendarMailSync {
 
   enqueue(accountId: string, emailId: string): void {
     if (!accountId || !emailId) return;
-    this.database().prepare(`INSERT INTO local_calendar_mail_work(account_id,email_id) VALUES (?,?)
-      ON CONFLICT(account_id,email_id) DO UPDATE SET state='pending',next_attempt=0 WHERE state='blocked'`).run(accountId, emailId);
+    this.database().prepare(`INSERT INTO local_calendar_mail_work(account_id,email_id,reader_version) VALUES (?,?,?)
+      ON CONFLICT(account_id,email_id) DO UPDATE SET state='pending',next_attempt=0 WHERE state='blocked'`).run(accountId, emailId, READER_VERSION);
   }
 
   async process(accountId: string, emailId: string, fetchIfNeeded = false): Promise<void> {

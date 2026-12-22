@@ -77,6 +77,27 @@ describe('calendar mail sync', () => {
     expect(target.fetchIcs).not.toHaveBeenCalled();
   });
 
+  // Breaks: an invitation an older version could not read stays "ignored" for
+  // good, so fixing the reader never brings the meeting to the calendar.
+  it('tries mail refused by an older reader once more, and only once', async () => {
+    db.exec(`CREATE TABLE local_calendar_mail_work (account_id TEXT NOT NULL, email_id TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'pending',
+      attempts INTEGER NOT NULL DEFAULT 0, next_attempt INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(account_id, email_id));
+      INSERT INTO local_calendar_mail_work VALUES ('a','m1','ignored',1,9999999999999),('a','m2','done',0,0),('a','m3','blocked',1,9999999999999);`);
+    const states = () => db.prepare('SELECT email_id AS id,state FROM local_calendar_mail_work ORDER BY email_id').all();
+    target.email.calendarIcs = null;
+    await service.drain();
+    expect(resolve.mock.calls).toEqual([['a', 'm1']]);
+    expect(target.storeIcs).toHaveBeenCalledWith(ICS);
+    expect(states()).toEqual([{ id: 'm1', state: 'done' }, { id: 'm2', state: 'done' }, { id: 'm3', state: 'blocked' }]);
+    // Refused by this reader too: final, also after a restart.
+    vi.mocked(target.fetchIcs).mockResolvedValue(null);
+    service.enqueue('a', 'm4'); await service.drain();
+    service = new CalendarMailSync({ database: () => db, resolve, ingest, changed, clock: () => now + 86_400_000 });
+    resolve.mockClear(); await service.drain();
+    expect(resolve).not.toHaveBeenCalled();
+    expect(states().at(-1)).toEqual({ id: 'm4', state: 'ignored' });
+  });
+
   it('deduplicates concurrent drain requests and stops between messages', async () => {
     service.enqueue('a', 'm1'); service.enqueue('a', 'm2');
     ingest.mockImplementation(() => { service.stop(); return { status: 'added' }; });

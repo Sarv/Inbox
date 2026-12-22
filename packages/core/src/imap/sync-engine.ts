@@ -1513,12 +1513,14 @@ export class SyncEngine {
    * DRAIN_FETCH_BATCH sub-batches — so a query matching thousands of old mails
    * can't stall the event loop or hammer a slow server. Returns null when it
    * can't run (disconnected / no folder / no pool while a sync holds the socket).
+   * `withUids` also returns the newest matching UIDs (at most `maxFetch`, already
+   * local or not), for a caller that needs to know WHICH messages matched.
    */
   async serverSearch(
     folderPath: string,
     criteria: SearchCriteria,
-    options: { maxFetch?: number } = {},
-  ): Promise<{ matched: number; alreadyLocal: number; inserted: number } | null> {
+    options: { maxFetch?: number; withUids?: boolean } = {},
+  ): Promise<{ matched: number; alreadyLocal: number; inserted: number; uids?: number[] } | null> {
     if (!this.isConnected()) return null;
     const folder = await this.storage.getFolderByPath(folderPath);
     if (!folder) return null;
@@ -1528,9 +1530,11 @@ export class SyncEngine {
     const doSearch = async (
       client: IIMAPClient,
       touch?: () => void,
-    ): Promise<{ matched: number; alreadyLocal: number; inserted: number }> => {
+    ): Promise<{ matched: number; alreadyLocal: number; inserted: number; uids?: number[] }> => {
       const matchedUids = await withFolderSelected(client, folderPath, () => client.search(criteria));
-      if (matchedUids.length === 0) return { matched: 0, alreadyLocal: 0, inserted: 0 };
+      const newest = options.withUids
+        ? { uids: [...matchedUids].sort((first, second) => second - first).slice(0, maxFetch) } : {};
+      if (matchedUids.length === 0) return { matched: 0, alreadyLocal: 0, inserted: 0, ...newest };
 
       // UIDs the DB already holds are already searchable locally — never re-fetch
       // them; count them only so the UI can distinguish "found new mail" from
@@ -1548,7 +1552,7 @@ export class SyncEngine {
         .filter((u) => !localSet.has(u))
         .sort((first, second) => second - first)
         .slice(0, maxFetch);
-      if (missing.length === 0) return { matched: matchedUids.length, alreadyLocal, inserted: 0 };
+      if (missing.length === 0) return { matched: matchedUids.length, alreadyLocal, inserted: 0, ...newest };
 
       let inserted = 0;
       for (let i = 0; i < missing.length; i += DRAIN_FETCH_BATCH) {
@@ -1568,11 +1572,11 @@ export class SyncEngine {
         }
         touch?.(); // heartbeat — keep stuck-eviction from reclaiming the connection mid-search
       }
-      return { matched: matchedUids.length, alreadyLocal, inserted };
+      return { matched: matchedUids.length, alreadyLocal, inserted, ...newest };
     };
 
     try {
-      let result: { matched: number; alreadyLocal: number; inserted: number };
+      let result: { matched: number; alreadyLocal: number; inserted: number; uids?: number[] };
       if (this.connectionPool?.isInitialized()) {
         result = await this.connectionPool.withConnection(doSearch);
       } else {

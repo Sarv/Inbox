@@ -1,5 +1,5 @@
 import type { InboxAssistantActionMode } from '../types/inbox-assistant';
-import type { InboxAgentChangeAction } from '../types/inbox-assistant-changes';
+import type { InboxAgentChangeAction, InboxAgentChangeSet, InboxAgentChangeSetRequest } from '../types/inbox-assistant-changes';
 
 /**
  * What "Approve for me" covers: the one source for what the agent may change
@@ -41,3 +41,21 @@ export const ACTION_MODE_DESCRIPTION: Record<InboxAssistantActionMode, string> =
     + 'Still asks first: marking read, moving or snoozing protected emails (security codes, financial records, starred or important mail, VIP senders, conversations you are in), '
     + 'spam reports, new labels, filters and sender changes. It never sends mail or deletes permanently.',
 };
+
+/** Keep the immediate work bar and the host's recorded activity in agreement. */
+export function mailDecisionLabel(set: InboxAgentChangeSet, decision: InboxAgentChangeSetRequest['decision'], itemIds?: string[]): string {
+  if (decision === 'cancel') return `Cancel: ${set.summary}`;
+  const wanted = itemIds && new Set(itemIds);
+  const total = set.items.length;
+  const count = set.items.filter(item => {
+    if (decision === 'undo') return (item.status === 'applied' || item.status === 'queued') && (!wanted || wanted.has(item.id));
+    return (item.status === 'pending' || item.status === 'failed') && (wanted ? wanted.has(item.id) : !item.protectedReason);
+  }).length;
+  const emails = `${count} ${count === 1 ? 'email' : 'emails'}`;
+  if (set.action === 'trash') {
+    const scope = count === total ? '' : ` · ${count} of ${total} proposed`;
+    return (decision === 'undo' ? `Restore ${emails} from Trash` : `Move ${emails} to Trash`) + scope;
+  }
+  const summary = count === total ? set.summary : `${count} of ${total} emails · Proposal: ${set.summary}`;
+  return decision === 'undo' ? `Undo: ${summary}` : summary;
+}
