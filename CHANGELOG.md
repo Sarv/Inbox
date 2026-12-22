@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.5.4] - 2026-12-22
+
 ### Security
 - **Error messages no longer show technical details.** When something fails,
   Sarv Inbox now says what went wrong in its own words — for example that it
@@ -2282,7 +2284,8 @@ built. Its changes ship in 1.3.7.
   `allowInsecureTLS`.
 - `openExternal` restricted to an allowlist of URL schemes.
 
-[Unreleased]: https://github.com/Sarv/Inbox/compare/v1.5.3...HEAD
+[Unreleased]: https://github.com/Sarv/Inbox/compare/v1.5.4...HEAD
+[1.5.4]: https://github.com/Sarv/Inbox/releases/tag/v1.5.4
 [1.5.3]: https://github.com/Sarv/Inbox/releases/tag/v1.5.3
 [1.5.2]: https://github.com/Sarv/Inbox/releases/tag/v1.5.2
 [1.5.0]: https://github.com/Sarv/Inbox/releases/tag/v1.5.0
