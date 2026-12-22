@@ -15,7 +15,7 @@
 import { existsSync, unlinkSync } from 'fs';
 import { join } from 'path';
 
-import { accountLogLabel, accountIdFor, oauthImapPreset, createLogger, type OAuthProviderId } from '@sarvinbox/core';
+import { accountLogLabel, accountIdFor, oauthImapPreset, createLogger, UserFacingError, type OAuthProviderId } from '@sarvinbox/core';
 import { app } from 'electron';
 
 import { getAccountIdForStorage } from '../shared';
@@ -459,17 +459,17 @@ export interface RekeyRows {
  */
 export function rekeySourceAccount(oldId: string, newId: string): RekeyRows {
   if (typeof oldId !== 'string' || typeof newId !== 'string' || !oldId || !newId) {
-    throw new Error('Both account ids are required.');
+    throw new UserFacingError('Both account ids are required.');
   }
   const accounts = readRegistryAccounts();
   const source = accounts.find((a) => a.id === oldId);
-  if (!source) throw new Error('That account is not configured.');
+  if (!source) throw new UserFacingError('That account is not configured.');
   if (derivedAccountId(source) !== newId) {
-    throw new Error('That is not the id this account is saved under.');
+    throw new UserFacingError('That is not the id this account is saved under.');
   }
   const target = accounts.find((a) => a.id === newId) ?? null;
   if ((target && !sameMailbox(source, target)) || isAccountRemoved(newId)) {
-    throw new Error('That id already belongs to another account.');
+    throw new UserFacingError('That id already belongs to another account.');
   }
   return { source, target };
 }

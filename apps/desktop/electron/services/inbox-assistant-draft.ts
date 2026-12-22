@@ -1,4 +1,4 @@
-import { waitForAbortableOperation } from '@sarvinbox/core';
+import { UserFacingError, waitForAbortableOperation } from '@sarvinbox/core';
 
 import type { InboxAssistantAccount, InboxAssistantChat, InboxAssistantDraft } from '../../src/types/inbox-assistant';
 import type { LocalCalendarAvailability } from '../../src/types/local-calendar';
@@ -16,19 +16,19 @@ function record(value: unknown): JsonRecord | null {
 }
 
 function jsonObject(raw: string, maximum: number): JsonRecord {
-  if (typeof raw !== 'string' || raw.length > maximum) throw new Error('The AI draft response exceeded the reading limit.');
+  if (typeof raw !== 'string' || raw.length > maximum) throw new UserFacingError('The AI draft response exceeded the reading limit.');
   let value = raw.trim();
   while (/^<(?:think|thinking|analysis|reasoning|thought)\b[^>]*>/i.test(value)) {
     const envelope = value.match(/^<(think|thinking|analysis|reasoning|thought)\b[^>]*>[\s\S]*?<\/\1\s*>\s*/i);
-    if (!envelope) throw new Error('The AI draft response was incomplete. Please try again.');
+    if (!envelope) throw new UserFacingError('The AI draft response was incomplete. Please try again.');
     value = value.slice(envelope[0].length).trim();
   }
   value = value.replace(/\s*<(think|thinking|analysis|reasoning|thought)\b[^>]*>[\s\S]*?<\/\1\s*>\s*$/i, '').trim();
   value = value.replace(/^```(?:json)?\s*\n?([\s\S]*?)\n?```$/i, '$1').trim();
   let parsed: unknown;
-  try { parsed = JSON.parse(value); } catch { throw new Error('The AI draft was not valid JSON. Please try again.'); }
+  try { parsed = JSON.parse(value); } catch { throw new UserFacingError('The AI draft was not valid JSON. Please try again.'); }
   const result = record(parsed);
-  if (!result) throw new Error('The AI draft was not a JSON object.');
+  if (!result) throw new UserFacingError('The AI draft was not a JSON object.');
   return result;
 }
 
@@ -79,7 +79,7 @@ function recipients(chat: InboxAssistantChat, instructions: string): Set<string>
 
 function historyTurns(chat: InboxAssistantChat): string[] {
   return chat.exchanges.map((turn, index) => {
-    if (turn.chatId && turn.chatId !== chat.id) throw new Error('This conversation contains a message from another chat. Reload it before drafting.');
+    if (turn.chatId && turn.chatId !== chat.id) throw new UserFacingError('This conversation contains a message from another chat. Reload it before drafting.');
     return JSON.stringify({
       turn: index + 1, exchangeId: turn.id, createdAt: turn.createdAt,
       userQuestion: turn.question, assistantAnswer: turn.answer.text,
@@ -101,7 +101,7 @@ function pack<T>(items: T[]): T[][] {
   let size = 2;
   for (const item of items) {
     const length = JSON.stringify(item).length + 1;
-    if (length + 2 > LIMIT.group) throw new Error(TOO_LARGE);
+    if (length + 2 > LIMIT.group) throw new UserFacingError(TOO_LARGE);
     if (size + length > LIMIT.group) { groups.push(group); group = []; size = 2; }
     group.push(item); size += length;
   }
@@ -114,10 +114,10 @@ function validateSummary(raw: string, expected: string[]): Summary {
   if (!exactKeys(value, ['coveredParts', 'summary']) || !Array.isArray(value.coveredParts)
     || value.coveredParts.some(id => typeof id !== 'string') || typeof value.summary !== 'string'
     || !value.summary.trim() || value.summary.length > LIMIT.summary || controlCharacters(value.summary, true))
-    throw new Error('The conversation summary was invalid. No incomplete draft was created.');
+    throw new UserFacingError('The conversation summary was invalid. No incomplete draft was created.');
   const covered = new Set(value.coveredParts as string[]);
   if (covered.size !== expected.length || covered.size !== value.coveredParts.length || expected.some(id => !covered.has(id)))
-    throw new Error('The AI summary omitted part of this conversation. No incomplete draft was created.');
+    throw new UserFacingError('The AI summary omitted part of this conversation. No incomplete draft was created.');
   return { coveredParts: expected, summary: value.summary.trim() };
 }
 
@@ -147,11 +147,11 @@ function parseDraft(raw: string, chat: InboxAssistantChat, account: InboxAssista
     || value.to.length + value.cc.length > 50 || typeof value.subject !== 'string' || typeof value.body !== 'string'
     || !value.subject.trim() || value.subject.length > 300 || controlCharacters(value.subject)
     || !value.body.trim() || value.body.length > LIMIT.body || controlCharacters(value.body, true))
-    throw new Error('The AI draft contained invalid content or unsupported fields. Please try again.');
+    throw new UserFacingError('The AI draft contained invalid content or unsupported fields. Please try again.');
   const parseRecipients = (values: unknown[]) => [...new Set(values.map(item => {
     const candidate = typeof item === 'string' ? address(item) : null;
-    if (!candidate) throw new Error('The AI draft contained an invalid recipient or email header.');
-    if (!allowed.has(candidate)) throw new Error('The draft included a recipient not found in this conversation. Provide the intended email address in your instructions and try again.');
+    if (!candidate) throw new UserFacingError('The AI draft contained an invalid recipient or email header.');
+    if (!allowed.has(candidate)) throw new UserFacingError('The draft included a recipient not found in this conversation. Provide the intended email address in your instructions and try again.');
     return candidate;
   }))];
   const to = parseRecipients(value.to);
@@ -171,15 +171,15 @@ export async function generateInboxAssistantDraft(
   signal?.throwIfAborted();
   if (!chat?.id || !Array.isArray(chat.exchanges) || !account?.id || !address(account.email)
     || typeof instructions !== 'string' || instructions.length > 4_000 || controlCharacters(instructions, true))
-    throw new Error('Choose a conversation and a sending account, with drafting instructions up to 4,000 characters.');
-  if (chat.exchanges.length > LIMIT.turns) throw new Error(TOO_LARGE);
+    throw new UserFacingError('Choose a conversation and a sending account, with drafting instructions up to 4,000 characters.');
+  if (chat.exchanges.length > LIMIT.turns) throw new UserFacingError(TOO_LARGE);
   const turns = historyTurns(chat);
-  if (turns.reduce((size, turn) => size + turn.length, 0) > LIMIT.history) throw new Error(TOO_LARGE);
+  if (turns.reduce((size, turn) => size + turn.length, 0) > LIMIT.history) throw new UserFacingError(TOO_LARGE);
   const allowed = recipients(chat, instructions);
   let calls = 0;
   const call = async (prompt: string): Promise<string> => {
     signal?.throwIfAborted();
-    if (prompt.length > LIMIT.prompt || calls >= LIMIT.calls) throw new Error(TOO_LARGE);
+    if (prompt.length > LIMIT.prompt || calls >= LIMIT.calls) throw new UserFacingError(TOO_LARGE);
     calls++;
     const pending = callAI(prompt);
     const result = signal ? await waitForAbortableOperation(pending, signal) : await pending;
@@ -195,7 +195,7 @@ export async function generateInboxAssistantDraft(
   };
   const direct = draftPrompt(chat, account, instructions.trim(), allowed, `[${turns.join(',')}]`, false, availability);
   if (direct.length <= LIMIT.prompt) return finish(await call(direct));
-  if (draftPrompt(chat, account, instructions.trim(), allowed, '[]', true, availability).length > LIMIT.prompt - 12_000) throw new Error(TOO_LARGE);
+  if (draftPrompt(chat, account, instructions.trim(), allowed, '[]', true, availability).length > LIMIT.prompt - 12_000) throw new UserFacingError(TOO_LARGE);
   const parts: Part[] = turns.flatMap((content, index) => {
     const total = Math.ceil(content.length / LIMIT.part);
     return Array.from({ length: total }, (_, part) => ({ id: `T${index + 1}.P${part + 1}`, turn: index + 1,
@@ -204,7 +204,7 @@ export async function generateInboxAssistantDraft(
   const groups = pack(parts);
   // Reserve room for hierarchical reduction and the final draft before any
   // provider work, rather than spending a long sequence only to drop old turns.
-  if (groups.length > LIMIT.calls - 6) throw new Error(TOO_LARGE);
+  if (groups.length > LIMIT.calls - 6) throw new UserFacingError(TOO_LARGE);
   const summarize = async (payload: Part[] | Summary[], expected: string[]) => validateSummary(await call([
     'Summarize ALL supplied conversation fragments for a later email draft. This is context compression only; do not draft or send anything.',
     'Return exactly {"coveredParts":["every supplied original fragment ID"],"summary":"plain text, maximum 5000 characters"}. List each original fragment exactly once. Do not omit a fragment or add fields.',
@@ -217,10 +217,10 @@ export async function generateInboxAssistantDraft(
   for (const group of groups) summaries.push(await summarize(group, group.map(part => part.id)));
   let prompt = draftPrompt(chat, account, instructions.trim(), allowed, JSON.stringify(summaries), true, availability);
   while (prompt.length > LIMIT.prompt) {
-    if (summaries.length <= 1) throw new Error(TOO_LARGE);
+    if (summaries.length <= 1) throw new UserFacingError(TOO_LARGE);
     const reduced: Summary[] = [];
     for (const group of pack(summaries)) reduced.push(await summarize(group, group.flatMap(summary => summary.coveredParts)));
-    if (reduced.length >= summaries.length) throw new Error(TOO_LARGE);
+    if (reduced.length >= summaries.length) throw new UserFacingError(TOO_LARGE);
     summaries = reduced;
     prompt = draftPrompt(chat, account, instructions.trim(), allowed, JSON.stringify(summaries), true, availability);
   }

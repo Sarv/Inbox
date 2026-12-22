@@ -1,7 +1,7 @@
 import { buildCategorizationPrompt, formatSenderBehaviorFacts, SENDER_BEHAVIOR_GUIDANCE, SENDER_BEHAVIOR_UNAVAILABLE } from '@sarvinbox/core';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { AICategorizationService } from '../../../../electron/services/ai-categorization-service';
+import { AICategorizationService, REALTIME_RUN_FAILED_MESSAGE } from '../../../../electron/services/ai-categorization-service';
 import { emailRecord } from '../../../helpers/email-fixtures';
 
 const h = vi.hoisted(() => ({
@@ -188,9 +188,12 @@ describe('standalone categorizer shares classification guidance', () => {
     expect(h.fetch).not.toHaveBeenCalled();
     expect(h.save).not.toHaveBeenCalled();
     expect(service.getStatus().running).toBe(false);
+    // Changed deliberately (CASA 6.2.1): the window is told the classified
+    // reason in fixed words, never the error's own message.
     expect(h.send).toHaveBeenCalledWith('ai-categorization:complete', expect.objectContaining({
-      ok: false, progress: expect.objectContaining({ lastError: message, failed: 1 }),
+      ok: false, progress: expect.objectContaining({ lastError: REALTIME_RUN_FAILED_MESSAGE, failed: 1 }),
     }));
+    expect(JSON.stringify(h.send.mock.calls)).not.toContain(message);
     await service.start(config, 'realtime', { emailIds: ['quote'], userEmail: 'buyer@sarv.com' });
     expect(h.fetch).toHaveBeenCalledOnce();
     expect(h.save).toHaveBeenCalledOnce();

@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { getLogLevel, setLogLevel, setLogSink } from '@sarvinbox/core';
+import { accountLogLabel, getLogLevel, setLogLevel, setLogSink } from '@sarvinbox/core';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 // What breaks if this file fails: data keyed by something EVERY mailbox holds
@@ -205,7 +205,8 @@ describe('spam:trustSender / untrustSender / listTrustedSenders — the named ac
   it('surfaces an unreadable registry as an error, writing nothing', async () => {
     h.byId.delete('acct-b');
     h.registryError = new Error('core DB unreadable');
-    expect(await call('spam:trustSender', SENDER, 'acct-b')).toMatchObject({ success: false, error: 'core DB unreadable' });
+    // Changed deliberately (CASA 6.2.1): this used to return the error's message.
+    expect(await call('spam:trustSender', SENDER, 'acct-b')).toMatchObject({ success: false, error: 'Could not trust this sender.' });
     expect(await a.getTrustedSenders()).toEqual([]);
     expect(h.created).toEqual([]);
   });
@@ -226,8 +227,11 @@ describe('what a refused or failed trust writes to app.log', () => {
       expect(await call('spam:setUserVerdict', 'b1', 'spam', 'acct-b')).toMatchObject({ success: false });
       expect(logs.containing(SENTINEL)).toEqual([]);
       expect(logs.containing('acct-b')).toEqual([]);
-      expect(logs.containing('spam:trustSender failed')).toHaveLength(2);
-      expect(logs.containing('spam:setUserVerdict failed')).toHaveLength(1);
+      // Changed deliberately (CASA 6.2.1): the one failure line is the shared
+      // `ipcFailure` line now, "<channel> <account label> failed", so the
+      // label is checked too (it used to read "<channel> failed for account").
+      expect(logs.containing(`spam:trustSender ${accountLogLabel('acct-b')} failed`)).toHaveLength(2);
+      expect(logs.containing(`spam:setUserVerdict ${accountLogLabel('acct-b')} failed`)).toHaveLength(1);
     } finally {
       logs.stop();
     }
@@ -369,15 +373,8 @@ describe('drafts — thread id and Message-ID keys, the named account only (F3)'
     expect(draftRows(a).map((r) => r.subject)).toEqual(['reply from A']);
   });
 
-  // Breaks: a sweep for account B wipes the ACTIVE account's drafts instead.
-  it("drafts:cleanup for an unavailable account reports it and leaves the active account's drafts", async () => {
-    await saveDraft('reply from A');
-    removeB();
-    const res = await call('drafts:cleanup', { accountId: 'acct-b' });
-    expect(res.success).toBe(true);
-    expect(res.results).toEqual([{ accountId: 'acct-b', error: ACCOUNT_UNAVAILABLE_MESSAGE }]);
-    expect(draftRows(a).map((r) => r.subject)).toEqual(['reply from A']);
-  });
+  // (drafts:cleanup and its unavailable-account case are gone: nothing in the
+  // app called that sweep.)
 
   // Breaks: after a reply sent from account B, the send path's cleanup
   // deletes the ACTIVE account's drafts of that thread when B is unavailable.

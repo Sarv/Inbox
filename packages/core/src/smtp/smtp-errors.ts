@@ -5,6 +5,7 @@
 // means at the socket level.
 
 import { isConnectionError, isRateLimited } from '../imap/imap-errors';
+import { UserFacingError } from '../utils/user-facing-error';
 
 type NodemailerErr = Error & {
   code?: string;
@@ -35,18 +36,20 @@ export function isStarttlsRefusedError(error: unknown): boolean {
  * A failure raised by an outgoing MIME transform (encryption, signing) that
  * states its own retry class: "recipient has no key" is permanent — retrying
  * cannot conjure a key — while "the key lookup timed out" may be transient.
+ *
+ * Its message is a sentence our code wrote for the user (the OpenPGP
+ * sentences), so it is a UserFacingError: the Outbox shows it as written,
+ * where a library's or a server's failure reads as a fixed sentence (CASA 6.2.1).
+ * `code` is a machine code for the kind of refusal, when it is one the user can
+ * act on (OpenPGP's `locked`); it becomes the send result's `failure` token.
  */
-export class OutgoingMimeError extends Error {
+export class OutgoingMimeError extends UserFacingError {
   constructor(
     message: string,
     public readonly transient: boolean,
-    /**
-     * A machine code for the kind of refusal, when it is one the user can act
-     * on (OpenPGP's `locked`). It becomes the send result's `failure` token.
-     */
-    public readonly code?: string,
+    code?: string,
   ) {
-    super(message);
+    super(message, { code });
     this.name = 'OutgoingMimeError';
   }
 }

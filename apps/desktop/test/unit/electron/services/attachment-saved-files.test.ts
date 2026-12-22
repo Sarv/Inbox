@@ -2,11 +2,12 @@ import { mkdtemp, readFile, rm, symlink, unlink, writeFile } from 'node:fs/promi
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
-import { ATTACHMENT_CONTENT_MISMATCH_MESSAGE, getLogLevel, setLogLevel, setLogSink } from '@sarvinbox/core';
+import { ATTACHMENT_CONTENT_MISMATCH_MESSAGE, getLogLevel, isUserFacingError, setLogLevel, setLogSink } from '@sarvinbox/core';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import * as sample from '../../../../../../packages/core/src/test-support/file-signatures';
 import { captureLogs } from '../../../../../../packages/core/src/test-support/log-capture';
+import { NO_APP_TO_OPEN_MESSAGE } from '../../../../electron/services/attachment-cache';
 import { writeProtectedAttachment } from '../../../../electron/services/attachment-download-protection';
 import { AttachmentSavedFiles } from '../../../../electron/services/attachment-saved-files';
 
@@ -53,6 +54,21 @@ describe('saved attachment receipts', () => {
     await writeFile(destination, 'replaced content');
     await expect(f.files.open(receipt.savedFileId)).rejects.toThrow(/moved or changed/);
     expect(f.openPath).toHaveBeenCalledOnce();
+  });
+
+  // CASA 6.2.1. Breaks: the OS's own "no app" text (it can quote the path,
+  // and so the user's name) reaches the window; or a refusal of ours stops
+  // being a UserFacingError and the window shows the generic sentence instead.
+  it('refuses a failed OS open with the fixed sentence, never the OS text', async () => {
+    const f = await fixture(); const destination = path.join(f.directory, 'report.pdf'); await writeFile(destination, '%PDF synthetic');
+    const receipt = await f.files.remember(destination, 'report.pdf');
+    f.openPath.mockResolvedValueOnce(`No application knows how to open ${destination} (sentinel)`);
+    const refusal = await f.files.open(receipt.savedFileId).then(() => null, (error: unknown) => error);
+    expect(isUserFacingError(refusal)).toBe(true);
+    expect((refusal as Error).message).toBe(NO_APP_TO_OPEN_MESSAGE);
+    expect((refusal as Error).message).not.toContain('sentinel');
+    const stale = await f.files.open('not-a-receipt').then(() => null, (error: unknown) => error);
+    expect(isUserFacingError(stale)).toBe(true);
   });
 
   it('refuses executables and renamed executable destinations but allows revealing them', async () => {
@@ -125,7 +141,11 @@ describe('saved attachment contents', () => {
     const logs = captureLogs({ setLogSink, setLogLevel, getLogLevel });
     try {
       // A window that asks anyway is refused, with the reason, and nothing launches.
-      await expect(f.files.open(receipt.savedFileId)).rejects.toMatchObject({ status: 415, message: ATTACHMENT_CONTENT_MISMATCH_MESSAGE });
+      // The code is what the window branches on (CASA 6.2.1): without it the
+      // transfer panel reports the saved file as gone.
+      await expect(f.files.open(receipt.savedFileId)).rejects.toMatchObject({
+        status: 415, message: ATTACHMENT_CONTENT_MISMATCH_MESSAGE, code: 'ATTACHMENT_CONTENT_MISMATCH',
+      });
       expect(logs.containing('invoice')).toEqual([]);
       expect(logs.containing('saved-open refused')).toEqual([
         '[WARN] [attachment-content] [attachment-content] saved-open refused: content is exe, the name says pdf',

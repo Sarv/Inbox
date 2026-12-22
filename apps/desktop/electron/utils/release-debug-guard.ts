@@ -5,20 +5,24 @@ import { isLogLevel, LOG_LEVELS, type LogLevel } from '@sarvinbox/core';
 /**
  * What a RELEASE build does with the debugging and diagnostic entry points that
  * Chromium, Electron, Node and our own code read from the command line and the
- * environment (CASA 6.2.1: debug modes off in production). Dev builds keep
- * every one of them: `INBOX_DEBUG_PORT` → `--remote-debugging-port`,
- * `SARV_LOG_LEVEL=trace`, the `SARV_DEBUG_*` switches.
+ * environment (CASA 6.2.1: debug modes off in production), and with the
+ * command-line switches that turn a security check off (CASA 4.1.2: only
+ * trusted certificates). Dev builds keep every one of them: `INBOX_DEBUG_PORT`
+ * → `--remote-debugging-port`, `SARV_LOG_LEVEL=trace`, the `SARV_DEBUG_*`
+ * switches.
  *
  * Four answers, chosen from what was measured on this app's Electron (44.9)
  * in a scratch app, never from the docs alone:
  *
  * - REFUSE TO START (log one line, exit {@link RELEASE_DEBUG_REFUSED_EXIT_CODE})
- *   for every command-line SWITCH that turns on a debug output or attaches a
- *   debugger: a person passed it to this launch on purpose, and leaving it off
- *   is theirs to do. Removing a switch from `app.commandLine` happens to beat
- *   the DevTools server today, but startup tracing has already begun by then,
- *   and refusing does not depend on which of them Chromium reads when, in this
- *   Electron or the next. Nor can the refusal wait for `ready` to show its box
+ *   for every command-line SWITCH that turns on a debug output, attaches a
+ *   debugger ({@link RELEASE_REFUSED_SWITCHES}) or turns off a certificate or
+ *   same-origin check ({@link RELEASE_REFUSED_SECURITY_SWITCHES}): a person
+ *   passed it to this launch on purpose, and leaving it off is theirs to do.
+ *   Removing a switch from `app.commandLine` happens to beat the DevTools
+ *   server today, but startup tracing has already begun by then, and refusing
+ *   does not depend on which of them Chromium reads when, in this Electron or
+ *   the next. Nor can the refusal wait for `ready` to show its box
  *   on Linux: by `ready` the DevTools port is already open (measured).
  * - RESTART ONCE WITHOUT the environment variables that are read when the
  *   process starts ({@link RELEASE_RELAUNCH_ENV}). Deleting one from
@@ -41,13 +45,31 @@ import { isLogLevel, LOG_LEVELS, type LogLevel } from '@sarvinbox/core';
  * - CAP `SARV_LOG_LEVEL` at info: it may lower a release to warn or error,
  *   never raise it to debug or trace.
  *
- * Honoured: `NODE_EXTRA_CA_CERTS`, like the operating system's certificate
- * store, is the machine's own trust, set by its administrator machine-wide
- * (corporate TLS inspection pushes it by policy). The app adds no certificate
- * authority of its own and never names or sets one
- * (packages/core/test/unit/utils/tls-guard.test.ts), and an account's
- * approved certificate is still its only trust anchor: Node uses no extra CA
- * where a connection sets `ca` (resolveTlsOptions).
+ * The certificate switches, measured with a server whose certificate was
+ * signed by a CA nothing trusts: `--ignore-certificate-errors` made Chromium
+ * accept it for `net.fetch` and for a window's page, and
+ * `--ignore-certificate-errors-spki-list=<its key's hash>` for `net.fetch`
+ * (Chrome demands `--user-data-dir` alongside it; Electron does not);
+ * `--allow-insecure-localhost` made a window load it from localhost without a
+ * `certificate-error`. `--disable-web-security` let a window's page read
+ * another origin's response that sent no CORS header. None of them changed a
+ * Node connection (mail, OAuth tokens), which kept refusing that server.
+ *
+ * Not the guard's to decide: `NODE_EXTRA_CA_CERTS`. The guard neither refuses
+ * nor clears it, and a packaged release never has it. Packaged builds burn the
+ * nodeOptions fuse off (apps/desktop/package.json `electronFuses`,
+ * `enableNodeOptionsEnvironmentVariable: false`, verified in every binary by
+ * scripts/verify-fuses.mjs), and with that fuse off Electron removes the
+ * variable from the environment before our first line runs, so Node loads no
+ * extra certificate authority. Measured on Electron 44.9.3 (macOS) with that
+ * fuse off: `process.env` no longer had it, `tls.getCACertificates('extra')`
+ * was empty, and a server whose certificate that CA signed was refused; with
+ * the fuse on, the same server was accepted. So a release's Node connections
+ * (mail, OAuth tokens, the Gmail API) trust Node's bundled public CA list,
+ * plus an account's approved certificate where the user approved one
+ * (resolveTlsOptions), whatever the machine sets. A dev build, whose Electron
+ * has no fuses burnt in, still honours the variable. The app never names or
+ * sets one of its own (packages/core/test/unit/utils/tls-guard.test.ts).
  *
  * Left alone, because they expose nothing beyond Chromium's and Electron's own
  * internals and attach nothing: `ELECTRON_ENABLE_STACK_DUMPING` (native frames
@@ -58,14 +80,19 @@ import { isLogLevel, LOG_LEVELS, type LogLevel } from '@sarvinbox/core';
  * inspector is also off by the EnableNodeCliInspectArguments fuse; it is listed
  * below as well so a build that lost the fuse still refuses. Node's own command
  * line options beyond Electron's short allowlist never reach Node (measured:
- * `--heapsnapshot-signal` was ignored), and `NODE_USE_SYSTEM_CA` left Node's
- * CA store unchanged.
+ * `--heapsnapshot-signal` was ignored, and `--tls-min-v1.0`, `--use-openssl-ca`
+ * and `--use-system-ca` left Node's TLS floor and CA store unchanged), and
+ * `NODE_USE_SYSTEM_CA` left Node's CA store unchanged. Also left alone, as
+ * they turn no check off (measured: Chromium and Node still refused the
+ * untrusted server): `--ignore-urlfetcher-cert-requests` (only skips offering
+ * a client certificate) and `--ignore-ssl-errors` (not a Chromium switch).
  */
 
 /**
  * The exit code of a release that refused to start (sysexits' EX_CONFIG).
- * scripts/lib/smoke-run.mjs launches every packaged build with a debugging
- * switch and expects exactly this code; a unit test pins the two together.
+ * scripts/lib/smoke-run.mjs launches every packaged build once with a
+ * debugging switch and once with a certificate switch, and expects exactly
+ * this code from each; a unit test pins the two together.
  */
 export const RELEASE_DEBUG_REFUSED_EXIT_CODE = 78;
 
@@ -92,6 +119,25 @@ export const RELEASE_REFUSED_SWITCHES: Readonly<Record<string, string>> = {
   'trace-to-console': 'Chromium trace events printed to the console',
   'ssl-key-log-file': "Chromium writes every TLS session key, which decrypts captured mail and sign-in traffic",
 };
+
+/**
+ * Command-line switches that turn off a security check a release depends on
+ * (CASA 4.1.2), refused like {@link RELEASE_REFUSED_SWITCHES} and named apart
+ * in what a refusal says. Each was measured on Electron 44.9 (see the header).
+ * packages/core/test/unit/utils/tls-guard.test.ts lets this list, and only as
+ * entries of it, name a switch that skips verification; nothing may pass one.
+ */
+export const RELEASE_REFUSED_SECURITY_SWITCHES: Readonly<Record<string, string>> = {
+  'ignore-certificate-errors': 'Chromium accepts any certificate, for the app window and for every request main sends through Chromium',
+  'ignore-certificate-errors-spki-list': 'Chromium accepts any certificate whose public key is on the given list, whoever issued it',
+  'allow-insecure-localhost': 'a window accepts any certificate from a server on this computer',
+  'disable-web-security': "turns off the same-origin policy: a window's page reads other sites' responses",
+};
+
+/** Whether a refused name (`--switch`) is one of the {@link RELEASE_REFUSED_SECURITY_SWITCHES}. */
+export function isRefusedSecuritySwitch(refused: string): boolean {
+  return refused.startsWith('--') && Object.prototype.hasOwnProperty.call(RELEASE_REFUSED_SECURITY_SWITCHES, refused.slice(2));
+}
 
 /**
  * Environment variables read when the process starts, which a release restarts
@@ -203,7 +249,9 @@ export function planReleaseDebugGuard(inputs: ReleaseLaunchInputs): ReleaseDebug
   if (!inputs.releaseBundle) return { refused: [], relaunchWithout: [], clearEnv: [], logLevel: null };
   const clearEnv = Object.keys(inputs.env).filter((name) => inputs.env[name] !== undefined && isClearedInRelease(name));
   const logLevel = releaseLogLevel(inputs.env[LOG_LEVEL_ENV]);
-  const switches = Object.keys(RELEASE_REFUSED_SWITCHES).filter((name) => inputs.hasSwitch(name)).map((name) => `--${name}`);
+  const switches = [...Object.keys(RELEASE_REFUSED_SWITCHES), ...Object.keys(RELEASE_REFUSED_SECURITY_SWITCHES)]
+    .filter((name) => inputs.hasSwitch(name))
+    .map((name) => `--${name}`);
   if (switches.length > 0) return { refused: switches, relaunchWithout: [], clearEnv, logLevel };
   const relaunchNames = Object.keys(RELEASE_RELAUNCH_ENV);
   const on = relaunchNames.filter((name) => relaunchVariableSet(name, inputs.env[name]));
@@ -235,9 +283,19 @@ export function relaunchMessage(names: readonly string[]): string {
   return `Restarting without ${listed(names)}: a release build does not run with debugging or diagnostics switched on, and ${names.length === 1 ? 'this variable is' : 'these variables are'} read when the app starts.`;
 }
 
+/** Which kinds of setting a refusal names: debugging or diagnostics, a security check switched off, or both. */
+function refusedKinds(refused: readonly string[]): { debug: boolean; security: boolean } {
+  return { debug: refused.some((name) => !isRefusedSecuritySwitch(name)), security: refused.some(isRefusedSecuritySwitch) };
+}
+
 /** The line a refused launch writes before it exits: names only, never a value (a path can name the user). */
 export function refusalMessage(refused: readonly string[]): string {
-  return `Refusing to start: a release build does not run with debugging or diagnostics switched on (${refused.join(', ')}). Start Sarv Inbox without ${refused.length === 1 ? 'it' : 'them'}.`;
+  const { debug, security } = refusedKinds(refused);
+  const why = [
+    debug ? 'debugging or diagnostics switched on' : '',
+    security ? 'a security check switched off' : '',
+  ].filter(Boolean).join(', or with ');
+  return `Refusing to start: a release build does not run with ${why} (${refused.join(', ')}). Start Sarv Inbox without ${refused.length === 1 ? 'it' : 'them'}.`;
 }
 
 /** The title of the box a refused launch shows. */
@@ -246,6 +304,17 @@ export const REFUSAL_DIALOG_TITLE = "Sarv Inbox can't start";
 /** `a`, `a and b`, `a, b and c`. */
 function listed(names: readonly string[]): string {
   return names.length <= 1 ? names.join('') : `${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}`;
+}
+
+/** The first sentence of the box: what kind of setting stopped the start. */
+function refusalHeadline({ debug, security }: { debug: boolean; security: boolean }): string {
+  if (debug && security) {
+    return 'Sarv Inbox was started with a debugging or diagnostic setting and a setting that turns off a security check. A release of Sarv Inbox allows neither, so it has not started.';
+  }
+  if (security) {
+    return 'Sarv Inbox was started with a setting that turns off a security check, which a release of Sarv Inbox does not allow, so it has not started.';
+  }
+  return 'Sarv Inbox was started with a debugging or diagnostic setting that a release of Sarv Inbox does not allow, so it has not started.';
 }
 
 /**
@@ -257,7 +326,7 @@ function listed(names: readonly string[]): string {
 export function refusalDialog(refused: readonly string[]): { title: string; message: string } {
   const switches = refused.filter((name) => name.startsWith('--'));
   const variables = refused.filter((name) => !name.startsWith('--'));
-  const lines = ['Sarv Inbox was started with a debugging or diagnostic setting that a release of Sarv Inbox does not allow, so it has not started.'];
+  const lines = [refusalHeadline(refusedKinds(refused))];
   if (switches.length > 0) {
     const one = switches.length === 1;
     lines.push(`It was started with the ${one ? 'option' : 'options'} ${listed(switches)}. Start Sarv Inbox without ${one ? 'it' : 'them'}.`);

@@ -122,7 +122,7 @@ describe('start / stop', () => {
     expect(dispatched()).toHaveLength(1);
 
     // While that batch is in flight nothing else dispatches.
-    await expect(svc.triggerEnrichmentNow()).resolves.toBe(0);
+    await expect(svc.runEnrichmentTickForTest()).resolves.toBe(0);
     expect(dispatched()).toHaveLength(1);
 
     // Ack with nothing left -> the follow-up finds no work and goes idle.
@@ -202,7 +202,7 @@ describe('the dispatched batch', () => {
     const a = makeAccount(['c1', 'c2', 'c3']);
     h.activeStorage = a.storage;
     const svc = await load();
-    await expect(svc.triggerEnrichmentNow()).resolves.toBe(3);
+    await expect(svc.runEnrichmentTickForTest()).resolves.toBe(3);
 
     expect(a.state.calls[0]).toEqual({ minAgeDays: MIN_AGE_DAYS, limit: BATCH_SIZE });
     expect(dispatched()[0].payload).toEqual({ contactIds: ['c1', 'c2', 'c3'], accountId: undefined, batchId: expect.any(String) });
@@ -213,7 +213,7 @@ describe('the dispatched batch', () => {
     const b = makeAccount(['b1']);
     h.runtimes = [['acct-a', runtime(a.storage)], ['acct-b', runtime(b.storage)]];
     const svc = await load();
-    await expect(svc.triggerEnrichmentNow()).resolves.toBe(1);
+    await expect(svc.runEnrichmentTickForTest()).resolves.toBe(1);
     expect(dispatched()[0].payload).toEqual({ contactIds: ['b1'], accountId: 'acct-b', batchId: expect.any(String) });
   });
 });
@@ -223,8 +223,8 @@ describe('the single-batch lock', () => {
     const a = makeAccount(['c1']);
     h.activeStorage = a.storage;
     const svc = await load();
-    await expect(svc.triggerEnrichmentNow()).resolves.toBe(1);
-    await expect(svc.triggerEnrichmentNow()).resolves.toBe(0);
+    await expect(svc.runEnrichmentTickForTest()).resolves.toBe(1);
+    await expect(svc.runEnrichmentTickForTest()).resolves.toBe(0);
     expect(dispatched()).toHaveLength(1);
   });
 
@@ -232,7 +232,7 @@ describe('the single-batch lock', () => {
     const a = makeAccount(['c1']);
     h.activeStorage = a.storage;
     const svc = await load();
-    const [first, second] = await Promise.all([svc.triggerEnrichmentNow(), svc.triggerEnrichmentNow()]);
+    const [first, second] = await Promise.all([svc.runEnrichmentTickForTest(), svc.runEnrichmentTickForTest()]);
     expect([first, second].sort()).toEqual([0, 1]);
     expect(dispatched()).toHaveLength(1);
   });
@@ -241,9 +241,9 @@ describe('the single-batch lock', () => {
     const a = makeAccount(['c1']);
     h.activeStorage = a.storage;
     const svc = await load();
-    await svc.triggerEnrichmentNow();
+    await svc.runEnrichmentTickForTest();
     svc.reportBatchDone();
-    await expect(svc.triggerEnrichmentNow()).resolves.toBe(1);
+    await expect(svc.runEnrichmentTickForTest()).resolves.toBe(1);
   });
 
   it('an ack with no batch in flight is ignored (no stray follow-up)', async () => {
@@ -259,13 +259,13 @@ describe('the single-batch lock', () => {
     const a = makeAccount(['c1']);
     h.activeStorage = a.storage;
     const svc = await load();
-    await svc.triggerEnrichmentNow();
+    await svc.runEnrichmentTickForTest();
 
     vi.setSystemTime(Date.now() + STALE_BATCH_TIMEOUT_MS - 1);
-    await expect(svc.triggerEnrichmentNow()).resolves.toBe(0);
+    await expect(svc.runEnrichmentTickForTest()).resolves.toBe(0);
 
     vi.setSystemTime(Date.now() + 2);
-    await expect(svc.triggerEnrichmentNow()).resolves.toBe(1);
+    await expect(svc.runEnrichmentTickForTest()).resolves.toBe(1);
     expect(dispatched()).toHaveLength(2);
   });
 
@@ -274,29 +274,29 @@ describe('the single-batch lock', () => {
     h.activeStorage = a.storage;
     h.window = null;
     const svc = await load();
-    await expect(svc.triggerEnrichmentNow()).resolves.toBe(0);
+    await expect(svc.runEnrichmentTickForTest()).resolves.toBe(0);
 
     // Not stuck: once the window exists the next tick dispatches.
     h.window = { sent: [] };
-    await expect(svc.triggerEnrichmentNow()).resolves.toBe(1);
+    await expect(svc.runEnrichmentTickForTest()).resolves.toBe(1);
   });
 
   it('RELEASES the lock when no account has eligible contacts', async () => {
     const a = makeAccount([]);
     h.activeStorage = a.storage;
     const svc = await load();
-    await expect(svc.triggerEnrichmentNow()).resolves.toBe(0);
+    await expect(svc.runEnrichmentTickForTest()).resolves.toBe(0);
 
     a.state.candidates = ['c1'];
-    await expect(svc.triggerEnrichmentNow()).resolves.toBe(1);
+    await expect(svc.runEnrichmentTickForTest()).resolves.toBe(1);
   });
 
   it('RELEASES the lock when there is no storage at all', async () => {
     const svc = await load();
-    await expect(svc.triggerEnrichmentNow()).resolves.toBe(0);
+    await expect(svc.runEnrichmentTickForTest()).resolves.toBe(0);
     const a = makeAccount(['c1']);
     h.activeStorage = a.storage;
-    await expect(svc.triggerEnrichmentNow()).resolves.toBe(1);
+    await expect(svc.runEnrichmentTickForTest()).resolves.toBe(1);
   });
 
   it('skips (and does not wedge on) an account whose candidate query fails', async () => {
@@ -304,7 +304,7 @@ describe('the single-batch lock', () => {
     const ok = makeAccount(['c1']);
     h.runtimes = [['acct-broken', runtime(broken.storage)], ['acct-ok', runtime(ok.storage)]];
     const svc = await load();
-    await expect(svc.triggerEnrichmentNow()).resolves.toBe(1);
+    await expect(svc.runEnrichmentTickForTest()).resolves.toBe(1);
     expect(dispatched()[0].payload).toMatchObject({ accountId: 'acct-ok' });
   });
 
@@ -318,7 +318,7 @@ describe('the single-batch lock', () => {
     logLines.length = 0;
     const svc = await load();
 
-    await expect(svc.triggerEnrichmentNow()).resolves.toBe(1);
+    await expect(svc.runEnrichmentTickForTest()).resolves.toBe(1);
 
     expect(dispatched()[0].payload).toMatchObject({ accountId: okId });
     expect(logLines.filter((l) => l.includes('sentinel'))).toEqual([]);
@@ -330,7 +330,7 @@ describe('the single-batch lock', () => {
     const ok = makeAccount(['c1']);
     h.runtimes = [['acct-empty', runtime(null)], ['acct-ok', runtime(ok.storage)]];
     const svc = await load();
-    await expect(svc.triggerEnrichmentNow()).resolves.toBe(1);
+    await expect(svc.runEnrichmentTickForTest()).resolves.toBe(1);
   });
 });
 
@@ -343,7 +343,7 @@ describe('round-robin rotation', () => {
     const svc = await load();
 
     for (const expected of ['acct-a', 'acct-b', 'acct-c', 'acct-a']) {
-      await svc.triggerEnrichmentNow();
+      await svc.runEnrichmentTickForTest();
       expect(dispatched()[dispatched().length - 1].payload).toMatchObject({ accountId: expected });
       svc.reportBatchDone();
     }
@@ -375,7 +375,7 @@ describe('round-robin rotation', () => {
     const a = makeAccount(['a1']);
     h.activeStorage = a.storage;
     const svc = await load();
-    await svc.triggerEnrichmentNow();
+    await svc.runEnrichmentTickForTest();
     svc.reportBatchDone();
     svc.reportBatchDone(); // no batch in flight -> ignored
     await advance(FOLLOWUP_DELAY_MS);
@@ -424,7 +424,7 @@ describe('the new-mail trigger', () => {
     h.activeStorage = a.storage;
     const svc = await load();
     svc.startContactEnrichmentScheduler();
-    await svc.triggerEnrichmentNow();          // batch in flight
+    await svc.runEnrichmentTickForTest();          // batch in flight
 
     h.bus.synced[0]({ isNew: true });
     await advance(NEW_MAIL_DEBOUNCE_MS * 2);
@@ -447,14 +447,14 @@ describe('automatic readiness and bounded retries', () => {
     h.activeStorage = makeAccount(['failed']).storage;
     const svc = await load(false);
     svc.setEnrichmentRendererReady(true, 'renderer', 'provider-a');
-    await svc.triggerEnrichmentNow();
+    await svc.runEnrichmentTickForTest();
     const first = dispatched()[0].payload as { batchId: string };
     svc.reportContactEnrichmentProgress({ ...first, contactId: 'failed', ok: false, reason: 'llm_failed' });
     svc.reportBatchDone({ batchId: first.batchId });
     svc.setEnrichmentRendererReady(true, 'renderer', 'provider-a');
-    await expect(svc.triggerEnrichmentNow()).resolves.toBe(0);
+    await expect(svc.runEnrichmentTickForTest()).resolves.toBe(0);
     svc.setEnrichmentRendererReady(true, 'renderer', 'provider-b');
-    await expect(svc.triggerEnrichmentNow()).resolves.toBe(1);
+    await expect(svc.runEnrichmentTickForTest()).resolves.toBe(1);
     svc.stopContactEnrichmentScheduler();
   });
   it('waits for the installed renderer and resumes an existing eligible backlog', async () => {
@@ -473,7 +473,7 @@ describe('automatic readiness and bounded retries', () => {
   it('does not loop skipped batches while the renderer is paused', async () => {
     h.activeStorage = makeAccount(['contact']).storage;
     const svc = await load();
-    await svc.triggerEnrichmentNow();
+    await svc.runEnrichmentTickForTest();
     svc.setEnrichmentRendererReady(false);
     svc.reportBatchDone({ continue: false });
     await advance(FOLLOWUP_DELAY_MS * 10);
@@ -484,7 +484,7 @@ describe('automatic readiness and bounded retries', () => {
     const a = makeAccount(Array.from({ length: 51 }, (_, i) => `c${i}`));
     h.activeStorage = a.storage;
     const svc = await load();
-    await svc.triggerEnrichmentNow();
+    await svc.runEnrichmentTickForTest();
     const first = dispatched()[0].payload as { batchId: string; contactIds: string[] };
     for (const contactId of first.contactIds) svc.reportContactEnrichmentProgress({ batchId: first.batchId, contactId, ok: false, reason: 'llm_failed' });
     svc.reportBatchDone({ batchId: first.batchId });
@@ -507,7 +507,7 @@ describe('automatic readiness and bounded retries', () => {
     h.activeStorage = makeAccount(['waiting-body', 'failed-provider']).storage;
     const svc = await load();
     svc.startContactEnrichmentScheduler();
-    await svc.triggerEnrichmentNow();
+    await svc.runEnrichmentTickForTest();
     const first = dispatched()[0].payload as { batchId: string };
     svc.reportContactEnrichmentProgress({ ...first, contactId: 'waiting-body', ok: false, reason: 'no_inbound_mail' });
     svc.reportContactEnrichmentProgress({ ...first, contactId: 'failed-provider', ok: false, reason: 'llm_failed' });
@@ -523,7 +523,7 @@ describe('automatic readiness and bounded retries', () => {
     h.activeStorage = a.storage;
     const svc = await load();
     svc.startContactEnrichmentScheduler();
-    await svc.triggerEnrichmentNow();
+    await svc.runEnrichmentTickForTest();
     const first = dispatched()[0].payload as { batchId: string };
     svc.reportContactEnrichmentProgress({ ...first, contactId: 'failed', ok: false, reason: 'llm_failed' });
     svc.reportBatchDone({ batchId: first.batchId });
@@ -544,13 +544,13 @@ describe('automatic readiness and bounded retries', () => {
     h.activeStorage = makeAccount(['contact']).storage;
     const svc = await load(false);
     svc.setEnrichmentRendererReady(true, 'old-window');
-    await svc.triggerEnrichmentNow();
+    await svc.runEnrichmentTickForTest();
     const old = dispatched()[0].payload as { batchId: string };
     svc.setEnrichmentRendererReady(true, 'new-window');
-    await svc.triggerEnrichmentNow();
+    await svc.runEnrichmentTickForTest();
     expect(dispatched()).toHaveLength(2);
     svc.reportBatchDone({ batchId: old.batchId });
-    await expect(svc.triggerEnrichmentNow()).resolves.toBe(0);
+    await expect(svc.runEnrichmentTickForTest()).resolves.toBe(0);
     expect(dispatched()).toHaveLength(2);
     svc.stopContactEnrichmentScheduler();
   });
@@ -559,7 +559,7 @@ describe('automatic readiness and bounded retries', () => {
     let resolve!: (rows: { id: string }[]) => void;
     h.activeStorage = { getContactEnrichmentCandidates: () => new Promise(done => { resolve = done; }) };
     const svc = await load();
-    const tick = svc.triggerEnrichmentNow();
+    const tick = svc.runEnrichmentTickForTest();
     svc.stopContactEnrichmentScheduler();
     resolve([{ id: 'stale-contact' }]);
     await expect(tick).resolves.toBe(0);

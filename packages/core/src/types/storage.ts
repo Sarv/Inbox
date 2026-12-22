@@ -556,6 +556,14 @@ export interface IEmailStorage {
   deleteFailedOperations(): Promise<number>;
 
   /**
+   * Discard ONE dead-lettered operation, only while it is in the 'failed'
+   * state — checked in the same statement as the delete, so an operation
+   * re-armed (or picked up) in between is never dropped. True when a row was
+   * removed.
+   */
+  deleteFailedOperation(id: number): Promise<boolean>;
+
+  /**
    * Counts of pending (retryable) and failed (dead-letter) operations.
    */
   getPendingOperationCounts(): Promise<{ pending: number; failed: number }>;

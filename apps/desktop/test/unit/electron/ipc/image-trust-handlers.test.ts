@@ -30,17 +30,22 @@ const h = vi.hoisted(() => {
 vi.mock('electron', () => ({
   ipcMain: { handle: (name: string, fn: (...a: unknown[]) => unknown) => h.handlers.set(name, fn) },
 }));
-vi.mock('../../../../electron/services/account-target', () => ({
-  // Strict when named (an unknown account throws — it is never the active
-  // one), active when not: the contract the handlers rely on.
-  requireNamedOrActiveStorage: vi.fn(async (accountId?: string) => {
-    if (!accountId) return h.active;
-    const storage = h.accounts.get(accountId);
-    // Fixed words, as production refuses since 1.5.3 (never the id).
-    if (!storage) throw Object.assign(new Error('This account is not available right now.'), { code: 'ACCOUNT_UNAVAILABLE' });
-    return storage;
-  }),
-}));
+vi.mock('../../../../electron/services/account-target', async () => {
+  const { UserFacingError } = await import('@sarvinbox/core');
+  return {
+    // Strict when named (an unknown account throws — it is never the active
+    // one), active when not: the contract the handlers rely on.
+    requireNamedOrActiveStorage: vi.fn(async (accountId?: string) => {
+      if (!accountId) return h.active;
+      const storage = h.accounts.get(accountId);
+      // Fixed words, as production refuses since 1.5.3 (never the id) — and a
+      // UserFacingError, as production's AccountUnavailableError is: that is
+      // why the handlers answer its sentence (CASA 6.2.1).
+      if (!storage) throw new UserFacingError('This account is not available right now.', { code: 'ACCOUNT_UNAVAILABLE' });
+      return storage;
+    }),
+  };
+});
 
 vi.mock('../../../../electron/services/accounts-registry', () => ({
   resolveAccountIdentity: vi.fn(() => ({ email: h.ownAddresses[0] ?? '', name: '', aliases: h.ownAddresses })),
@@ -113,13 +118,15 @@ describe('images:* IPC — per-account routing', () => {
     h.active.getImageAllowedSenders.mockRejectedValueOnce(new Error('Storage not initialized'));
     h.active.getEmailedAddresses.mockRejectedValueOnce(new Error('Storage not initialized'));
     h.active.disallowSenderImages.mockRejectedValueOnce(new Error('disk full'));
-    await expect(call('images:getAllowedSenders')).resolves.toEqual({ success: false, error: 'Storage not initialized' });
-    await expect(call('images:getEmailedAddresses')).resolves.toEqual({ success: false, error: 'Storage not initialized' });
-    await expect(call('images:disallowSender', 'a@x.test')).resolves.toEqual({ success: false, error: 'disk full' });
+    // Changed deliberately (CASA 6.2.1): this used to return the error's message.
+    await expect(call('images:getAllowedSenders')).resolves.toEqual({ success: false, error: 'Could not load the senders whose images you allowed.' });
+    await expect(call('images:getEmailedAddresses')).resolves.toEqual({ success: false, error: 'Could not load the people you have emailed.' });
+    await expect(call('images:disallowSender', 'a@x.test')).resolves.toEqual({ success: false, error: 'Could not stop loading images from this sender.' });
     await expect(call('images:getEmailedAddresses', 'acct-gone')).resolves.toMatchObject({ success: false });
 
     // A write that fails on the ACTIVE account, with a non-Error rejection.
     h.active.allowSenderImages.mockRejectedValueOnce('locked');
-    await expect(call('images:allowSender', 'a@x.test')).resolves.toEqual({ success: false, error: 'locked' });
+    // Changed deliberately (CASA 6.2.1): this used to return the rejection's text.
+    await expect(call('images:allowSender', 'a@x.test')).resolves.toEqual({ success: false, error: 'Could not remember to load images from this sender.' });
   });
 });

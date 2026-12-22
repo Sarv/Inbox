@@ -7,7 +7,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
 
-import { failureCause, folderLogLabel, oauthFailureForLog, SMTPClient, emailContentHash, resolveStandardFolder, providerAutoSavesSentCopy, isAuthTokenError, isStarttlsRefusedError, isCertificateUntrustedError, withFolderSelected, messageIdKey, parseAddresses, resolveConnectionSecurity, outgoingPartProblem, errorDiagnostic, STARTTLS_UNAVAILABLE, CERTIFICATE_UNTRUSTED, isPlaintextNotAllowedError, PLAINTEXT_NOT_ALLOWED, UNSENDABLE_PART_MESSAGE, type SMTPConfig, type SendEmailOptions, type SendQueue, createLogger, accountLogLabel, effectiveSmtpConfig } from '@sarvinbox/core';
+import { failureCause, folderLogLabel, oauthFailureForLog, SMTPClient, emailContentHash, resolveStandardFolder, providerAutoSavesSentCopy, isAuthTokenError, withFolderSelected, messageIdKey, parseAddresses, resolveConnectionSecurity, outgoingPartProblem, errorDiagnostic, SEND_NOT_SENT_MESSAGE, UNSENDABLE_PART_MESSAGE, UserFacingError, type SMTPConfig, type SendEmailOptions, type SendQueue, createLogger, accountLogLabel, effectiveSmtpConfig } from '@sarvinbox/core';
 import { PGP_ENCRYPTED_PLACEHOLDER, PGP_FAILURE_MESSAGE } from '@sarvinbox/core/pgp';
 import { UPSERT_BODY_SQL, bodyLengthFromParam, relocateBodyForInsert, writeImageLinks, writeThreadKey } from '@sarvinbox/storage-node';
 import { ipcMain, dialog } from 'electron';
@@ -21,7 +21,7 @@ import { CalendarInvitationValidationError, getLocalCalendarInvitationService } 
 import { oauthSignInLogLabel } from '../services/oauth-log-label';
 import { getAccessTokenForMailHost } from '../services/oauth-service';
 import { drainOutbox, drainOutboxForAccount, notifyOutboxChanged } from '../services/outbox-service';
-import { NO_SENDING_ACCOUNT_MESSAGE, OUTBOX_ACCOUNT_UNAVAILABLE_MESSAGE, outboxOwnerForSend, requireOutboxQueueFor } from '../services/outbox-target';
+import { NO_SENDING_ACCOUNT_MESSAGE, OUTBOX_ACCOUNT_REQUIRED_MESSAGE, OUTBOX_ACCOUNT_UNAVAILABLE_MESSAGE, outboxOwnerForSend, requireOutboxQueueFor } from '../services/outbox-target';
 import { confirmOutgoingFilesWithDialog, OutgoingAttachmentGuard } from '../services/outgoing-attachments';
 import { lockedSigningKeyFor } from '../services/pgp-failure';
 import { getPgpKeyring, sendTransformFor } from '../services/pgp-service';
@@ -29,6 +29,7 @@ import { pokeReadModel } from '../services/read-model-poke';
 import { getPipelineUserName } from '../services/unified-pipeline-service';
 import { narrowSavedTransport, ownerVaultIds, resolveVaultPassword, vaultIdCandidates, vaultRefusalMessage, withSavedPassword, type VaultPasswordFound } from '../services/vault-credentials';
 import { getSmtpClient, setSmtpClient, getMainWindow, getStorage, getSyncEngine, getStorageFor, getSmtpClientFor, setSmtpClientFor, getSyncEngineFor, getCurrentAccountId, getAccountIdForStorage } from '../shared';
+import { ipcFailure, ipcFailureAnswer, publicErrorMessage, publicFailure } from '../utils/ipc-failure';
 
 // Static import (not require()): the bundled main.js has no on-disk services
 // file, so a runtime require() throws "Cannot find module".
@@ -91,6 +92,12 @@ function getMimeType(filename: string): string {
  * pin, looked up for `pinAccountId` (the id the connect named, where the
  * approval stored it; a pin names a server certificate, not a sign-in) — the
  * one SMTP entry point for both connect handlers.
+ *
+ * A refusal is a `UserFacingError`: its sentence (written by connect-owner /
+ * vault-credentials for the person at the form, naming only the servers the
+ * account was set up with) is what the window shows. A plain Error here would
+ * reach it as the handler's generic fallback, and the user would never learn
+ * to re-enter the password (CASA 6.2.1 conversion).
  */
 export async function withVaultSmtpPassword(
   config: SMTPConfig,
@@ -100,18 +107,18 @@ export async function withVaultSmtpPassword(
   const pinIds = vaultIdCandidates(pinAccountId, config.username, config.host);
   if (config.authMethod === 'oauth2') {
     const own = resolveConnectOwner(ownerId, 'smtp', 'oauth', config);
-    if ('refusal' in own) throw new Error(own.refusal);
+    if ('refusal' in own) throw new UserFacingError(own.refusal);
     return { config: await applyCertificatePin(config, 'smtp', pinIds) };
   }
   if (config.password) return { config: await applyCertificatePin(config, 'smtp', pinIds) };
   const own = resolveConnectOwner(ownerId, 'smtp', 'password', config);
-  if ('refusal' in own) throw new Error(own.refusal);
+  if ('refusal' in own) throw new UserFacingError(own.refusal);
   const vaulted = await resolveVaultPassword(ownerVaultIds(own.owner), 'smtp', config.host);
   if (vaulted.status !== 'found') {
-    throw new Error(vaultRefusalMessage('smtp', config.host, vaulted) ?? `No sending password saved for ${config.host} — set up sending for this account.`);
+    throw new UserFacingError(vaultRefusalMessage('smtp', config.host, vaulted) ?? `No sending password saved for ${config.host} — set up sending for this account.`);
   }
   const applied = withSavedPassword(config, 'smtp', vaulted);
-  if ('refusal' in applied) throw new Error(applied.refusal);
+  if ('refusal' in applied) throw new UserFacingError(applied.refusal);
   return { config: await applyCertificatePin(applied.config, 'smtp', pinIds), saved: vaulted };
 }
 
@@ -139,7 +146,7 @@ export function refuseUnsendableParts(options: unknown): { success: false; error
  */
 async function sendingOutbox(options: SendEmailOptions) {
   const owner = outboxOwnerForSend(options);
-  if (!owner) throw new Error(NO_SENDING_ACCOUNT_MESSAGE);
+  if (!owner) throw new UserFacingError(NO_SENDING_ACCOUNT_MESSAGE);
   return requireOutboxQueueFor(owner);
 }
 
@@ -197,6 +204,37 @@ export async function connectSavedSendingAccount(accountId: string): Promise<boo
 
 /** What `smtp:commitSend` answers for an id that is no longer in the outbox. */
 export const SEND_NOT_IN_OUTBOX_MESSAGE = 'This message is no longer in the Outbox.';
+
+/** What `smtp:commitSend` answers for a send that failed (it waits in the Outbox). */
+export const SEND_FAILED_MESSAGE = 'The message could not be sent. It is waiting in the Outbox.';
+
+/** What a meeting response (RSVP) refused before sending is stored with: the invitation changed or is not valid. */
+export const CALENDAR_RESPONSE_REFUSED_MESSAGE = 'This meeting response was not sent: the invitation changed or is no longer valid. Review its latest details and respond again.';
+
+/** What a meeting response is stored with when the invitation could not be checked at all. */
+export const CALENDAR_CHECK_FAILED_MESSAGE = 'The meeting invitation could not be checked before sending.';
+
+/**
+ * The text a failed send leaves on its Outbox row (and the Outbox shows): the
+ * client's own words for the refusals it words itself (not connected, no or
+ * invalid recipients, an unsendable part); for a THROWN failure (the server, the
+ * connection, a MIME transform) what ipc-failure's rule makes of the error — a
+ * sentence our code wrote (an OpenPGP refusal), a fixed one for a recognised
+ * failure, or "the server did not accept this message" with the SMTP reply code
+ * (a number). Never the server's reply, which names the rejected recipient and
+ * quotes whatever the server chose (CASA 6.2.1).
+ */
+export function outboxSendFailure(result: { error?: string; cause?: unknown }): string | undefined {
+  if (result.cause === undefined) return result.error;
+  const reply = (result.cause as { responseCode?: unknown } | null)?.responseCode;
+  const fallback = typeof reply === 'number' && Number.isInteger(reply) && reply >= 400 && reply < 600
+    ? `The server did not accept this message (reply code ${reply}).`
+    : SEND_NOT_SENT_MESSAGE;
+  return publicFailure(result.cause, fallback).message;
+}
+
+/** What `smtp:connect` / `smtp:connectFor` answer for a failure none of the classifiers recognises. */
+export const SMTP_CONNECT_FAILED_MESSAGE = 'Could not connect to the outgoing mail server.';
 
 /**
  * Whom to ask when an ARMED SMTP connect was refused over its certificate, or
@@ -269,29 +307,17 @@ export function registerSmtpHandlers(): void {
       drainOutbox().catch((e) => logger.warn('[SMTP] Outbox drain after connect failed:', errorDiagnostic(e)));
       return { success: true };
     } catch (error) {
-      // Connection security None for a sending server that is not this
-      // computer (CASA 4.1.2): refused in core before any socket opened, and
-      // said so in one line there. Tagged so the window explains why mail
-      // waits in the Outbox.
-      if (isPlaintextNotAllowedError(error)) {
-        return { success: false, error: (error as Error).message, code: PLAINTEXT_NOT_ALLOWED };
-      }
-      // The server would not encrypt a STARTTLS sending account (CASA M-5).
-      // The client already said so in one line; tag it so the window can show
-      // why mail is waiting in the Outbox instead of a silent queue.
-      if (isStarttlsRefusedError(error)) {
-        return { success: false, error: (error as Error).message, code: STARTTLS_UNAVAILABLE };
-      }
-      // The sending server's certificate is not trusted (CASA 4.1.2); the
-      // client already said so in one line, before AUTH.
-      if (isCertificateUntrustedError(error)) {
-        return { success: false, error: (error as Error).message, code: CERTIFICATE_UNTRUSTED };
-      }
-      logger.error('SMTP connect error:', errorDiagnostic(error));
-      return {
-        success: false,
-        error: (error as Error).message,
-      };
+      // What went wrong, said with a fixed sentence and a stable code, never
+      // the server's reply (CASA 6.2.1). The security refusals keep their
+      // codes, so the window still explains why mail waits in the Outbox:
+      // connection security None for a remote server (PLAINTEXT_NOT_ALLOWED,
+      // CASA 4.1.2), a STARTTLS server that would not encrypt
+      // (STARTTLS_UNAVAILABLE, CASA M-5), an untrusted certificate
+      // (CERTIFICATE_UNTRUSTED, CASA 4.1.2). A refused password reads as
+      // AUTH_REFUSED, a dead network as NETWORK_UNREACHABLE, and so on.
+      // A login the server refused reads AUTH_REFUSED (ipc-failure's classifier
+      // knows nodemailer's EAUTH / 535), never the server's reply (CASA 6.2.1).
+      return ipcFailure('smtp:connect', error, SMTP_CONNECT_FAILED_MESSAGE);
     }
   }, () => smtpCertificateRequest(event, original, accountId), { sameTarget: () => getCurrentAccountId() }));
 
@@ -306,37 +332,10 @@ export function registerSmtpHandlers(): void {
       }
       return { success: true };
     } catch (error) {
-      logger.error('SMTP disconnect error:', errorDiagnostic(error));
-      return {
-        success: false,
-        error: (error as Error).message,
-      };
+      return ipcFailure('smtp:disconnect', error, 'Could not disconnect from the outgoing mail server.');
     }
   });
 
-  /**
-   * Check if connected to SMTP server
-   */
-  ipcMain.handle('smtp:isConnected', async () => {
-    try {
-      const smtpClient = getSmtpClient();
-      if (!smtpClient) {
-        return { success: true, data: false };
-      }
-      return { success: true, data: smtpClient.isConnected() };
-    } catch (error) {
-      return {
-        success: false,
-        error: (error as Error).message,
-      };
-    }
-  });
-
-  /**
-   * Send email via SMTP — thin IPC wrapper over sendEmailFromMain so the
-   * agent's auto-send path and the renderer compose flow share one code path.
-   * Channel name and return shape ({ success, messageId, error }) unchanged.
-   */
   // Connect a SPECIFIC account's SMTP on demand (multi-account send-as). The
   // renderer supplies the target account's SMTPConfig (main doesn't store it).
   // Idempotent: no-op if that account's client is already connected.
@@ -358,48 +357,11 @@ export function registerSmtpHandlers(): void {
       drainOutboxForAccount(accountId).catch((e) => logger.warn('[SMTP] connectFor drain failed:', errorDiagnostic(e)));
       return { success: true };
     } catch (error) {
-      if (isCertificateUntrustedError(error)) {
-        return { success: false, error: (error as Error).message, code: CERTIFICATE_UNTRUSTED };
-      }
-      if (isPlaintextNotAllowedError(error)) {
-        return { success: false, error: (error as Error).message, code: PLAINTEXT_NOT_ALLOWED };
-      }
-      logger.error(`[SMTP] connectFor error for ${accountLogLabel(accountId)}:`, errorDiagnostic(error));
-      return { success: false, error: (error as Error).message };
+      // As smtp:connect: a fixed sentence and code (the certificate and
+      // plaintext refusals keep theirs), never the server's reply.
+      return ipcFailure(`smtp:connectFor ${accountLogLabel(accountId)}`, error, SMTP_CONNECT_FAILED_MESSAGE);
     }
   }, () => (accountId ? smtpCertificateRequest(event, config, accountId) : null)));
-
-  ipcMain.handle('smtp:send', async (_event, options: SendEmailOptions) => {
-    const unsendable = refuseUnsendableParts(options);
-    if (unsendable) return unsendable;
-    try {
-      const refused = await refuseAttachments(options);
-      if (refused) return refused;
-      // Route through the outbox: the send is persisted BEFORE submit, so an
-      // offline/failed send is queued and retried rather than lost. status is
-      // 'success' (sent now), 'queued' (offline or scheduled retry) or 'failed'
-      // (permanent). The renderer treats 'queued' as an Outbox notice, not an
-      // error.
-      // Send AS a non-active account (reply from another mailbox) → route to that
-      // account's own outbox/SMTP; otherwise the active-account outbox.
-      const { queue } = await sendingOutbox(options);
-      const result = await queue.enqueueAndSend(options);
-      notifyOutboxChanged();
-      return {
-        success: result.status === 'success',
-        queued: result.status === 'queued',
-        messageId: result.messageId,
-        error: result.error,
-      };
-    } catch (error) {
-      logger.error('SMTP send error:', errorDiagnostic(error));
-      return {
-        success: false,
-        error: (error as Error).message,
-      };
-    }
-  });
-
 
   // A send that asks to be signed with a key still locked this session is
   // refused BEFORE it is queued, with the `locked` prompt code: the composer
@@ -437,8 +399,7 @@ export function registerSmtpHandlers(): void {
       // account again to commit or cancel it, whatever is active by then.
       return { success: true, id, accountId };
     } catch (error) {
-      logger.error('SMTP sendWithUndo error:', errorDiagnostic(error));
-      return { success: false, error: (error as Error).message };
+      return ipcFailure('smtp:sendWithUndo', error, 'Could not send the message.');
     }
   });
 
@@ -460,7 +421,7 @@ export function registerSmtpHandlers(): void {
       logger.warn(`[SMTP] commitSend refused: ${accountId ? 'the sending account is not available' : 'no account named'}`);
       return accountId
         ? { success: false, unavailable: true, error: SEND_ACCOUNT_UNAVAILABLE_MESSAGE }
-        : { success: false, error: (error as Error).message };
+        : ipcFailureAnswer(error, OUTBOX_ACCOUNT_REQUIRED_MESSAGE);
     }
     try {
       const result = await queue.commitHeld(id);
@@ -469,7 +430,10 @@ export function registerSmtpHandlers(): void {
         case 'not-found':
           return { success: false, notFound: true, error: SEND_NOT_IN_OUTBOX_MESSAGE };
         case 'failed':
-          return { success: false, outcome: result.outcome, failed: 1, error: result.error ?? 'The message could not be sent.' };
+          // A fixed sentence, never `result.error`: that is the server's
+          // reply to the send, which can quote the rejected recipient
+          // (CASA 6.2.1). The row waits in the Outbox.
+          return { success: false, outcome: result.outcome, failed: 1, error: SEND_FAILED_MESSAGE };
         case 'deferred':
           return { success: true, outcome: result.outcome, deferred: true };
         default:
@@ -501,8 +465,7 @@ export function registerSmtpHandlers(): void {
       notifyOutboxChanged();
       return { success: true, id, accountId };
     } catch (error) {
-      logger.error('SMTP scheduleSend error:', errorDiagnostic(error));
-      return { success: false, error: (error as Error).message };
+      return ipcFailure('smtp:scheduleSend', error, 'Could not schedule the message.');
     }
   });
 
@@ -514,8 +477,7 @@ export function registerSmtpHandlers(): void {
       notifyOutboxChanged();
       return { success: true, moved };
     } catch (error) {
-      logger.error('SMTP rescheduleSend error:', errorDiagnostic(error));
-      return { success: false, moved: false, error: (error as Error).message };
+      return ipcFailure('smtp:rescheduleSend', error, 'Could not change when the message is sent.', { moved: false });
     }
   });
 
@@ -526,8 +488,7 @@ export function registerSmtpHandlers(): void {
       notifyOutboxChanged();
       return { success: true, cancelled };
     } catch (error) {
-      logger.error('SMTP cancelSend error:', errorDiagnostic(error));
-      return { success: false, cancelled: false, error: (error as Error).message };
+      return ipcFailure('smtp:cancelSend', error, 'Could not cancel sending the message.', { cancelled: false });
     }
   });
 
@@ -573,22 +534,20 @@ export function registerSmtpHandlers(): void {
 
       return { success: true, data: files };
     } catch (error) {
-      logger.error('File picker error:', errorDiagnostic(error));
-      return {
-        success: false,
-        error: (error as Error).message,
-      };
+      // Never the error's text: a file read error quotes the file's path.
+      return ipcFailure('dialog:pickFiles', error, 'Could not attach the files.');
     }
   });
 }
 
 /**
- * Core main-process send path — shared by the 'smtp:send' IPC handler and
- * main-side callers (the agent's auto-send in unified-pipeline-service).
+ * Core main-process send path — the send queue's send function (undo-send,
+ * scheduled sends and outbox drains) and main-side callers (the agent's
+ * auto-send in unified-pipeline-service).
  *
  * Does everything a user-initiated send does: SMTP submit, local Sent-folder
- * mirror row, and a background Sent sync. Returns the exact shape the
- * renderer compose flow expects from 'smtp:send'.
+ * mirror row, and a background Sent sync. Returns the send queue's
+ * `{ success, messageId, error, transient, failure }` shape.
  *
  * NOTE on connection state: the SMTP client is connected by the RENDERER
  * (smtp:connect) using credentials held in renderer localStorage — main has
@@ -708,7 +667,10 @@ export async function sendEmailFromMain(
         organizer: options.to[0]!, accountEmail: registryAccountEmail(acctId) });
     } catch (error) {
       const validation = error instanceof CalendarInvitationValidationError;
-      return { success: false, transient: !validation, failure: validation ? 'calendar-response-refused' : 'calendar-check-failed', error: error instanceof Error ? error.message : 'The meeting invitation could not be checked before sending.' };
+      // Stored on the outbox row and shown there: a fixed sentence, never the
+      // error's text (CASA 6.2.1). A refusal written for the user (a
+      // UserFacingError) reads as written.
+      return { success: false, transient: !validation, failure: validation ? 'calendar-response-refused' : 'calendar-check-failed', error: publicErrorMessage(error, validation ? CALENDAR_RESPONSE_REFUSED_MESSAGE : CALENDAR_CHECK_FAILED_MESSAGE) };
     }
   }
   const scoped = !!acctId && acctId !== getCurrentAccountId();
@@ -750,8 +712,14 @@ export async function sendEmailFromMain(
       }
       result = await smtpClient.sendEmail(options, transformMime);
     } catch (refreshErr) {
-      if (refreshErr instanceof CalendarInvitationValidationError) return { success: false, transient: false, failure: 'calendar-response-refused', error: refreshErr.message };
+      if (refreshErr instanceof CalendarInvitationValidationError) return { success: false, transient: false, failure: 'calendar-response-refused', error: publicErrorMessage(refreshErr, CALENDAR_RESPONSE_REFUSED_MESSAGE) };
       logger.error(`[SMTP] Token refresh/reconnect failed for ${oauthSignInLogLabel(cfg.oauthProvider, cfg.username)}: ${oauthFailureForLog(refreshErr)}`);
+      // The send now stands or falls on THIS failure, not the first attempt's
+      // EAUTH: the expired token was what the refresh was for. Worded from it,
+      // a network blip on the refresh reads "could not reach the server"
+      // (the classifier keeps a transient token failure off AUTH_REFUSED),
+      // and only a refresh the provider refused reads "sign in again".
+      result = { ...result, cause: refreshErr, failure: failureCause(refreshErr) };
     }
     // If it STILL failed after a refresh attempt, keep it TRANSIENT so the outbox
     // holds and retries rather than permanently dead-lettering the message: an
@@ -851,7 +819,8 @@ export async function sendEmailFromMain(
   return {
     success: result.success,
     messageId: result.messageId,
-    error: result.error,
+    // Stored on the Outbox row and shown there: never a server's reply (CASA 6.2.1).
+    error: result.success ? result.error : outboxSendFailure(result),
     transient: result.transient,
     // The kind of failure, for log lines that must not quote `error`.
     failure: result.failure,

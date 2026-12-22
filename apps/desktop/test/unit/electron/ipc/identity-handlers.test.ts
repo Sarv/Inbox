@@ -1,6 +1,6 @@
-import type { BimiLookup, FaviconResult, FetchLike } from '@sarvinbox/core';
+import { getLogLevel, setLogLevel, setLogSink, type BimiLookup, type FaviconResult, type FetchLike } from '@sarvinbox/core';
 import Database from 'better-sqlite3';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 /**
  * The sender-identity IPC (CASA audit L-6), run through the REAL service and
@@ -62,9 +62,10 @@ vi.mock('../../../../electron/services/sender-identity-fetch', async (importOrig
 });
 vi.mock('../../../../electron/services/net-fetch', () => ({ chromiumFetch: () => h.chromiumFetch() }));
 
+import { captureLogs, type CapturedLogs } from '../../../../../../packages/core/src/test-support/log-capture';
 import { registerIdentityHandlers } from '../../../../electron/ipc/identity-handlers';
 import { DomainIdentityStore } from '../../../../electron/services/domain-identity-store';
-import { FETCH_TIMEOUT_MS, resetSenderIdentityPolicyCache } from '../../../../electron/services/sender-identity-service';
+import { FETCH_TIMEOUT_MS, getSenderIdentityService, resetSenderIdentityPolicyCache } from '../../../../electron/services/sender-identity-service';
 
 type Reply = { success: boolean; data?: unknown; error?: string };
 const call = (channel: string, ...args: unknown[]) => h.handlers.get(channel)!({}, ...args) as Promise<Reply>;
@@ -179,9 +180,57 @@ describe('identity:refresh', () => {
 
   // Breaks if a failure inside the handler escapes as a rejected IPC call
   // instead of a { success: false } reply the page can show.
+  // Changed deliberately (CASA 6.2.1): this used to return the error's message.
   it('answers a failure as an error reply', async () => {
     vi.spyOn(store(), 'get').mockImplementationOnce(() => { throw new Error('core DB closed'); });
-    expect(await call('identity:refresh', 'brand.example')).toEqual({ success: false, error: 'core DB closed' });
+    expect(await call('identity:refresh', 'brand.example')).toEqual({ success: false, error: "Could not refresh this domain's sender picture." });
+  });
+});
+
+// CASA 6.2.1. What breaks if this fails: a cache or lookup error's text (the
+// database file, a domain's DNS or HTTPS reply) reaches the Security page, a
+// channel loses its sentence, or the failure leaves no (or two) log lines.
+describe('identity:* failures', () => {
+  const SENTINEL = 'SQLITE_ERROR: no such table sentinel_identity in /Users/sentinel/sarvinbox-core.db';
+  const boom = () => { throw Object.assign(new Error(SENTINEL), { code: 'SQLITE_ERROR' }); };
+  let logs: CapturedLogs;
+  beforeEach(() => { logs = captureLogs({ setLogSink, setLogLevel, getLogLevel }); });
+  afterEach(() => { logs.stop(); vi.restoreAllMocks(); });
+
+  it.each([
+    ['identity:list', 'list', [], 'Could not load the saved sender pictures.'],
+    ['identity:forget', 'forget', ['brand.example'], "Could not remove this domain's saved sender picture."],
+    ['identity:refresh', 'get', ['brand.example'], "Could not refresh this domain's sender picture."],
+  ] as const)('%s answers its own sentence and logs one line without the message', async (channel, method, args, sentence) => {
+    vi.spyOn(store(), method).mockImplementation(boom);
+    const answer = await call(channel, ...args);
+    expect(answer).toEqual({ success: false, error: sentence });
+    expect(JSON.stringify(answer)).not.toContain('sentinel');
+    const failureLines = logs.lines.filter((line) => line.includes('[IPC]'));
+    expect(failureLines).toHaveLength(1);
+    expect(failureLines[0]).toContain(`${channel} failed`);
+    expect(logs.containing('sentinel')).toEqual([]);
+  });
+
+  it('identity:setPolicy and identity:getSender answer their own sentences', async () => {
+    vi.spyOn(getSenderIdentityService(), 'getForAddress').mockImplementation(boom);
+    expect(await call('identity:getSender', 'news@brand.example')).toEqual({ success: false, error: "Could not load the sender's picture." });
+    // A policy whose reading fails (it cannot arrive over IPC like this; it
+    // stands in for any failure inside the handler).
+    const hostile = new Proxy({}, { get: boom });
+    expect(await call('identity:setPolicy', hostile)).toEqual({ success: false, error: 'Could not save the sender picture settings.' });
+    expect(logs.lines.filter((line) => line.includes('[IPC]'))).toHaveLength(2);
+    expect(logs.containing('sentinel')).toEqual([]);
+  });
+
+  // The refusal is a sentence of ours, not a caught error: unchanged.
+  it('keeps the refusal for a value that is not a domain', async () => {
+    expect(await call('identity:refresh', '10.0.0.5')).toEqual({ success: false, error: 'Not a domain that can be looked up' });
+  });
+
+  // Removed in 1.5.4 (no caller). Breaks: the unused channel comes back.
+  it('no longer registers identity:getPolicy', () => {
+    expect(h.handlers.has('identity:getPolicy')).toBe(false);
   });
 });
 

@@ -11,7 +11,7 @@
  */
 import { writeFile } from 'fs/promises';
 
-import { createLogger, errorDiagnostic, safeAttachmentFilename, waitForAbortableOperation } from '@sarvinbox/core';
+import { createLogger, safeAttachmentFilename, UserFacingError, waitForAbortableOperation } from '@sarvinbox/core';
 import { PGP_ENCRYPTED_PLACEHOLDER, PGP_FAILURE_MESSAGE, type PgpFlowCode } from '@sarvinbox/core/pgp';
 import { dialog, ipcMain } from 'electron';
 
@@ -23,6 +23,7 @@ import type { PgpKeyring } from '../services/pgp-keyring';
 import { PgpReader, pgpOpenFailure, type StoredSource } from '../services/pgp-reader';
 import { getPgpKeyring, readPgpPrefsFromSettings } from '../services/pgp-service';
 import { getExtensionManager, getMainWindow } from '../shared';
+import { ipcFailure } from '../utils/ipc-failure';
 
 const logger = createLogger('pgp-handlers');
 
@@ -106,17 +107,27 @@ const failure = (error: unknown): PgpIpcResult<never> => {
   return code ? { success: false, error: PGP_FAILURE_MESSAGE, code } : { success: false, error: PGP_FAILURE_MESSAGE };
 };
 
+/** What a decrypted attachment's save says when it failed for no reason the user can act on. */
+export const PGP_ATTACHMENT_SAVE_FAILED_MESSAGE = 'The attachment could not be saved. Try again, or choose another location.';
+
+/** Fixed words for the window: the save was asked for from somewhere other than the app's own window. */
+const SAVE_NOT_FROM_APP_MESSAGE = 'Attachment downloads must be requested from Sarv Inbox.';
+/** Fixed words: antivirus is on, and a decrypted attachment cannot be scanned. */
+const UNSCANNABLE_MESSAGE = 'Download blocked: encrypted OpenPGP attachments cannot be scanned.';
+/** Fixed words: the attachment-protection gate is not ready. */
+const PROTECTION_UNAVAILABLE_MESSAGE = 'Attachment protection is unavailable. Try again.';
+
 /**
- * An attachment save's failure, worded as the attachment-protection pipeline
- * worded it ("Download blocked: …", "Download cancelled."). Those sentences
- * are the user's guidance, and no OpenPGP operation runs in a save: the
- * plaintext was decrypted, and its errors mapped, when the message was opened.
- * The log gets the error's class and code — a write error's text names the path.
+ * An attachment save's failure (CASA 6.2.1). No OpenPGP operation runs in a
+ * save — the plaintext was decrypted, and its errors mapped, when the message
+ * was opened — so this is not the OpenPGP sentence: a sentence written for the
+ * user (a `UserFacingError`: "Download blocked: …", "Download cancelled.",
+ * "Open the message again…") is shown as it is, a recognised failure in its
+ * fixed words, and anything else — a write error, whose text names the path —
+ * as PGP_ATTACHMENT_SAVE_FAILED_MESSAGE. One log line: class and code.
  */
-const saveFailure = (error: unknown): PgpIpcResult<never> => {
-  logger.warn('OpenPGP attachment save failed', errorDiagnostic(error));
-  return { success: false, error: (error as Error)?.message ?? String(error) };
-};
+const saveFailure = (error: unknown): PgpIpcResult<never> =>
+  ipcFailure('pgp:saveAttachment', error, PGP_ATTACHMENT_SAVE_FAILED_MESSAGE);
 
 const guarded =
   <A extends unknown[], T>(run: (...args: A) => T | Promise<T>, onFailure: (error: unknown) => PgpIpcResult<never> = failure) =>
@@ -233,11 +244,11 @@ export function createPgpHandlers(deps: PgpHandlerDeps) {
     },
     'pgp:saveAttachment': guarded(async (emailId: string, accountId: string | undefined, index: number) => {
       const requireUnprotectedSave = () => {
-        if (deps.attachmentScanRequired()) throw new Error('Download blocked: encrypted OpenPGP attachments cannot be scanned.');
+        if (deps.attachmentScanRequired()) throw new UserFacingError(UNSCANNABLE_MESSAGE);
       };
       if (!deps.protectAttachmentSave) requireUnprotectedSave();
       const attachment = deps.reader.attachment(emailId, accountId, index);
-      if (!attachment) throw new Error('Open the message again to save this attachment');
+      if (!attachment) throw new UserFacingError('Open the message again to save this attachment.');
       if (deps.protectAttachmentSave) {
         return deps.protectAttachmentSave({ emailId, accountId, filename: attachment.name }, async operation => {
           await operation.assertCurrent();
@@ -247,7 +258,7 @@ export function createPgpHandlers(deps: PgpHandlerDeps) {
           if (deps.writeProtectedAttachment) {
             await deps.writeProtectedAttachment(filePath, attachment.content, operation.signal, operation.assertCurrent);
           } else {
-            if (operation.notScanned) throw new Error('Attachment protection is unavailable. Try again.');
+            if (operation.notScanned) throw new UserFacingError(PROTECTION_UNAVAILABLE_MESSAGE);
             await deps.writeFile(filePath, attachment.content);
             await deps.markDownloaded?.(filePath);
           }
@@ -314,9 +325,9 @@ export function registerPgpHandlers(): void {
     attachmentScanRequired: () => attachmentScanRequired(getExtensionManager()),
     protectAttachmentSave: async (target, consume) => {
       const operations = getAttachmentOperationProtection();
-      if (!operations) throw new Error('Attachment protection is unavailable. Try again.');
+      if (!operations) throw new UserFacingError(PROTECTION_UNAVAILABLE_MESSAGE);
       return operations.run(target.emailId, requireTargetAccountId(target.accountId), target.filename, consume, undefined,
-        'Download blocked: encrypted OpenPGP attachments cannot be scanned.', 'download');
+        UNSCANNABLE_MESSAGE, 'download');
     },
     writeProtectedAttachment,
     markDownloaded: markDownloadedFromInternet,
@@ -326,7 +337,7 @@ export function registerPgpHandlers(): void {
       if (channel === 'pgp:saveAttachment') {
         const window = getMainWindow();
         if (!window || event?.sender !== window.webContents || event?.senderFrame !== window.webContents.mainFrame) {
-          return saveFailure(new Error('Attachment downloads must be requested from Sarv Inbox.'));
+          return saveFailure(new UserFacingError(SAVE_NOT_FROM_APP_MESSAGE));
         }
       }
       return (handler as (...a: unknown[]) => unknown)(...args);

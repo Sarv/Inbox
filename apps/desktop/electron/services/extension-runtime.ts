@@ -45,6 +45,7 @@ import {
   createLogBudget,
   createLogger,
   refusalInConsoleLine,
+  UserFacingError,
   withTimeout,
   writeExtensionLog,
   type ExtensionChannel,
@@ -427,7 +428,8 @@ function assertOsSandbox(contents: WebContents, extensionId: string): void {
   if (state === 'active') return;
   if (isReleaseBundle()) {
     logger.error(`Not starting ${extensionId}: the OS sandbox is ${state}`);
-    throw new Error(osSandboxRefusal({ platform: process.platform, appImage: Boolean(process.env.APPIMAGE) }));
+    // Our own sentence, shown as written in a release too (a UserFacingError).
+    throw new UserFacingError(osSandboxRefusal({ platform: process.platform, appImage: Boolean(process.env.APPIMAGE) }));
   }
   logger.warn(
     `The OS sandbox is ${state} (a dev run passes --no-sandbox): ${extensionId} is confined ` +

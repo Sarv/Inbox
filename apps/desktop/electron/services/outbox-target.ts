@@ -16,7 +16,7 @@
  * names it on every later action on that row.
  */
 
-import { accountLogLabel, createLogger, failureCause, type SendQueue } from '@sarvinbox/core';
+import { accountLogLabel, createLogger, failureCause, UserFacingError, type SendQueue } from '@sarvinbox/core';
 
 import { getCurrentAccountId } from '../shared';
 
@@ -40,9 +40,13 @@ export const NO_SENDING_ACCOUNT_MESSAGE = 'No account is active to send from. Op
  */
 export const OUTBOX_ACCOUNT_UNAVAILABLE_MESSAGE = 'The account this message is sent from is not available right now.';
 
-/** The account a row action names, or a throw: a missing one is never guessed. */
+/**
+ * The account a row action names, or a throw: a missing one is never guessed.
+ * The refusal is a UserFacingError, so the Outbox and the composer show its
+ * sentence rather than their handler's generic fallback (CASA 6.2.1).
+ */
 export function requireOutboxOwner(accountId: unknown): string {
-  if (typeof accountId !== 'string' || accountId === '') throw new Error(OUTBOX_ACCOUNT_REQUIRED_MESSAGE);
+  if (typeof accountId !== 'string' || accountId === '') throw new UserFacingError(OUTBOX_ACCOUNT_REQUIRED_MESSAGE);
   return accountId;
 }
 

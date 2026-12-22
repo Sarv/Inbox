@@ -7,7 +7,7 @@ import { getEventBus, createEvent } from '../pipeline/event-bus';
 import { IMAPError, type IMAPConfig, type IIMAPClient, type IMAPFolder, type IMAPMessage, type SearchCriteria } from '../types/imap';
 import type { EmailRecord, FolderRecord } from '../types/models';
 import type { IEmailStorage } from '../types/storage';
-import { createDeferredFetchError } from '../utils/deferred-fetch-error';
+import { createDeferredFetchError, createQueueFullError } from '../utils/deferred-fetch-error';
 import { errorDiagnostic, failureCause } from '../utils/error-diagnostic';
 import {
   decideMidSyncRecount,
@@ -20,6 +20,7 @@ import { logger } from '../utils/logger';
 import { parseMail } from '../utils/parse-mail';
 import { detectProvider, type EmailProvider } from '../utils/provider';
 import { withStallTimeout, isTimeoutError } from '../utils/timeout';
+import { FAILURE_CODES, UserFacingError } from '../utils/user-facing-error';
 
 import { attachmentScanNodes } from './attachment-scan-metadata';
 import { AttachmentSizeLimitError } from './attachment-size-limit';
@@ -887,9 +888,13 @@ export class SyncEngine {
     // than return silently — the previous silent-return surfaced in
     // the UI as "sync shows done but didn't actually sync anything"
     // (IPC handler returned {success: true} regardless).
+    //
+    // Coded ALREADY_IN_PROGRESS so the window can tell this no-op from a
+    // failure by the answer's code (it used to match the words). The words
+    // stay as they were: the realtime manager's periodic tick still reads them.
     if (this.syncState.isSyncing()) {
       logger.warn('Sync already in progress — refusing duplicate request');
-      throw new Error('Sync already in progress');
+      throw new UserFacingError('Sync already in progress', { code: FAILURE_CODES.ALREADY_IN_PROGRESS });
     }
 
     // Store progress callback
@@ -2014,7 +2019,7 @@ export class SyncEngine {
       const dropped = this.bodyFetchQueue.pop();
       if (dropped) {
         this.unindexBodyFetch(dropped);
-        for (const l of dropped.listeners) l.reject(new Error('Queue full'));
+        for (const l of dropped.listeners) l.reject(createQueueFullError());
         dropped.listeners.length = 0;
       }
     }

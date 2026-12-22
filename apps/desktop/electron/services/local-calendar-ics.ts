@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 
+import { UserFacingError } from '@sarvinbox/core';
 import ICAL from 'ical.js';
 
 import type { LocalCalendar, LocalCalendarEvent, LocalCalendarEventInput, LocalCalendarRecurrence } from '../../src/types/local-calendar';
@@ -16,54 +17,54 @@ const WEEKDAYS = ['SU', 'MO', 'TU', 'WE', 'TH', 'FR', 'SA'];
 const MAX_ICS_BYTES = 2 * 1024 * 1024;
 
 function timeValue(value: unknown): Time {
-  if (!(value instanceof ICAL.Time)) throw new Error('The calendar contains an invalid date or time.');
+  if (!(value instanceof ICAL.Time)) throw new UserFacingError('The calendar contains an invalid date or time.');
   return value;
 }
 
 function dateText(value: Time): string {
   const date = `${String(value.year).padStart(4, '0')}-${String(value.month).padStart(2, '0')}-${String(value.day).padStart(2, '0')}`;
-  if (!validLocalDate(date)) throw new Error('The calendar contains an invalid date.');
+  if (!validLocalDate(date)) throw new UserFacingError('The calendar contains an invalid date.');
   return date;
 }
 
 export function readLocalCalendarIcsTime(property: Property, value: Time, defaultZone: string): { ms: number; timeZone: string; date: string; allDay: boolean } {
   const date = dateText(value);
   const parameter = property.getParameter('tzid');
-  if (Array.isArray(parameter)) throw new Error('Multiple timezones are not supported.');
+  if (Array.isArray(parameter)) throw new UserFacingError('Multiple timezones are not supported.');
   const timeZone = value.isDate ? defaultZone : value.zone?.tzid === 'UTC' ? 'UTC' : typeof parameter === 'string' ? parameter : undefined;
-  if (!timeZone) throw new Error('Floating event times are not supported. Include a timezone or use UTC.');
+  if (!timeZone) throw new UserFacingError('Floating event times are not supported. Include a timezone or use UTC.');
   validateTimeZone(timeZone);
   const wall = `${date}T${value.isDate ? '00:00' : `${String(value.hour).padStart(2, '0')}:${String(value.minute).padStart(2, '0')}`}`;
-  if (value.second < 0 || value.second > 59) throw new Error('Leap seconds are not supported.');
+  if (value.second < 0 || value.second > 59) throw new UserFacingError('Leap seconds are not supported.');
   return { ms: value.isDate ? startOfLocalDate(date, timeZone) : wallClockToInstant(wall, timeZone) + value.second * 1000, timeZone, date, allDay: value.isDate };
 }
 
 function recurrence(component: Component, event: LocalCalendarEvent): LocalCalendarRecurrence | undefined {
   const properties = component.getAllProperties('rrule');
-  if (properties.length > 1 || component.hasProperty('rdate') || component.hasProperty('exrule')) throw new Error('This calendar uses unsupported recurrence rules.');
+  if (properties.length > 1 || component.hasProperty('rdate') || component.hasProperty('exrule')) throw new UserFacingError('This calendar uses unsupported recurrence rules.');
   if (!properties.length) return undefined;
   const value = properties[0]!.getFirstValue();
-  if (!(value instanceof ICAL.Recur)) throw new Error('Invalid recurrence rule.');
+  if (!(value instanceof ICAL.Recur)) throw new UserFacingError('Invalid recurrence rule.');
   const parts: Record<string, string> = Object.fromEntries(String(value.toString()).split(';').map(part => part.split('=')));
-  if (Object.keys(parts).some(key => !['FREQ', 'INTERVAL', 'COUNT', 'UNTIL', 'BYDAY', 'BYMONTHDAY', 'WKST'].includes(key)) || (parts.WKST && parts.WKST !== 'MO')) throw new Error('This calendar uses unsupported recurrence rules.');
+  if (Object.keys(parts).some(key => !['FREQ', 'INTERVAL', 'COUNT', 'UNTIL', 'BYDAY', 'BYMONTHDAY', 'WKST'].includes(key)) || (parts.WKST && parts.WKST !== 'MO')) throw new UserFacingError('This calendar uses unsupported recurrence rules.');
   const frequency = ({ DAILY: 'daily', WEEKLY: 'weekly', MONTHLY: 'monthly' } as const)[parts.FREQ as 'DAILY' | 'WEEKLY' | 'MONTHLY'];
-  if (!frequency) throw new Error('Only daily, weekly and monthly recurrence can be imported.');
+  if (!frequency) throw new UserFacingError('Only daily, weekly and monthly recurrence can be imported.');
   const rule: LocalCalendarRecurrence = { frequency, interval: Number(parts.INTERVAL ?? 1) };
   if (parts.COUNT) rule.count = Number(parts.COUNT);
   if (parts.BYDAY) {
-    if (frequency !== 'weekly') throw new Error('Only plain weekly recurrence days are supported.');
+    if (frequency !== 'weekly') throw new UserFacingError('Only plain weekly recurrence days are supported.');
     const days = parts.BYDAY.split(',').map(day => WEEKDAYS.indexOf(day));
-    if (days.some(day => day < 0)) throw new Error('Ordinal recurrence days are not supported.');
+    if (days.some(day => day < 0)) throw new UserFacingError('Ordinal recurrence days are not supported.');
     rule.weekDays = days;
   }
-  if (parts.BYMONTHDAY && (frequency !== 'monthly' || parts.BYMONTHDAY !== dateInTimeZone(event.startMs, event.timeZone).slice(8).replace(/^0/, ''))) throw new Error('This monthly recurrence cannot be imported without changing its dates.');
-  if (rule.weekDays && !rule.weekDays.includes(localWeekDay(dateInTimeZone(event.startMs, event.timeZone)))) throw new Error('The first event date must match its weekly recurrence days.');
+  if (parts.BYMONTHDAY && (frequency !== 'monthly' || parts.BYMONTHDAY !== dateInTimeZone(event.startMs, event.timeZone).slice(8).replace(/^0/, ''))) throw new UserFacingError('This monthly recurrence cannot be imported without changing its dates.');
+  if (rule.weekDays && !rule.weekDays.includes(localWeekDay(dateInTimeZone(event.startMs, event.timeZone)))) throw new UserFacingError('The first event date must match its weekly recurrence days.');
   if (value.until) {
     if (value.until.isDate) {
-      if (!event.allDay) throw new Error('Timed recurrence needs a UTC end time.');
+      if (!event.allDay) throw new UserFacingError('Timed recurrence needs a UTC end time.');
       rule.until = dateText(value.until);
     } else {
-      if (value.until.zone?.tzid !== 'UTC') throw new Error('Recurrence end times must use UTC.');
+      if (value.until.zone?.tzid !== 'UTC') throw new UserFacingError('Recurrence end times must use UTC.');
       const untilMs = value.until.toUnixTime() * 1000;
       const untilDate = dateInTimeZone(untilMs, event.timeZone);
       const clock = instantToWallClock(event.startMs, event.timeZone).slice(11);
@@ -77,7 +78,7 @@ function recurrence(component: Component, event: LocalCalendarEvent): LocalCalen
 }
 
 function readEvent(component: Component, calendarId: string, now: number, defaultZone: string): LocalCalendarEvent {
-  if (component.getAllProperties('dtstart').length !== 1 || component.getAllProperties('dtend').length > 1 || component.getAllProperties('duration').length > 1) throw new Error('The calendar contains an invalid event time.');
+  if (component.getAllProperties('dtstart').length !== 1 || component.getAllProperties('dtend').length > 1 || component.getAllProperties('duration').length > 1) throw new UserFacingError('The calendar contains an invalid event time.');
   const startProperty = component.getFirstProperty('dtstart')!;
   const ownZone = component.getFirstPropertyValue('x-sarv-timezone');
   const start = readLocalCalendarIcsTime(startProperty, timeValue(startProperty.getFirstValue()), typeof ownZone === 'string' ? ownZone : defaultZone);
@@ -85,31 +86,31 @@ function readEvent(component: Component, calendarId: string, now: number, defaul
   let endDate: string | undefined;
   const endProperty = component.getFirstProperty('dtend');
   const duration = component.getFirstPropertyValue('duration');
-  if (endProperty && duration) throw new Error('An event cannot contain both DTEND and DURATION.');
+  if (endProperty && duration) throw new UserFacingError('An event cannot contain both DTEND and DURATION.');
   if (endProperty) {
     const end = readLocalCalendarIcsTime(endProperty, timeValue(endProperty.getFirstValue()), start.timeZone);
-    if (end.allDay !== start.allDay) throw new Error('An event mixes all-day and timed dates.');
+    if (end.allDay !== start.allDay) throw new UserFacingError('An event mixes all-day and timed dates.');
     endMs = end.ms; endDate = end.date;
   } else if (duration instanceof ICAL.Duration) {
-    if (duration.isNegative || duration.toSeconds() <= 0) throw new Error('Event duration must be positive.');
+    if (duration.isNegative || duration.toSeconds() <= 0) throw new UserFacingError('Event duration must be positive.');
     const days = duration.weeks * 7 + duration.days;
     if (start.allDay) {
-      if (duration.hours || duration.minutes || duration.seconds) throw new Error('All-day duration must use whole days.');
+      if (duration.hours || duration.minutes || duration.seconds) throw new UserFacingError('All-day duration must use whole days.');
       endDate = addLocalDays(start.date, days); endMs = startOfLocalDate(endDate, start.timeZone);
     } else endMs = wallClockToInstant(`${addLocalDays(start.date, days)}T${instantToWallClock(start.ms, start.timeZone).slice(11)}`, start.timeZone) + start.ms % 60_000 + (duration.hours * 3600 + duration.minutes * 60 + duration.seconds) * 1000;
   } else if (start.allDay) { endDate = addLocalDays(start.date, 1); endMs = startOfLocalDate(endDate, start.timeZone); }
-  else throw new Error('Timed events need an end time or duration.');
+  else throw new UserFacingError('Timed events need an end time or duration.');
   const status = String(component.getFirstPropertyValue('status') ?? 'CONFIRMED').toLowerCase();
   const transparency = String(component.getFirstPropertyValue('transp') ?? 'OPAQUE');
-  if (!['OPAQUE', 'TRANSPARENT'].includes(transparency)) throw new Error('Unsupported event transparency.');
+  if (!['OPAQUE', 'TRANSPARENT'].includes(transparency)) throw new UserFacingError('Unsupported event transparency.');
   let reminderMinutes: number | null = null;
   const alarms = component.getAllSubcomponents('valarm');
-  if (alarms.length > 1) throw new Error('Only one reminder per event is supported.');
+  if (alarms.length > 1) throw new UserFacingError('Only one reminder per event is supported.');
   if (alarms.length) {
     const alarm = alarms[0]!;
     const triggerProperty = alarm.getFirstProperty('trigger');
     const trigger = triggerProperty?.getFirstValue();
-    if (String(alarm.getFirstPropertyValue('action')) !== 'DISPLAY' || !(trigger instanceof ICAL.Duration) || (!trigger.isNegative && trigger.toSeconds() !== 0) || trigger.toSeconds() % 60 !== 0 || triggerProperty?.getParameter('related') === 'END' || alarm.hasProperty('repeat')) throw new Error('Only a single display reminder before the start is supported.');
+    if (String(alarm.getFirstPropertyValue('action')) !== 'DISPLAY' || !(trigger instanceof ICAL.Duration) || (!trigger.isNegative && trigger.toSeconds() !== 0) || trigger.toSeconds() % 60 !== 0 || triggerProperty?.getParameter('related') === 'END' || alarm.hasProperty('repeat')) throw new UserFacingError('Only a single display reminder before the start is supported.');
     reminderMinutes = -trigger.toSeconds() / 60;
   }
   const input: LocalCalendarEventInput = { calendarId, title: String(component.getFirstPropertyValue('summary') ?? 'Untitled event'), description: String(component.getFirstPropertyValue('description') ?? ''), location: String(component.getFirstPropertyValue('location') ?? ''), startMs: start.ms, endMs, timeZone: typeof ownZone === 'string' ? validateTimeZone(ownZone) : start.timeZone, allDay: start.allDay, ...(start.allDay ? { startDate: start.date, endDate } : {}), busy: transparency !== 'TRANSPARENT', status: status as LocalCalendarEvent['status'], reminderMinutes };
@@ -118,32 +119,32 @@ function readEvent(component: Component, calendarId: string, now: number, defaul
 }
 
 export function parseLocalCalendarIcs(text: string, calendarId: string, now: number, defaultZone = 'UTC'): ImportedCalendarSeries[] {
-  if (typeof text !== 'string' || Buffer.byteLength(text, 'utf8') > MAX_ICS_BYTES || text.includes('\u0000')) throw new Error('Import a calendar file smaller than 2 MB.');
+  if (typeof text !== 'string' || Buffer.byteLength(text, 'utf8') > MAX_ICS_BYTES || text.includes('\u0000')) throw new UserFacingError('Import a calendar file smaller than 2 MB.');
   let root: Component;
-  try { root = new ICAL.Component(ICAL.parse(text)); } catch { throw new Error('This is not a valid iCalendar file.'); }
-  if (root.name !== 'vcalendar') throw new Error('Import a VCALENDAR file.');
-  if (root.getFirstPropertyValue('method') && root.getFirstPropertyValue('method') !== 'PUBLISH') throw new Error('Meeting requests and cancellations cannot be imported as calendars.');
-  if (root.getAllSubcomponents().some(component => !['vevent', 'vtimezone'].includes(component.name))) throw new Error('This file contains unsupported calendar entries.');
+  try { root = new ICAL.Component(ICAL.parse(text)); } catch { throw new UserFacingError('This is not a valid iCalendar file.'); }
+  if (root.name !== 'vcalendar') throw new UserFacingError('Import a VCALENDAR file.');
+  if (root.getFirstPropertyValue('method') && root.getFirstPropertyValue('method') !== 'PUBLISH') throw new UserFacingError('Meeting requests and cancellations cannot be imported as calendars.');
+  if (root.getAllSubcomponents().some(component => !['vevent', 'vtimezone'].includes(component.name))) throw new UserFacingError('This file contains unsupported calendar entries.');
   const calendarZone = root.getFirstPropertyValue('x-wr-timezone');
   const timeZone = validateTimeZone(typeof calendarZone === 'string' ? calendarZone : defaultZone);
   root.getAllSubcomponents('vtimezone').forEach(component => validateTimeZone(String(component.getFirstPropertyValue('tzid') ?? '')));
   const components = root.getAllSubcomponents('vevent');
-  if (!components.length || components.length > 2000) throw new Error('Import a calendar with between 1 and 2000 events.');
+  if (!components.length || components.length > 2000) throw new UserFacingError('Import a calendar with between 1 and 2000 events.');
   const uidOf = (component: Component) => {
     const uid = component.getFirstPropertyValue('uid');
-    if (typeof uid !== 'string' || !uid.trim() || uid.length > 500 || /[\r\n]/.test(uid) || uid.includes('\u0000') || component.getAllProperties('uid').length !== 1) throw new Error('Each event needs a valid unique UID.');
+    if (typeof uid !== 'string' || !uid.trim() || uid.length > 500 || /[\r\n]/.test(uid) || uid.includes('\u0000') || component.getAllProperties('uid').length !== 1) throw new UserFacingError('Each event needs a valid unique UID.');
     return uid;
   };
   const series = new Map<string, ImportedCalendarSeries>();
   const budget = { remaining: 100_000 };
   for (const component of components.filter(value => !value.hasProperty('recurrence-id'))) {
     const uid = uidOf(component);
-    if (series.has(uid)) throw new Error('The calendar contains duplicate event identifiers.');
+    if (series.has(uid)) throw new UserFacingError('The calendar contains duplicate event identifiers.');
     const event = readEvent(component, calendarId, now, timeZone);
     const excluded: number[] = [];
     for (const property of component.getAllProperties('exdate')) for (const value of property.getValues()) {
       const date = readLocalCalendarIcsTime(property, timeValue(value), event.timeZone);
-      if (date.allDay !== event.allDay || !event.recurrence || !expandLocalEvent(event, { startMs: date.ms, endMs: date.ms + 1 }, true, budget).some(value => value.startMs === date.ms)) throw new Error('A recurrence exception does not match its series.');
+      if (date.allDay !== event.allDay || !event.recurrence || !expandLocalEvent(event, { startMs: date.ms, endMs: date.ms + 1 }, true, budget).some(value => value.startMs === date.ms)) throw new UserFacingError('A recurrence exception does not match its series.');
       excluded.push(date.ms);
     }
     if (excluded.length) event.excludedStarts = [...new Set(excluded)];
@@ -152,9 +153,9 @@ export function parseLocalCalendarIcs(text: string, calendarId: string, now: num
   for (const component of components.filter(value => value.hasProperty('recurrence-id'))) {
     const parent = series.get(uidOf(component));
     const property = component.getFirstProperty('recurrence-id')!;
-    if (!parent?.event.recurrence || property.getParameter('range') || component.hasProperty('rrule')) throw new Error('Unsupported or orphan recurrence exception.');
+    if (!parent?.event.recurrence || property.getParameter('range') || component.hasProperty('rrule')) throw new UserFacingError('Unsupported or orphan recurrence exception.');
     const start = readLocalCalendarIcsTime(property, timeValue(property.getFirstValue()), parent.event.timeZone);
-    if (start.allDay !== parent.event.allDay || !expandLocalEvent(parent.event, { startMs: start.ms, endMs: start.ms + 1 }, true, budget).some(value => value.startMs === start.ms) || parent.exceptions.some(value => value.originalStartMs === start.ms)) throw new Error('A recurrence exception does not match its series.');
+    if (start.allDay !== parent.event.allDay || !expandLocalEvent(parent.event, { startMs: start.ms, endMs: start.ms + 1 }, true, budget).some(value => value.startMs === start.ms) || parent.exceptions.some(value => value.originalStartMs === start.ms)) throw new UserFacingError('A recurrence exception does not match its series.');
     const event = readEvent(component, calendarId, now, timeZone);
     event.parentEventId = parent.event.id; event.originalStartMs = start.ms;
     parent.event.excludedStarts = [...new Set([...(parent.event.excludedStarts ?? []), start.ms])];
@@ -195,9 +196,9 @@ export function exportLocalCalendarIcs(calendar: LocalCalendar, rows: Array<{ ev
   const masters = new Map(rows.filter(row => !row.event.parentEventId).map(row => [row.event.id, row]));
   for (const row of rows.sort((a, b) => a.event.startMs - b.event.startMs || a.event.id.localeCompare(b.event.id))) {
     const event = row.event;
-    if (!event.allDay && event.recurrence && wallClockToInstant(instantToWallClock(event.startMs, event.timeZone), event.timeZone) + event.startMs % 60_000 !== event.startMs) throw new Error('A recurring series starting in the later repeated DST hour cannot be exported without changing its recurrence. Move its start outside that repeated hour, or export individual events.');
+    if (!event.allDay && event.recurrence && wallClockToInstant(instantToWallClock(event.startMs, event.timeZone), event.timeZone) + event.startMs % 60_000 !== event.startMs) throw new UserFacingError('A recurring series starting in the later repeated DST hour cannot be exported without changing its recurrence. Move its start outside that repeated hour, or export individual events.');
     const parent = event.parentEventId ? masters.get(event.parentEventId) : undefined;
-    if (event.parentEventId && !parent) throw new Error('Cannot export an orphan calendar exception.');
+    if (event.parentEventId && !parent) throw new UserFacingError('Cannot export an orphan calendar exception.');
     lines.push('BEGIN:VEVENT', `UID:${escapeText(parent?.uid ?? row.uid)}`, `DTSTAMP:${utc(now)}`, `LAST-MODIFIED:${utc(event.updatedAt)}`, `SUMMARY:${escapeText(event.title)}`, `DESCRIPTION:${escapeText(event.description)}`, `LOCATION:${escapeText(event.location)}`, `STATUS:${event.status.toUpperCase()}`, `TRANSP:${event.busy ? 'OPAQUE' : 'TRANSPARENT'}`, `X-SARV-TIMEZONE:${event.timeZone}`,
       dateProperty('DTSTART', event.startMs, event, event.startDate), dateProperty('DTEND', event.endMs, event, event.endDate));
     if (parent) lines.push(dateProperty('RECURRENCE-ID', event.originalStartMs!, parent.event));
@@ -217,6 +218,6 @@ export function exportLocalCalendarIcs(calendar: LocalCalendar, rows: Array<{ ev
   }
   lines.push('END:VCALENDAR');
   const text = `${lines.map(fold).join('\r\n')}\r\n`;
-  if (Buffer.byteLength(text, 'utf8') > MAX_ICS_BYTES) throw new Error('This calendar is too large to export in one file.');
+  if (Buffer.byteLength(text, 'utf8') > MAX_ICS_BYTES) throw new UserFacingError('This calendar is too large to export in one file.');
   return text;
 }

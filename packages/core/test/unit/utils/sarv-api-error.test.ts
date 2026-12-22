@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 
-import { parseSarvApiError, SarvApiError } from '../../../src/utils/sarv-api-error';
+import { parseSarvApiError, providerErrorCode, SarvApiError } from '../../../src/utils/sarv-api-error';
 
 const response = (body: unknown, status: number, headers?: HeadersInit) =>
   new Response(JSON.stringify(body), { status, headers });
@@ -77,5 +77,33 @@ describe('provider-aware AI API errors', () => {
   it('retains direct-constructor defaults and explicitly identifies non-Sarv providers', () => {
     expect(new SarvApiError('expired', { status: 401, code: 'invalid_token' })).toMatchObject({ name: 'SarvApiError', provider: 'sarv' });
     expect(new SarvApiError('OpenAI failure', { status: 400, code: 'upstream_error', provider: 'openai' })).toMatchObject({ name: 'AIProviderApiError', provider: 'openai' });
+  });
+});
+
+// CASA 6.2.1: main passes the window only a known code from a provider's error
+// body, never its text. What breaks if this fails: the window's Sarv CAI
+// guidance (top up, finish CAI setup, contact your admin) or OpenAI's
+// out-of-credit verdict is lost, or a provider's own words get through.
+describe('providerErrorCode', () => {
+  it.each([
+    ['Sarv', { error: 'insufficient_balance', message: 'Top up' }, 'insufficient_balance'],
+    ['FastAPI envelope', { detail: { error: 'cai_account_required', message: 'x' } }, 'cai_account_required'],
+    ['window-only CAI code', { error: 'model_not_allowed' }, 'model_not_allowed'],
+    ['top-level code', { code: 'app_access_revoked' }, 'app_access_revoked'],
+    ['OpenAI nested code', { error: { message: 'You exceeded your current quota', code: 'insufficient_quota' } }, 'insufficient_quota'],
+    ['OpenAI nested type', { error: { message: 'm', type: 'insufficient_quota' } }, 'insufficient_quota'],
+  ])('reads a known code (%s)', (_shape, body, code) => {
+    expect(providerErrorCode(JSON.stringify(body))).toBe(code);
+  });
+
+  it.each([
+    ['an unknown code', JSON.stringify({ error: 'SENTINEL_unknown_code' })],
+    ['a nested unknown type', JSON.stringify({ error: { type: 'invalid_request_error', message: 'SENTINEL' } })],
+    ['prose in error', JSON.stringify({ error: 'Incorrect API key provided: sk-SENTINEL' })],
+    ['an HTML page', '<html>SENTINEL</html>'],
+    ['JSON that is not an object', '"insufficient_balance"'],
+    ['null', 'null'],
+  ])('returns nothing for %s', (_case, raw) => {
+    expect(providerErrorCode(raw)).toBeUndefined();
   });
 });

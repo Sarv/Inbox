@@ -96,14 +96,15 @@ describe('every send path checks its attachments in main', () => {
 
   // Changed (2026-12, the user's decision): a file that is not its type was
   // refused outright; now main asks first. Breaks: a program named .pdf is
-  // queued by any of the three send channels without main's question, or
-  // despite its Cancel — or the question calls it anything but a program.
+  // queued by either send channel without main's question, or despite its
+  // Cancel — or the question calls it anything but a program. (`smtp:send`,
+  // the third channel this covered, is gone: nothing in the window called it.)
   it('asks about a program named as a document before anything is queued, and queues nothing on Cancel', async () => {
-    for (const [channel, extra] of [['smtp:send', []], ['smtp:sendWithUndo', [5000]], ['smtp:scheduleSend', [1_800_000_000]]] as const) {
+    for (const [channel, extra] of [['smtp:sendWithUndo', [5000]], ['smtp:scheduleSend', [1_800_000_000]]] as const) {
       const result = await h.handlers.get(channel)!(null, disguised, ...extra);
       expect(result).toEqual({ success: false, code: 'attachment', error: 'Not sent: you chose not to send "payslip.pdf", which can run programs.' });
     }
-    expect(h.showMessageBox).toHaveBeenCalledTimes(3);
+    expect(h.showMessageBox).toHaveBeenCalledTimes(2);
     for (const [parent, options] of h.showMessageBox.mock.calls as Array<[unknown, Record<string, unknown>]>) {
       expect(parent).toBe(h.window);
       expect(options).toMatchObject({ buttons: ['Cancel', 'Send anyway'], defaultId: 0, cancelId: 0, message: "This file can run programs on the recipient's computer." });
@@ -165,7 +166,6 @@ describe('every send path checks its attachments in main', () => {
     const ordinary = mail([{ filename: 'report.pdf', content: base64(sample.pdf()), encoding: 'base64' }]);
     expect(await h.handlers.get('smtp:sendWithUndo')!(null, ordinary, 5000)).toEqual({ success: true, id: 41, accountId: 'acct-1' });
     expect(await h.handlers.get('smtp:scheduleSend')!(null, { to: ['b@example.org'], subject: 's', body: 'b' }, 1_800_000_000)).toEqual({ success: true, id: 42, accountId: 'acct-1' });
-    expect(await h.handlers.get('smtp:send')!(null, ordinary)).toMatchObject({ success: true });
     expect(h.showMessageBox).not.toHaveBeenCalled();
   });
 });
@@ -223,5 +223,16 @@ describe('dialog:pickFiles', () => {
 
   it('returns nothing when the picker is cancelled', async () => {
     expect(await h.handlers.get('dialog:pickFiles')!()).toEqual({ success: true, data: [] });
+  });
+
+  // CASA 6.2.1. Changed deliberately: a file that could not be read answered
+  // the read error's message, which quotes the file's full path (and so the
+  // OS user's name). Breaks: that path reaches the composer again.
+  it('answers a file it cannot read with a fixed sentence, never its path', async () => {
+    const missing = join(dir, 'sentinel-user', 'gone.pdf');
+    h.showOpenDialog.mockResolvedValueOnce({ canceled: false, filePaths: [missing] });
+    const result = await h.handlers.get('dialog:pickFiles')!();
+    expect(result).toEqual({ success: false, error: 'Could not attach the files.' });
+    expect(JSON.stringify(result)).not.toContain('sentinel-user');
   });
 });

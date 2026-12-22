@@ -596,7 +596,9 @@ describe('protected OS attachment previews', () => {
   it('cleans a failed launch and a receipt revoked while the OS is opening it', async () => {
     const f = await fixture();
     f.openPath.mockResolvedValueOnce('No application registered');
-    await expect(f.open()).rejects.toThrow('No application registered');
+    // Changed deliberately (CASA 6.2.1): the OS's own text (it can quote the
+    // path) stays in main; the refusal is our fixed sentence.
+    await expect(f.open()).rejects.toThrow('No app on this computer can open this file.');
     expect(await fs.readdir(f.root)).toEqual([]);
     f.openPath.mockImplementation(async () => {
       f.receipts.at(-1)!.assertCurrent.mockRejectedValue(new Error('consent revoked'));
@@ -708,7 +710,9 @@ describe('protected OS attachment previews', () => {
   it('removes the decrypted copy when the OS cannot open it without AV', async () => {
     const f = await fixture({ enabled: false });
     f.openPath.mockResolvedValueOnce('No application registered');
-    await expect(f.open()).rejects.toThrow('No application registered');
+    // Changed deliberately (CASA 6.2.1): the OS's own text (it can quote the
+    // path) stays in main; the refusal is our fixed sentence.
+    await expect(f.open()).rejects.toThrow('No app on this computer can open this file.');
     expect(await fs.readdir(f.root)).toEqual([]);
     expect(f.decrypted[0].every((byte) => byte === 0)).toBe(true);
   });

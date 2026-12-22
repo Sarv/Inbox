@@ -1593,6 +1593,32 @@ describe('processBatch — Autocrypt sink', () => {
 
     expect(db.allRows()).toHaveLength(1);
   });
+
+  // CASA 4.1.4 (no OpenPGP detail in the log). Breaks: a sink that throws
+  // synchronously writes its error's message to app.log, and a keyring error
+  // can quote the key data or the sender's address it was handed. The line
+  // must still be written, with the error's kind, so the failure is visible.
+  it('logs a throwing sink by its kind only, never its message', async () => {
+    const logs = captureLogs({ setLogSink, setLogLevel, getLogLevel });
+    try {
+      const { db, mp } = setup();
+      mp.setAutocryptSink(() => {
+        throw Object.assign(new TypeError('sentinel-autocrypt keydata=bWVudGlvbmVk for sender@test.local'), { code: 'ERR_KEYRING' });
+      });
+
+      await mp.processBatch([msg({ uid: 1, rawHeaders: autocrypt })], db.folder(INBOX), db.asStorage());
+
+      expect(db.allRows()).toHaveLength(1);
+      expect(logs.containing('sentinel-autocrypt')).toEqual([]);
+      expect(logs.containing('bWVudGlvbmVk')).toEqual([]);
+      const line = logs.containing('Autocrypt sink failed');
+      expect(line).toHaveLength(1);
+      expect(line[0]).toContain("name: 'TypeError'");
+      expect(line[0]).toContain("code: 'ERR_KEYRING'");
+    } finally {
+      logs.stop();
+    }
+  });
 });
 
 

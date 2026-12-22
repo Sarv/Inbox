@@ -5,12 +5,16 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 // What breaks if this file fails: the agent's learning data. Resolving a
-// decision writes a status and an "actual action" the learning code reads back
-// as its enums. Both handlers used to cast whatever the renderer sent (`as
-// any`) straight into the row — an unknown status is a decision no accuracy
-// query counts, an unknown action a correction nothing understands. Now only
-// the enums' own values are written; anything else is refused and the row is
+// proposal writes an "actual action" the learning code reads back as its enum.
+// The handler used to cast whatever the renderer sent (`as any`) straight into
+// the row — an unknown action is a correction nothing understands. Now only
+// the enum's own values are written; anything else is refused and the row is
 // left as it was. Real account database, real repository.
+//
+// Changed deliberately (CASA revalidation): `agent:resolveDecision`, which also
+// wrote a renderer-chosen status, was removed (nothing in the app called it),
+// and with it its block here and the status allow-list. What is pinned now is
+// that it stays unregistered.
 
 const h = vi.hoisted(() => ({
   handlers: new Map<string, (...args: unknown[]) => Promise<unknown>>(),
@@ -19,18 +23,17 @@ const h = vi.hoisted(() => ({
 vi.mock('electron', () => ({ ipcMain: { handle: (name: string, fn: (...args: unknown[]) => Promise<unknown>) => h.handlers.set(name, fn) } }));
 vi.mock('../../../../electron/shared', () => ({ requireStorage: () => h.storage, getSyncEngine: () => null }));
 vi.mock('../../../../electron/services/account-target', () => ({
-  openAccountStorages: () => [], requireNamedOrActiveStorage: vi.fn(), requireTargetAccountId: vi.fn(),
+  openAccountStorages: () => [], requireNamedOrActiveStorage: vi.fn(), AccountUnavailableError: class extends Error {},
 }));
-vi.mock('../../../../electron/services/accounts-registry', () => ({ resolveAccountIdentity: vi.fn() }));
+vi.mock('../../../../electron/services/accounts-registry', () => ({ isRegisteredAccountId: vi.fn() }));
 vi.mock('../../../../electron/services/agent-config-store', () => ({ saveAgentConfig: vi.fn(), loadAgentConfig: vi.fn() }));
 vi.mock('../../../../electron/services/contact-classification-service', () => ({ refreshContactClassifications: vi.fn() }));
-vi.mock('../../../../electron/services/thread-context', () => ({ buildThreadMessages: vi.fn() }));
 vi.mock('../../../../electron/services/unified-pipeline-service', () => ({
-  getIntelligence: vi.fn(), getUnifiedPipeline: vi.fn(), setPipelineUserProfile: vi.fn(), getPipelineAIConfig: vi.fn(),
+  getUnifiedPipeline: vi.fn(), setPipelineUserProfile: vi.fn(),
 }));
 
 import { registerAgentHandlers } from '../../../../electron/ipc/agent-handlers';
-import { decisionActualAction, resolvedDecisionStatus } from '../../../../electron/services/agent-decision-values';
+import { decisionActualAction } from '../../../../electron/services/agent-decision-values';
 import { openTestAccount, type TestAccount } from '../../../helpers/account-storage';
 
 registerAgentHandlers();
@@ -61,16 +64,7 @@ afterEach(async () => {
   rmSync(dir, { recursive: true, force: true });
 });
 
-describe('the allow-lists (agent-decision-values)', () => {
-  // Breaks: a resolution writes a status the learning queries never count.
-  it('accepts exactly the resolved statuses', () => {
-    for (const status of ['approved', 'rejected', 'auto', 'expired', 'overridden']) expect(resolvedDecisionStatus(status)).toBe(status);
-    // `pending` is the UNresolved state: writing it would stamp resolved_at on a row that reads as waiting.
-    for (const bad of ['pending', 'APPROVED', 'dismissed', '', 'constructor', '__proto__', 'toString', null, undefined, 1, {}]) {
-      expect(resolvedDecisionStatus(bad)).toBeNull();
-    }
-  });
-
+describe('the allow-list (agent-decision-values)', () => {
   // Breaks: the Dismiss button (composer, agent dashboard) stops recording —
   // `dismissed` is not a mail action, but it is what they and the pipeline write.
   it('accepts every user action plus dismissed, and "none given"', () => {
@@ -89,24 +83,12 @@ describe('the allow-lists (agent-decision-values)', () => {
   });
 });
 
+// Breaks: a window can again write a status of its choosing into the
+// decision rows (the channel had no caller in the app).
 describe('agent:resolveDecision', () => {
-  // Breaks: resolving a decision with real values stops working.
-  it('writes a known status and action', async () => {
-    expect(await call('agent:resolveDecision', 'd1', 'overridden', 'archive', 'did this instead')).toEqual({ success: true });
-    expect(row()).toMatchObject({ status: 'overridden', actualAction: 'archive', feedback: 'did this instead' });
-    expect(row().resolvedAt).toBeGreaterThan(0);
-  });
-
-  // Breaks (F6): an arbitrary renderer string became the row's status.
-  it.each(['hacked', 'pending', '', 'constructor', null, 42])('refuses status %j and leaves the row untouched', async (status) => {
-    expect(await call('agent:resolveDecision', 'd1', status, 'archive')).toEqual({ success: false, error: 'Unknown decision status' });
-    expect(row()).toMatchObject({ status: 'pending', actualAction: null, resolvedAt: null });
-  });
-
-  // Breaks (F6): an arbitrary renderer string became the recorded action.
-  it('refuses an unknown action and leaves the row untouched', async () => {
-    expect(await call('agent:resolveDecision', 'd1', 'rejected', 'format_disk')).toEqual({ success: false, error: 'Unknown action' });
-    expect(row()).toMatchObject({ status: 'pending', actualAction: null, resolvedAt: null });
+  it('is not registered', () => {
+    expect(h.handlers.has('agent:resolveDecision')).toBe(false);
+    expect(h.handlers.has('agent:resolveProposal')).toBe(true);
   });
 });
 

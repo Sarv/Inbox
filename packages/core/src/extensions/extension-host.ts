@@ -23,8 +23,10 @@ import { EventBus } from '../pipeline/event-bus';
 import type { WorkflowResult } from '../pipeline/types';
 import { EmailWorkflow, WorkflowContext, WorkflowPriority } from '../pipeline/types';
 import type { EmailRecord } from '../types/models';
+import { errorDiagnostic, failureCause } from '../utils/error-diagnostic';
 import { logger } from '../utils/logger';
 import { isTimeoutError, withTimeout } from '../utils/timeout';
+import { isUserFacingError } from '../utils/user-facing-error';
 
 import { capabilityArgumentPermissions } from './capability-permissions';
 import {
@@ -119,6 +121,22 @@ function nameOnCard(name: string): string {
 export const EXTENSION_FAILED_TO_START =
   'This extension could not start. Settings, Extensions has the details.';
 
+/**
+ * What a panel is told when serving its request failed and the failure was
+ * not worded for the user (CASA 6.2.1): a backend's error can quote a mail
+ * server's reply, a path or a database table, so its message never goes back.
+ */
+export const PANEL_REQUEST_FAILED = 'Sarv Inbox could not complete this request.';
+
+/**
+ * What Settings says when an extension could not start, or did not stop
+ * cleanly, and its error was not worded for the user (a release build, CASA
+ * 6.2.1). The failure's one-word cause follows as a code: "This extension could
+ * not start (code: timeout)."
+ */
+export const EXTENSION_COULD_NOT_START = 'This extension could not start';
+export const EXTENSION_DID_NOT_STOP = 'This extension did not stop cleanly';
+
 /** What the app has to supply for the requests the host cannot answer alone. */
 export interface PanelRequestDeps {
   /**
@@ -183,6 +201,18 @@ export interface ExtensionHostOptions {
    * run extension code at all: the reason reaches the user.
    */
   createChannel?: (target: SandboxTarget) => ExtensionChannel | Promise<ExtensionChannel>;
+
+  /**
+   * Whether an extension's failure is shown as its own text: in Settings, on
+   * the card for a host that could not start it, and in a panel's "background
+   * code is not running" refusal. For a development build only (the desktop
+   * app passes `!isReleaseBundle()`), where the extension's author needs it.
+   * Off (the default, CASA 6.2.1): that text can quote a path on this computer
+   * or anything the extension's code chose, so the user reads a sentence our
+   * code wrote (a `UserFacingError`'s, such as a host refusal) or a fixed one
+   * with the failure's code, and app.log the class and code.
+   */
+  showErrorDetails?: boolean;
 }
 
 /**
@@ -218,6 +248,7 @@ export class ExtensionHost {
   private extensionStoragePath: string;
 
   private createChannel: (target: SandboxTarget) => ExtensionChannel | Promise<ExtensionChannel>;
+  private readonly showErrorDetails: boolean;
 
   private activeExtensions: Map<string, ActiveExtension> = new Map();
   private workflowAdapters: Map<string, ExtensionWorkflowAdapter> = new Map();
@@ -252,6 +283,18 @@ export class ExtensionHost {
     this.networkBackend = options.networkBackend;
     this.extensionStoragePath = options.extensionStoragePath;
     this.createChannel = options.createChannel ?? createInProcessSandboxChannel;
+    this.showErrorDetails = options.showErrorDetails === true;
+  }
+
+  /**
+   * What the user is told about an extension's failure (see `showErrorDetails`):
+   * its own text in a development build; otherwise a sentence our code wrote
+   * for the user, or `fallback` with the failure's one-word cause.
+   */
+  private shownFailure(error: unknown, fallback: string): string {
+    if (this.showErrorDetails) return error instanceof Error ? error.message : String(error);
+    if (isUserFacingError(error)) return error.message;
+    return `${fallback} (code: ${failureCause(error)}).`;
   }
 
   /**
@@ -327,7 +370,7 @@ export class ExtensionHost {
         body: message,
       });
     } catch (error) {
-      logger.warn(`Could not show a problem with ${extensionId}:`, error);
+      logger.warn(`Could not show a problem with ${extensionId}:`, errorDiagnostic(error));
     }
   }
 
@@ -496,7 +539,7 @@ export class ExtensionHost {
       const state = this.restarts.get(extensionId);
       if (state) state.timer = null;
       void this.activate(loaded, installed.grantedPermissions, { afterCrash: true }).catch((error) => {
-        logger.warn(`Restarting ${extensionId} failed:`, error);
+        logger.warn(`Restarting ${extensionId} failed:`, errorDiagnostic(error));
       });
     }, delay);
     timer.unref?.();
@@ -535,7 +578,7 @@ export class ExtensionHost {
       try {
         await this.activate(loaded, ext.grantedPermissions);
       } catch (error) {
-        logger.error(`Failed to activate extension ${ext.id}:`, error);
+        logger.error(`Failed to activate extension ${ext.id}:`, errorDiagnostic(error));
       }
     });
 
@@ -584,7 +627,7 @@ export class ExtensionHost {
         this.heldBack.delete(id);
         if (!loaded || !installed?.enabled) return;
         await this.activate(loaded, installed.grantedPermissions).catch((error) => {
-          logger.error(`Failed to activate extension ${id}:`, error);
+          logger.error(`Failed to activate extension ${id}:`, errorDiagnostic(error));
         });
       })
     );
@@ -724,7 +767,7 @@ export class ExtensionHost {
       await this.revokeSecurity(manifest.id);
       this.activeExtensions.delete(manifest.id);
       await this.retireBridge(manifest.id);
-      const message = error instanceof Error ? error.message : String(error);
+      const message = this.shownFailure(error, EXTENSION_COULD_NOT_START);
       info.state = ExtensionState.ERROR;
       this.registry.setRuntimeInfo(manifest.id, info);
       // A restart after a crash whose sandbox did not come up in time is the machine,
@@ -737,15 +780,20 @@ export class ExtensionHost {
         this.planRestart(manifest.id);
       }
       if (!sandboxStarted) {
-        // The host refused or could not start it, and says why.
+        // The host refused or could not start it, and says why (in a release,
+        // only in words our code wrote: `shownFailure`).
         this.reportProblem(manifest.id, message);
       } else if (!this.problemsShown.has(manifest.id)) {
         // Its own code threw, so the card keeps to the app's words: an extension must
         // not be able to put a sentence of its choosing on screen just by failing.
         this.reportProblem(manifest.id, EXTENSION_FAILED_TO_START);
       }
-      // Settings says what the error really was, as it always has.
-      info.error = message;
+      // Settings says what the error was: as it is in a development build, by
+      // its code in a release (`shownFailure`) — unless the host itself reported
+      // the problem while it started (an unsupported Node API), whose sentence
+      // is ours and says more.
+      const reported = this.problemsShown.get(manifest.id);
+      info.error = !this.showErrorDetails && reported && reported !== EXTENSION_FAILED_TO_START ? reported : message;
       this.registry.setRuntimeInfo(manifest.id, info);
 
       throw error;
@@ -828,12 +876,12 @@ export class ExtensionHost {
       await this.retireBridge(extensionId, true);
       if (info) {
         info.state = ExtensionState.ERROR;
-        info.error = error instanceof Error ? error.message : String(error);
+        info.error = this.shownFailure(error, EXTENSION_DID_NOT_STOP);
         info.workflowIds = [];
         this.registry.setRuntimeInfo(extensionId, info);
       }
 
-      logger.error(`Error deactivating extension ${extensionId}:`, error);
+      logger.error(`Error deactivating extension ${extensionId}:`, errorDiagnostic(error));
     }
   }
 
@@ -841,7 +889,7 @@ export class ExtensionHost {
     try {
       await this.securityBackend?.onExtensionDeactivated?.(extensionId);
     } catch (error) {
-      logger.error(`Error revoking scanner access for ${extensionId}:`, error);
+      logger.error(`Error revoking scanner access for ${extensionId}:`, errorDiagnostic(error));
     }
   }
 
@@ -1117,7 +1165,8 @@ export class ExtensionHost {
           const name = String(params.name);
           const callable = context.exports[name];
           if (!this.activeExtensions.has(extensionId)) {
-            const why = this.registry.getRuntimeInfo(extensionId)?.error;
+            // Why, only in a development build: in a release Settings says it.
+            const why = this.showErrorDetails ? this.registry.getRuntimeInfo(extensionId)?.error : undefined;
             return refuse(`${extensionId}'s background code is not running${why ? `: ${why}` : ''}`);
           }
           if (typeof callable !== 'function') {
@@ -1191,8 +1240,11 @@ export class ExtensionHost {
           return reply(undefined);
       }
     } catch (error) {
-      logger.warn(`Panel request ${request.method} from ${extensionId} failed:`, error);
-      return refuse(error instanceof Error ? error.message : String(error));
+      // One line of what it was, never its message (the logging rules).
+      logger.warn(`Panel request ${request.method} from ${extensionId} failed:`, errorDiagnostic(error));
+      // A sentence our code wrote for the user (a UserFacingError) is shown as
+      // it is; anything else is a fixed sentence (CASA 6.2.1).
+      return refuse(isUserFacingError(error) ? error.message : PANEL_REQUEST_FAILED);
     }
   }
 
@@ -1269,7 +1321,7 @@ export class ExtensionHost {
           break;
         }
       } catch (error) {
-        logger.error(`Workflow ${adapter.id} error:`, error);
+        logger.error(`Workflow ${adapter.id} error:`, errorDiagnostic(error));
         results.set(adapter.id, {
           success: false,
           error: error as Error,
@@ -1337,7 +1389,7 @@ export class ExtensionWorkflowAdapter implements EmailWorkflow {
     try {
       return await this.workflow.shouldProcess(email);
     } catch (error) {
-      logger.error(`Error in shouldProcess for ${this.id}:`, error);
+      logger.error(`Error in shouldProcess for ${this.id}:`, errorDiagnostic(error));
       return false;
     }
   }

@@ -3,22 +3,21 @@
  * contact's confirmed photo — what the avatar and the blue tick are drawn from.
  * Reads are synchronous against the core-DB cache; a miss queues a background
  * lookup and the renderer is told by `identity:updated` when it lands.
+ *
+ * A failure answers a fixed sentence per channel (`ipcFailure`), never the
+ * caught error's text: a lookup error can quote the domain's DNS or HTTPS
+ * reply, a cache error the database (CASA 6.2.1).
  */
-import { createLogger } from '@sarvinbox/core';
 import { ipcMain } from 'electron';
 
 import { getDomainIdentityStore } from '../services/domain-identity-store';
 import {
-  getSenderIdentityPolicy,
   getSenderIdentityService,
   lookupDomain,
   setSenderIdentityPolicy,
 } from '../services/sender-identity-service';
 import { getStorage } from '../shared';
-
-const logger = createLogger('identity-handlers');
-
-const fail = (error: unknown) => ({ success: false as const, error: (error as Error)?.message ?? String(error) });
+import { ipcFailure } from '../utils/ipc-failure';
 
 export function registerIdentityHandlers(): void {
   ipcMain.handle('identity:getSender', async (_event, address: string) => {
@@ -35,21 +34,23 @@ export function registerIdentityHandlers(): void {
       }
       return { success: true, data: getSenderIdentityService().getForAddress(address, contactPhoto) };
     } catch (error) {
-      logger.error('identity:getSender failed:', error);
-      return fail(error);
+      return ipcFailure('identity:getSender', error, "Could not load the sender's picture.");
     }
   });
 
-  ipcMain.handle('identity:getPolicy', async () => {
-    try { return { success: true, data: getSenderIdentityPolicy() }; } catch (error) { return fail(error); }
-  });
+  // `identity:getPolicy` was removed in 1.5.4: nothing in the app called it,
+  // and an unused channel is surface the window could still reach.
 
   ipcMain.handle('identity:setPolicy', async (_event, policy: unknown) => {
-    try { return { success: true, data: setSenderIdentityPolicy(policy) }; } catch (error) { return fail(error); }
+    try { return { success: true, data: setSenderIdentityPolicy(policy) }; } catch (error) {
+      return ipcFailure('identity:setPolicy', error, 'Could not save the sender picture settings.');
+    }
   });
 
   ipcMain.handle('identity:list', async (_event, limit?: number) => {
-    try { return { success: true, data: getDomainIdentityStore().list(typeof limit === 'number' ? limit : 200) }; } catch (error) { return fail(error); }
+    try { return { success: true, data: getDomainIdentityStore().list(typeof limit === 'number' ? limit : 200) }; } catch (error) {
+      return ipcFailure('identity:list', error, 'Could not load the saved sender pictures.');
+    }
   });
 
   // The Security page's "Refresh". The domain comes from the renderer, so it
@@ -59,16 +60,17 @@ export function registerIdentityHandlers(): void {
   ipcMain.handle('identity:refresh', async (_event, raw: unknown) => {
     try {
       const domain = lookupDomain(raw);
-      if (!domain) return fail(new Error('Not a domain that can be looked up'));
+      if (!domain) return { success: false, error: 'Not a domain that can be looked up' };
       await getSenderIdentityService().refreshAllowed(domain);
       return { success: true, data: getDomainIdentityStore().get(domain) };
     } catch (error) {
-      logger.error('identity:refresh failed:', error);
-      return fail(error);
+      return ipcFailure('identity:refresh', error, "Could not refresh this domain's sender picture.");
     }
   });
 
   ipcMain.handle('identity:forget', async (_event, domain: string) => {
-    try { getDomainIdentityStore().forget(domain); return { success: true }; } catch (error) { return fail(error); }
+    try { getDomainIdentityStore().forget(domain); return { success: true }; } catch (error) {
+      return ipcFailure('identity:forget', error, "Could not remove this domain's saved sender picture.");
+    }
   });
 }

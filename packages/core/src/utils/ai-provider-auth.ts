@@ -76,6 +76,22 @@ export const AI_ENDPOINT_REFUSALS: Readonly<Record<AIEndpointRefusal, string>> =
 export const AI_KEY_REENTRY_MESSAGE =
   'Your saved API key for this AI provider was stored before keys were tied to one address. Enter it again in Settings → AI.';
 
+/**
+ * What the user is told when main refuses a saved API key at an address other
+ * than the one it was saved for. Fixed words: the addresses are not repeated
+ * back to the window.
+ */
+export const AI_KEY_ORIGIN_MISMATCH_MESSAGE =
+  'Your saved API key for this AI provider was saved for a different address. Enter it again in Settings → AI to use this address.';
+
+/**
+ * What the user is told when the saved API keys cannot be read right now (the
+ * system keychain is locked or not ready yet). Nothing is sent meanwhile: a
+ * request without its key would still carry the mail.
+ */
+export const AI_KEY_UNAVAILABLE_MESSAGE =
+  'Sarv Inbox cannot read your saved AI keys right now, so nothing was sent to the AI provider. Unlock your keychain, or try again in a moment.';
+
 export type AIEndpointCheck =
   | { ok: true; url: URL; origin: string }
   | { ok: false; reason: AIEndpointRefusal; message: string };

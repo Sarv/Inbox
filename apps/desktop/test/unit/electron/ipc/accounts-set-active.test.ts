@@ -179,7 +179,8 @@ describe('accounts:setActive — transactional: a failure leaves main where it w
   // anything) or as "not configured" with the pointer already moved.
   it('refuses when the registry cannot be read', async () => {
     h.registryThrows = true;
-    await expect(setActive('acct-b')).resolves.toEqual({ success: false, error: 'addon failed to load' });
+    // Changed deliberately (CASA 6.2.1): this used to return the error's message.
+    await expect(setActive('acct-b')).resolves.toEqual({ success: false, error: 'Could not switch to that account. Try again.' });
     expect(h.ensure).not.toHaveBeenCalled();
     expect(h.calls).toEqual([]);
     expectStillOnA();
@@ -191,7 +192,8 @@ describe('accounts:setActive — transactional: a failure leaves main where it w
   it('treats a runtime that cannot be opened as a failure, before the pointer moves', async () => {
     h.ensure.mockResolvedValueOnce(null);
     const res = await setActive('acct-b');
-    expect(res).toMatchObject({ success: false, error: expect.stringMatching(/could not be opened/) });
+    // A UserFacingError's words and code (CASA 6.2.1): the window may show it and retry later.
+    expect(res).toEqual({ success: false, error: 'That account could not be opened right now. Try again in a moment.', code: 'ACCOUNT_UNAVAILABLE' });
     expect(h.calls).toEqual([]);
     expectStillOnA();
   });
@@ -201,7 +203,8 @@ describe('accounts:setActive — transactional: a failure leaves main where it w
   // and its actions went into acct-b's database.
   it('leaves the pointer alone when opening throws', async () => {
     h.ensure.mockRejectedValueOnce(new Error('SQLITE_CANTOPEN'));
-    await expect(setActive('acct-b')).resolves.toEqual({ success: false, error: 'SQLITE_CANTOPEN' });
+    // Changed deliberately (CASA 6.2.1): this used to return the error's message.
+    await expect(setActive('acct-b')).resolves.toEqual({ success: false, error: 'Could not switch to that account. Try again.' });
     expect(h.calls).toEqual([]);
     expectStillOnA();
   });
@@ -210,7 +213,8 @@ describe('accounts:setActive — transactional: a failure leaves main where it w
   // told "failed", stayed on acct-a.
   it('puts the pointer and the outbox back when persisting the pointer throws', async () => {
     h.persist.mockImplementationOnce(() => { throw new Error('core DB is read-only'); });
-    await expect(setActive('acct-b')).resolves.toEqual({ success: false, error: 'core DB is read-only' });
+    // Changed deliberately (CASA 6.2.1): this used to return the error's message.
+    await expect(setActive('acct-b')).resolves.toEqual({ success: false, error: 'Could not switch to that account. Try again.' });
     expectStillOnA();
     expect(h.calls).toEqual(['open:acct-b', 'current:acct-b', 'current:acct-a', 'rebind:acct-a', 'pointer:acct-a']);
   });
@@ -219,7 +223,8 @@ describe('accounts:setActive — transactional: a failure leaves main where it w
   // acct-b, and the outbox draining the wrong account's queue.
   it('puts the pointer, the persisted pointer and the outbox back when the rebind throws', async () => {
     h.rebind.mockImplementationOnce(() => { h.calls.push(`rebind:${h.current}`); throw new Error('outbox wiring failed'); });
-    await expect(setActive('acct-b')).resolves.toEqual({ success: false, error: 'outbox wiring failed' });
+    // Changed deliberately (CASA 6.2.1): this used to return the error's message.
+    await expect(setActive('acct-b')).resolves.toEqual({ success: false, error: 'Could not switch to that account. Try again.' });
     expectStillOnA();
     expect(h.calls).toEqual(['open:acct-b', 'current:acct-b', 'pointer:acct-b', 'rebind:acct-b', 'current:acct-a', 'rebind:acct-a', 'pointer:acct-a']);
   });

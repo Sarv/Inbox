@@ -1,4 +1,4 @@
-import { AI_KEY_REENTRY_MESSAGE } from '@sarvinbox/core';
+import { AI_KEY_ORIGIN_MISMATCH_MESSAGE, AI_KEY_REENTRY_MESSAGE, AI_KEY_UNAVAILABLE_MESSAGE } from '@sarvinbox/core';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 /**
@@ -23,7 +23,7 @@ vi.mock('@sarvinbox/core', async (orig) => ({
 vi.mock('../../../../electron/services/ai-secret-store', () => ({ resolveAiKey: h.resolveAiKey }));
 vi.mock('../../../../electron/services/net-fetch', () => ({ chromiumFetch: h.fetch }));
 
-import { abortAiProviderFetch, proxyAiProviderFetch } from '../../../../electron/services/ai-provider-proxy';
+import { abortAiProviderFetch, AI_PROXY_NETWORK_MESSAGE, providerErrorBody, proxyAiProviderFetch } from '../../../../electron/services/ai-provider-proxy';
 
 const URL_OK = 'https://api.openai.com/v1/chat/completions';
 const request = (over: Record<string, unknown> = {}) => ({
@@ -68,10 +68,21 @@ describe('proxyAiProviderFetch', () => {
   it('refuses a mismatched origin with a re-enter message, without any request', async () => {
     h.resolveAiKey.mockResolvedValue({ status: 'origin-mismatch', boundOrigin: 'https://api.openai.com' });
     const res = await proxyAiProviderFetch(request({ url: 'https://evil.example/v1/chat/completions' }));
-    expect(res).toEqual({
-      ok: false, reason: 'origin-mismatch',
-      error: 'Your saved API key is for https://api.openai.com. Re-enter your API key to use https://evil.example.',
-    });
+    // Changed deliberately (CASA 6.2.1): the sentence used to name both
+    // addresses; it is fixed words now, and the addresses stay in main.
+    expect(res).toEqual({ ok: false, reason: 'origin-mismatch', error: AI_KEY_ORIGIN_MISMATCH_MESSAGE });
+    expect(JSON.stringify(res)).not.toContain('evil.example');
+    expect(h.fetch).not.toHaveBeenCalled();
+  });
+
+  // Fail closed: an unreadable vault is not "no key". Breaks: a locked
+  // keychain sends the request (and the mail in it) without the key, or the
+  // keychain's error text reaches the window.
+  it('refuses, without any request, when the saved keys cannot be read', async () => {
+    h.resolveAiKey.mockRejectedValue(new Error('AI secrets are encrypted but safeStorage is unavailable /Users/sentinel'));
+    const res = await proxyAiProviderFetch(request());
+    expect(res).toEqual({ ok: false, reason: 'key-unavailable', error: AI_KEY_UNAVAILABLE_MESSAGE });
+    expect(JSON.stringify(res)).not.toContain('sentinel');
     expect(h.fetch).not.toHaveBeenCalled();
   });
 
@@ -113,10 +124,34 @@ describe('proxyAiProviderFetch', () => {
       headers: { 'content-type': 'application/json', 'retry-after': '12', 'x-request-id': 'req-9', 'set-cookie': 'a=b', server: 'x' },
     }));
     const res = await proxyAiProviderFetch(request());
+    // Changed deliberately (CASA 6.2.1): an error response's body used to be
+    // the provider's own; it is the classified sentence now (see below).
     expect(res).toEqual({
       ok: true, status: 429, statusText: '', contentType: 'application/json',
-      headers: { 'retry-after': '12', 'x-request-id': 'req-9' }, body: '{}',
+      headers: { 'retry-after': '12', 'x-request-id': 'req-9' },
+      body: JSON.stringify({ error_description: 'The AI provider is rate-limiting requests.' }),
     });
+  });
+
+  // CASA 6.2.1. Breaks: a provider's error text (which can quote the request,
+  // the key's prefix, the account) reaches the window; or the window loses
+  // the code its Sarv CAI guidance and the credit verdict are read from.
+  it('passes on an error response as a known code and a fixed sentence, never the provider text', async () => {
+    h.fetch.mockResolvedValue(new Response(JSON.stringify({
+      error: { message: 'Incorrect API key provided: sk-SENTINEL. You exceeded your current quota.', type: 'insufficient_quota', code: 'insufficient_quota' },
+    }), { status: 429, statusText: 'Too Many SENTINEL', headers: { 'content-type': 'application/json; charset=utf-8' } }));
+    const res = await proxyAiProviderFetch(request());
+    expect(res).toMatchObject({ ok: true, status: 429, statusText: '', contentType: 'application/json' });
+    expect(JSON.parse((res as { body: string }).body)).toEqual({
+      error: 'insufficient_quota',
+      error_description: 'AI provider is out of credits (or billing needs attention). Add credits / update billing, then re-test the provider.',
+    });
+    expect(JSON.stringify(res)).not.toContain('SENTINEL');
+  });
+
+  it('keeps a successful body as the provider sent it', async () => {
+    h.fetch.mockResolvedValue(new Response('{"choices":[{"message":{"content":"Hi SENTINEL"}}]}', { status: 200, statusText: 'OK', headers: { 'content-type': 'application/json' } }));
+    expect(await proxyAiProviderFetch(request())).toMatchObject({ ok: true, status: 200, statusText: 'OK', body: '{"choices":[{"message":{"content":"Hi SENTINEL"}}]}' });
   });
 
   // Breaks: a saved-key request is sent with a Sarv sign-in, or a request that
@@ -134,17 +169,37 @@ describe('proxyAiProviderFetch', () => {
   // Transient: the renderer's retry logic must see a fetch-style failure.
   // Breaks: a fetch error quoting renderer text (an invalid header value with
   // a CR/LF in it) is written to app.log as separate, forged lines.
-  it('logs a failed request on one line, whatever the error quotes', async () => {
+  // Changed deliberately (CASA 6.2.1): the line used to quote the error's
+  // message (made one line); it carries the class and code only now.
+  it('logs a failed request on one line, without what the error quotes', async () => {
     h.fetch.mockRejectedValueOnce(new TypeError('Headers.append: "v\r\n[2026-10-12T10:00:00.000Z] [INFO] [main] forged" is an invalid header value.'));
-    await proxyAiProviderFetch(request());
-    const line = String(h.warn.mock.calls.at(-1)?.[0]);
-    expect(line).not.toMatch(/[\r\n]/);
-    expect(line).toContain('v\\r\\n[2026-10-12T10:00:00.000Z]');
+    const res = await proxyAiProviderFetch(request());
+    const call = h.warn.mock.calls.at(-1) ?? [];
+    expect(String(call[0])).toBe('[AiProxy] request to https://api.openai.com failed');
+    expect(JSON.stringify(call)).not.toContain('forged');
+    expect(JSON.stringify(res)).not.toContain('forged');
   });
 
-  it('reports a network failure as such', async () => {
-    h.fetch.mockRejectedValue(new TypeError('fetch failed'));
-    expect(await proxyAiProviderFetch(request())).toEqual({ ok: false, reason: 'network', error: 'fetch failed' });
+  // Changed deliberately (CASA 6.2.1): this used to return the fetch error's message.
+  it('reports a network failure as such, in fixed words', async () => {
+    h.fetch.mockRejectedValue(new TypeError('getaddrinfo ENOTFOUND sentinel.internal'));
+    const res = await proxyAiProviderFetch(request());
+    expect(res).toEqual({ ok: false, reason: 'network', error: expect.any(String) });
+    expect(JSON.stringify(res)).not.toContain('sentinel');
+    h.fetch.mockRejectedValue(new TypeError('Failed to parse URL'));
+    expect(await proxyAiProviderFetch(request())).toEqual({ ok: false, reason: 'network', error: AI_PROXY_NETWORK_MESSAGE });
+  });
+
+  // Breaks: a huge hostile error body is scanned whole, or a known code past
+  // the scanned window turns into prose.
+  it('builds the error body from a bounded scan', () => {
+    const body = providerErrorBody(500, `{"pad":"${'x'.repeat(200_000)}","error":"insufficient_balance"}`);
+    // Not JSON once cut, so no code; the status still classifies.
+    expect(JSON.parse(body)).toEqual({ error_description: 'The AI provider returned a server error.' });
+    expect(JSON.parse(providerErrorBody(402, '{"error":"insufficient_balance","message":"Top up SENTINEL"}'))).toEqual({
+      error: 'insufficient_balance',
+      error_description: 'AI provider is out of credits (or billing needs attention). Add credits / update billing, then re-test the provider.',
+    });
   });
 
   // Breaks: a cancelled request keeps running (and spending) in main.

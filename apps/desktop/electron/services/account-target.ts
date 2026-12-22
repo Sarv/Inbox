@@ -1,4 +1,4 @@
-import { accountLogLabel, createLogger } from '@sarvinbox/core';
+import { accountLogLabel, createLogger, FAILURE_CODES, UserFacingError } from '@sarvinbox/core';
 
 import {
   getAllAccountRuntimes,
@@ -27,7 +27,7 @@ const logger = createLogger('account-target');
 export const ACCOUNT_UNAVAILABLE_MESSAGE = 'This account is not available right now.';
 
 /** The `code` of an {@link AccountUnavailableError}: what callers branch on, never the text. */
-export const ACCOUNT_UNAVAILABLE = 'ACCOUNT_UNAVAILABLE';
+export const ACCOUNT_UNAVAILABLE = FAILURE_CODES.ACCOUNT_UNAVAILABLE;
 
 /**
  * A named account that cannot be resolved. Typed and coded so a caller can
@@ -35,11 +35,15 @@ export const ACCOUNT_UNAVAILABLE = 'ACCOUNT_UNAVAILABLE';
  * message; it carries NO account id (not even as a property — a caller that
  * logs the error object whole would print it). A caller with a more specific
  * sentence (the Outbox: "the account this message is sent from") passes it.
+ *
+ * A {@link UserFacingError}: its words are fixed and written for the user, so
+ * an IPC answer (`ipcFailure`) and the handler safety net show them as they
+ * are, with the code, instead of a generic fallback.
  */
-export class AccountUnavailableError extends Error {
-  readonly code = ACCOUNT_UNAVAILABLE;
+export class AccountUnavailableError extends UserFacingError {
+  declare readonly code: typeof ACCOUNT_UNAVAILABLE;
   constructor(message: string = ACCOUNT_UNAVAILABLE_MESSAGE) {
-    super(message);
+    super(message, { code: ACCOUNT_UNAVAILABLE });
     this.name = 'AccountUnavailableError';
   }
 }
@@ -55,11 +59,18 @@ function accountUnavailable(accountId: string): AccountUnavailableError {
   return new AccountUnavailableError();
 }
 
-/** Resolve a download's owner once, without falling back from a named mailbox. */
+/** What {@link requireTargetAccountId} refuses with (fixed words, shown as written). */
+export const TARGET_ACCOUNT_UNAVAILABLE_MESSAGE = 'The attachment account is unavailable. Select its mailbox and try again.';
+
+/**
+ * Resolve a download's owner once, without falling back from a named mailbox.
+ * Refuses with an {@link AccountUnavailableError} (code ACCOUNT_UNAVAILABLE),
+ * so the window is told the sentence and the code, never a generic failure.
+ */
 export function requireTargetAccountId(accountId?: string): string {
   const target = accountId === undefined ? getCurrentAccountId() : accountId;
   if (typeof target !== 'string' || !target || !isRegisteredAccountId(target)) {
-    throw new Error('The attachment account is unavailable. Select its mailbox and try again.');
+    throw new AccountUnavailableError(TARGET_ACCOUNT_UNAVAILABLE_MESSAGE);
   }
   return target;
 }

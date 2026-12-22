@@ -1,6 +1,10 @@
+import { isUserFacingError } from '@sarvinbox/core/user-facing-error';
 import { describe, expect, it } from 'vitest';
 
-import { addLocalDays, dateInTimeZone, instantToWallClock, startOfLocalDate, wallClockToInstant } from '../../../../src/utils/local-calendar';
+import { addLocalDays, dateInTimeZone, instantToWallClock, isNonexistentLocalTimeError, NONEXISTENT_LOCAL_TIME, startOfLocalDate, validateTimeZone, wallClockToInstant } from '../../../../src/utils/local-calendar';
+
+/** The error `run` throws; fails the test when it throws nothing. */
+const thrown = (run: () => unknown): unknown => { try { run(); } catch (error) { return error; } throw new Error('Expected a throw'); };
 
 describe('local calendar timezone arithmetic', () => {
   it('round-trips a timezone independent of the machine', () => {
@@ -37,5 +41,34 @@ describe('local calendar timezone arithmetic', () => {
     expect(() => wallClockToInstant('2026-02-30T09:00', 'UTC')).toThrow();
     expect(() => wallClockToInstant('2026-02-20T25:00', 'UTC')).toThrow();
     expect(() => instantToWallClock(0, 'Not/AZone')).toThrow('Unsupported timezone');
+  });
+});
+
+// CASA 6.2.1: every refusal here reaches the calendar editor through IPC, so
+// it is a sentence written for the user (a UserFacingError). Code that steps
+// over a skipped local time branches on the code, never on the words. Breaks
+// if a refusal stops being shown, or the time zone a stranger's invitation
+// named is quoted back.
+describe('what a refused date or time says', () => {
+  it('marks a skipped local time with its code, as a sentence for the user', () => {
+    const skipped = thrown(() => wallClockToInstant('2026-03-08T02:30', 'America/New_York'));
+    expect(isNonexistentLocalTimeError(skipped)).toBe(true);
+    expect((skipped as { code?: string }).code).toBe(NONEXISTENT_LOCAL_TIME);
+    expect(isUserFacingError(skipped)).toBe(true);
+    expect(isNonexistentLocalTimeError(new Error('That local time does not exist'))).toBe(false);
+    expect(isNonexistentLocalTimeError(null)).toBe(false);
+  });
+
+  it('refuses an unknown time zone without quoting it', () => {
+    const unknown = thrown(() => validateTimeZone('Sentinel/Zone'));
+    expect(isUserFacingError(unknown)).toBe(true);
+    expect((unknown as Error).message).not.toContain('Sentinel');
+    expect(() => validateTimeZone('x'.repeat(101))).toThrow('Choose a valid timezone.');
+  });
+
+  it('words an invalid date for the user', () => {
+    const invalid = thrown(() => addLocalDays('2026-02-30', 1));
+    expect(isUserFacingError(invalid)).toBe(true);
+    expect((invalid as Error).message).toBe('Invalid calendar date.');
   });
 });

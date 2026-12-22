@@ -19,9 +19,12 @@
  *
  * So a deferred condition THROWS this, and callers treat any throw as transient.
  *
- * The message text matters: the renderer's store scans body-fetch error text for
- * "not found" / "deleted" / "moved" / "no such message" / "invalid uid" to decide
- * whether a message looks gone from the server. Never put those words in here.
+ * Callers branch on the CODE (`isDeferredFetchError`,
+ * `isRetryableBodyFetchFailure`), never the words: since 1.5.4 the desktop's
+ * emails:fetchBody tells the window `retryable` / `maybeGone` as flags and
+ * never sends this text. The wording still keeps clear of "not found" /
+ * "deleted" / "moved" / "no such message" / "invalid uid", which an older
+ * reader took to mean "gone from the server".
  */
 
 export const BODY_FETCH_DEFERRED = 'BODY_FETCH_DEFERRED';
@@ -41,4 +44,29 @@ export function createDeferredFetchError(reason: string): DeferredFetchError {
 /** True when `err` is a deferred-fetch signal — i.e. retry, never a strike. */
 export function isDeferredFetchError(err: unknown): boolean {
   return (err as { code?: string } | null)?.code === BODY_FETCH_DEFERRED;
+}
+
+/**
+ * The code of the error a waiting body fetch gets when the engine drops it from
+ * a full queue to make room for a newer, user-started one.
+ */
+export const BODY_FETCH_QUEUE_FULL = 'BODY_FETCH_QUEUE_FULL';
+
+/** The "dropped from a full queue" error: nothing was asked of the server. */
+export function createQueueFullError(): Error & { code: string } {
+  return Object.assign(new Error('Queue full'), { code: BODY_FETCH_QUEUE_FULL });
+}
+
+/**
+ * True when a body fetch got NO answer about the message — deferred, or dropped
+ * from a full queue — so the caller asks again instead of remembering a failure.
+ * The IPC answer carries this as a flag (`retryable`), so the window decides
+ * from it rather than from the error's words.
+ *
+ * Kept apart from {@link isDeferredFetchError} on purpose: the body re-heal
+ * scheduler puts a deferral straight back on its queue, which must not loop on
+ * a queue that stays full.
+ */
+export function isRetryableBodyFetchFailure(err: unknown): boolean {
+  return isDeferredFetchError(err) || (err as { code?: string } | null)?.code === BODY_FETCH_QUEUE_FULL;
 }

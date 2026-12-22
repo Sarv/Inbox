@@ -40,6 +40,7 @@ import {
   createLogger,
   escapeHtml,
   addressTokens,
+  type AIEndpointRefusal,
   type AIProviderConfig,
   type ContactType,
   type FolderLabelMode,
@@ -59,13 +60,14 @@ import { logUserAction } from '../ipc/agent-handlers';
 import { newDraftMessageId, saveDraftToIMAP } from '../ipc/draft-handlers';
 import { sendEmailFromMain, appendSentCopy } from '../ipc/smtp-handlers';
 import { getStorage, getAllAccountRuntimes, getAccountRuntime, getSyncEngine, getSyncEngineForStorage, getAccountIdForStorage, getMainWindow, getSmtpClient, findStorageForEmail, getAICategorizationService } from '../shared';
+import { ipcFailure } from '../utils/ipc-failure';
 
 import { registryAccountEmail, resolveAccountEmail, resolveAccountIdentity } from './accounts-registry';
 import { loadAgentConfig } from './agent-config-store';
 import { ensureBundledAgentPrompts, readBundledAgentPrompt } from './agent-prompt-defaults';
 import { getAutoBacklogCap } from './ai-backlog-cap';
 import { decideAIErrorPolicy } from './ai-error-policy';
-import { isAIEndpointRefusedError, prepareAIProviderConfig, reportAIConfigRefused, reportAIEndpointRefused, type AIEndpointRefusedError } from './ai-provider-config';
+import { aiRefusalSentence, isAIEndpointRefusedError, prepareAIProviderConfig, reportAIConfigRefused, reportAIEndpointRefused, type AIEndpointRefusedError } from './ai-provider-config';
 import { runClassificationMutation } from './classification-actions';
 import { refreshContactClassifications, startContactClassificationRefresh, stopContactClassificationRefresh } from './contact-classification-service';
 import { getMeta, setMeta } from './core-db';
@@ -73,6 +75,7 @@ import { filterAiVerdict } from './filter-ai-skip';
 import { ensureGmailLabelColor, renameGmailLabel, deleteGmailLabelsUnder } from './gmail-label-api';
 import { chromiumFetch } from './net-fetch';
 import { notifyNewMail } from './notification-service';
+import { oauthSignInLogLabel } from './oauth-log-label';
 import { getValidAccessToken } from './oauth-service';
 import { getAccount as getOAuthAccount, listAccounts } from './oauth-token-store';
 import { savePipelineAIConfig, loadPipelineAIConfigSync, clearPipelineAIConfig } from './pipeline-ai-config-store';
@@ -107,12 +110,6 @@ const logger = createLogger('unified-pipeline-service');
 const traceEnabled = (): boolean => logger.isLevelEnabled('trace');
 
 /**
- * Route core's LLM calls through Chromium's network stack (see net-fetch.ts) so
- * an internal gateway with an incomplete cert chain resolves in the main process
- * just like it does in the renderer. Applied wherever the pipeline's aiConfig is
- * (re)assigned. Idempotent — safe to call on an already-wrapped config.
- */
-/**
  * Bring the last renderer-pushed AI config back after a main restart, with its
  * saved key filled in from the vault. Skipped if a config arrived meanwhile.
  *
@@ -126,15 +123,20 @@ async function restorePersistedAIConfig(persisted: AIProviderConfig): Promise<vo
   } catch (error) {
     // The renderer's own push is authoritative: never report over it.
     if (aiConfig || aiConfigPushed) return;
-    if (isAIEndpointRefusedError(error)) refuseAIConfig(error);
-    else logger.error('[Pipeline] could not restore the saved AI config:', errorDiagnostic(error));
+    if (isAIEndpointRefusedError(error)) {
+      refuseAIConfig(error);
+      // The saved key could not be read for now: try this config again.
+      if (isTransientKeyRefusal(error)) scheduleAIKeyRetry(persisted, aiConfigPushes);
+    } else {
+      logger.error('[Pipeline] could not restore the saved AI config:', errorDiagnostic(error));
+    }
     return;
   }
   // A push that arrived meanwhile wins — including one main refused, which
   // leaves aiConfig empty on purpose: the provider the user switched away
   // from must not come back from disk.
   if (aiConfig || aiConfigPushed) return;
-  aiConfig = prepared;
+  aiConfig = withChromiumFetch(prepared);
   logger.info(`[Pipeline] AI config restored from disk (${persisted.type}/${persisted.model})`);
   emitAiPipelineStatus();
   // If that config is OAuth-backed but its account was removed in a PREVIOUS
@@ -147,6 +149,17 @@ async function restorePersistedAIConfig(persisted: AIProviderConfig): Promise<vo
   });
 }
 
+/**
+ * Route core's LLM calls through Chromium's network stack (see net-fetch.ts) so
+ * an internal gateway with an incomplete cert chain resolves in the main process
+ * just like it does in the renderer. Applied wherever the pipeline's aiConfig is
+ * (re)assigned — the renderer's push, the restore from disk, init and
+ * `updatePipelineAIConfig` — so the categorizer, the auto-drafter and the Inbox
+ * Agent (`getPipelineAIConfig`) all call the provider the same way. Idempotent:
+ * safe to call on an already-wrapped config.
+ */
+function withChromiumFetch(config: AIProviderConfig): AIProviderConfig;
+function withChromiumFetch(config: AIProviderConfig | null): AIProviderConfig | null;
 function withChromiumFetch(config: AIProviderConfig | null): AIProviderConfig | null {
   return config ? { ...config, fetchImpl: chromiumFetch } : null;
 }
@@ -449,13 +462,101 @@ let aiConfigPushes = 0;
  * the channel its "AI inactive / Fix" banner already listens to, and is kept
  * as the last AI error for the diagnostic snapshot.
  */
+/**
+ * The refusals that are about the provider's ADDRESS (AI_ENDPOINT_REFUSALS).
+ * Only these make the saved config one never to bring back after a restart. A
+ * refusal about the key (a keychain locked for now, a key to enter again) says
+ * nothing about the config, and clearing on it would delete a working setup
+ * because the keychain was briefly unreadable. A positive list on purpose: a
+ * reason added later keeps the saved config until someone lists it here.
+ */
+const ADDRESS_REFUSALS: ReadonlySet<string> = new Set(['invalid', 'insecure', 'credentials'] satisfies AIEndpointRefusal[]);
+
 function refuseAIConfig(error: AIEndpointRefusedError): void {
   aiConfig = null;
-  lastAIErrorReason = error.message;
+  lastAIErrorReason = aiRefusalSentence(error.reason);
   // The reason, not the message: the message describes the address it refused.
   logger.warn(`[Pipeline] AI provider refused — background AI is off until it is fixed: ${error.reason}`);
   emitAiPipelineStatus();
   reportAIEndpointRefused(error);
+}
+
+/**
+ * The one refusal that says nothing lasting: the saved key could not be READ
+ * right now (a keychain locked or not ready yet, the core DB busy). Its
+ * sentence says "try again in a moment", so main does: the config is kept and
+ * tried again on {@link AI_KEY_RETRY_DELAYS_MS} (a bounded backoff, so a
+ * keychain that stays locked is not asked forever). Every other refusal is
+ * about the address or the key itself, and only the user can fix those.
+ */
+function isTransientKeyRefusal(error: AIEndpointRefusedError): boolean {
+  return error.reason === 'key-unavailable';
+}
+
+/** When a config refused for an unreadable key is tried again: about 19 minutes in all, then left to the user. */
+export const AI_KEY_RETRY_DELAYS_MS: readonly number[] = Object.freeze([15_000, 30_000, 60_000, 120_000, 300_000, 600_000]);
+
+let aiKeyRetryTimer: ReturnType<typeof setTimeout> | null = null;
+
+function cancelAIKeyRetry(): void {
+  if (aiKeyRetryTimer) { clearTimeout(aiKeyRetryTimer); aiKeyRetryTimer = null; }
+}
+
+/**
+ * Try `config` again later — the RAW config (the renderer's push, or the one
+ * restored from disk), for the push `push` it belongs to. A newer push, or
+ * "no provider", bumps `aiConfigPushes`, and this retry then does nothing:
+ * what the renderer wants now wins.
+ */
+function scheduleAIKeyRetry(config: AIProviderConfig, push: number, attempt = 0): void {
+  // An older push answered late: the newer one owns the retry, if any.
+  if (push !== aiConfigPushes) return;
+  cancelAIKeyRetry();
+  const delay = AI_KEY_RETRY_DELAYS_MS[attempt];
+  if (delay === undefined) {
+    logger.warn(`[Pipeline] the saved AI key still cannot be read after ${attempt} tries — background AI stays off until the provider is saved again`);
+    return;
+  }
+  aiKeyRetryTimer = setTimeout(() => { aiKeyRetryTimer = null; void retryAIKey(config, push, attempt); }, delay);
+  aiKeyRetryTimer.unref?.();
+}
+
+async function retryAIKey(config: AIProviderConfig, push: number, attempt: number): Promise<void> {
+  const current = () => push === aiConfigPushes && !aiConfig;
+  if (!current()) return;
+  let prepared: AIProviderConfig;
+  try {
+    prepared = await prepareAIProviderConfig(config);
+  } catch (error) {
+    if (!current()) return;
+    if (isAIEndpointRefusedError(error) && isTransientKeyRefusal(error)) {
+      scheduleAIKeyRetry(config, push, attempt + 1);
+      return;
+    }
+    // Readable now, and refused for good (another reason): say so, and stop.
+    if (isAIEndpointRefusedError(error)) refuseAIConfig(error);
+    else logger.error('[Pipeline] could not set up the AI provider on retry:', errorDiagnostic(error));
+    return;
+  }
+  if (!current()) return;
+  logger.info(`[Pipeline] the saved AI key can be read again — background AI is back on (${config.type}/${config.model})`);
+  applyPreparedAIConfig(config, prepared);
+}
+
+/**
+ * Use `prepared` (its key filled in, its bearer attached) from now on, and save
+ * the RAW `config` for the next launch. A fresh config lifts any terminal-error
+ * pause: the user (re)configured the provider, or its key became readable.
+ */
+function applyPreparedAIConfig(config: AIProviderConfig, prepared: AIProviderConfig): void {
+  cancelAIKeyRetry();
+  aiConfig = withChromiumFetch(prepared);
+  // Mirror the RAW (pre-bearer, serializable) config to disk so a later main
+  // restart can restore it without the renderer re-pushing. Best-effort.
+  void savePipelineAIConfig(config);
+  aiPausedUntil = 0;
+  lastAIErrorReason = '';
+  emitAiPipelineStatus();
 }
 
 /**
@@ -537,7 +638,7 @@ export function getPipelineUserName(): string {
 /**
  * Get the AI provider config the pipeline is using (null when not
  * configured). aiConfig itself is module-local — external consumers
- * (agent:draftReply) must go through this getter.
+ * (the Inbox Agent) must go through this getter.
  */
 export function getPipelineAIConfig(): AIProviderConfig | null {
   return aiConfig;
@@ -592,7 +693,8 @@ export async function disablePipelineAIIfProviderRemoved(): Promise<boolean> {
     try { await clearPipelineAIConfig(); } catch { /* best-effort */ }
   }
   const gone = liveGone ? live! : saved!;
-  logger.warn(`[Pipeline] AI provider ${gone.provider}:${gone.email} was removed — disabling AI until a provider is reconnected`);
+  // The sign-in's label, never its address (CLAUDE.md, Logging).
+  logger.warn(`[Pipeline] AI provider ${oauthSignInLogLabel(gone.provider, gone.email)} was removed — disabling AI until a provider is reconnected`);
   emitAiPipelineStatus();
   return true;
 }
@@ -609,10 +711,9 @@ function forgetPipelineAIConfig(): void {
   // not come back after this.
   aiConfigPushed = true;
   aiConfigPushes++;
-  // The manual and timed categorization runs hold their own copy of the provider.
-  const categorization = getAICategorizationService();
-  categorization?.stop();
-  categorization?.stopAutoProcess();
+  cancelAIKeyRetry();
+  // The manual categorization run holds its own copy of the provider.
+  getAICategorizationService()?.stop();
   if (!aiConfig) return;
   dropLiveAIConfig();
   logger.info('[Pipeline] no AI provider configured — background AI is off');
@@ -846,7 +947,7 @@ export function initializeUnifiedPipeline(
   // background account's email is scored against the active account's
   // reply/read/thread history, yielding a wrong priority_score/tier. Mirrors the
   // categorization callbacks. Falls back to the active account when no email is
-  // being processed (e.g. the getIntelligence() IPC re-score handlers).
+  // being processed.
   intelligence = new BehaviorIntelligence({
     userEmail,
     userName,
@@ -874,7 +975,7 @@ export function initializeUnifiedPipeline(
   // index-only (milliseconds); the precise eligible/done figures follow from the
   // first poll tick, off the startup critical path.
   const pStats = repos.agent.getPipelineStatsLite();
-  logger.info(`[Pipeline] Initialized — event+30s poll | emails: total=${pStats.totalEmails} ext_status_pending=${pStats.extractionStatusPending} agent_status_pending=${pStats.agentStatusPending} | hasAI=${!!aiConfig} | userEmail="${userEmail}"`);
+  logger.info(`[Pipeline] Initialized — event+30s poll | emails: total=${pStats.totalEmails} ext_status_pending=${pStats.extractionStatusPending} agent_status_pending=${pStats.agentStatusPending} | hasAI=${!!aiConfig} | userEmail=${userEmail ? 'known' : 'none'}`);
 
   // DEFER the heavy learning (backfill + classify + sender-memory build) OFF the
   // init critical path. These are synchronous better-sqlite3 passes that take
@@ -932,7 +1033,7 @@ export function initializeUnifiedPipeline(
         const email = serviceConfig.userEmail || resolveAccountEmail(storage);
         if (email) {
           serviceConfig.userEmail = email;
-          logger.info(`[Pipeline] Post-sync userEmail: ${email}`);
+          logger.info('[Pipeline] Post-sync: the account\'s address is known now');
           const cl = refreshContactClassifications(email, true);
           if (cl > 0) logger.info(`[Pipeline] Classified ${cl} contacts`);
           const m = repos.agent.buildAllSenderMemories(email);
@@ -944,7 +1045,6 @@ export function initializeUnifiedPipeline(
 }
 
 export function getUnifiedPipeline(): UnifiedPipeline | null { return pipeline; }
-export function getIntelligence(): BehaviorIntelligence | null { return intelligence; }
 
 export function updatePipelineAIConfig(config: AIProviderConfig): void { aiConfig = withChromiumFetch(config); emitAiPipelineStatus(); }
 
@@ -2243,14 +2343,16 @@ async function resolveGmailToken(accountId: string | null): Promise<string | nul
     }
     const grant = (await listAccounts()).find((a) => a.provider === 'gmail' && a.email?.toLowerCase() === email);
     if (!grant) {
-      if (traceEnabled()) logger.trace(`[Pipeline] resolveGmailToken: no gmail OAuth grant for ${email} → plain labels`);
+      if (traceEnabled()) logger.trace(`[Pipeline] resolveGmailToken: no gmail OAuth grant for acct=${accountLogLabel(accountId)} → plain labels`);
       return null;
     }
+    // The account's label, never the grant's address (CLAUDE.md, Logging): it
+    // is the label this account's sync and mirror lines carry.
     const token = await getValidAccessToken('gmail' as any, grant.email).catch((e) => {
-      logger.warn(`[Pipeline] resolveGmailToken: token fetch failed for ${grant.email}:`, failureCause(e));
+      logger.warn(`[Pipeline] resolveGmailToken: token fetch failed for acct=${accountLogLabel(accountId)}:`, failureCause(e));
       return null;
     });
-    if (traceEnabled()) logger.trace(`[Pipeline] resolveGmailToken: token=${token ? 'yes' : 'no'} (${grant.email})`);
+    if (traceEnabled()) logger.trace(`[Pipeline] resolveGmailToken: token=${token ? 'yes' : 'no'} (acct=${accountLogLabel(accountId)})`);
     return token;
   } catch (e) {
     logger.warn('[Pipeline] resolveGmailToken error:', failureCause(e));
@@ -2358,7 +2460,8 @@ const mirrorDeferrals = new LogAggregator<number>({
     .join(' | '),
 });
 
-const noteMirrorDeferred = (acct: string, uid: number): void => mirrorDeferrals.note(acct, uid);
+// Keyed by the account's label, so the summary line never spells out an address.
+const noteMirrorDeferred = (acct: string, uid: number): void => mirrorDeferrals.note(accountLogLabel(acct), uid);
 
 /** Mirror one email's categories onto ITS OWN account's server. Exported only
  *  so the per-account Gmail-token tests can drive it directly. */
@@ -2935,9 +3038,11 @@ function startPollingTrigger(): void {
       for (const e of pendingAgent) {
         if (!processingLock.has(e.id)) {
           // Per-email, every tick: TRACE only (SARV_LOG_LEVEL=trace), never an
-          // INFO line naming each sender (CASA L-7). With no live provider this
-          // is a local-score-only finalize pass, not an AI run.
-          if (traceEnabled()) logger.trace(`[Pipeline:Poll] P2 start${aiConfig ? '' : ' (no-AI finalize)'}: ${e.id} from=${e.fromAddress}`);
+          // INFO line naming each sender (CASA L-7), and the id only: not the
+          // sender's address even at TRACE, which a user can switch on and then
+          // attach. With no live provider this is a local-score-only finalize
+          // pass, not an AI run.
+          if (traceEnabled()) logger.trace(`[Pipeline:Poll] P2 start${aiConfig ? '' : ' (no-AI finalize)'}: ${e.id}`);
           processingLock.add(e.id);
           runPipeline2(e.id, storage).finally(() => processingLock.delete(e.id));
         }
@@ -3073,7 +3178,7 @@ function registerPipelineIPC(): void {
       const diag = getCategoryLabelDiag();
       return { success: true, data: { provisioned: prov.created, labeled: back.labeled, accounts: back.accounts || prov.accounts, ...diag } };
     } catch (error) {
-      return { success: false, error: (error as Error).message };
+      return ipcFailure('pipeline:syncCategoryLabels', error, 'Could not label your recent mail.');
     }
   });
 
@@ -3083,7 +3188,7 @@ function registerPipelineIPC(): void {
       const data = await removeAllCategoryLabels();
       return { success: true, data };
     } catch (error) {
-      return { success: false, error: (error as Error).message };
+      return ipcFailure('pipeline:removeCategoryLabels', error, 'Could not remove the Sarv Inbox labels.');
     }
   });
 
@@ -3129,27 +3234,27 @@ function registerPipelineIPC(): void {
     } catch (error) {
       if (isAIEndpointRefusedError(error)) {
         refuseAIConfig(error);
-        // Nor is a refused provider the one to bring back after a restart.
-        void clearPipelineAIConfig().catch((e: Error) => logger.warn(`[Pipeline] could not clear the saved AI config: ${failureCause(e)}`));
-        return { success: false, error: error.message };
+        // Nor is a refused address the one to bring back after a restart. Any
+        // other refusal leaves the saved config where it is.
+        if (ADDRESS_REFUSALS.has(error.reason)) {
+          void clearPipelineAIConfig().catch((e: Error) => logger.warn(`[Pipeline] could not clear the saved AI config: ${failureCause(e)}`));
+        }
+        // A key that could not be READ right now is tried again (bounded): the
+        // renderer re-pushes only when main reports a change, and nothing
+        // reports one when the keychain becomes readable.
+        if (isTransientKeyRefusal(error)) scheduleAIKeyRetry(config, push);
+        return { success: false, error: aiRefusalSentence(error.reason) };
       }
-      logger.error('[Pipeline] AI config could not be prepared:', errorDiagnostic(error));
-      return { success: false, error: (error as Error).message };
+      return ipcFailure('pipeline:setAIConfig', error, 'Could not set up the AI provider.');
     }
     if (push !== aiConfigPushes) return overtaken;
-    aiConfig = prepared;
-    // Mirror the RAW (pre-bearer, serializable) config to disk so a later main
-    // restart can restore it without the renderer re-pushing. Best-effort.
-    void savePipelineAIConfig(config);
-    const authMode = aiConfig.resolveBearer ? 'oauth' : 'apiKey';
+    const authMode = prepared.resolveBearer ? 'oauth' : 'apiKey';
     logger.info(
       `[Pipeline] AI config set: ${config.type}/${config.model} (auth=${authMode})`,
     );
     // A fresh config means the user (re)configured / re-signed-in the provider —
     // lift any terminal-error pause and let categorization resume immediately.
-    aiPausedUntil = 0;
-    lastAIErrorReason = '';
-    emitAiPipelineStatus();
+    applyPreparedAIConfig(config, prepared);
     return { success: true };
   });
 

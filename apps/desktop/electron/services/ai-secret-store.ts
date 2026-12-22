@@ -26,10 +26,10 @@
 import { promises as fs, renameSync } from 'fs';
 import { join } from 'path';
 
-import { aiEndpointOrigin, checkAIEndpoint, createLogger, defaultAIEndpointOrigin } from '@sarvinbox/core';
+import { aiEndpointOrigin, checkAIEndpoint, createLogger, defaultAIEndpointOrigin, errorDiagnostic, UserFacingError } from '@sarvinbox/core';
 import { app } from 'electron';
 
-import { getBlob, setBlob } from './core-db';
+import { getBlob, readBlob, setBlob } from './core-db';
 import { isOsBackedEncryption } from './os-encryption';
 import { isEncryptedEnvelope, noteFirstUnseal, sealJson, openJson, type EnvelopeErrors } from './safe-storage-envelope';
 import { createWriteQueue } from './write-queue';
@@ -73,25 +73,55 @@ function deserialize(buf: Buffer): Vault {
   return vault;
 }
 
+/**
+ * The legacy `ai-secrets.json`, migrated into the core DB: seed the blob FIRST
+ * (the exact bytes), then rename the file aside for the startup cleanup. Null
+ * when there is no file. THROWS when the file is there but cannot be read or
+ * opened right now (an ENC1 file while the keychain is locked, a read error):
+ * a file that cannot be read is not a file with no keys.
+ */
+async function migrateLegacyVault(): Promise<Vault | null> {
+  let buf: Buffer;
+  try {
+    buf = await fs.readFile(legacyPath());
+  } catch (err: any) {
+    if (err?.code === 'ENOENT') return null;
+    throw err;
+  }
+  const vault = deserialize(buf) || {};
+  setBlob(BLOB_KEY, buf);
+  try { renameSync(legacyPath(), `${legacyPath()}.premigrated`); } catch { /* keep original */ }
+  logger.info('[AiSecrets] migrated ai-secrets.json into the core DB');
+  return vault;
+}
+
 async function readVault(): Promise<Vault> {
   const blob = getBlob(BLOB_KEY);
   if (blob) {
     try { return deserialize(blob) || {}; }
-    catch (e) { logger.error('[AiSecrets] blob decode failed:', e); return {}; }
+    catch (e) { logger.error('[AiSecrets] blob decode failed:', errorDiagnostic(e)); return {}; }
   }
-  // No blob yet → migrate a legacy file if present. Seed the blob FIRST, then
-  // rename the file aside for the startup cleanup.
+  // No blob yet → migrate a legacy file if present.
   try {
-    const buf = await fs.readFile(legacyPath());
-    const vault = deserialize(buf) || {};
-    setBlob(BLOB_KEY, buf);
-    try { renameSync(legacyPath(), `${legacyPath()}.premigrated`); } catch { /* keep original */ }
-    logger.info('[AiSecrets] migrated ai-secrets.json into the core DB');
-    return vault;
-  } catch (err: any) {
-    if (err?.code !== 'ENOENT') logger.error('[AiSecrets] read failed:', err);
+    return (await migrateLegacyVault()) ?? {};
+  } catch (err) {
+    logger.error('[AiSecrets] read failed:', errorDiagnostic(err));
     return {};
   }
+}
+
+/**
+ * The vault for handing a key OUT (`resolveAiKey`). THROWS when a saved vault
+ * cannot be opened right now (keychain locked or not ready, the core DB
+ * unreadable) — the blob's or the legacy file's — where `readVault` answers
+ * empty: an unreadable vault is not one with no key, and a caller told "no
+ * key" sends the request — and the mail in it — without one. No vault at all
+ * (no blob, no file) is still empty.
+ */
+async function readVaultOrThrow(): Promise<Vault> {
+  const blob = readBlob(BLOB_KEY);
+  if (blob) return deserialize(blob) || {};
+  return (await migrateLegacyVault()) ?? {};
 }
 
 const writeQueue = createWriteQueue();
@@ -103,19 +133,36 @@ const writeQueue = createWriteQueue();
  * saved key, turning a transient condition into permanent loss. A blob in an
  * unknown format is corrupt for good and may be overwritten.
  */
-function assertWritable(): void {
+const AI_KEYS_UNREADABLE_MESSAGE =
+  'Your saved AI keys are encrypted but cannot be read right now (the system keychain may be locked), so nothing was changed. Try again in a moment.';
+
+/**
+ * The saved keys to protect from this write: the blob, or — before the first
+ * migration — the legacy file (whose keys a new blob would shadow for good).
+ * Null when neither exists or the file cannot be read at all (a read error is
+ * the strict reader's to report; this only guards a locked envelope).
+ */
+async function savedEnvelope(): Promise<Buffer | null> {
   const blob = getBlob(BLOB_KEY);
-  if (!blob || !isEncryptedEnvelope(blob)) return;
+  if (blob) return blob;
+  try { return await fs.readFile(legacyPath()); } catch { return null; }
+}
+
+async function assertWritable(): Promise<void> {
+  const saved = await savedEnvelope();
+  if (!saved || !isEncryptedEnvelope(saved)) return;
   try {
-    deserialize(blob);
+    deserialize(saved);
   } catch (error) {
-    throw new Error(`AI keys are encrypted but cannot be read right now; not overwriting them (${(error as Error).message})`);
+    // The reason goes to the log as its class only; the user gets fixed words.
+    logger.warn('[AiSecrets] the saved keys cannot be read right now; not overwriting them', errorDiagnostic(error));
+    throw new UserFacingError(AI_KEYS_UNREADABLE_MESSAGE);
   }
 }
 
 async function writeVault(mutate: (vault: Vault) => void): Promise<void> {
   return writeQueue.enqueue(async () => {
-    assertWritable();
+    await assertWritable();
     const vault = await readVault();
     mutate(vault);
     setBlob(BLOB_KEY, serialize(vault));
@@ -147,7 +194,7 @@ export async function listAiSecretIds(): Promise<string[]> {
  * Save (or replace) a provider's key, bound to the origin of `baseUrl` — the
  * endpoint the user configured it for. An empty key deletes the entry.
  *
- * @throws when a key is given and `baseUrl` is missing or is not an address
+ * @throws UserFacingError when a key is given and `baseUrl` is missing or is not an address
  *   main may call (`checkAIEndpoint`, e.g. plain HTTP to another computer).
  *   A key is never saved unbound: it would bind to whichever address first
  *   asked for it. The renderer always sends the provider's address, or its
@@ -158,7 +205,8 @@ export async function setAiSecret(providerId: string, apiKey: string, baseUrl?: 
   let origin: string | undefined;
   if (apiKey) {
     const check = checkAIEndpoint(baseUrl);
-    if (!check.ok) throw new Error(check.message);
+    // Fixed words (AI_ENDPOINT_REFUSALS), shown on the provider form as they are.
+    if (!check.ok) throw new UserFacingError(check.message);
     origin = check.origin;
   }
   let writeId: number | undefined;
@@ -206,6 +254,8 @@ export type AiKeyResult =
  * also renders untrusted email HTML — without this check, it could have main
  * attach the user's OpenAI key to a request to a server of its own.
  *
+ * @throws when the saved keys cannot be read right now (`readVaultOrThrow`).
+ *
  * An unbound (pre-binding) key is bound on first use ONLY when `url` is on
  * the published endpoint of the provider `type` (`defaultAIEndpointOrigin`:
  * OpenAI's or Gemini's own address, never one a request chooses). Any other
@@ -219,8 +269,10 @@ export async function resolveAiKey(providerId: string, url: string | undefined, 
   if (!providerId || !origin) return { status: 'none' };
   // Through the write queue, so a key saved just before this request (the
   // renderer saves, then immediately pushes a config naming it) is seen.
+  // A vault that cannot be read throws (`readVaultOrThrow`): the caller then
+  // refuses the request instead of sending it without the key.
   let vault: Vault = {};
-  await writeQueue.enqueue(async () => { vault = await readVault(); });
+  await writeQueue.enqueue(async () => { vault = await readVaultOrThrow(); });
   const entry = vault[providerId];
   const key = keyOf(entry);
   if (!key) return { status: 'none' };
@@ -253,6 +305,13 @@ export async function resolveAiKey(providerId: string, url: string | undefined, 
  * see `resolveAiKey`; pinning still settles it to the address it was saved
  * for.) Pinned, it is refused everywhere until the user enters it again for
  * an HTTPS address. A key that is already bound is left alone.
+ *
+ * Only for an address main refuses for its TRANSPORT (plain HTTP to another
+ * computer: an address the user configured and main will never call). Never
+ * for one with a username or password in it: `https://u:p@host` has the
+ * origin `https://host`, an address main DOES call, so pinning there would
+ * hand the key to whoever named it (CASA revalidation GAP-1). Such an address
+ * is refused here as well as by the caller.
  */
 export async function pinAiSecretOrigin(providerId: string, url: string): Promise<void> {
   if (!providerId) return;
@@ -260,6 +319,10 @@ export async function pinAiSecretOrigin(providerId: string, url: string): Promis
   try {
     const parsed = new URL(url.trim());
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return;
+    if (parsed.username || parsed.password) {
+      logger.warn(`[AiSecrets] did not pin the saved key for ${providerId}: its address carries a username or password`);
+      return;
+    }
     origin = parsed.origin;
   } catch {
     return;

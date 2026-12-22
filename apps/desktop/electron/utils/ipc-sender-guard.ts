@@ -16,7 +16,16 @@
  * Fails closed: until the app URL is known, with no main window, with a
  * destroyed frame, or when anything throws while deciding, the sender is not
  * trusted.
+ *
+ * The same wrapper is the safety net for what a handler's failure says (CASA
+ * 6.2.1): Electron hands the window the MESSAGE of any exception that escapes
+ * an `ipcMain.handle` listener, and a library's message can quote a server's
+ * reply, a file path or a host. So an escaped exception reaches the window
+ * only as `publicErrorMessage` (a UserFacingError's own sentence, a fixed
+ * sentence for a recognised failure, or {@link IPC_GENERIC_FAILURE_MESSAGE}),
+ * and is logged once with its class and code, never its message.
  */
+import { IPC_GENERIC_FAILURE_MESSAGE, logIpcFailure, publicErrorMessage } from './ipc-failure';
 import { isAppUrl } from './navigation-policy';
 
 /** The parts of an IPC event the decision reads. */
@@ -79,10 +88,43 @@ const LISTENER_METHODS = ['on', 'once', 'addListener', 'prependListener', 'prepe
 const REMOVE_METHODS = ['removeListener', 'off'] as const;
 
 /**
+ * The exception the window gets for one a handler threw: a new Error whose
+ * message is safe to show (Electron passes only the message on). Logged here,
+ * once, by channel.
+ */
+function windowSafeError(channel: string, error: unknown): Error {
+  logIpcFailure(channel, error);
+  return new Error(publicErrorMessage(error, IPC_GENERIC_FAILURE_MESSAGE));
+}
+
+const isThenable = (value: unknown): value is PromiseLike<unknown> =>
+  (typeof value === 'object' || typeof value === 'function') && value !== null
+  && typeof (value as { then?: unknown }).then === 'function';
+
+/**
+ * Run an invoke handler; a value or a resolved promise passes through as it
+ * is, an exception (thrown or rejected) is replaced by {@link windowSafeError}.
+ */
+function answerSafely(channel: string, run: () => unknown): unknown {
+  let result: unknown;
+  try {
+    result = run();
+  } catch (error) {
+    throw windowSafeError(channel, error);
+  }
+  if (!isThenable(result)) return result;
+  return Promise.resolve(result).catch((error: unknown) => {
+    throw windowSafeError(channel, error);
+  });
+}
+
+/**
  * Wrap `ipc`'s registration methods so every listener registered from now on
  * is only called for a trusted sender. A refused `invoke` rejects; a refused
  * `send` is dropped; a refused `sendSync` gets `null` back instead of hanging
- * its sender. Call once, before anything registers a listener.
+ * its sender. An invoke handler's own exception reaches the window only as a
+ * safe sentence (see the header). Call once, before anything registers a
+ * listener.
  */
 export function installIpcSenderGuard(ipc: IpcMainLike, deps: IpcSenderGuardDeps): void {
   const refusedChannels = new Set<string>();
@@ -119,7 +161,7 @@ export function installIpcSenderGuard(ipc: IpcMainLike, deps: IpcSenderGuardDeps
     const original = ipc[method].bind(ipc);
     ipc[method] = (channel: string, listener: Listener) => original(channel, (event, ...args) => {
       if (!trusted(channel, event)) throw new Error(`Refused IPC "${channel}": not from the app window`);
-      return listener(event, ...args);
+      return answerSafely(channel, () => listener(event, ...args));
     });
   }
   for (const method of LISTENER_METHODS) {

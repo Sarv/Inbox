@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 
+import { UserFacingError } from '@sarvinbox/core';
 import type Database from 'better-sqlite3';
 import ICAL from 'ical.js';
 
@@ -59,16 +60,16 @@ export class LocalCalendarInvitationService {
   private decode(row: InvitationRow | undefined): StoredInvitation | undefined {
     if (!row) return undefined;
     let value: StoredInvitation;
-    try { value = JSON.parse(row.data) as StoredInvitation; } catch { throw new Error('Saved invitation data could not be read.'); }
-    if (!value || value.id !== row.id || value.accountId !== row.account_id || value.organizer !== row.organizer || value.uid !== row.uid || !Number.isSafeInteger(value.sequence) || value.sequence < -1 || !Number.isSafeInteger(value.dtstampMs) || typeof value.seriesCancelled !== 'boolean' || typeof value.versionToken !== 'string' || !value.versionToken || typeof value.replyTemplate !== 'string' || typeof value.fingerprint !== 'string' || typeof value.title !== 'string' || !['needs-action', ...responses].includes(value.response) || !['REQUEST', 'CANCEL', null].includes(value.method)) throw new Error('Saved invitation data is invalid.');
+    try { value = JSON.parse(row.data) as StoredInvitation; } catch { throw new UserFacingError('Saved invitation data could not be read.'); }
+    if (!value || value.id !== row.id || value.accountId !== row.account_id || value.organizer !== row.organizer || value.uid !== row.uid || !Number.isSafeInteger(value.sequence) || value.sequence < -1 || !Number.isSafeInteger(value.dtstampMs) || typeof value.seriesCancelled !== 'boolean' || typeof value.versionToken !== 'string' || !value.versionToken || typeof value.replyTemplate !== 'string' || typeof value.fingerprint !== 'string' || typeof value.title !== 'string' || !['needs-action', ...responses].includes(value.response) || !['REQUEST', 'CANCEL', null].includes(value.method)) throw new UserFacingError('Saved invitation data is invalid.');
     try {
       validIdentifier(value.id, 'identifier'); validIdentifier(value.accountId, 'account'); validIdentifier(value.uid, 'UID');
-      if (invitationEmailAddress(value.organizer) !== value.organizer || invitationEmailAddress(value.accountEmail) !== value.accountEmail || value.sequence > 2_147_483_647 || value.dtstampMs < 0 || value.title.length > 300 || value.replyTemplate.length > 256 * 1024) throw new Error('Invalid saved identity.');
+      if (invitationEmailAddress(value.organizer) !== value.organizer || invitationEmailAddress(value.accountEmail) !== value.accountEmail || value.sequence > 2_147_483_647 || value.dtstampMs < 0 || value.title.length > 300 || value.replyTemplate.length > 256 * 1024) throw new UserFacingError('Invalid saved identity.');
       if (value.deliveryToken !== undefined) validIdentifier(value.deliveryToken, 'response delivery token');
       if (value.eventId !== undefined) validIdentifier(value.eventId, 'event');
       if (value.calendarId !== undefined) validIdentifier(value.calendarId, 'calendar');
       if (value.replyTimeZone !== undefined) validateTimeZone(value.replyTimeZone);
-    } catch { throw new Error('Saved invitation identity is invalid.'); }
+    } catch { throw new UserFacingError('Saved invitation identity is invalid.'); }
     return value;
   }
 
@@ -80,12 +81,12 @@ export class LocalCalendarInvitationService {
     if (!value.eventId) return undefined;
     const event = this.calendar.getEvent(value.eventId);
     const stored = this.database().prepare('SELECT uid FROM local_calendar_events WHERE id = ?').get(value.eventId) as { uid: string } | undefined;
-    if (stored && stored.uid !== qualifiedUid(value)) throw new Error('The saved invitation points to a different calendar event.');
+    if (stored && stored.uid !== qualifiedUid(value)) throw new UserFacingError('The saved invitation points to a different calendar event.');
     return event;
   }
   private occurrences(id: string): OccurrenceRow[] {
     const rows = this.database().prepare('SELECT original_start, original_date, sequence, dtstamp_ms, fingerprint FROM local_calendar_invitation_cancellations WHERE invitation_id = ? LIMIT 2001').all(id) as OccurrenceRow[];
-    if (rows.length > 2000 || rows.some(row => !Number.isSafeInteger(row.original_start) || (row.original_date !== null && !validLocalDate(row.original_date)) || !Number.isSafeInteger(row.sequence) || row.sequence < 0 || !Number.isSafeInteger(row.dtstamp_ms))) throw new Error('Saved recurring invitation cancellations are invalid.');
+    if (rows.length > 2000 || rows.some(row => !Number.isSafeInteger(row.original_start) || (row.original_date !== null && !validLocalDate(row.original_date)) || !Number.isSafeInteger(row.sequence) || row.sequence < 0 || !Number.isSafeInteger(row.dtstamp_ms))) throw new UserFacingError('Saved recurring invitation cancellations are invalid.');
     return rows;
   }
   private metadata(value: StoredInvitation, originalStart?: number): LocalCalendarInvitation {
@@ -103,9 +104,9 @@ export class LocalCalendarInvitationService {
     validIdentifier(request?.accountId, 'account'); validIdentifier(request?.emailId, 'email');
     const row = this.database().prepare('SELECT invitation_id, original_start FROM local_calendar_invitation_emails WHERE account_id = ? AND email_id = ?').get(request.accountId, request.emailId) as SourceRow | undefined;
     if (!row) return null;
-    if (row.original_start !== null && !Number.isSafeInteger(row.original_start)) throw new Error('The saved invitation occurrence link is invalid.');
+    if (row.original_start !== null && !Number.isSafeInteger(row.original_start)) throw new UserFacingError('The saved invitation occurrence link is invalid.');
     const value = this.byId(row.invitation_id);
-    if (!value || value.accountId !== request.accountId) throw new Error('The saved invitation link is invalid.');
+    if (!value || value.accountId !== request.accountId) throw new UserFacingError('The saved invitation link is invalid.');
     return this.metadata(value, row.original_start ?? undefined);
   }
 
@@ -165,7 +166,7 @@ export class LocalCalendarInvitationService {
       current.seriesCancelled = true;
     } else {
       const calendarId = existingEvent?.calendarId ?? calendarsContain(this.calendar, current.calendarId) ?? preferredCalendarId;
-      if (!calendarId) throw new Error('Create a local calendar before adding meeting invitations.');
+      if (!calendarId) throw new UserFacingError('Create a local calendar before adding meeting invitations.');
       const value = incoming.event!;
       if (incoming.sequence > current.sequence && current.replyTemplate && scheduleIdentity(this.scheduledEvent(current)) !== scheduleIdentity(value)) current.response = 'needs-action';
       const excludedStarts = this.occurrences(current.id).filter(row => compare({ sequence: row.sequence, dtstampMs: row.dtstamp_ms }, incoming) >= 0)

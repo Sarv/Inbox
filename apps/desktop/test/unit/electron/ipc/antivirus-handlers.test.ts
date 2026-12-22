@@ -1,4 +1,5 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { getLogLevel, setLogLevel, setLogSink, UserFacingError } from '@sarvinbox/core';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const h = vi.hoisted(() => ({
   handlers: new Map<string, (...args: any[]) => Promise<any>>(),
@@ -33,7 +34,11 @@ vi.mock('../../../../electron/services/antivirus-onboarding', () => ({
   completeSarvScannerOAuth: h.onboarding.complete, cancelSarvScannerOAuth: h.onboarding.cancel,
 }));
 
+import { captureLogs, type CapturedLogs } from '../../../../../../packages/core/src/test-support/log-capture';
 import { registerAntivirusHandlers } from '../../../../electron/ipc/antivirus-handlers';
+
+/** Planted in thrown errors: a scanner's reply, a host and a path. None of it may reach an answer or app.log. */
+const SENTINEL = 'sentinel: 403 from scanner.sentinel.test for /Users/sentinel/Library/core.db';
 
 const trusted = () => ({ sender: h.sender, senderFrame: h.frame });
 const call = (channel: string, event: unknown, ...args: unknown[]) => h.handlers.get(channel)!(event, 'clamav-scan', ...args);
@@ -45,7 +50,8 @@ beforeEach(() => {
   h.service.getTrustedSetup.mockResolvedValue({ configured: false, accounts: [] });
   h.service.probe.mockResolvedValue({ challenge: 'synthetic-challenge', setup: {} });
   h.warning.snapshot.mockReturnValue(null); h.warning.respond.mockResolvedValue(undefined); h.warning.read.mockReturnValue(false);
-  h.requireAccount.mockImplementation((id: string) => { if (!h.registeredAccounts.some(account => account.id === id)) throw new Error('The attachment account is unavailable.'); return id; });
+  // The real one throws a user-facing sentence (AccountUnavailableError).
+  h.requireAccount.mockImplementation((id: string) => { if (!h.registeredAccounts.some(account => account.id === id)) throw new UserFacingError('The attachment account is unavailable.'); return id; });
   registerAntivirusHandlers();
 });
 
@@ -104,7 +110,8 @@ describe('trusted custom antivirus warning IPC', () => {
     const response = { id: payload.id, choice: 'continue', dontShowAgain: true };
     expect(await callWarning('antivirus:respondUnscannedWarning', trusted(), response)).toMatchObject({ success: true });
     expect(h.warning.respond).toHaveBeenCalledWith(response);
-    h.warning.respond.mockRejectedValue(new Error('This antivirus warning is no longer available.'));
+    // The warning service words this for the user (a UserFacingError), so it is shown as it is.
+    h.warning.respond.mockRejectedValue(new UserFacingError('This antivirus warning is no longer available.'));
     expect(await callWarning('antivirus:respondUnscannedWarning', trusted(), response)).toMatchObject({ success: false, error: expect.stringContaining('no longer available') });
   });
 
@@ -122,9 +129,11 @@ describe('trusted custom antivirus warning IPC', () => {
 
   it('surfaces broken preference stores and non-Error failures instead of silently bypassing warnings', async () => {
     h.warning.read.mockImplementation(() => { throw new Error('Store unreadable'); });
-    expect(await callWarning('antivirus:getUnscannedWarningPreferences', trusted())).toMatchObject({ success: false, error: 'Store unreadable' });
+    // Changed deliberately (CASA 6.2.1): this used to return the error's message.
+    expect(await callWarning('antivirus:getUnscannedWarningPreferences', trusted())).toMatchObject({ success: false, error: 'Could not load your antivirus warning settings.' });
     h.warning.reset.mockImplementation(() => { throw null; });
-    expect(await callWarning('antivirus:resetUnscannedWarningPreference', trusted(), 'account-b')).toMatchObject({ success: false, error: 'The antivirus warning could not be updated.' });
+    // Changed deliberately (CASA 6.2.1): each channel now has its own fallback sentence.
+    expect(await callWarning('antivirus:resetUnscannedWarningPreference', trusted(), 'account-b')).toMatchObject({ success: false, error: 'Could not restore antivirus warnings. Try again.' });
   });
 });
 
@@ -201,5 +210,70 @@ describe('Security page scanner IPC', () => {
     h.active = true; h.permissions = [];
     expect(await call('antivirus:testConnection', trusted())).toMatchObject({ success: false });
     expect(h.service.testConnection).not.toHaveBeenCalled();
+  });
+});
+
+// CASA 6.2.1: a caught error's text never reaches the window. Before 1.5.4
+// these handlers answered `error.message`, so a scanner's reply, a resolver's
+// host name or a store's path could be shown (and copied into a bug report).
+// What breaks if this fails: that text is answered again, a channel loses its
+// own sentence, a sentence the services wrote for the user stops reaching it,
+// or a failure leaves no line (or the text) in app.log.
+describe('a failure answers a fixed sentence, never the error text', () => {
+  let logs: CapturedLogs;
+  beforeEach(() => { logs = captureLogs({ setLogSink, setLogLevel, getLogLevel }); });
+  afterEach(() => logs.stop());
+  const leak = () => Object.assign(new Error(SENTINEL), { code: 'EXT_SENTINEL' });
+
+  it.each([
+    ['antivirus:getSetup', () => h.service.getTrustedSetup.mockRejectedValue(leak()), [], 'Could not load the scanner setup.'],
+    ['antivirus:probe', () => h.service.probe.mockRejectedValue(leak()), ['https://scanner.test'], 'Could not check the scanner.'],
+    ['antivirus:configure', () => h.service.configure.mockRejectedValue(leak()), [{ challenge: 'c', allowBody: false }], 'Could not turn on scanning.'],
+    ['antivirus:disable', () => h.service.onExtensionDisabled.mockRejectedValue(leak()), [], 'Could not turn off scanning.'],
+    ['antivirus:testConnection', () => h.service.testConnection.mockRejectedValue(leak()), [], 'Could not test the scanner connection.'],
+  ] as const)('%s answers its own sentence', async (channel, arrange, args, sentence) => {
+    arrange();
+    const answer = await call(channel, trusted(), ...args);
+    expect(answer).toEqual({ success: false, error: sentence });
+    expect(logs.lines.filter(line => line.includes(`${channel} failed`))).toHaveLength(1);
+    expect(logs.containing('sentinel')).toEqual([]);
+  });
+
+  it.each([
+    ['antivirus:listScanners', () => h.service.lastScanFailure.mockImplementation(() => { throw leak(); }), [], 'Could not load your scanners.'],
+    ['antivirus:getPendingUnscannedWarning', () => h.warning.snapshot.mockImplementation(() => { throw leak(); }), [], 'Could not load the antivirus warning.'],
+    ['antivirus:respondUnscannedWarning', () => h.warning.respond.mockRejectedValue(leak()), [{ id: 'x', choice: 'cancel', dontShowAgain: false }], 'The antivirus warning could not be updated.'],
+    ['antivirus:getOnboardingSetup', () => h.onboarding.setup.mockRejectedValue(leak()), [], 'Could not load the scanner setup.'],
+    ['antivirus:connectSarvOAuth', () => h.onboarding.connect.mockRejectedValue(leak()), ['account-a'], 'Scanner sign-in failed. Retry or skip for now.'],
+    ['antivirus:completeSarvOAuth', () => h.onboarding.complete.mockRejectedValue(leak()),
+      [{ challenge: 'c', accountId: 'account-a', attachmentConsent: true }], 'Antivirus could not be turned on. Retry or skip for now.'],
+    ['antivirus:cancelSarvOAuth', () => h.onboarding.cancel.mockRejectedValue(leak()), [], 'Could not cancel the scanner sign-in.'],
+  ] as const)('%s answers its own sentence', async (channel, arrange, args, sentence) => {
+    arrange();
+    const answer = await callWarning(channel, trusted(), ...args);
+    expect(answer).toEqual({ success: false, error: sentence });
+    expect(logs.lines.filter(line => line.includes(`${channel} failed`))).toHaveLength(1);
+    expect(logs.containing('sentinel')).toEqual([]);
+  });
+
+  // The setup services word what the user must act on (a refused credential,
+  // a missing key store, a cancelled sign-in): that sentence, and its code,
+  // still reach the setup dialog.
+  it('shows a sentence the services wrote for the user, with its code', async () => {
+    h.service.probe.mockRejectedValue(new UserFacingError('The scanner rejected this credential.'));
+    expect(await call('antivirus:probe', trusted(), 'https://scanner.test')).toEqual({ success: false, error: 'The scanner rejected this credential.' });
+    h.onboarding.connect.mockRejectedValue(new UserFacingError('Antivirus sign-in was cancelled. You can retry or skip for now.', { code: 'CANCELLED' }));
+    expect(await callWarning('antivirus:connectSarvOAuth', trusted(), 'account-a')).toEqual({
+      success: false, error: 'Antivirus sign-in was cancelled. You can retry or skip for now.', code: 'CANCELLED',
+    });
+  });
+
+  // A scanner that cannot be reached is worded as the network failure it is,
+  // without the host the resolver's message names.
+  it('words an unreachable scanner as a network failure', async () => {
+    h.service.probe.mockRejectedValue(Object.assign(new Error(`getaddrinfo ENOTFOUND ${SENTINEL}`), { code: 'ENOTFOUND' }));
+    const answer = await call('antivirus:probe', trusted(), 'https://scanner.test');
+    expect(answer).toMatchObject({ success: false, code: 'NETWORK_UNREACHABLE' });
+    expect(JSON.stringify(answer)).not.toContain('sentinel');
   });
 });

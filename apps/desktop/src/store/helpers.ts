@@ -3,9 +3,11 @@ import type { SMTPConfig } from '@sarvinbox/core';
 import { readBlocklistPrefs, type BlocklistPrefs } from '@sarvinbox/core/blocklist-prefs';
 import { transportOptInsOf, type TransportOptIns } from '@sarvinbox/core/connection-security';
 import { conversationFoldersOf, isDraftRow } from '@sarvinbox/core/conversation-membership';
+import { errorDiagnostic } from '@sarvinbox/core/error-diagnostic';
 import { accountLogLabel } from '@sarvinbox/core/log-labels';
 import { createLogger } from '@sarvinbox/core/logger';
 import { deriveSmtpFromImap, effectiveSmtpConfig } from '@sarvinbox/core/smtp-config';
+import { FAILURE_CODES } from '@sarvinbox/core/user-facing-error';
 
 import { clearCategoryBadgeCache, applyEmailCategories } from '../components/email-list/CategoryBadges';
 import type { ClassifiableFolder, StandardFolderType } from '../config/folder-mapping';
@@ -37,6 +39,18 @@ const accountsLogger = createLogger('accounts-store');
  */
 export const isSecurityRefusal = (code: unknown): code is SecurityRefusalCode =>
   code === 'STARTTLS_UNAVAILABLE' || code === 'CERTIFICATE_UNTRUSTED' || code === 'PLAINTEXT_NOT_ALLOWED';
+
+/**
+ * Whether a failed connect was the server (or the sign-in provider) refusing
+ * the credentials — a wrong password, a revoked or expired sign-in: main's
+ * stable AUTH_REFUSED code, which the connect error carries (`doConnect`
+ * copies the answer's code onto the error it throws). The one failure that
+ * flags re-authentication instead of a quiet retry. Told by the code, never
+ * the error's words: main answers fixed sentences (CASA 6.2.1), so the old
+ * match on "invalid credentials" / "invalid_grant" no longer sees anything.
+ */
+export const isSignInRefused = (error: unknown): boolean =>
+  (error as { code?: unknown } | null | undefined)?.code === FAILURE_CODES.AUTH_REFUSED;
 
 export const SECTION_FULL_PAGE_SIZE = 50;
 
@@ -645,6 +659,63 @@ export const vaultHasPassword = async (
   return false;
 };
 
+/** The two secrets an account may hold. */
+export type SecretKind = 'imap' | 'smtp';
+
+/** The owner the legacy single-account keys (`sarvinbox-credentials` / `-smtp-credentials`) are tracked under. */
+const LEGACY_OWNER = '';
+
+/**
+ * Plaintext secrets an older build left on disk whose vault write was refused
+ * this session (keyed `kind:owner`): after a refused write they are the ONLY
+ * copy, so no write of the account list or the legacy keys may strip them.
+ * Marked by a refused write (the startup migration, a connect), cleared by a
+ * successful one. Memory only: the next launch's migration tries again.
+ */
+const unvaulted = new Set<string>();
+const unvaultedKey = (owner: string, kind: SecretKind): string => `${kind}:${owner}`;
+
+const noteVaultOutcome = (owner: string, kind: SecretKind, saved: boolean): void => {
+  if (saved) unvaulted.delete(unvaultedKey(owner, kind));
+  else unvaulted.add(unvaultedKey(owner, kind));
+};
+
+/** Forget what this session learned about refused vault writes. Tests only. */
+export const resetUnvaultedSecretsForTest = (): void => { unvaulted.clear(); };
+
+/**
+ * What a vault write answered. `refused` carries main's answer: a fixed
+ * sentence (never a library's text) and its code — ACCOUNT_UNAVAILABLE when
+ * main read its registry and does not list the account (or an add's sign-in
+ * proof expired), none when the registry could not be read or the write
+ * failed.
+ */
+export type VaultSave =
+  | { status: 'saved' }
+  /** The config carries no secret: nothing was sent. */
+  | { status: 'nothing' }
+  | { status: 'refused'; error?: string; code?: string };
+
+/**
+ * Put `config`'s `kind` secret into main's vault under `accountId`. A
+ * `{ success: false }` answer is a refusal exactly like a throw — never
+ * "saved" (it used to be ignored, and the caller then stripped the
+ * plaintext, so the password was saved nowhere).
+ */
+export const saveSecretToVault = async (accountId: string, kind: SecretKind, config: Record<string, any> | null | undefined): Promise<VaultSave> => {
+  const entry = vaultEntryFor(config);
+  if (!entry) return { status: 'nothing' };
+  let outcome: VaultSave;
+  try {
+    const res = await (window as any)?.electronAPI?.secureCreds?.set?.(accountId, { [kind]: entry });
+    outcome = res?.success === true ? { status: 'saved' } : { status: 'refused', error: res?.error, code: res?.code };
+  } catch {
+    outcome = { status: 'refused' };
+  }
+  noteVaultOutcome(accountId, kind, outcome.status === 'saved');
+  return outcome;
+};
+
 /**
  * One-time migration: move any IMAP/SMTP secrets into the encrypted main-process
  * vault, then rewrite localStorage WITHOUT them. Reads the IN-MEMORY accounts
@@ -652,54 +723,99 @@ export const vaultHasPassword = async (
  * module-load account migration (`migrateAccounts`) may already have stripped
  * localStorage via `saveAccounts`, whereas the in-memory registry still carries
  * the secrets. Idempotent — a no-op once everything's migrated.
+ *
+ * Main vaults a secret only for a CONFIGURED account (CASA 3.1.4). Each secret is
+ * offered under the ids its account may be registered as (its own, then the id
+ * main derives from its address and server; a legacy single-account entry also
+ * under its matching account's id and the pre-host-keying id). When main read
+ * its registry and refused every one of them (code ACCOUNT_UNAVAILABLE), the
+ * account is gone and its plaintext is discarded with the rest; any other
+ * failure (an unreadable registry, a failed write) keeps ALL plaintext for the
+ * next launch.
  */
 export const migrateCredentialsToVault = async (accounts: StoredAccount[]): Promise<void> => {
   try {
     const api = (window as any)?.electronAPI?.secureCreds;
     if (!api) return;
 
-    let allStored = true;
-    const store = async (id: string, imap?: SecretBag, smtp?: SecretBag): Promise<void> => {
+    let allSettled = true;
+    let discarded = 0;
+    // `owner`: whose plaintext this is on disk (an account row's id, or the
+    // legacy keys), so a write that is not settled keeps it there.
+    const store = async (owner: string, candidateIds: (string | undefined)[], imap?: SecretBag, smtp?: SecretBag): Promise<void> => {
       if (!imap && !smtp) return;
-      try {
-        const res = await api.set(id, { imap, smtp });
-        if (!res?.success) allStored = false;
-      } catch { allStored = false; }
+      const settle = (saved: boolean) => {
+        if (imap) noteVaultOutcome(owner, 'imap', saved);
+        if (smtp) noteVaultOutcome(owner, 'smtp', saved);
+      };
+      for (const id of new Set(candidateIds.filter((value): value is string => typeof value === 'string' && value !== ''))) {
+        try {
+          const res = await api.set(id, { imap, smtp });
+          if (res?.success) { settle(true); return; }
+          // Not configured (settled): try the next id this account may be registered as.
+          if (res?.code === FAILURE_CODES.ACCOUNT_UNAVAILABLE) continue;
+        } catch { /* a failed write, like an uncoded refusal, is not settled */ }
+        allSettled = false;
+        settle(false);
+        return;
+      }
+      // Main read its registry and lists none of them: nothing left to keep it for.
+      discarded += 1;
+      settle(true);
     };
+    /** The id main derives from this login, when the server is known. */
+    const derivedId = (username: unknown, host: unknown): string | undefined =>
+      typeof username === 'string' && username && typeof host === 'string' && host ? accountIdFor(username, host) : undefined;
 
     for (const a of accounts) {
-      await store(a.id, vaultEntryFor(a.imapConfig), vaultEntryFor(a.smtpConfig as any));
+      await store(
+        a.id,
+        [a.id, derivedId(a.imapConfig?.username || a.email, a.imapConfig?.host)],
+        vaultEntryFor(a.imapConfig),
+        vaultEntryFor(a.smtpConfig as any),
+      );
     }
 
     // Legacy single-account keys (pre multi-account, or if they still hold a
-    // plaintext secret). Store under the MATCHING account's real registry id
-    // when we can find it (its id may predate host-keying), falling back to the
-    // derived id — so rehydration (which tries both) always finds it.
+    // plaintext secret). Stored under the MATCHING account's real registry id
+    // when we can find it (its id may predate host-keying), else the derived id,
+    // else the pre-host-keying one — so rehydration (which tries both) finds it.
+    // The owner is found the way removal finds it (`legacyImapBelongsTo`: either
+    // id scheme, or the same login on the same server), first: a login that is
+    // not the address (`jdoe` for jdoe@corp.example) matches no address lookup,
+    // and every other candidate is an id main does not list — so the only copy
+    // of that account's password was discarded as "no longer configured".
     const legacyImap = loadSavedCredentials();
     if (legacyImap?.username) {
-      const matchId = findAccountByEmailHost(accounts, legacyImap.username, legacyImap.host)?.id
-        ?? accountIdFor(legacyImap.username, legacyImap.host);
       await store(
-        matchId,
+        LEGACY_OWNER,
+        [
+          accounts.find((a) => legacyImapBelongsTo(legacyImap, a))?.id,
+          findAccountByEmailHost(accounts, legacyImap.username, legacyImap.host)?.id,
+          accountIdFor(legacyImap.username, legacyImap.host),
+          accountIdFor(legacyImap.username),
+        ],
         vaultEntryFor(legacyImap),
         vaultEntryFor(loadSavedSmtpCredentials() as any),
       );
     }
 
-    // Only strip plaintext once every secret is confirmed in the vault — a disk
-    // failure must never leave localStorage stripped AND the vault empty. On the
-    // rare failure we keep localStorage as-is and retry next launch. saveAccounts
-    // / saveCredentials / saveSmtpCredentials all strip on write.
-    if (allStored) {
+    // Only strip plaintext once every secret is confirmed in the vault (or its
+    // account is confirmed gone) — a disk failure must never leave localStorage
+    // stripped AND the vault empty. On a failure we keep localStorage as-is and
+    // retry next launch. saveAccounts / saveCredentials / saveSmtpCredentials all
+    // strip on write.
+    if (allSettled) {
       saveAccounts(accounts);
-      if (legacyImap) saveCredentials(legacyImap);
+      if (legacyImap) saveCredentials(legacyImap, { vaulted: true });
       const legacySmtp = loadSavedSmtpCredentials();
-      if (legacySmtp) saveSmtpCredentials(legacySmtp);
+      if (legacySmtp) saveSmtpCredentials(legacySmtp, { vaulted: true });
+      if (discarded) accountsLogger.warn(`[Store] Discarded the saved passwords of ${discarded} account(s) that are no longer configured`);
     } else {
-      console.warn('[Store] Credential vault migration incomplete — leaving plaintext in place for safety');
+      accountsLogger.warn('[Store] Credential vault migration incomplete — leaving plaintext in place for safety');
     }
   } catch (e) {
-    console.warn('[Store] Credential vault migration skipped:', e);
+    accountsLogger.warn('[Store] Credential vault migration skipped:', errorDiagnostic(e));
   }
 };
 
@@ -708,37 +824,104 @@ export const loadSavedCredentials = () => {
   try {
     const saved = localStorage.getItem('sarvinbox-credentials');
     if (saved) {
-      const credentials = JSON.parse(saved);
-      console.log('[Store] Loaded saved credentials:', { host: credentials.host, username: credentials.username });
-      return credentials;
-    } else {
-      console.log('[Store] No saved credentials found');
+      return JSON.parse(saved);
     }
   } catch (error) {
-    console.error('[Store] Failed to load saved credentials:', error);
+    accountsLogger.warn('[Store] Failed to load the saved imap credentials:', errorDiagnostic(error));
   }
   return null;
 };
 
-// Save credentials to localStorage
-export const saveCredentials = (config: any) => {
+/** Options for writing a legacy single-account key. */
+interface LegacySaveOptions {
+  /** The vault has just accepted THIS login's secret, so a plaintext copy of it on disk may go. */
+  vaulted?: boolean;
+}
+
+/**
+ * The plaintext login an older build left under the legacy key `key`, when it
+ * still holds a secret whose vault write was refused this session: then it is
+ * the ONLY copy of that secret. Null otherwise.
+ */
+const refusedLegacyLogin = (key: string, kind: SecretKind): { username?: unknown; host?: unknown } | null => {
+  if (!unvaulted.has(unvaultedKey(LEGACY_OWNER, kind))) return null;
+  let stored: unknown = null;
+  try { stored = JSON.parse(localStorage.getItem(key) ?? 'null'); } catch { /* unreadable: nothing to keep */ }
+  return extractSecrets(stored as Record<string, any> | null) ? stored as { username?: unknown; host?: unknown } : null;
+};
+
+const keptRefusedLegacyLogin = (kind: SecretKind): void => {
+  accountsLogger.warn(`[Store] Kept the ${kind} credentials an older version saved: their vault write was refused`);
+};
+
+/**
+ * Write `config`, stripped of its secrets, to the legacy key `key` — unless
+ * the key still holds a plaintext secret whose vault write was refused this
+ * session: then it is the only copy, and it stays exactly as it is (a write
+ * for another login, or one the vault did not take, would strip it). The vault
+ * taking this same login's secret releases it.
+ */
+const saveLegacyKey = (key: string, kind: SecretKind, config: any, options: LegacySaveOptions): void => {
   try {
+    const refused = refusedLegacyLogin(key, kind);
+    if (refused) {
+      if (!(options.vaulted && sameLogin(refused, config))) {
+        keptRefusedLegacyLogin(kind);
+        return;
+      }
+      noteVaultOutcome(LEGACY_OWNER, kind, true);
+    }
     // Strip secrets — the password/tokens live in the encrypted vault, never here.
-    localStorage.setItem('sarvinbox-credentials', JSON.stringify(stripSecrets(config)));
-    console.log('[Store] Credentials saved:', { host: config.host, username: config.username });
+    localStorage.setItem(key, JSON.stringify(stripSecrets(config)));
   } catch (error) {
-    console.error('[Store] Failed to save credentials:', error);
+    accountsLogger.warn(`[Store] Failed to save the ${kind} credentials:`, errorDiagnostic(error));
+  }
+};
+
+// Save credentials to localStorage
+export const saveCredentials = (config: any, options: LegacySaveOptions = {}) => {
+  saveLegacyKey('sarvinbox-credentials', 'imap', config, options);
+};
+
+/** Options for removing a legacy single-account key. */
+interface LegacyClearOptions {
+  /**
+   * The user is deleting this login's credentials (removing its account, or
+   * its sending): a plaintext copy of THAT login goes even while its vault
+   * write was refused. `'any'`: whichever login it is — the caller already
+   * found it belongs to what is being deleted, or no account remains.
+   */
+  forget?: { username?: unknown; host?: unknown } | 'any' | null;
+}
+
+/**
+ * Remove the legacy key `key` — unless it still holds a plaintext secret whose
+ * vault write was refused this session (the rule `saveLegacyKey` keeps): then
+ * it is the only copy, and an add, a switch, a disconnect or a rolled-back
+ * add, which only move which login is "current", must not destroy it. Only
+ * deleting that login itself (`options.forget`) removes it then.
+ */
+const clearLegacyKey = (key: string, kind: SecretKind, options: LegacyClearOptions): void => {
+  try {
+    const refused = refusedLegacyLogin(key, kind);
+    if (refused) {
+      const { forget } = options;
+      if (!(forget === 'any' || (forget && sameLogin(refused, forget)))) {
+        keptRefusedLegacyLogin(kind);
+        return;
+      }
+      // Deleted on purpose: nothing is left to keep for this session.
+      noteVaultOutcome(LEGACY_OWNER, kind, true);
+    }
+    localStorage.removeItem(key);
+  } catch (error) {
+    accountsLogger.warn(`[Store] Failed to clear the ${kind} credentials:`, errorDiagnostic(error));
   }
 };
 
 // Clear saved credentials
-export const clearCredentials = () => {
-  try {
-    localStorage.removeItem('sarvinbox-credentials');
-    console.log('[Store] Credentials cleared');
-  } catch (error) {
-    console.error('[Store] Failed to clear credentials:', error);
-  }
+export const clearCredentials = (options: LegacyClearOptions = {}) => {
+  clearLegacyKey('sarvinbox-credentials', 'imap', options);
 };
 
 // Load saved SMTP credentials from localStorage
@@ -746,36 +929,23 @@ export const loadSavedSmtpCredentials = (): SMTPConfig | null => {
   try {
     const saved = localStorage.getItem('sarvinbox-smtp-credentials');
     if (saved) {
-      const credentials = JSON.parse(saved);
-      console.log('[Store] Loaded saved SMTP credentials:', { host: credentials.host, username: credentials.username });
-      return credentials;
+      return JSON.parse(saved);
     }
   } catch (error) {
-    console.error('[Store] Failed to load saved SMTP credentials:', error);
+    accountsLogger.warn('[Store] Failed to load the saved smtp credentials:', errorDiagnostic(error));
   }
   return null;
 };
 
 // Save SMTP credentials to localStorage
-export const saveSmtpCredentials = (config: SMTPConfig) => {
-  try {
-    // Strip secrets — the SMTP password/tokens live in the encrypted vault.
-    localStorage.setItem('sarvinbox-smtp-credentials', JSON.stringify(stripSecrets(config)));
-    console.log('[Store] SMTP credentials saved:', { host: config.host, username: config.username });
-  } catch (error) {
-    console.error('[Store] Failed to save SMTP credentials:', error);
-  }
+export const saveSmtpCredentials = (config: SMTPConfig, options: LegacySaveOptions = {}) => {
+  saveLegacyKey('sarvinbox-smtp-credentials', 'smtp', config, options);
 };
 
 // Clear saved SMTP credentials from localStorage (e.g. on account removal, so a
 // stale sending config can't be picked up by a later account).
-export const clearSmtpCredentials = () => {
-  try {
-    localStorage.removeItem('sarvinbox-smtp-credentials');
-    console.log('[Store] SMTP credentials cleared');
-  } catch (error) {
-    console.error('[Store] Failed to clear SMTP credentials:', error);
-  }
+export const clearSmtpCredentials = (options: LegacyClearOptions = {}) => {
+  clearLegacyKey('sarvinbox-smtp-credentials', 'smtp', options);
 };
 
 /** Same login (username) on the same server, case-insensitively. */
@@ -815,23 +985,25 @@ const legacyImapBelongsTo = (imap: { username?: string; host?: string }, account
  * which leaves every remaining row as it is stored.
  */
 export const forgetLegacySecretsFor = (removed: StoredAccount | undefined, remaining: StoredAccount[]): void => {
+  // Deleting, so a plaintext copy whose vault write was refused goes too: the
+  // account it belongs to is the one being removed (or none remains).
   if (remaining.length === 0) {
-    clearCredentials();
-    clearSmtpCredentials();
+    clearCredentials({ forget: 'any' });
+    clearSmtpCredentials({ forget: 'any' });
     return;
   }
   if (!removed) return;
   const imap = loadSavedCredentials();
   const imapWasRemoved = !!imap?.username && legacyImapBelongsTo(imap, removed) &&
     !remaining.some((a) => legacyImapBelongsTo(imap, a));
-  if (imapWasRemoved) clearCredentials();
+  if (imapWasRemoved) clearCredentials({ forget: 'any' });
   const smtp = loadSavedSmtpCredentials();
   if (
     smtp?.username &&
     (imapWasRemoved || sameLogin(smtp, removed.smtpConfig)) &&
     !remaining.some((a) => sameLogin(smtp, a.smtpConfig))
   ) {
-    clearSmtpCredentials();
+    clearSmtpCredentials({ forget: 'any' });
   }
 };
 
@@ -892,12 +1064,32 @@ export const setAccountMirrored = (accountId: string, mirrored: boolean): void =
   else notMirrored.add(accountId);
 };
 
+/**
+ * `rows` as they may be written to localStorage: each row stripped, except
+ * that a secret an older build left on disk whose vault write was refused
+ * this session is carried over from the row ON DISK — never a new one (a
+ * password typed now is never written in plaintext), and never into the
+ * registry mirror.
+ */
+const keepingUnvaultedSecrets = (rows: StoredAccount[]): StoredAccount[] => {
+  const stored = new Map(loadAccounts().map((row) => [row?.id, row]));
+  return rows.map((row) => {
+    let kept = row;
+    for (const [kind, field] of [['imap', 'imapConfig'], ['smtp', 'smtpConfig']] as const) {
+      if (!unvaulted.has(unvaultedKey(row.id, kind)) || !kept[field]) continue;
+      const secrets = extractSecrets(stored.get(row.id)?.[field] as Record<string, any> | null | undefined);
+      if (secrets) kept = { ...kept, [field]: { ...(kept[field] as object), ...secrets } };
+    }
+    return kept;
+  });
+};
+
 export const saveAccounts = (accounts: StoredAccount[]) => {
   try {
     // Persist only non-secret metadata — each account's IMAP/SMTP secrets are
     // kept in the encrypted vault (keyed by account id), never in localStorage.
     const safe = accounts.map(withoutSecrets);
-    localStorage.setItem(ACCOUNTS_KEY, JSON.stringify(safe));
+    localStorage.setItem(ACCOUNTS_KEY, JSON.stringify(unvaulted.size ? keepingUnvaultedSecrets(safe) : safe));
     // Mirror the (stripped) snapshot into the durable DB registry — the source
     // of truth that survives a localStorage wipe. Fire-and-forget: the DB does
     // an UPSERT-only merge (never wipes on an empty/partial snapshot), so this
@@ -1420,6 +1612,8 @@ export function isDraftsFolder(folder: { specialUse?: string | null; path?: stri
 
 // Set up AI categorization IPC event listeners (called once at module load)
 
+const aiCategorizationLogger = createLogger('ai-categorization-store');
+
 export function setupAICategorizationListeners(useEmailStore: { setState: (state: any) => void; getState: () => any }): void {
   if (typeof window === 'undefined' || !window.electronAPI?.aiCategorization) return;
 
@@ -1438,6 +1632,8 @@ export function setupAICategorizationListeners(useEmailStore: { setState: (state
     useEmailStore.setState({
       aiProcessing: false,
       aiProcessingProgress: null,
+      // A run that ended leaves no earlier start's sentence on the dashboard.
+      aiProcessingError: null,
       aiCategoryCountsLastUpdate: Date.now(),
     });
     // A run that categorized emails without a terminal failure proves the
@@ -1451,6 +1647,9 @@ export function setupAICategorizationListeners(useEmailStore: { setState: (state
     useEmailStore.setState({
       aiProcessing: false,
       aiProcessingProgress: null,
+      // The run's failure goes to the AI banner (terminal) or is retried by
+      // main (transient); an earlier start's sentence must not stay behind.
+      aiProcessingError: null,
     });
     // Terminal failure (bad key / no credits / 4xx): surface the "AI inactive"
     // banner with its Fix button so the user knows to act. Transient failures
@@ -1458,7 +1657,8 @@ export function setupAICategorizationListeners(useEmailStore: { setState: (state
     if (error?.terminal) {
       reportAIUnhealthy(error.reason || error.message || 'AI is unavailable.', error.status);
     }
-    console.error('[Store] AI categorization error from main process:', error?.message || error);
+    // What kind of failure, never its wording (it can quote the provider's reply).
+    aiCategorizationLogger.warn(`AI categorization error from main: kind=${error?.kind ?? 'unknown'} terminal=${error?.terminal === true} status=${error?.status ?? 'none'}`);
   });
 
   // Live per-email categorization from the unified (background) pipeline — for

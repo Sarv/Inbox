@@ -679,6 +679,17 @@ describe('rekeySourceAccount (which id changes are allowed)', () => {
     expect(() => rekeySourceAccount('acct-ghost-x-com', accountIdFor('ghost@x.com', 'imap.x.com'))).toThrow(/not configured/);
   });
 
+  // Breaks (CASA 6.2.1): a refusal stops being worded for the user, so
+  // accounts:rekey answers its fallback instead of the reason; or an
+  // unreadable registry's error is dressed up as a refusal and its text shown.
+  it('words its refusals for the user, and never an unreadable registry', () => {
+    expect(() => rekeySourceAccount('acct-ghost-x-com', accountIdFor('ghost@x.com', 'imap.x.com')))
+      .toThrow(expect.objectContaining({ name: 'UserFacingError' }));
+    upsertRegistryAccount(legacy());
+    dbState.fail.add('select');
+    expect(() => rekeySourceAccount(LEGACY, CANONICAL)).toThrow(expect.not.objectContaining({ name: 'UserFacingError' }));
+  });
+
   // Breaks: a removed account's id comes back through an id change.
   it('refuses a new id the user removed', () => {
     upsertRegistryAccount(legacy());

@@ -1,17 +1,22 @@
 import { describe, expect, it } from 'vitest';
 
 import {
+  REFUSED_LAUNCHES,
   RELEASE_DEBUG_REFUSED_EXIT_CODE,
   SMOKE_TEST_OK_MARKER,
-  debugRefusalLaunchArgs,
-  evaluateDebugRefusalRun,
+  evaluateRefusalRun,
   evaluateSmokeRun,
   expectedElectronVersion,
+  refusalLaunchArgs,
   reportedElectronVersion,
   smokeLaunchArgs,
 } from '../../../../../scripts/lib/smoke-run.mjs';
 import { SMOKE_TEST_OK_MARKER as APP_MARKER, smokeTestReport } from '../../../electron/services/smoke-test';
-import { RELEASE_DEBUG_REFUSED_EXIT_CODE as APP_REFUSED_CODE, RELEASE_REFUSED_SWITCHES } from '../../../electron/utils/release-debug-guard';
+import {
+  RELEASE_DEBUG_REFUSED_EXIT_CODE as APP_REFUSED_CODE,
+  RELEASE_REFUSED_SECURITY_SWITCHES,
+  RELEASE_REFUSED_SWITCHES,
+} from '../../../electron/utils/release-debug-guard';
 import desktopPackageJson from '../../../package.json';
 
 /**
@@ -159,10 +164,16 @@ describe('the marker the app prints and the one the launcher looks for', () => {
   });
 });
 
-// CASA 6.2.1: the second launch proves each packaged release refuses to start
-// with a debugger port. What breaks if these go red: a release whose debug
-// guard is not running (or crashes instead of refusing) is published.
-describe('the debug-refusal launch', () => {
+// CASA 6.2.1 and 4.1.2: the refusal launches prove each packaged release
+// refuses to start with a debugger port and with certificate checks off. What
+// breaks if these go red: a release whose guard is not running (or crashes
+// instead of refusing) is published.
+// Changed deliberately (1.5.4): one launch with --remote-debugging-port
+// became one launch per REFUSED_LAUNCHES entry, so debugRefusalLaunchArgs /
+// evaluateDebugRefusalRun became refusalLaunchArgs / evaluateRefusalRun, which
+// take the launch they are about. Every assertion below is kept.
+describe('the refusal launches', () => {
+  const [debugLaunch, certificateLaunch] = REFUSED_LAUNCHES;
   const refusedRun = {
     code: RELEASE_DEBUG_REFUSED_EXIT_CODE,
     signal: null,
@@ -173,38 +184,70 @@ describe('the debug-refusal launch', () => {
   };
 
   it('passes a release that exited with the refusal code', () => {
-    expect(evaluateDebugRefusalRun(refusedRun)).toEqual({ ok: true, reason: expect.stringContaining('refused') });
+    expect(evaluateRefusalRun(refusedRun, debugLaunch)).toEqual({ ok: true, reason: expect.stringContaining('refused') });
   });
 
   // THE case: the guard did not run, the app started with the port open and
   // only the smoke gate stopped it.
   it('fails a release that started anyway', () => {
-    const result = evaluateDebugRefusalRun({ ...refusedRun, code: 0, markerText: `${SMOKE_TEST_OK_MARKER} electron=44.5.1` });
+    const result = evaluateRefusalRun({ ...refusedRun, code: 0, markerText: `${SMOKE_TEST_OK_MARKER} electron=44.5.1` }, debugLaunch);
     expect(result.ok).toBe(false);
     expect(result.reason).toContain('STARTED');
+  });
+
+  // THE 1.5.4 case: a release that started with --ignore-certificate-errors
+  // (it accepts any certificate) is published because the workflow only
+  // ever tried the debugging switch. Breaks too: the failure names the wrong
+  // switch, and whoever reads the release log looks in the wrong place.
+  it('fails a release that started with certificate checks off, naming that switch', () => {
+    const started = evaluateRefusalRun({ ...refusedRun, code: 0, output: '' }, certificateLaunch);
+    expect(started.ok).toBe(false);
+    expect(started.reason).toContain('STARTED with --ignore-certificate-errors');
+    expect(started.reason).toContain('accepts any certificate');
+    expect(started.reason).not.toContain('--remote-debugging-port');
+    const refused = evaluateRefusalRun(refusedRun, certificateLaunch);
+    expect(refused).toEqual({ ok: true, reason: 'the packaged app refused to start with --ignore-certificate-errors (exit 78).' });
+    expect(evaluateRefusalRun({ ...refusedRun, code: null, signal: 'SIGKILL', timedOut: true }, certificateLaunch).reason)
+      .toContain('launched with --ignore-certificate-errors did not exit within 120s');
   });
 
   // Breaks: a crash on launch (any other code, or a signal) is taken as a
   // refusal and proves nothing about the guard.
   it('fails a crash, a signal or a hang, naming what happened', () => {
-    expect(evaluateDebugRefusalRun({ ...refusedRun, code: 1 })).toEqual({ ok: false, reason: expect.stringContaining('with code 1') });
-    expect(evaluateDebugRefusalRun({ ...refusedRun, code: null, signal: 'SIGSEGV' })).toEqual({ ok: false, reason: expect.stringContaining('SIGSEGV') });
-    expect(evaluateDebugRefusalRun({ ...refusedRun, code: null, signal: 'SIGKILL', timedOut: true }).ok).toBe(false);
+    expect(evaluateRefusalRun({ ...refusedRun, code: 1 }, debugLaunch)).toEqual({ ok: false, reason: expect.stringContaining('with code 1') });
+    expect(evaluateRefusalRun({ ...refusedRun, code: null, signal: 'SIGSEGV' }, debugLaunch)).toEqual({ ok: false, reason: expect.stringContaining('SIGSEGV') });
+    expect(evaluateRefusalRun({ ...refusedRun, code: null, signal: 'SIGKILL', timedOut: true }, debugLaunch).ok).toBe(false);
   });
 
   // Breaks: a non-zero exit that still printed the smoke marker (the app ran
   // past the guard) passes.
   it('fails a run that reached the smoke gate whatever its exit code', () => {
-    expect(evaluateDebugRefusalRun({ ...refusedRun, code: 3, output: `${SMOKE_TEST_OK_MARKER} electron=44.5.1` }).ok).toBe(false);
+    for (const launch of REFUSED_LAUNCHES) {
+      expect(evaluateRefusalRun({ ...refusedRun, code: 3, output: `${SMOKE_TEST_OK_MARKER} electron=44.5.1` }, launch).ok).toBe(false);
+    }
   });
 
   // Breaks: the launch stops passing the switch the guard refuses, or drops
   // the smoke arguments (Linux then aborts in the sandbox for another reason).
   it('adds a refused debugging switch to the smoke arguments', () => {
     for (const platform of ['linux', 'darwin', 'win32']) {
-      expect(debugRefusalLaunchArgs(platform)).toEqual([...smokeLaunchArgs(platform), '--remote-debugging-port=0']);
+      expect(refusalLaunchArgs(platform, debugLaunch)).toEqual([...smokeLaunchArgs(platform), '--remote-debugging-port=0']);
     }
     expect(Object.keys(RELEASE_REFUSED_SWITCHES)).toContain('remote-debugging-port');
+  });
+
+  // Breaks: the release stops proving a certificate switch is refused (the
+  // CASA 4.1.2 evidence), or tries one the app does not refuse, so every
+  // release fails — or one it refuses under another list's wording.
+  it('launches once with the debugging switch and once with a certificate switch the app refuses', () => {
+    expect(REFUSED_LAUNCHES.map((launch) => launch.name)).toEqual(['--remote-debugging-port', '--ignore-certificate-errors']);
+    for (const platform of ['linux', 'darwin', 'win32']) {
+      expect(refusalLaunchArgs(platform, certificateLaunch)).toEqual([...smokeLaunchArgs(platform), '--ignore-certificate-errors']);
+    }
+    expect(Object.keys(RELEASE_REFUSED_SECURITY_SWITCHES)).toContain('ignore-certificate-errors');
+    // Each launch's argument is the switch it names (a value at most), so the
+    // name in the failure message is the switch that was really passed.
+    for (const launch of REFUSED_LAUNCHES) expect(launch.arg.split('=')[0]).toBe(launch.name);
   });
 
   // Written twice, like the marker: the app's exit code and the launcher's.

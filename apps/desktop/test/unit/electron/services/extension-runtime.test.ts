@@ -607,7 +607,9 @@ describe('the operating system sandbox', () => {
   ])('refuses in a release build when %s', async (_name, setup) => {
     setup();
 
-    await expect(startChannel()).rejects.toThrow(OFF);
+    // A UserFacingError (CASA 6.2.1): core's host shows only those as written
+    // in a release, so without it the user would read a generic sentence.
+    await expect(startChannel()).rejects.toMatchObject({ name: 'UserFacingError', message: expect.stringContaining(OFF) });
 
     const contents = h.views[0].webContents;
     expect(contents.framePosts).toHaveLength(0);

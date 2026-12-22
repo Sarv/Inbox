@@ -71,6 +71,7 @@ vi.mock('../../../../electron/ipc/email-handlers', () => ({
   },
 }));
 
+import { isUserFacingError } from '../../../../../../packages/core/src/utils/user-facing-error';
 import { createExtensionMailBackend } from '../../../../electron/services/extension-mail-backend';
 
 // ---------------------------------------------------------------------------
@@ -368,6 +369,63 @@ describe('move and trash', () => {
 });
 
 // ---------------------------------------------------------------------------
+
+// A panel the host answers (servePanelRequest) is shown a refusal's message
+// only when it is a UserFacingError (CASA 6.2.1). Breaks: a panel is told
+// only "Sarv Inbox could not complete this request." for a refusal in our own
+// fixed words — or, the other way, one quoting the extension's input or a
+// move's error is shown as written.
+describe('which refusals a panel may be shown', () => {
+  it('words the fixed refusals for the user', async () => {
+    const storage = makeStorage({ 'e1': makeEmail('e1') }, [
+      { id: 'inbox', name: 'Inbox', path: 'INBOX', type: 'inbox' },
+    ]);
+    install(storage, ['e1'], ['email:flag', 'email:move', 'email:delete']);
+    const backend = createExtensionMailBackend();
+
+    for (const [run, sentence] of [
+      [() => backend.applyLabels('otp-code', '', { add: ['read'] }), 'mail: an email id is required'],
+      [() => backend.move('filer', 'e1', ''), 'mail.move: a destination folder id is required'],
+      [() => backend.trash('filer', 'e1'), 'mail.trash: this account has no trash folder'],
+    ] as const) {
+      const error = await run().then(() => null, (e: unknown) => e);
+      expect(isUserFacingError(error), sentence).toBe(true);
+      expect((error as Error).message).toBe(sentence);
+    }
+  });
+
+  it('keeps a refusal that quotes the extension or another layer a plain error', async () => {
+    const storage = makeStorage({ 'e1': makeEmail('e1') }, [
+      { id: 'bin', name: 'Trash', path: 'Trash', type: 'trash' },
+    ]);
+    install(storage, ['e1'], ['email:flag', 'email:move', 'email:delete']);
+    const backend = createExtensionMailBackend();
+    h.moveResult = { ok: false, error: 'server said sentinel' };
+
+    for (const run of [
+      () => backend.applyLabels('otp-code', 'sentinel-id', { add: ['read'] }),
+      () => backend.move('filer', 'e1', 'archive'),
+      () => backend.trash('filer', 'e1'),
+    ]) {
+      const error = await run().then(() => null, (e: unknown) => e);
+      expect(error).toBeInstanceOf(Error);
+      expect(isUserFacingError(error)).toBe(false);
+    }
+  });
+
+  // CLAUDE.md logging: a caught error is logged by what it was, never its
+  // message. Breaks: a recount failure's text reaches app.log.
+  it('logs a failed recount by its class, never its message', async () => {
+    const storage = makeStorage({ 'e1': makeEmail('e1') });
+    storage.recalculateFolderCounts = vi.fn(async () => { throw new Error('SQLITE_BUSY sentinel /Users/sentinel/db'); });
+    install(storage, ['e1'], ['email:move']);
+
+    await createExtensionMailBackend().move('filer', 'e1', 'archive');
+
+    expect(h.logs.join('\n')).toContain('Folder recount after an extension move failed');
+    expect(h.logs.join('\n')).not.toContain('sentinel');
+  });
+});
 
 describe('reads', () => {
   it('returns null for a message it cannot reach, rather than throwing', async () => {

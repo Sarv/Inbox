@@ -1,5 +1,6 @@
 import path from 'node:path';
 
+import { getLogLevel, setLogLevel, setLogSink } from '@sarvinbox/core';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const h = vi.hoisted(() => ({
@@ -24,6 +25,7 @@ vi.mock('../../../../electron/services/antivirus-oauth-service', () => ({ SARV_S
   connect = h.oauth.connect; complete = h.oauth.complete; cancel = h.oauth.cancel;
 } }));
 
+import { captureLogs } from '../../../../../../packages/core/src/test-support/log-capture';
 import { cancelSarvScannerOAuth, completeSarvScannerOAuth, connectSarvScannerOAuth, getOnboardingScannerSetup, prepareBundledAntivirusExtension } from '../../../../electron/services/antivirus-onboarding';
 
 const manifest = { id: 'clamav-scan', main: 'index.js', permissions: ['ui:panel', 'security:scan-attachments', 'security:scan-body'] };
@@ -68,10 +70,18 @@ describe('optional trusted bundled scanner installation', () => {
     h.installed = { grantedPermissions: manifest.permissions }; h.active = false; h.enabledOverride = false;
     h.enable.mockImplementationOnce(async () => {
       h.enabledOverride = true;
-      throw new Error('Extensions are off because the operating system sandbox is not available');
+      throw Object.assign(new Error('Extensions are off because the operating system sandbox is not available sentinel /home/sentinel'), { code: 'EXT_SANDBOX' });
     });
+    const logs = captureLogs({ setLogSink, setLogLevel, getLogLevel });
 
-    await expect(prepareBundledAntivirusExtension()).resolves.toBeUndefined();
+    try {
+      await expect(prepareBundledAntivirusExtension()).resolves.toBeUndefined();
+      // The log line says what failed (its class and code), never the message,
+      // which can carry a path or the extension's own text (the logging rules).
+      expect(logs.containing('background code did not start')).toHaveLength(1);
+      expect(logs.containing('EXT_SANDBOX')).toHaveLength(1);
+      expect(logs.containing('sentinel')).toEqual([]);
+    } finally { logs.stop(); }
 
     expect(h.enable).toHaveBeenCalledWith('clamav-scan');
     h.enabledOverride = undefined;

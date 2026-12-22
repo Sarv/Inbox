@@ -5,7 +5,7 @@
  */
 
 import type { IMAPConfig, SyncEngineOptions } from '@sarvinbox/core';
-import { errorDiagnostic, failureCause, folderLogLabel, accountLogLabel, withTimeout, limitTransport, ImapFlowClient, isAuthError, isQuotaError, isStartTlsUnavailableError, isCertificateUntrustedError, isTerminalOAuthError, createLogger, LogAggregator, planFolderDrift, applyFolderDrift, resolveConnectionSecurity, STARTTLS_UNAVAILABLE, CERTIFICATE_UNTRUSTED, isPlaintextNotAllowedError, PLAINTEXT_NOT_ALLOWED, isSecurityRefusalError } from '@sarvinbox/core';
+import { errorDiagnostic, failureCause, FAILURE_CODES, folderLogLabel, accountLogLabel, hostForLog, withTimeout, isTimeoutError, limitTransport, ImapFlowClient, isQuotaError, isStartTlsUnavailableError, isCertificateUntrustedError, isTerminalOAuthError, createLogger, LogAggregator, planFolderDrift, applyFolderDrift, resolveConnectionSecurity, STARTTLS_UNAVAILABLE, CERTIFICATE_UNTRUSTED, isPlaintextNotAllowedError, PLAINTEXT_NOT_ALLOWED, isSecurityRefusalError, UserFacingError } from '@sarvinbox/core';
 import { ipcMain } from 'electron';
 
 import { identifyClient } from '../sentry';
@@ -28,8 +28,28 @@ import {
   retryPipelineInitOnConnect,
 } from '../services/unified-pipeline-service';
 import { narrowSavedTransport, ownerVaultIds, resolveVaultPassword, vaultIdCandidates, vaultRefusalMessage, withSavedPassword, type VaultPasswordFound, type VaultPasswordResult } from '../services/vault-credentials';
-import { getStorage, getSyncEngine, getMainWindow, requireSyncEngine, requireStorage, sendToWindow, getCurrentAccountId, getStorageFor, getSyncEngineFor, getIsQuitting, getSystemSuspended, setCurrentAccount } from '../shared';
+import { getStorage, getSyncEngine, getMainWindow, requireSyncEngine, sendToWindow, getCurrentAccountId, getStorageFor, getSyncEngineFor, getIsQuitting, getSystemSuspended, setCurrentAccount } from '../shared';
+import { ipcFailure, ipcFailureAnswer, publicErrorMessage, publicFailure } from '../utils/ipc-failure';
 const logger = createLogger('sync-handlers');
+
+// What a failed connect, probe or sync tells the window (CASA 6.2.1): never
+// the caught error's text (ImapFlow quotes the server's reply, a resolver the
+// host), but a fixed sentence for what it WAS, with a stable code — the
+// server refused the sign-in (AUTH_REFUSED), the network is down
+// (NETWORK_UNREACHABLE), the certificate is not trusted, and so on
+// (ipc-failure.ts) — or one of these when nothing recognised it.
+
+/** What a failed connect of the account's incoming mail answers when nothing recognised the failure. */
+export const IMAP_CONNECT_FAILED_MESSAGE = 'Could not connect to the incoming mail server.';
+
+/** What a failed credential probe (adding or re-checking an account) answers when nothing recognised the failure. */
+export const IMAP_PROBE_FAILED_MESSAGE = 'Could not sign in with these settings. Check the server, port and password, then try again.';
+
+/** What a connect refused for a dead OAuth session answers when the sign-in classifier does not recognise it. */
+export const IMAP_SIGN_IN_AGAIN_MESSAGE = 'Sign in to this account again to keep receiving its mail.';
+
+/** What a background account's failed check answers when nothing recognised the failure. */
+export const BACKGROUND_SYNC_FAILED_MESSAGE = 'Could not check this account for new mail.';
 
 // Per-account connection back-off after a "too many simultaneous connections"
 // quota error (or a connect timeout, usually the same saturated condition). ONE
@@ -169,8 +189,10 @@ async function probeImapCredentials(config: IMAPConfig): Promise<{ success: bool
   } catch (error) {
     // Expected outcome for bad credentials — log at info, not error.
     logger.info('[Main] probeCredentials rejected:', failureCause(error));
-    // An untrusted certificate is tagged, so the caller can offer it for review.
-    return { success: false, error: (error as Error).message, ...(isCertificateUntrustedError(error) ? { code: CERTIFICATE_UNTRUSTED } : {}) };
+    // What it was, as a fixed sentence and code: a refused sign-in is
+    // AUTH_REFUSED (the OAuth self-heal below keys on it), an untrusted
+    // certificate CERTIFICATE_UNTRUSTED (the caller offers it for review).
+    return ipcFailureAnswer(error, IMAP_PROBE_FAILED_MESSAGE);
   } finally {
     // Never leave the probe socket open, even when connect() threw midway.
     try { await client.disconnect(); } catch { /* nothing to tear down */ }
@@ -495,14 +517,16 @@ export function registerSyncHandlers(): void {
         // to: settled — no token is read, nothing is dialled.
         if (tokenRefusal && !vaultHit) return { success: false, error: tokenRefusal, retryable: false };
 
-        // Why the OAuth path is unusable, if it is — covers BOTH failure modes:
-        // no token obtainable (missing/refresh rejected), or a token the mail
+        // Whether the OAuth path is unusable — covers BOTH failure modes: no
+        // token obtainable (missing/refresh rejected), or a token the mail
         // server won't accept.
-        let oauthFailure: string | undefined;
+        let oauthUnusable = false;
         // The same, for app.log: a cause, never the server's or provider's text.
         let oauthFailureCause: string | undefined;
         try {
-          if (tokenRefusal) throw new Error(tokenRefusal);
+          // A sentence written for the user (connect-owner.ts): a
+          // UserFacingError, so the connect's answer keeps it (CASA 6.2.1).
+          if (tokenRefusal) throw new UserFacingError(tokenRefusal);
           config = {
             ...config,
             accessToken: await getAccessTokenForMailHost(config.oauthProvider, config.username, 'imap', config.host),
@@ -510,20 +534,21 @@ export function registerSyncHandlers(): void {
           if (vaultPw) {
             const probe = await probeImapCredentials(config);
             // Only an AUTH rejection justifies the fallback — a network/TLS blip
-            // must not silently downgrade a working OAuth account.
-            if (!probe.success && isAuthError(new Error(probe.error ?? ''))) {
-              oauthFailure = probe.error;
+            // must not silently downgrade a working OAuth account. Told by the
+            // probe's code (isAuthError on the original error), not its words.
+            if (!probe.success && probe.code === FAILURE_CODES.AUTH_REFUSED) {
+              oauthUnusable = true;
               oauthFailureCause = 'token refused by the server';
             }
           }
         } catch (tokenErr) {
           // Without a password to fall back to this stays terminal, as before.
           if (!vaultPw) throw tokenErr;
-          oauthFailure = (tokenErr as Error).message;
+          oauthUnusable = true;
           oauthFailureCause = failureCause(tokenErr);
         }
 
-        if (vaultHit && oauthFailure) {
+        if (vaultHit && oauthUnusable) {
           logger.warn(
             `[Main] connect: OAuth unusable for ${accountLogLabel(owner?.id)} `
             + `(${oauthFailureCause}) — falling back to the vaulted app password and repairing the account`,
@@ -758,7 +783,9 @@ export function registerSyncHandlers(): void {
           if (!isActiveEngine()) return;
           const win = getMainWindow();
           if (win && !win.isDestroyed()) {
-            win.webContents.send('imap:security-error', error.message, securityRefusalCode(error));
+            // A fixed sentence for the refusal (it IS one of the three, so the
+            // classifier's sentence), never the error's text.
+            win.webContents.send('imap:security-error', publicErrorMessage(error, IMAP_CONNECT_FAILED_MESSAGE), securityRefusalCode(error));
           }
         });
       }
@@ -820,29 +847,42 @@ export function registerSyncHandlers(): void {
       // what buried the genuine failures in the log. Say it once per attempt,
       // in one line, and never as retryable.
       if (isTerminalOAuthError(error)) {
+        // A bearer kept from a server that is not its provider's
+        // (TOKEN_DESTINATION_REFUSED) is terminal too, but signing in again
+        // would not change the address: it keeps the classifier's own code
+        // and sentence ("check the server name"). On AUTH_REFUSED the window
+        // raises re-authentication and its recovery path deletes main's
+        // last-good config — neither helps a host problem.
+        if (publicFailure(error, IMAP_SIGN_IN_AGAIN_MESSAGE).code === FAILURE_CODES.TOKEN_DESTINATION_REFUSED) {
+          logger.warn(`[Main] connect refused for ${accountLogLabel(accountId ?? getCurrentAccountId() ?? undefined)} — ${failureCause(error)}; the sign-in may not be sent to this server`);
+          return ipcFailureAnswer(error, IMAP_SIGN_IN_AGAIN_MESSAGE, { retryable: false });
+        }
         logger.warn(`[Main] connect refused for ${accountLogLabel(accountId ?? getCurrentAccountId() ?? undefined)} — ${failureCause(error)}; only an interactive sign-in can fix this`);
-        return { success: false, error: (error as Error).message, retryable: false };
+        // AUTH_REFUSED whatever the classifier makes of it: this IS "sign in
+        // again", and the window raises its re-authentication prompt on the
+        // code (it used to match the error's words).
+        return ipcFailureAnswer(error, IMAP_SIGN_IN_AGAIN_MESSAGE, { retryable: false, code: FAILURE_CODES.AUTH_REFUSED });
       }
       // Connection security None for a server that is not this computer (CASA
       // 4.1.2): refused in core before any socket opened. Settled until the
       // user picks SSL/TLS or STARTTLS; not retryable, saved config kept.
       if (isPlaintextNotAllowedError(error)) {
         logger.warn(`[Main] connect refused — connection security None is allowed only for a mail server on this computer (${accountLogLabel(accountId ?? getCurrentAccountId() ?? undefined)})`);
-        return { success: false, error: (error as Error).message, retryable: false, code: PLAINTEXT_NOT_ALLOWED };
+        return ipcFailureAnswer(error, IMAP_CONNECT_FAILED_MESSAGE, { retryable: false, code: PLAINTEXT_NOT_ALLOWED });
       }
       // A STARTTLS account whose server would not encrypt (CASA M-5): settled
       // until the user changes the account's connection security. One line,
       // not retryable, and the saved config is kept (nothing was rejected).
       if (isStartTlsUnavailableError(error)) {
-        logger.warn(`[Main] connect refused — STARTTLS is required for ${config.host} but the server did not encrypt the session`);
-        return { success: false, error: (error as Error).message, retryable: false, code: STARTTLS_UNAVAILABLE };
+        logger.warn(`[Main] connect refused — STARTTLS is required for ${hostForLog(config.host)} but the server did not encrypt the session`);
+        return ipcFailureAnswer(error, IMAP_CONNECT_FAILED_MESSAGE, { retryable: false, code: STARTTLS_UNAVAILABLE });
       }
       // The server's certificate is not trusted (CASA 4.1.2): settled until the
       // user approves one, never parked as a blip; the password was never sent.
       // The wrapper around this handler offers the certificate for review.
       if (isCertificateUntrustedError(error)) {
         logger.warn(`[Main] connect refused — the incoming server's certificate is not trusted for ${accountLogLabel(accountId ?? getCurrentAccountId() ?? undefined)}`);
-        return { success: false, error: (error as Error).message, retryable: false, code: CERTIFICATE_UNTRUSTED };
+        return ipcFailureAnswer(error, IMAP_CONNECT_FAILED_MESSAGE, { retryable: false, code: CERTIFICATE_UNTRUSTED });
       }
       logger.error('IMAP connect error:', errorDiagnostic(error));
       const quotaKey = accountId ?? getCurrentAccountId();
@@ -862,11 +902,8 @@ export function registerSyncHandlers(): void {
       } else if (parked.reason === 'timeout') {
         logger.warn(`[Main] connect: timed out for ${accountLogLabel(quotaKey)} — backing off ${Math.round(parked.backoffMs / 60000)}m (attempt ${parked.attempt})`);
       }
-      return {
-        success: false,
-        error: (error as Error).message,
-        retryable: parked.reason !== null,
-      };
+      // The one line above is this failure's; the answer says what it was.
+      return ipcFailureAnswer(error, IMAP_CONNECT_FAILED_MESSAGE, { retryable: parked.reason !== null });
     }
   }
 
@@ -901,7 +938,8 @@ export function registerSyncHandlers(): void {
           accessToken: await getAccessTokenForMailHost(config.oauthProvider, config.username, 'imap', config.host),
         };
       } catch (error) {
-        return { success: false, error: (error as Error).message };
+        // A dead or refused sign-in reads AUTH_REFUSED; never the provider's text.
+        return ipcFailure('imap:probeCredentials', error, IMAP_PROBE_FAILED_MESSAGE);
       }
     }
     probeConfig = await applyCertificatePin(probeConfig, 'imap', vaultIdCandidates(accountId, config.username, config.host));
@@ -925,11 +963,7 @@ export function registerSyncHandlers(): void {
       clearImapAccount().catch(() => {});
       return { success: true };
     } catch (error) {
-      logger.error('IMAP disconnect error:', errorDiagnostic(error));
-      return {
-        success: false,
-        error: (error as Error).message,
-      };
+      return ipcFailure('imap:disconnect', error, 'Could not disconnect from the mail server.');
     }
   });
 
@@ -947,7 +981,7 @@ export function registerSyncHandlers(): void {
       const { password: _password, accessToken: _accessToken, refreshToken: _refreshToken, ...withoutSecrets } = saved;
       return { success: true, data: withoutSecrets };
     } catch (error) {
-      return { success: false, error: (error as Error).message };
+      return ipcFailure('imap:getSavedConfig', error, 'Could not read the saved account settings.');
     }
   });
 
@@ -957,7 +991,7 @@ export function registerSyncHandlers(): void {
       await clearImapAccount();
       return { success: true };
     } catch (error) {
-      return { success: false, error: (error as Error).message };
+      return ipcFailure('imap:clearSavedConfig', error, 'Could not forget the saved account settings.');
     }
   });
 
@@ -1053,7 +1087,7 @@ export function registerSyncHandlers(): void {
       try {
         await withTimeout(syncEngine.syncAll({ maxMessages: 50 }), 45000, 'Post-reconnect sync timed out (45s)');
       } catch (syncErr) {
-        logger.warn('[Main] resetAndReconnect: sync after reconnect failed:', syncErr);
+        logger.warn('[Main] resetAndReconnect: sync after reconnect failed:', errorDiagnostic(syncErr));
         // Don't fail the IPC — the reconnect itself succeeded, sync
         // can run later via IDLE or another user action.
       }
@@ -1063,11 +1097,7 @@ export function registerSyncHandlers(): void {
         data: { connected: syncEngine.isConnected() }
       };
     } catch (error) {
-      logger.error('Reset and reconnect error:', errorDiagnostic(error));
-      return {
-        success: false,
-        error: (error as Error).message,
-      };
+      return ipcFailure('imap:resetAndReconnect', error, 'Could not reconnect to the mail server.');
     }
   });
 
@@ -1106,11 +1136,7 @@ export function registerSyncHandlers(): void {
       }
       return { success: true, data: { connected: reconnected, reconnected } };
     } catch (error) {
-      logger.error('Ensure connection error:', errorDiagnostic(error));
-      return {
-        success: false,
-        error: (error as Error).message,
-      };
+      return ipcFailure('imap:ensureConnection', error, 'Could not reconnect to the mail server.');
     }
   });
 
@@ -1166,29 +1192,27 @@ export function registerSyncHandlers(): void {
 
       return { success: true };
     } catch (error) {
-      const message = (error as Error).message || String(error);
-      if (message.includes('Sync already in progress')) {
+      if (publicFailure(error, '').code === FAILURE_CODES.ALREADY_IN_PROGRESS) {
         // Benign collision: another sync (startup auto-sync, realtime
         // poller) is mid-flight and the engine refused the duplicate.
-        // The renderer treats this string as a no-op — don't print a
-        // stack trace for it.
+        // The renderer treats the code as a no-op — don't print a stack
+        // trace for it. Changed deliberately (CASA 6.2.1): the window used to
+        // match the words "already in progress"; it reads the code now.
         logger.info('[Main] Sync request skipped — a sync is already running');
-        return { success: false, error: message, alreadyRunning: true };
+        return ipcFailureAnswer(error, 'A sync is already running.', { alreadyRunning: true });
       }
-      if (message.includes('Sync timed out')) {
+      // Told by what it IS (a TimeoutError — the bound above, or a wait
+      // inside the sync that ran out), not by the words "Sync timed out".
+      if (isTimeoutError(error)) {
         // Hung folder sync (likely a zombie connection). Reset the
         // engine's sync state so it's not wedged for the 5-min watchdog,
         // and kick a reconnect so the next attempt has a live socket.
         logger.warn('[Main] Sync timed out — resetting sync state and reconnecting');
         try { requireSyncEngine().stopSync(); } catch { /* ignore */ }
         try { requireSyncEngine().forceReconnect().catch(() => {}); } catch { /* ignore */ }
-        return { success: false, error: message, timedOut: true };
+        return ipcFailureAnswer(error, 'The sync took too long and was stopped. It will try again.', { timedOut: true });
       }
-      logger.error('IMAP sync error:', errorDiagnostic(error));
-      return {
-        success: false,
-        error: message,
-      };
+      return ipcFailure('imap:sync', error, 'Could not sync your mail.');
     }
   });
 
@@ -1210,7 +1234,7 @@ export function registerSyncHandlers(): void {
       );
       return { success: true, data: result };
     } catch (error) {
-      return { success: false, error: (error as Error).message || String(error) };
+      return ipcFailure('imap:backfillChunk', error, 'Could not load older mail.');
     }
   });
 
@@ -1225,45 +1249,7 @@ export function registerSyncHandlers(): void {
       }
       return { success: true };
     } catch (error) {
-      logger.error('Stop sync error:', errorDiagnostic(error));
-      return {
-        success: false,
-        error: (error as Error).message,
-      };
-    }
-  });
-
-  /**
-   * Get sync status
-   */
-  ipcMain.handle('imap:status', async () => {
-    try {
-      const syncEngine = getSyncEngine();
-      if (!syncEngine) {
-        return {
-          success: true,
-          data: {
-            connected: false,
-            syncing: false,
-            lastSync: null,
-          },
-        };
-      }
-
-      return {
-        success: true,
-        data: {
-          connected: syncEngine.isConnected(),
-          syncing: syncEngine.isSyncing(),
-          lastSync: null, // Last sync time tracked at folder level, not engine level
-        },
-      };
-    } catch (error) {
-      logger.error('Get status error:', errorDiagnostic(error));
-      return {
-        success: false,
-        error: (error as Error).message,
-      };
+      return ipcFailure('imap:stopSync', error, 'Could not stop the sync.');
     }
   });
 
@@ -1278,10 +1264,7 @@ export function registerSyncHandlers(): void {
       }
       return { success: true, data: syncEngine.isConnected() };
     } catch (error) {
-      return {
-        success: false,
-        error: (error as Error).message,
-      };
+      return ipcFailure('imap:isConnected', error, 'Could not check the connection to the mail server.');
     }
   });
 
@@ -1307,11 +1290,7 @@ export function registerSyncHandlers(): void {
 
       return { success: true, data: !!mode, mode };
     } catch (error) {
-      logger.error('Start real-time sync error:', errorDiagnostic(error));
-      return {
-        success: false,
-        error: (error as Error).message,
-      };
+      return ipcFailure('imap:startIdle', error, 'Could not start receiving new mail as it arrives.');
     }
   });
 
@@ -1324,62 +1303,7 @@ export function registerSyncHandlers(): void {
       await syncEngine.stopRealTime();
       return { success: true };
     } catch (error) {
-      logger.error('Stop real-time sync error:', errorDiagnostic(error));
-      return {
-        success: false,
-        error: (error as Error).message,
-      };
-    }
-  });
-
-  /**
-   * Check if real-time sync is active
-   */
-  ipcMain.handle('imap:isIdleActive', async () => {
-    try {
-      const syncEngine = getSyncEngine();
-      if (!syncEngine) {
-        return { success: true, data: false };
-      }
-      return { success: true, data: syncEngine.isRealTimeActive() };
-    } catch (error) {
-      return {
-        success: false,
-        error: (error as Error).message,
-      };
-    }
-  });
-
-  /**
-   * Refresh flags for a folder
-   */
-  ipcMain.handle('imap:refreshFlags', async (_event, folderPath: string) => {
-    try {
-      const syncEngine = requireSyncEngine();
-      const updatedCount = await syncEngine.refreshFolderFlags(folderPath);
-      return { success: true, data: updatedCount };
-    } catch (error) {
-      logger.error('Refresh flags error:', errorDiagnostic(error));
-      return {
-        success: false,
-        error: (error as Error).message,
-      };
-    }
-  });
-
-  /**
-   * Get storage stats
-   */
-  ipcMain.handle('storage:stats', async () => {
-    try {
-      const storage = requireStorage();
-      const stats = await storage.getStats();
-      return { success: true, data: stats };
-    } catch (error) {
-      return {
-        success: false,
-        error: (error as Error).message,
-      };
+      return ipcFailure('imap:stopIdle', error, 'Could not stop receiving new mail as it arrives.');
     }
   });
 
@@ -1588,7 +1512,7 @@ export function registerSyncHandlers(): void {
       if (isSecurityRefusalError(error)) {
         const code = securityRefusalCode(error);
         logger.warn(`[Accounts] backgroundSync: refused before sign-in (${code}) for ${accountLogLabel(accountId)}`);
-        return { success: false, error: (error as Error).message, retryable: false, code };
+        return ipcFailureAnswer(error, BACKGROUND_SYNC_FAILED_MESSAGE, { retryable: false, code });
       }
 
       // "Too many simultaneous connections" (or a connect timeout, usually the
@@ -1598,14 +1522,14 @@ export function registerSyncHandlers(): void {
       const parked = quotaBackoff.parkOnError(accountId, error);
       if (parked.reason === 'quota') {
         logger.warn(`[Accounts] backgroundSync: quota hit for ${accountLogLabel(accountId)} (too many connections) — backing off ${Math.round(parked.backoffMs / 1000)}s (attempt ${parked.attempt})`);
-        return { success: false, error: (error as Error).message, quotaExceeded: true };
+        return ipcFailureAnswer(error, BACKGROUND_SYNC_FAILED_MESSAGE, { quotaExceeded: true });
       }
       if (parked.reason === 'timeout') {
         logger.warn(`[Accounts] backgroundSync: connect timed out for ${accountLogLabel(accountId)} — backing off ${Math.round(parked.backoffMs / 60000)}m`);
-        return { success: false, error: (error as Error).message };
+        return ipcFailureAnswer(error, BACKGROUND_SYNC_FAILED_MESSAGE);
       }
       logger.warn('[Accounts] backgroundSync failed for', accountLogLabel(accountId), failureCause(error));
-      return { success: false, error: (error as Error).message };
+      return ipcFailureAnswer(error, BACKGROUND_SYNC_FAILED_MESSAGE);
     }
   }
 }

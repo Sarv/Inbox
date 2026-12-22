@@ -178,18 +178,9 @@ describe('draft deletes keep the reader\'s Sent copies', () => {
     expect(idsLeft(db)).toEqual(['sent']);
   });
 
-  // Breaks: the junk-draft sweep took stale-tagged Sent copies in its window.
-  it('drafts:cleanup sweeps only drafts', async () => {
-    const db = threadWithSentCopies();
-    vi.mocked(resolveNamedOrActiveAccountTarget).mockResolvedValue({
-      storage: storageOver(db), syncEngine: { isConnected: () => false },
-    } as any);
-
-    const res = await call('drafts:cleanup', { sinceMs: 1_600_000_000_000, accountId: 'acct-1' });
-
-    expect(idsLeft(db)).toEqual(['sent', 'stdsent']);
-    expect(res).toMatchObject({ success: true });
-  });
+  // (The drafts:cleanup sweep and its test are gone: nothing in the app called
+  // it. The draft-only predicate stays covered by the delete and post-send
+  // cleanup cases above.)
 
   // Breaks: reopening the thread's draft loaded the SENT reply (newest row
   // with a `|draft|` tag) into the composer as if it were unsent.

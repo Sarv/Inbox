@@ -2,10 +2,11 @@ import { randomUUID } from 'node:crypto';
 import { basename, extname, isAbsolute } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { readRegularFile } from '@sarvinbox/core';
+import { readRegularFile, UserFacingError } from '@sarvinbox/core';
 import emailAddresses from 'email-addresses';
 
 import type { ExternalOpenIntent } from '../../src/types/default-apps';
+import { errorBoxText } from '../utils/error-box-text';
 
 export const MAX_EXTERNAL_ICS_BYTES = 1_048_576;
 export const MAX_EXTERNAL_OPEN_QUEUE = 20;
@@ -81,6 +82,25 @@ export async function readExternalCalendarFile(path: string): Promise<{ text: st
   return { text, filename: basename(path) };
 }
 
+/** The title of the box shown when a calendar file the OS handed over cannot be opened. */
+export const CALENDAR_FILE_ERROR_TITLE = 'Calendar file could not be opened';
+
+/**
+ * What a release's box says, whatever went wrong (CASA 6.2.1): one fixed
+ * sentence, never an error's text, which can quote the file's path (and the
+ * user's name with it) or the system's reason.
+ */
+export const CALENDAR_FILE_ERROR_MESSAGE = 'Sarv Inbox could not open this calendar file. Choose a valid .ics calendar file on this computer, smaller than 1 MB.';
+
+/**
+ * The box for a calendar file that could not be opened. A release always
+ * shows {@link CALENDAR_FILE_ERROR_MESSAGE}; a dev build shows the error's
+ * own text, which is what a developer needs to see (errorBoxText).
+ */
+export function calendarFileErrorBox(error: unknown, releaseBundle: boolean): { title: string; message: string } {
+  return { title: CALENDAR_FILE_ERROR_TITLE, message: errorBoxText(error, { releaseBundle, fixed: CALENDAR_FILE_ERROR_MESSAGE }) };
+}
+
 export interface ExternalOpenDeps {
   readCalendarFile: typeof readExternalCalendarFile;
   createId: () => string;
@@ -110,7 +130,7 @@ export class ExternalOpenService {
   }
 
   acknowledgeOpen(id: unknown): null {
-    if (typeof id !== 'string' || !id || id.length > 200) throw new Error('Choose a valid pending application request.');
+    if (typeof id !== 'string' || !id || id.length > 200) throw new UserFacingError('Choose a valid pending application request.');
     const index = this.queue.findIndex(item => item.intent.id === id);
     if (index >= 0) { this.queue.splice(index, 1); this.notify(); }
     return null;

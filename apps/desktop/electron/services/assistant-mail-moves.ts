@@ -1,6 +1,6 @@
 import {
   addTag, classifyFolder, createLogger, hasTag, isInboxFolder, isTrashFolder,
-  parseTags, removeTag, resolveStandardFolder, type EmailRecord, type FolderRecord, type IEmailStorage,
+  parseTags, removeTag, resolveStandardFolder, UserFacingError, type EmailRecord, type FolderRecord, type IEmailStorage,
 } from '@sarvinbox/core';
 
 import type { AssistantReadReceipt } from './assistant-mail-actions';
@@ -43,13 +43,13 @@ export async function changeAssistantMailLocation(
 ): Promise<AssistantReadReceipt> {
   const folderMove = typeof to === 'object' && to !== null && typeof to.folderId === 'string' && !!to.folderId;
   if ((!folderMove && !['archive', 'trash'].includes(to as string)) || !Array.isArray(emailIds) || emailIds.length > 2_000
-    || emailIds.some(id => typeof id !== 'string' || !id || id.length > 500)) throw new Error('Invalid mail move action.');
+    || emailIds.some(id => typeof id !== 'string' || !id || id.length > 500)) throw new UserFacingError('Invalid mail move action.');
   const action: MoveAction = folderMove ? 'move' : to as 'archive' | 'trash';
   await target.assertCurrent();
   const receipt: AssistantReadReceipt = { appliedIds: [], queuedIds: [], failedIds: [] };
   const destination = folderMove ? await target.storage.getFolder((to as { folderId: string }).folderId)
     : await resolveStandardFolder(target.storage, action === 'trash' ? 'trash' : 'archive');
-  if (!destination) throw new Error(`${action === 'trash' ? 'Trash' : action === 'archive' ? 'Archive' : 'The destination'} folder is unavailable. No mail was moved.`);
+  if (!destination) throw new UserFacingError(`${action === 'trash' ? 'Trash' : action === 'archive' ? 'Archive' : 'The destination'} folder is unavailable. No mail was moved.`);
   const folders = await target.storage.getFolders();
   const inboxes = folders.filter(isInboxFolder);
   const toInbox = isInboxFolder(destination);
@@ -97,7 +97,7 @@ export async function changeAssistantMailLocation(
       try {
         await target.assertCurrent();
         const currentDestination = await target.storage.getFolder(destination.id);
-        if (!currentDestination || currentDestination.path !== destination.path) throw new Error('The destination folder changed.');
+        if (!currentDestination || currentDestination.path !== destination.path) throw new UserFacingError('The destination folder changed.');
         const valid: PlannedMove[] = [];
         for (const item of batch) {
           const current = await target.storage.getEmail(item.email.id);
@@ -137,7 +137,7 @@ export async function changeAssistantMailLocation(
         // move() uses the same durable reversible pipeline, while preserving
         // this exact target path and local row ID through offline replay.
         const result = await target.engine!.move(path, placed[0].uid, destination.path, placed[0].email.id);
-        if (result !== 'success' && result !== 'queued') throw new Error('The mail move could not be saved for sync.');
+        if (result !== 'success' && result !== 'queued') throw new UserFacingError('The mail move could not be saved for sync.');
         // The queue/server acknowledgement is authoritative. A later recount,
         // learning failure or account removal cannot turn it into a failed
         // receipt and invite the caller to repeat an already accepted MOVE.

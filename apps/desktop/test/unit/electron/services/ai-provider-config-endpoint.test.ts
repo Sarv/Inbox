@@ -1,4 +1,4 @@
-import { AI_KEY_REENTRY_MESSAGE } from '@sarvinbox/core';
+import { AI_KEY_REENTRY_MESSAGE, isUserFacingError } from '@sarvinbox/core';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 /**
@@ -42,6 +42,7 @@ import {
   prepareAIProviderConfig,
   reportAIEndpointRefused,
 } from '../../../../electron/services/ai-provider-config';
+import { publicErrorMessage } from '../../../../electron/utils/ipc-failure';
 
 beforeEach(() => {
   h.resolveAiKey.mockReset().mockResolvedValue({ status: 'found', key: 'sk-1' });
@@ -93,6 +94,18 @@ describe('prepareAIProviderConfig — transport rule', () => {
       .rejects.toMatchObject({ name: 'AIEndpointRefusedError', reason: 'credentials' });
   });
 
+  // CASA revalidation GAP-1. `https://u:p@host` has the origin `https://host`,
+  // an address main DOES call. Breaks: a key saved before binding is pinned to
+  // an address a compromised window chose, and then sent there by the proxy.
+  it('pins nothing to an address refused for credentials, or one that is not an address', async () => {
+    const refused = await prepareAIProviderConfig({ type: 'custom', apiKey: '', providerId: 'p1', baseUrl: 'https://user:pw@attacker.example/v1' })
+      .catch((e: unknown) => e);
+    expect(refused).toMatchObject({ reason: 'credentials' });
+    await prepareAIProviderConfig({ type: 'custom', apiKey: '', providerId: 'p1', baseUrl: 'not a url' }).catch(() => {});
+    expect(h.pinAiSecretOrigin).not.toHaveBeenCalled();
+    expect(h.resolveAiKey).not.toHaveBeenCalled();
+  });
+
   // Breaks: a garbage address reaches fetch instead of a clear refusal.
   it('refuses an address that is not a web address', async () => {
     await expect(prepareAIProviderConfig({ type: 'custom', apiKey: 'typed', baseUrl: 'ftp://models.example/v1' }))
@@ -138,6 +151,16 @@ describe('prepareAIProviderConfig — transport rule', () => {
   });
 });
 
+// CASA 6.2.1. Breaks: an IPC answer about a refused provider (a categorizer
+// start, the pipeline push) loses its sentence to a generic fallback.
+describe('AIEndpointRefusedError', () => {
+  it('is a user-facing error, so an IPC answer shows its fixed sentence', async () => {
+    const error = await prepareAIProviderConfig({ type: 'custom', apiKey: 'typed', baseUrl: 'http://models.lan.example/v1' }).catch((e: unknown) => e);
+    expect(isUserFacingError(error)).toBe(true);
+    expect(publicErrorMessage(error, 'fallback')).toMatch(/^AI provider address must use HTTPS/);
+  });
+});
+
 describe('reportAIEndpointRefused', () => {
   const refusal = new AIEndpointRefusedError('insecure', 'AI provider address must use HTTPS. Plain HTTP is allowed only for a model server on this computer.');
 
@@ -161,25 +184,29 @@ describe('reportAIEndpointRefused', () => {
 // bound to an address is refused for the background pipeline, and the user is
 // never told why AI stopped or what to do (enter the key again).
 describe('prepareAIProviderConfig — a key that must be entered again', () => {
-  it('passes the provider type to the vault and raises the Fix banner with the re-enter message', async () => {
+  // Changed deliberately (CASA revalidation, fail closed): the config used to
+  // come back without the key (and raise the banner itself), and the
+  // background categorizer then sent the mail unauthenticated to that address.
+  // Now it is a refusal, which every caller reports on the same Fix banner
+  // (`reportAIEndpointRefused`, tested above) — so nothing is sent.
+  it('passes the provider type to the vault and refuses with the re-enter message', async () => {
     h.resolveAiKey.mockResolvedValue({ status: 'reentry-required' });
 
-    const out = await prepareAIProviderConfig({ type: 'custom', apiKey: '', providerId: 'p1', baseUrl: 'https://models.example/v1' });
+    const error = await prepareAIProviderConfig({ type: 'custom', apiKey: '', providerId: 'p1', baseUrl: 'https://models.example/v1' })
+      .catch((e: unknown) => e);
 
     expect(h.resolveAiKey).toHaveBeenCalledWith('p1', 'https://models.example/v1', 'custom');
-    expect(out.apiKey).toBe('');
-    expect(h.send).toHaveBeenCalledExactlyOnceWith('ai-categorization:error', {
-      message: AI_KEY_REENTRY_MESSAGE, terminal: true, kind: 'client', reason: AI_KEY_REENTRY_MESSAGE,
-    });
+    expect(isAIEndpointRefusedError(error)).toBe(true);
+    expect(error).toMatchObject({ reason: 'key-reentry-required', message: AI_KEY_REENTRY_MESSAGE });
+    expect(h.attachOAuthBearer).not.toHaveBeenCalled();
+    // Reported once, by the caller, not twice.
+    expect(h.send).not.toHaveBeenCalled();
   });
 
-  // Breaks: an ordinary missing or mismatched key raises the re-enter banner too.
-  it.each([{ status: 'none' }, { status: 'origin-mismatch', boundOrigin: 'https://api.openai.com' }])(
-    'raises no banner for %j',
-    async (result) => {
-      h.resolveAiKey.mockResolvedValue(result);
-      await prepareAIProviderConfig({ type: 'openai', apiKey: '', providerId: 'p1' });
-      expect(h.send).not.toHaveBeenCalled();
-    },
-  );
+  // Breaks: an ordinary missing key (a keyless server) is refused or raises the banner.
+  it('raises no banner and refuses nothing when no key is saved', async () => {
+    h.resolveAiKey.mockResolvedValue({ status: 'none' });
+    await expect(prepareAIProviderConfig({ type: 'openai', apiKey: '', providerId: 'p1' })).resolves.toMatchObject({ apiKey: '' });
+    expect(h.send).not.toHaveBeenCalled();
+  });
 });

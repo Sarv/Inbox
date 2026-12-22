@@ -353,7 +353,9 @@ describe('ai:firstSplit:clearAll — every account', () => {
     await save('acct-a', okFor((await get('acct-a', THREAD)).data!.current!));
     h.registryError = new Error('core DB unreadable');
     const result = await call<FirstSplitClearAllResult>('ai:firstSplit:clearAll');
-    expect(result).toEqual({ success: false, error: expect.stringMatching(/account list.*core DB unreadable/) });
+    // Changed deliberately (CASA 6.2.1): the sentence no longer quotes the
+    // registry error's message.
+    expect(result).toEqual({ success: false, error: 'Sarv Inbox could not read the list of accounts.' });
     expect(a.getFirstSplitSync(THREAD)).not.toBeNull();
   });
 });
@@ -510,7 +512,8 @@ describe('ai:getThreadSummary / ai:saveThreadSummary — routed by the owning ac
   it('surfaces an unreadable registry as an error, writing nothing', async () => {
     h.byId.delete('acct-b');
     h.registryError = new Error('core DB unreadable');
-    expect(await saveSummary('x', 'acct-b')).toMatchObject({ success: false, error: 'core DB unreadable' });
+    // Changed deliberately (CASA 6.2.1): the channel's sentence, not the error's message.
+    expect(await saveSummary('x', 'acct-b')).toMatchObject({ success: false, error: 'Could not save the conversation summary.' });
     expect(await a.getThreadSummary(THREAD)).toBeNull();
     expect(h.created).toEqual([]);
   });

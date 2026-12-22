@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Mock } from 'vitest';
 
-import { SendQueue } from '../../../src/smtp/send-queue';
+import { SEND_ATTEMPT_FAILED_MESSAGE, SEND_GAVE_UP_MESSAGE, SENT_COPY_PENDING_MESSAGE, SendQueue } from '../../../src/smtp/send-queue';
 import { captureLogs, type CapturedLogs } from '../../../src/test-support/log-capture';
 import type { SendEmailOptions } from '../../../src/types/smtp';
 import { getLogLevel, setLogLevel, setLogSink } from '../../../src/utils/logger';
@@ -527,8 +527,11 @@ describe('SendQueue retry policy — transient retries, permanent dead-letters',
     queue.initialize({ storage: storage as any, sendFn: sendFn as any, isConnected: () => true });
 
     const result = await queue.enqueueAndSend(PAYLOAD);
-    expect(result).toMatchObject({ status: 'queued', error: 'boom in the transport layer' });
+    // Changed deliberately (CASA 6.2.1): the thrown error's message was the
+    // row's text, which the Outbox shows; a fixed sentence now.
+    expect(result).toMatchObject({ status: 'queued', error: SEND_ATTEMPT_FAILED_MESSAGE });
     expect([...storage.rows.values()][0].status).toBe('pending');
+    expect([...storage.rows.values()][0].last_error).toBe(SEND_ATTEMPT_FAILED_MESSAGE);
   });
 
   it('handles a sendFn that throws a non-Error value (bad IPC payload)', async () => {
@@ -537,10 +540,11 @@ describe('SendQueue retry policy — transient retries, permanent dead-letters',
     queue.initialize({ storage: storage as any, sendFn: sendFn as any, isConnected: () => true });
 
     const result = await queue.enqueueAndSend(PAYLOAD);
-    expect(result).toMatchObject({ status: 'queued', error: 'plain string failure' });
+    // Changed deliberately (CASA 6.2.1), as above.
+    expect(result).toMatchObject({ status: 'queued', error: SEND_ATTEMPT_FAILED_MESSAGE });
   });
 
-  it('gives up after maxRetries and dead-letters with the retry count in the error', async () => {
+  it('gives up after maxRetries and dead-letters with the gave-up sentence', async () => {
     const sendFn = vi.fn(async () => transientFail());
     const queue = new SendQueue({ maxRetries: 2, baseRetryDelayMs: 1_000 });
     queue.initialize({ storage: storage as any, sendFn: sendFn as any, isConnected: () => true });
@@ -555,7 +559,43 @@ describe('SendQueue retry policy — transient retries, permanent dead-letters',
     expect(drain).toEqual({ sent: 0, queued: 0, failed: 1 });
     const row = [...storage.rows.values()][0];
     expect(row.status).toBe('failed');
-    expect(row.last_error).toContain('gave up after 2 retries');
+    // Changed deliberately: the row said "<last error> (gave up after 2
+    // retries)", which is not a sentence and, when the last error was
+    // SEND_ATTEMPT_FAILED_MESSAGE, promised a retry that never comes.
+    expect(row.last_error).toBe(SEND_GAVE_UP_MESSAGE);
+  });
+
+  // Breaks: a send the queue has given up on reads "Sarv Inbox will try again"
+  // in the Outbox (beside its Failed badge and Retry button) — or, the other
+  // way, a send still due for a retry stops saying that it will be retried.
+  it('says it will try again until the last retry, and that it gave up after it', async () => {
+    const sendFn = vi.fn(async () => { throw new Error('boom in the transport layer'); });
+    const queue = new SendQueue({ maxRetries: 1, baseRetryDelayMs: 1_000 });
+    queue.initialize({ storage: storage as any, sendFn: sendFn as any, isConnected: () => true });
+
+    const first = await queue.enqueueAndSend(PAYLOAD);  // attempt 1 → retry 1 (not final)
+    expect(first).toEqual({ status: 'queued', error: SEND_ATTEMPT_FAILED_MESSAGE });
+    expect([...storage.rows.values()][0]).toMatchObject({ status: 'pending', last_error: SEND_ATTEMPT_FAILED_MESSAGE });
+
+    await vi.advanceTimersByTimeAsync(2_000);
+    const drain = await queue.processQueue();          // attempt 2 → over the cap (final)
+
+    expect(sendFn).toHaveBeenCalledTimes(2);
+    expect(drain).toEqual({ sent: 0, queued: 0, failed: 1 });
+    const row = [...storage.rows.values()][0];
+    expect(row).toMatchObject({ status: 'failed', last_error: SEND_GAVE_UP_MESSAGE });
+    expect(row.last_error).not.toContain('try again');
+  });
+
+  // Breaks: an immediate send that hits the cap answers its caller with the
+  // last attempt's "will try again" while the row says it gave up.
+  it('answers the caller with the gave-up sentence when the cap is reached on that attempt', async () => {
+    const sendFn = vi.fn(async () => { throw new Error('boom in the transport layer'); });
+    const queue = new SendQueue({ maxRetries: 0 });
+    queue.initialize({ storage: storage as any, sendFn: sendFn as any, isConnected: () => true });
+
+    expect(await queue.enqueueAndSend(PAYLOAD)).toEqual({ status: 'failed', error: SEND_GAVE_UP_MESSAGE });
+    expect([...storage.rows.values()][0].last_error).toBe(SEND_GAVE_UP_MESSAGE);
   });
 });
 
@@ -875,6 +915,26 @@ describe('SendQueue Sent-folder APPEND', () => {
   // dead socket failed with "Not connected", and the marker survived — so the
   // next 60s drain did it all again. The append must back off like every other
   // retry, and must never come back as something that can be re-SENT.
+  // CASA 6.2.1 / log privacy. Breaks: the IMAP failure's text (which can
+  // quote the server, a folder the user named) becomes the row's text, which
+  // the Outbox shows, or a log line.
+  it('stores a fixed sentence for a deferred Sent copy and logs only its kind', async () => {
+    appendSentFn.mockRejectedValue(Object.assign(new Error('NO [TRYCREATE] sentinel-folder does not exist'), { code: 'TRYCREATE' }));
+    const queue = makeQueue(true);
+    const logs = captureLogs({ setLogSink, setLogLevel, getLogLevel });
+    try {
+      await queue.enqueueAndSend(PAYLOAD);
+      afterTheBackoff();
+      await queue.processQueue();
+
+      expect(onlyRow().last_error).toBe(SENT_COPY_PENDING_MESSAGE);
+      expect(logs.containing('sentinel')).toEqual([]);
+      expect(logs.containing('(TRYCREATE)').length).toBeGreaterThanOrEqual(2);
+    } finally {
+      logs.stop();
+    }
+  });
+
   it('parks a failed append instead of retrying it on the very next drain', async () => {
     appendSentFn.mockRejectedValue(new Error('Not connected to IMAP server'));
     const queue = makeQueue(true);

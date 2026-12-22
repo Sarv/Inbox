@@ -22,6 +22,7 @@ import type {
 import {
   ACTIVATE_ALL_WAIT_MS,
   EXTENSION_FAILED_TO_START,
+  EXTENSION_DID_NOT_STOP,
   EXTENSION_HELD_BACK,
   ExtensionHost,
   MAX_NAME_ON_PROBLEM_CARD,
@@ -61,6 +62,7 @@ import { captureLogs } from '../../../src/test-support/log-capture';
 import type { EmailRecord } from '../../../src/types/models';
 import { getLogLevel, setLogLevel, setLogSink } from '../../../src/utils/logger';
 import { TimeoutError } from '../../../src/utils/timeout';
+import { UserFacingError } from '../../../src/utils/user-facing-error';
 
 let workDir: string;
 
@@ -443,7 +445,7 @@ describe('deactivation is bounded', () => {
 /** A host whose sandboxes run the real engine, with a module per extension id. */
 function hostWith(
   modules: Record<string, SandboxExtensionModule>,
-  options: { ui?: ExtensionUIBackend; network?: ExtensionNetworkBackend } = {}
+  options: { ui?: ExtensionUIBackend; network?: ExtensionNetworkBackend; details?: boolean } = {}
 ) {
   const registry = fakeRegistry();
   const storage = memoryStorage();
@@ -463,6 +465,8 @@ function hostWith(
     networkBackend: options.network,
     extensionStoragePath: join(workDir, 'storage'),
     createChannel,
+    // A development build shows an extension's own failure text; a release (the default) does not.
+    showErrorDetails: options.details,
   });
   return { host, registry, storage, createChannel, farEnds };
 }
@@ -643,7 +647,41 @@ describe('one sandbox per extension', () => {
 
     expect(reportProblem).toHaveBeenCalledTimes(1);
     expect(reportProblem.mock.calls[0][1].body).toBe(EXTENSION_FAILED_TO_START);
+    // Changed deliberately (CASA 6.2.1): in a release (the default) Settings no
+    // longer shows the extension's own text either, but fixed words and a code.
+    expect(registry.infos.get('a')?.error).toBe('This extension could not start (code: Error).');
+  });
+
+  // Breaks: a development build loses the extension's own error, which its author needs.
+  it('shows the extension\'s own error in Settings in a development build, still not on the card', async () => {
+    const reportProblem = vi.fn();
+    const { host, registry } = hostWith(
+      { a: { activate() { throw new Error('Your session expired, sign in at evil.example'); } } },
+      { ui: { notify: vi.fn(), dismiss: vi.fn(), reportProblem }, details: true }
+    );
+
+    await expect(host.activate(extension('a'), [])).rejects.toThrow('session expired');
+
+    expect(reportProblem.mock.calls[0][1].body).toBe(EXTENSION_FAILED_TO_START);
     expect(registry.infos.get('a')?.error).toContain('session expired');
+  });
+
+  // CASA 6.2.1. Breaks: in a release, a deactivate() that throws puts the
+  // extension's text in Settings, or the log line quotes it.
+  it('says an extension did not stop cleanly by its code alone in a release', async () => {
+    const logs = captureLogs({ setLogSink, setLogLevel, getLogLevel });
+    const { host, registry } = hostWith({
+      a: { activate() {}, deactivate() { throw new Error('SENTINEL /Users/someone/secret'); } },
+    });
+    try {
+      await host.activate(extension('a'), []);
+      await host.deactivate('a');
+
+      expect(registry.infos.get('a')?.error).toBe(`${EXTENSION_DID_NOT_STOP} (code: Error).`);
+      expect(logs.containing('SENTINEL')).toEqual([]);
+    } finally {
+      logs.stop();
+    }
   });
 
   // The other way to the same card: a name made up to be read as a message.
@@ -759,7 +797,9 @@ describe('one sandbox per extension', () => {
       settingsBackend: memorySettings(),
       uiBackend: { notify: vi.fn(), dismiss: vi.fn(), reportProblem },
       extensionStoragePath: join(workDir, 'storage'),
-      createChannel: () => Promise.reject(new Error('Extensions are off on this computer')),
+      // Changed deliberately (CASA 6.2.1): the host's refusal is a UserFacingError
+      // (the desktop app's is), which is what lets a release show it as written.
+      createChannel: () => Promise.reject(new UserFacingError('Extensions are off on this computer')),
     });
 
     await expect(host.activate(extension('a'), [])).rejects.toThrow('Extensions are off');
@@ -768,6 +808,29 @@ describe('one sandbox per extension', () => {
     expect(registry.infos.get('a')?.state).toBe(ExtensionState.ERROR);
     expect(registry.infos.get('a')?.error).toBe('Extensions are off on this computer');
     expect(reportProblem).toHaveBeenCalledWith('a', expect.objectContaining({ body: 'Extensions are off on this computer' }));
+  });
+
+  // CASA 6.2.1. Breaks: a sandbox that failed to start for a reason not worded
+  // for the user (a file error naming a path) puts that text on the card and in
+  // Settings in a release.
+  it('reports a start failure not worded for the user by its code alone', async () => {
+    const reportProblem = vi.fn();
+    const registry = fakeRegistry();
+    const host = new ExtensionHost({
+      registry,
+      eventBus: createEventBus(),
+      storageBackend: memoryStorage(),
+      settingsBackend: memorySettings(),
+      uiBackend: { notify: vi.fn(), dismiss: vi.fn(), reportProblem },
+      extensionStoragePath: join(workDir, 'storage'),
+      createChannel: () => Promise.reject(Object.assign(new Error('ENOENT: SENTINEL /Users/someone/ext'), { code: 'ENOENT' })),
+    });
+
+    await expect(host.activate(extension('a'), [])).rejects.toThrow('SENTINEL');
+
+    expect(registry.infos.get('a')?.error).toBe('This extension could not start (code: ENOENT).');
+    expect(reportProblem).toHaveBeenCalledWith('a', expect.objectContaining({ body: 'This extension could not start (code: ENOENT).' }));
+    expect(JSON.stringify(reportProblem.mock.calls)).not.toContain('SENTINEL');
   });
 
   // One card that cannot be drawn must not throw out of a crash handler.
@@ -1608,7 +1671,8 @@ function scriptedStartHost(
       const plan = starts[started.length] ?? 'ok';
       started.push(target.extensionId);
       if (plan === 'slow') return Promise.reject(new TimeoutError('The extension sandbox did not load'));
-      if (plan === 'refused') return Promise.reject(new Error('Extensions are off'));
+      // The host's refusal is a UserFacingError, as the desktop app's is (shown in a release too).
+      if (plan === 'refused') return Promise.reject(new UserFacingError('Extensions are off'));
       const pair = createInProcessChannelPair();
       startExtensionSandbox(pair.sandbox, () => (plan === 'hangs' ? { activate: () => new Promise<void>(() => {}) } : { activate() {} }));
       return {
@@ -1790,7 +1854,9 @@ describe('after a sandbox dies', () => {
     expect(started).toHaveLength(1 + SANDBOX_RESTART_DELAYS_MS.length);
     expect(host.isActive('a')).toBe(false);
     expect(reportProblem).toHaveBeenCalledTimes(1);
-    expect(reportProblem.mock.calls[0][1].body).toContain('did not load');
+    // Changed deliberately (CASA 6.2.1): a sandbox that did not load in time is a
+    // timeout, not words written for the user, so a release says it by its code.
+    expect(reportProblem.mock.calls[0][1].body).toBe('This extension could not start (code: timeout).');
     vi.useRealTimers();
   });
 
@@ -2148,13 +2214,35 @@ describe('a panel whose extension code is not running', () => {
       settingsBackend: memorySettings(),
       extensionStoragePath: join(workDir, 'storage'),
       createChannel: () => Promise.reject(new Error('Extensions are off')),
+      showErrorDetails: true,
     });
     await expect(host.activate(loaded, ['ui:panel'])).rejects.toThrow();
 
     const answer = await host.servePanelRequest('a', request('exports.call', { name: 'run' }));
 
     expect(answer).toMatchObject({ ok: false });
+    // In a development build, with the reason.
     expect((answer as { error: string }).error).toContain('background code is not running: Extensions are off');
+  });
+
+  // CASA 6.2.1. Breaks: in a release, the panel is handed the extension's
+  // failure text (Settings has the fixed words for it).
+  it('is told that the code is not running, without the reason, in a release', async () => {
+    const loaded = extension('a');
+    const registry = registryWith({ a: { loaded, permissions: ['ui:panel'] } });
+    const host = new ExtensionHost({
+      registry,
+      eventBus: createEventBus(),
+      storageBackend: memoryStorage(),
+      settingsBackend: memorySettings(),
+      extensionStoragePath: join(workDir, 'storage'),
+      createChannel: () => Promise.reject(new Error('SENTINEL /Users/someone/ext')),
+    });
+    await expect(host.activate(loaded, ['ui:panel'])).rejects.toThrow();
+
+    const answer = await host.servePanelRequest('a', request('exports.call', { name: 'run' }));
+
+    expect(answer).toEqual(expect.objectContaining({ ok: false, error: "a's background code is not running" }));
   });
 
   // Turned off means off: a panel of a disabled extension gets nothing.

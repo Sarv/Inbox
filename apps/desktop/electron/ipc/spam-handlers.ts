@@ -13,17 +13,19 @@
  * in every mailbox, and a trusted sender's authenticated mail bypasses the
  * filter — so a fallback would have switched the filter off for that sender in
  * the wrong account. No id means the active account, as before.
+ *
+ * A failure answers a fixed sentence per channel (`ipcFailure`, CASA 6.2.1),
+ * never the caught error's text; that unavailable-account refusal keeps its
+ * own sentence and code.
  */
-import { SUSPICIOUS_THRESHOLD, accountLogLabel, createLogger, errorDiagnostic, type SpamUserVerdict } from '@sarvinbox/core';
+import { SUSPICIOUS_THRESHOLD, accountLogLabel, type SpamUserVerdict } from '@sarvinbox/core';
 import { ipcMain } from 'electron';
 
 import { requireNamedOrActiveStorage, resolveNamedOrActiveAccountTarget } from '../services/account-target';
 import { reportSenderVerdict } from '../services/reputation-service';
 import { getSpamReputationState, kickSpamReputation } from '../services/spam-reputation-service';
 import { applyUserSpamVerdict, trustSender, type VerdictDeps } from '../services/spam-verdict-actions';
-
-const logger = createLogger('spam-handlers');
-const fail = (error: unknown) => ({ success: false as const, error: (error as Error)?.message ?? String(error) });
+import { ipcFailure } from '../utils/ipc-failure';
 
 /** What a verdict needs, from an account's storage and engine: the server queue and the report hook with it. */
 export function verdictDepsOf(storage: VerdictDeps['storage'], syncEngine: unknown): VerdictDeps {
@@ -39,10 +41,10 @@ async function verdictDepsFor(accountId?: string): Promise<VerdictDeps> {
 
 export function registerSpamHandlers(): void {
   ipcMain.handle('spam:getReputationState', async () => {
-    try { return { success: true, data: getSpamReputationState() }; } catch (error) { return fail(error); }
+    try { return { success: true, data: getSpamReputationState() }; } catch (error) { return ipcFailure('spam:getReputationState', error, 'Could not load the spam filter status.'); }
   });
   ipcMain.handle('spam:kickReputation', async () => {
-    try { kickSpamReputation(); return { success: true, data: getSpamReputationState() }; } catch (error) { return fail(error); }
+    try { kickSpamReputation(); return { success: true, data: getSpamReputationState() }; } catch (error) { return ipcFailure('spam:kickReputation', error, 'Could not start the spam check.'); }
   });
 
   // Everything the filter had an opinion on — for the Security page's Spam tab.
@@ -51,7 +53,7 @@ export function registerSpamHandlers(): void {
       const { storage } = await resolveNamedOrActiveAccountTarget(accountId);
       return { success: true, data: storage.getSpamJudgedEmails(typeof limit === 'number' ? limit : 200, SUSPICIOUS_THRESHOLD) };
     } catch (error) {
-      return fail(error);
+      return ipcFailure('spam:listJudged', error, 'Could not load the emails the spam filter checked.');
     }
   });
 
@@ -63,8 +65,7 @@ export function registerSpamHandlers(): void {
       const outcome = await applyUserSpamVerdict(deps, emailId, verdict);
       return outcome.success ? { success: true, data: { moved: outcome.moved } } : { success: false, error: outcome.error };
     } catch (error) {
-      logger.error(`spam:setUserVerdict failed for account ${accountLogLabel(accountId, '(active)')}:`, errorDiagnostic(error));
-      return fail(error);
+      return ipcFailure(`spam:setUserVerdict ${accountLogLabel(accountId, '(active)')}`, error, 'Could not save your spam verdict for this email.');
     }
   });
 
@@ -74,9 +75,9 @@ export function registerSpamHandlers(): void {
       await trustSender(await requireNamedOrActiveStorage(accountId), address);
       return { success: true };
     } catch (error) {
-      // Class and code only: the message names the account (an address).
-      logger.error(`spam:trustSender failed for account ${accountLogLabel(accountId, '(active)')}:`, errorDiagnostic(error));
-      return fail(error);
+      // Class and code only, here and in the answer: the message names the
+      // account (an address).
+      return ipcFailure(`spam:trustSender ${accountLogLabel(accountId, '(active)')}`, error, 'Could not trust this sender.');
     }
   });
 
@@ -85,7 +86,7 @@ export function registerSpamHandlers(): void {
     try {
       return { success: true, data: await (await requireNamedOrActiveStorage(accountId)).getTrustedSenders() };
     } catch (error) {
-      return fail(error);
+      return ipcFailure('spam:listTrustedSenders', error, 'Could not load your trusted senders.');
     }
   });
   ipcMain.handle('spam:untrustSender', async (_event, address: string, accountId?: string) => {
@@ -93,7 +94,7 @@ export function registerSpamHandlers(): void {
       await (await requireNamedOrActiveStorage(accountId)).untrustSender(address);
       return { success: true };
     } catch (error) {
-      return fail(error);
+      return ipcFailure('spam:untrustSender', error, 'Could not remove this trusted sender.');
     }
   });
 }

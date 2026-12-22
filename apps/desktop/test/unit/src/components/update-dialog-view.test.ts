@@ -179,9 +179,19 @@ describe('describeUpdateStatus', () => {
 
   // A failed check must be visible here too, with its reason - this pane is
   // where someone looks when the app seems not to be updating.
+  // Changed deliberately (CASA 6.2.1 follow-up): main's reason is now always a
+  // fixed whole sentence, so it follows as its own sentence instead of after a
+  // colon ("The last check failed: The update server…").
   it('surfaces the last failure', () => {
-    expect(describeUpdateStatus(state({ phase: 'error', error: 'ENOTFOUND' }))).toBe(
-      'The last check failed: ENOTFOUND',
+    expect(describeUpdateStatus(state({ phase: 'error', error: 'The update server could not be reached.' }))).toBe(
+      'The last check failed. The update server could not be reached.',
+    );
+  });
+
+  // Breaks: a failure without a recorded reason reads as an empty or broken line.
+  it('says the server could not be reached when no reason was recorded', () => {
+    expect(describeUpdateStatus(state({ phase: 'error', error: null }))).toBe(
+      'The last check failed. The update server could not be reached.',
     );
   });
 

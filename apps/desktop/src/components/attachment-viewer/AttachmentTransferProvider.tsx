@@ -1,5 +1,8 @@
 import { ATTACHMENT_CONTENT_MISMATCH_MESSAGE, attachmentViewerKind } from '@sarvinbox/core/attachment-kind';
+import { FAILURE_CODES } from '@sarvinbox/core/user-facing-error';
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+
+import { NO_APP_TO_OPEN_MESSAGE } from '../../utils/attachment-open-failures';
 
 import { AttachmentActionsContext } from './attachment-actions-context';
 import type { AttachmentTransfer } from './attachment-transfer-types';
@@ -135,10 +138,16 @@ export function AttachmentTransferProvider({ children, resolveAccountId }: { chi
       const result = await (action === 'open' ? window.electronAPI.emails.openSavedAttachment(item.savedFileId)
         : window.electronAPI.emails.revealSavedAttachment(item.savedFileId));
       if (!result.success) {
-        // Refused because the file is not the type its name says: say that,
-        // rather than that it is gone.
-        if (result.error === ATTACHMENT_CONTENT_MISMATCH_MESSAGE) {
+        // Refused because the file is not the type its name says (told by
+        // its code, never its words): say that, rather than that it is gone.
+        if (result.code === FAILURE_CODES.ATTACHMENT_CONTENT_MISMATCH) {
           controller.updateTransfer(id, { error: ATTACHMENT_CONTENT_MISMATCH_MESSAGE, canOpenSavedFile: false });
+          return;
+        }
+        // The file is there, but no app on this computer opens it: say that
+        // (main's sentence), not that it is gone and must be downloaded again.
+        if (action === 'open' && result.error === NO_APP_TO_OPEN_MESSAGE) {
+          controller.updateTransfer(id, { error: NO_APP_TO_OPEN_MESSAGE });
           return;
         }
         throw new Error('Saved file unavailable');

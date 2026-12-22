@@ -47,7 +47,7 @@ vi.mock('../../../../electron/services/local-calendar-invitations', () => ({
 }));
 vi.mock('../../../../electron/services/accounts-registry', () => ({ registryAccountEmail: () => 'recipient@sarv.com' }));
 
-import { sendEmailFromMain, sentMirrorBody } from '../../../../electron/ipc/smtp-handlers';
+import { CALENDAR_RESPONSE_REFUSED_MESSAGE, sendEmailFromMain, sentMirrorBody } from '../../../../electron/ipc/smtp-handlers';
 import { CalendarInvitationValidationError } from '../../../../electron/services/local-calendar-invitations';
 import { getSmtpClient } from '../../../../electron/shared';
 
@@ -91,7 +91,8 @@ describe('calendar RSVP delivery guard', () => {
     const client = smtpClient([{ success: false, error: 'Invalid credentials: token expired' }], { authMethod: 'oauth2', oauthProvider: 'sarv', username: 'recipient@sarv.com' });
     vi.mocked(getSmtpClient).mockReturnValue(client as never);
     h.assertResponseDelivery.mockImplementationOnce(() => {}).mockImplementationOnce(() => { throw new CalendarInvitationValidationError('Meeting changed during token refresh'); });
-    expect(await sendEmailFromMain(response)).toMatchObject({ success: false, transient: false, error: 'Meeting changed during token refresh' });
+    // Changed deliberately (CASA 6.2.1): this used to return the error's message.
+    expect(await sendEmailFromMain(response)).toMatchObject({ success: false, transient: false, error: CALENDAR_RESPONSE_REFUSED_MESSAGE });
     expect(client.sendEmail).toHaveBeenCalledOnce(); expect(h.assertResponseDelivery).toHaveBeenCalledTimes(2);
   });
 });

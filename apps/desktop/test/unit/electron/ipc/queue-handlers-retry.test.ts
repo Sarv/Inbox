@@ -20,7 +20,11 @@ const h = vi.hoisted(() => {
   /** One account's outbox: its rows, failed IMAP operations and drain. */
   const account = () => ({
     rows: new Map<number, Row>(),
-    ops: new Map<number, { id: number; type: string }>(),
+    /** IMAP operations; `status` 'pending' is one re-armed (retried) and not failed any more. */
+    ops: new Map<number, {
+      id: number; type: string; status?: 'failed' | 'pending';
+      lastError?: string; attemptedCommand?: string; serverResponse?: string;
+    }>(),
     drain: vi.fn(async () => ({ sent: 0, queued: 0, failed: 0 })),
     reset: vi.fn(),
     retryOp: vi.fn(async (_id: number) => true),
@@ -60,8 +64,15 @@ const storageOf = (id: string) => {
     },
     resetPendingSend: async (rowId: number) => { a.reset(rowId); const row = a.rows.get(rowId); if (row) row.status = 'pending'; },
     deletePendingSend: async (rowId: number) => { a.rows.delete(rowId); },
-    getFailedOperations: async () => [...a.ops.values()],
+    getFailedOperations: async () => [...a.ops.values()].filter((op) => op.status !== 'pending'),
     deletePendingOperation: async (rowId: number) => { a.ops.delete(rowId); },
+    // As SQLite's: one statement, and only while the row is still failed.
+    deleteFailedOperation: async (rowId: number) => {
+      const op = a.ops.get(rowId);
+      if (!op || op.status === 'pending') return false;
+      a.ops.delete(rowId);
+      return true;
+    },
   });
   return storages.get(a) as any;
 };
@@ -100,11 +111,14 @@ vi.mock('../../../../electron/services/outbox-service', () => ({
 vi.mock('../../../../electron/services/accounts-registry', () => ({
   listRegistryAccounts: () => [{ id: 'acct-1', email: 'one@example.test' }, { id: 'acct-2', email: 'two@example.test' }],
 }));
-vi.mock('../../../../electron/services/account-target', () => {
+vi.mock('../../../../electron/services/account-target', async () => {
   // As production refuses (1.5.3): typed, coded, fixed words — never the id.
-  class AccountUnavailableError extends Error {
-    readonly code = 'ACCOUNT_UNAVAILABLE';
-    constructor(message = 'This account is not available right now.') { super(message); this.name = 'AccountUnavailableError'; }
+  // A UserFacingError, as production's is: the handlers answer its sentence
+  // only because of that (CASA 6.2.1), so a plain Error here would test a
+  // refusal production never throws.
+  const { UserFacingError } = await import('@sarvinbox/core');
+  class AccountUnavailableError extends UserFacingError {
+    constructor(message = 'This account is not available right now.') { super(message, { code: 'ACCOUNT_UNAVAILABLE' }); this.name = 'AccountUnavailableError'; }
   }
   const strict = (id: string) => {
     if (!h.accounts.has(id)) throw new AccountUnavailableError();
@@ -129,8 +143,9 @@ vi.mock('../../../../electron/shared', () => ({
   getCurrentAccountId: () => h.current,
 }));
 
-import { registerQueueHandlers, RETRY_NOT_IN_OUTBOX_MESSAGE } from '../../../../electron/ipc/queue-handlers';
+import { ACTION_NOT_ACCEPTED_MESSAGE, failedActionText, registerQueueHandlers, RETRY_NOT_IN_OUTBOX_MESSAGE } from '../../../../electron/ipc/queue-handlers';
 import { OUTBOX_ACCOUNT_REQUIRED_MESSAGE, OUTBOX_ACCOUNT_UNAVAILABLE_MESSAGE } from '../../../../electron/services/outbox-target';
+import { FAILURE_MESSAGES } from '../../../../electron/utils/ipc-failure';
 
 registerQueueHandlers();
 const call = (channel: string, ...args: unknown[]) => h.handlers.get(channel)!(null, ...args) as Promise<any>;
@@ -223,6 +238,40 @@ describe('outbox:retry', () => {
   });
 });
 
+describe('what the Failed actions list is told', () => {
+  const SERVER_TEXT = 'sentinel-server-text about INBOX/Private';
+
+  // CASA 6.2.1. Breaks: the server's reply or the command we sent (which names
+  // the folder and the message) reaches the window again.
+  it('names the IMAP response code, never the reply or the command', async () => {
+    acct('acct-1').ops.set(9, {
+      id: 9, type: 'move', status: 'failed',
+      lastError: `Command failed ${SERVER_TEXT}`,
+      attemptedCommand: 'UID MOVE 42 "INBOX/Private"',
+      serverResponse: `NO [TRYCREATE] ${SERVER_TEXT}`,
+    });
+
+    const [op] = (await call('opqueue:failed')).data;
+
+    expect(op).toMatchObject({ id: 9, accountId: 'acct-1', lastError: 'The server did not accept this change (TRYCREATE).' });
+    expect(op).not.toHaveProperty('attemptedCommand');
+    expect(op).not.toHaveProperty('serverResponse');
+    expect(JSON.stringify(op)).not.toContain('sentinel');
+    expect(JSON.stringify(op)).not.toContain('Private');
+  });
+
+  // Breaks: a recognised failure (a dropped connection) loses its sentence and
+  // code, or a reply with no response code invents one.
+  it('words a recognised failure with its code, and an unknown one in fixed words', () => {
+    expect(failedActionText({ lastError: 'Connection not available' })).toEqual({
+      lastError: FAILURE_MESSAGES.NETWORK_UNREACHABLE, lastErrorCode: 'NETWORK_UNREACHABLE',
+    });
+    expect(failedActionText({ lastError: SERVER_TEXT, serverResponse: `NO ${SERVER_TEXT} [ALERT]` })).toEqual({ lastError: ACTION_NOT_ACCEPTED_MESSAGE });
+    expect(failedActionText({ lastError: 'x', serverResponse: 'NO [not an atom] y' })).toEqual({ lastError: ACTION_NOT_ACCEPTED_MESSAGE });
+    expect(failedActionText({ lastError: null, serverResponse: null })).toEqual({ lastError: null });
+  });
+});
+
 describe('every Outbox row action names its account', () => {
   // Breaks: the window is handed rows with no owner, so it cannot name one.
   it('hands out the account with every listed send and failed action', async () => {
@@ -306,6 +355,38 @@ describe('every Outbox row action names its account', () => {
     expect(acct('acct-2').ops.has(1)).toBe(true);
     expect(acct('acct-2').retryOp).not.toHaveBeenCalled();
   });
+
+  // Breaks (g5, CASA 1.5.4): "Discard" on a failed action deleted the row
+  // whatever its state — a stale Outbox tab, or a Retry that re-armed it a
+  // moment before, removed a PENDING server change for good (the move, the
+  // delete, the flag never reached the server). Like opqueue:retryOne, it acts
+  // only on an action that is still failed; anything else is left alone and
+  // answered as "nothing discarded", so a second click is a harmless no-op.
+  it('opqueue:delete discards a failed action only, never a pending one, and is idempotent', async () => {
+    acct('acct-1').ops.set(1, { id: 1, type: 'move', status: 'failed' });
+    acct('acct-1').ops.set(2, { id: 2, type: 'flag', status: 'pending' });
+
+    expect(await call('opqueue:delete', 2, 'acct-1')).toEqual({ success: true, data: { deleted: 0 } });
+    expect(acct('acct-1').ops.has(2)).toBe(true);
+
+    expect(await call('opqueue:delete', 1, 'acct-1')).toEqual({ success: true, data: { deleted: 1 } });
+    expect(acct('acct-1').ops.has(1)).toBe(false);
+    // The re-run (a double click, a second window) finds nothing and says so.
+    expect(await call('opqueue:delete', 1, 'acct-1')).toEqual({ success: true, data: { deleted: 0 } });
+  });
+
+  // Breaks (transient): a database that fails mid-discard is answered with its
+  // text (a path, SQL), or throws at the renderer, instead of a fixed sentence.
+  it('opqueue:delete answers a storage failure with a fixed sentence', async () => {
+    acct('acct-1').ops.set(1, { id: 1, type: 'move', status: 'failed' });
+    const storage = (await import('../../../../electron/services/account-target')).requireAccountStorage as unknown as ReturnType<typeof vi.fn>;
+    storage.mockResolvedValueOnce({ deleteFailedOperation: async () => { throw new Error('SQLITE_BUSY SENTINEL /Users/someone/db'); } });
+
+    const res = await call('opqueue:delete', 1, 'acct-1');
+
+    expect(res).toEqual({ success: false, error: 'Could not discard this action.' });
+    expect(acct('acct-1').ops.has(1)).toBe(true);
+  });
 });
 
 // Breaks: THE regression (1.5.3 review). The Outbox read only the ACTIVE
@@ -353,8 +434,9 @@ describe('the Outbox covers every open account', () => {
     expect(await call('outbox:counts')).toEqual({ success: true, data: { pending: 1, failed: 0 } });
 
     acct('acct-1').unreadable = true;
-    expect(await call('outbox:list')).toEqual({ success: false, error: 'database is closed' });
-    expect(await call('outbox:counts')).toEqual({ success: false, error: 'database is closed' });
+    // Changed deliberately (CASA 6.2.1): this used to return the error's message.
+    expect(await call('outbox:list')).toEqual({ success: false, error: 'Could not load the Outbox.' });
+    expect(await call('outbox:counts')).toEqual({ success: false, error: 'Could not count the messages in the Outbox.' });
   });
 
   it('Retry all re-arms and drains every open account\'s failed sends', async () => {

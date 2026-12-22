@@ -121,6 +121,7 @@ describe('outbox:list', () => {
 
   it('reports a storage failure instead of throwing at the renderer', async () => {
     h.storageThrows = true;
-    expect(await call('outbox:list')).toEqual({ success: false, error: 'Storage not initialized' });
+    // Changed deliberately (CASA 6.2.1): this used to return the error's message.
+    expect(await call('outbox:list')).toEqual({ success: false, error: 'Could not load the Outbox.' });
   });
 });

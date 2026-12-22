@@ -255,6 +255,8 @@ describe('compactAccountDatabase refusals', () => {
     h.syncing = true;
 
     await expect(compactAccountDatabase('acct-a')).rejects.toThrow(/syncing right now/i);
+    // A UserFacingError: storage:compact shows these words as they are (CASA 6.2.1).
+    await expect(compactAccountDatabase('acct-a')).rejects.toMatchObject({ name: 'UserFacingError' });
     expect(h.quiesced).toEqual([]);
     expect(h.workerCalls).toEqual([]);
   });
@@ -265,6 +267,7 @@ describe('compactAccountDatabase refusals', () => {
     h.pageStats = { pageSize: 4096, pageCount: 144_750, freelistCount: 0 };
 
     await expect(compactAccountDatabase('acct-a')).rejects.toThrow(/no wasted space/i);
+    await expect(compactAccountDatabase('acct-a')).rejects.toMatchObject({ name: 'UserFacingError' });
     expect(h.workerCalls).toEqual([]);
   });
 
@@ -274,6 +277,7 @@ describe('compactAccountDatabase refusals', () => {
     h.freeDisk = 3 * GB; // the compacted file would fit; the rebuild will not
 
     await expect(compactAccountDatabase('acct-a')).rejects.toThrow(/free disk space/i);
+    await expect(compactAccountDatabase('acct-a')).rejects.toMatchObject({ name: 'UserFacingError' });
     expect(h.workerCalls).toEqual([]);
   });
 
@@ -289,6 +293,7 @@ describe('compactAccountDatabase refusals', () => {
   // Breaks: an IPC call with no account silently compacts the wrong database.
   it('refuses an empty account id', async () => {
     await expect(compactAccountDatabase('')).rejects.toThrow(/no account/i);
+    await expect(compactAccountDatabase('')).rejects.toMatchObject({ name: 'UserFacingError' });
   });
 
   // Breaks: compacting an account whose handle is already closed would read
@@ -297,6 +302,7 @@ describe('compactAccountDatabase refusals', () => {
     h.storageOpen = false;
 
     await expect(compactAccountDatabase('acct-a')).rejects.toThrow(/not open/i);
+    await expect(compactAccountDatabase('acct-a')).rejects.toMatchObject({ name: 'UserFacingError', code: 'ACCOUNT_UNAVAILABLE' });
   });
 
   // Breaks: two concurrent rebuilds each reserve a full second copy at the same
@@ -314,6 +320,7 @@ describe('compactAccountDatabase refusals', () => {
 
       await expect(compactAccountDatabase('acct-a')).rejects.toThrow(/already being compressed/i);
       await expect(compactAccountDatabase('acct-b')).rejects.toThrow(/another database/i);
+      await expect(compactAccountDatabase('acct-b')).rejects.toMatchObject({ name: 'UserFacingError', code: 'ALREADY_IN_PROGRESS' });
     } finally {
       // Release even on failure — a held lock would leak into every later test.
       h.openGate();
@@ -352,6 +359,10 @@ describe('compactAccountDatabase', () => {
 
     await expect(compactAccountDatabase('acct-a')).rejects.toThrow('disk I/O error');
     expect(h.reopened).toEqual(['acct-a']);
+    // Not a UserFacingError: the worker's SQLite text never reaches the window,
+    // storage:compact answers its fixed sentence instead (CASA 6.2.1).
+    h.reopened = [];
+    await expect(compactAccountDatabase('acct-a')).rejects.not.toMatchObject({ name: 'UserFacingError' });
   });
 
   // Breaks: same, for a worker that throws before it can reply.

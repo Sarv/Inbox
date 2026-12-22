@@ -282,10 +282,14 @@ describe('fetchEmailBody — a defer must not park the email', () => {
 
   afterEach(() => { delete (globalThis as any).window; });
 
+  // Changed deliberately (CASA 6.2.1), this test and the two below: main no
+  // longer sends the error's words; it says "retryable" / "maybe gone" as flags
+  // (body-fetch-answer.ts), and these fixtures are what it sends now.
   it('leaves a DEFERRED body out of failedBodies so a later tick retries it', async () => {
     const h = harness(async () => ({
       success: false,
-      error: 'Body fetch deferred (folder "INBOX" would not open) — will retry',
+      error: "Could not load this message's content.",
+      retryable: true,
     }));
     await h.slice.fetchEmailBody('e1');
     expect(h.state.failedBodies.has('e1')).toBe(false);
@@ -306,21 +310,25 @@ describe('fetchEmailBody — a defer must not park the email', () => {
   it('asks the GUARDED folder sync to reconcile one that looks gone', async () => {
     // Never a blind expunge from a single failed body fetch — the folder sync is
     // the only path with the empty-list / mass-deletion-ratio safety nets.
-    const h = harness(async () => ({ success: false, error: 'Message not found on server' }));
+    const h = harness(async () => ({ success: false, error: "Could not load this message's content.", maybeGone: true }));
     await h.slice.fetchEmailBody('e1');
     expect(h.state.failedBodies.has('e1')).toBe(true);
     expect(h.synced).toBe(1);
   });
 
-  it('treats a THROWN defer the same as a returned one', async () => {
-    // The IPC layer surfaces some engine errors as a rejection; that path knew
-    // only about "queue full", so a deferred fetch still parked the email.
+  // Changed deliberately (CASA 6.2.1): a thrown IPC call used to be read for
+  // the deferral's words. emails:fetchBody now answers every failure (a
+  // deferral as `retryable: true`, above), so a throw is the call itself
+  // failing: it carries no flags and is parked like any unexplained failure.
+  // What still breaks if this fails: the spinner never clears after a throw.
+  it('parks a THROWN call, whatever its words, and releases the spinner', async () => {
     const h = harness(async () => {
       throw new Error('Body fetch deferred (3 consecutive timeouts) — will retry');
     });
     await h.slice.fetchEmailBody('e1');
-    expect(h.state.failedBodies.has('e1')).toBe(false);
+    expect(h.state.failedBodies.has('e1')).toBe(true);
     expect(h.state.loadingBodies.has('e1')).toBe(false);
+    expect(h.synced).toBe(0);
   });
 
   it('parks a thrown NON-deferred error', async () => {

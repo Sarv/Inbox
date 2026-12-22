@@ -1,8 +1,10 @@
 import { ATTACHMENT_CONTENT_MISMATCH_MESSAGE } from '@sarvinbox/core/attachment-kind';
 import { createLogger } from '@sarvinbox/core/logger';
+import { FAILURE_CODES } from '@sarvinbox/core/user-facing-error';
 import { useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 
 import type { AttachmentDownloadPhase } from '../../../electron/preload';
+import { ATTACHMENT_DOWNLOAD_IN_PROGRESS_MESSAGE, ATTACHMENT_TYPE_NOT_OPENABLE_MESSAGE, NO_APP_TO_OPEN_MESSAGE } from '../../utils/attachment-open-failures';
 import { SCAN_FAILURE_DOWNLOAD_MESSAGES } from '../../utils/attachment-scan-failures';
 
 import { AttachmentActionsContext } from './attachment-actions-context';
@@ -84,16 +86,30 @@ const SAFE_ATTACHMENT_ERRORS = new Set([
   'Too many attachment previews. Try again shortly.',
   'Antivirus setup changed. Try again.',
   'Attachment is too large to open or save without scanning.',
-  // The bytes are not the type the name says: download-only (CASA 5.2.1).
-  ATTACHMENT_CONTENT_MISMATCH_MESSAGE,
+  'Too many attachment downloads. Wait for a download to finish.',
+  // Why main would not hand the file to another app; trying again fails the
+  // same way, so "Try again" in their place told the user nothing.
+  NO_APP_TO_OPEN_MESSAGE,
+  ATTACHMENT_TYPE_NOT_OPENABLE_MESSAGE,
 ]);
 
-const attachmentError = (error: unknown, action: 'save' | 'open' | 'preview') =>
-  typeof error === 'string' && SAFE_ATTACHMENT_ERRORS.has(error)
-    ? error
-    : action === 'save'
-      ? 'The attachment could not be saved. Check your connection and try again.'
-      : 'The attachment could not be opened. Try again.';
+/**
+ * What a failed attachment action says. The content mismatch (the bytes are
+ * not the type the name says: download-only, CASA 5.2.1) is told by its code,
+ * and worded here; the viewer and the transfer popup recognise it by this
+ * sentence, which only this code sets. So is the same attachment already
+ * downloading (ALREADY_IN_PROGRESS, which no other attachment refusal uses).
+ */
+const attachmentError = (result: { error?: unknown; code?: unknown } | undefined, action: 'save' | 'open' | 'preview') =>
+  result?.code === FAILURE_CODES.ATTACHMENT_CONTENT_MISMATCH
+    ? ATTACHMENT_CONTENT_MISMATCH_MESSAGE
+    : result?.code === FAILURE_CODES.ALREADY_IN_PROGRESS
+      ? ATTACHMENT_DOWNLOAD_IN_PROGRESS_MESSAGE
+      : typeof result?.error === 'string' && SAFE_ATTACHMENT_ERRORS.has(result.error)
+        ? result.error
+        : action === 'save'
+          ? 'The attachment could not be saved. Check your connection and try again.'
+          : 'The attachment could not be opened. Try again.';
 
 interface ActiveAction {
   requestId?: string;
@@ -239,11 +255,13 @@ export function useAttachmentController(resolveTarget?: (target: AttachmentTarge
           ...('canOpenSavedFile' in result ? { canOpenSavedFile: result.canOpenSavedFile === true } : {}) });
         return action === 'preview' && 'url' in result ? result.url as string : true;
       }
-      if (result.error === 'Save cancelled' || result.error === 'Download cancelled.') {
+      // A cancel (the reader's, the save dialog's, the warning dismissed) is
+      // told by its code, never its words.
+      if ('code' in result && result.code === FAILURE_CODES.CANCELLED) {
         putStatus(key, { cancelled: true, operation: action });
         updateTransfer(operation.requestId!, { status: 'cancelled', phase: undefined, canCancel: false, cancelling: false });
       } else {
-        const error = attachmentError(result.error, action);
+        const error = attachmentError(result, action);
         putStatus(key, { error, operation: action });
         updateTransfer(operation.requestId!, { status: 'failed', phase: undefined, error, canCancel: false, cancelling: false });
         log.error(`${action} failed: ${error}`);

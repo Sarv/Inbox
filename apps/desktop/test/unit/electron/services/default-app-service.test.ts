@@ -56,11 +56,14 @@ describe('default application status and consent', () => {
 
   it.each([null, {}, 1, 'true', undefined])('rejects nonboolean suppression %j', async value => {
     await expect(new DefaultAppService(deps).setPromptSuppressed(value)).rejects.toThrow('Choose whether');
+    // A UserFacingError, so the IPC answer keeps these words (CASA 6.2.1).
+    await expect(new DefaultAppService(deps).setPromptSuppressed(value)).rejects.toMatchObject({ name: 'UserFacingError' });
     expect(deps.writeSuppressed).not.toHaveBeenCalled();
   });
 
   it.each([null, {}, 1, 'mailto', 'file:///a.ics', undefined])('rejects an arbitrary native action target %j', async value => {
     await expect(new DefaultAppService(deps).requestDefault(value)).rejects.toThrow('Choose email or calendar');
+    await expect(new DefaultAppService(deps).requestDefault(value)).rejects.toMatchObject({ name: 'UserFacingError' });
     expect(deps.run).not.toHaveBeenCalled();
   });
 
@@ -96,6 +99,9 @@ describe('platform-specific explicit requests', () => {
     vi.mocked(deps.run).mockResolvedValueOnce('com.apple.ical').mockResolvedValueOnce('-10814');
     await expect(new DefaultAppService(deps).requestDefault('calendar')).rejects.toThrow('did not accept');
     expect(deps.setDefaultCalendarLink).not.toHaveBeenCalled();
+    // A UserFacingError: the window keeps the guidance (use Get Info) (CASA 6.2.1).
+    vi.mocked(deps.run).mockResolvedValueOnce('com.apple.ical').mockResolvedValueOnce('-10814');
+    await expect(new DefaultAppService(deps).requestDefault('calendar')).rejects.toMatchObject({ name: 'UserFacingError' });
   });
 
   it.each(['darwin', 'win32'])('reports a partial %s calendar default when webcal links still use another app', async platform => {
@@ -151,7 +157,7 @@ describe('platform-specific explicit requests', () => {
     expect((await service.requestDefault('calendar')).outcome).toBe('unsupported');
     expect(vi.mocked(deps.run).mock.calls.every(call => call[1][0] === 'query')).toBe(true);
     vi.mocked(deps.linuxDesktopInstalled).mockResolvedValueOnce(true).mockResolvedValueOnce(true).mockResolvedValueOnce(false);
-    await expect(service.requestDefault('calendar')).rejects.toThrow('desktop integration');
+    await expect(service.requestDefault('calendar')).rejects.toMatchObject({ name: 'UserFacingError', message: expect.stringContaining('desktop integration') });
     expect(vi.mocked(deps.run).mock.calls.every(call => call[1][0] === 'query')).toBe(true);
   });
 

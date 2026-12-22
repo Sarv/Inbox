@@ -7,12 +7,13 @@
  * the account, falling back to the active one.
  */
 
-import { createLogger, type AccountFollowUp, type FollowUp, type SendEmailOptions } from '@sarvinbox/core';
+import { createLogger, errorDiagnostic, type AccountFollowUp, type FollowUp, type SendEmailOptions } from '@sarvinbox/core';
 import { ipcMain } from 'electron';
 
 import { followUpStores } from '../services/follow-up-checker';
 import { resolveFollowUpDueAt } from '../services/follow-up-schedule';
 import { getStorage, getStorageFor } from '../shared';
+import { ipcFailure } from '../utils/ipc-failure';
 
 const logger = createLogger('follow-up-handlers');
 
@@ -49,7 +50,7 @@ export async function recordFollowUpForSend(
       dueAt,
     });
   } catch (error) {
-    logger.error('[FollowUp] Could not record the reminder for a sent message:', error);
+    logger.error('[FollowUp] Could not record the reminder for a sent message:', errorDiagnostic(error));
     return null;
   }
 }
@@ -64,7 +65,7 @@ export function registerFollowUpHandlers(): void {
       );
       return { success: true, data: perAccount.flat().sort(compareFollowUps) };
     } catch (error) {
-      return { success: false, error: String(error) };
+      return ipcFailure('followUps:list', error, 'Could not load your follow-up reminders.');
     }
   });
 
@@ -75,7 +76,7 @@ export function registerFollowUpHandlers(): void {
       await storage.setFollowUpStatus(id, 'dismissed');
       return { success: true };
     } catch (error) {
-      return { success: false, error: String(error) };
+      return ipcFailure('followUps:dismiss', error, 'Could not dismiss the reminder.');
     }
   });
 }

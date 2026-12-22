@@ -4,7 +4,7 @@ import { useState, useEffect, useRef } from 'react';
 
 import { useOAuthSignIn } from '../../hooks/useOAuthSignIn';
 import { useReauthSessions } from '../../hooks/useReauthSessions';
-import { aiProvidersUsingSignIn } from '../../services/ai-service';
+import { aiProvidersUsingSignIn, endUncheckedSignIn } from '../../services/ai-service';
 import { useEmailStore } from '../../store/email-store';
 import { accountHost, accountMailboxChangeRefusal, findAccountByEmailHost, isAccountEmailDuplicated, effectiveSmtpConfig, SERVER_FIXED_HINT } from '../../store/helpers';
 import { allowCertificateReview } from '../../utils/certificate-review';
@@ -18,9 +18,10 @@ import { Tooltip } from '../Tooltip';
 import { TrustedCertificate } from '../TrustedCertificate';
 import { VaultPasswordField } from '../VaultPasswordField';
 
-import { RemovalAccessNote, RevokeFailedNotice, revokeFailureWorthNoticing } from './AccountRemovalNotes';
+import { OAUTH_PROVIDER_LABELS, RemovalAccessNote } from './AccountRemovalNotes';
 import { AliasEditor } from './AliasEditor';
 import type { SettingsTabProps } from './types';
+import { useSignInEndingNotices } from './useSignInEndingNotices';
 
 // Providers whose purpose is 'email' or 'both' — i.e. the ones this tab lists.
 // 'sarv' belongs here: its session authenticates the Sarv mailbox over
@@ -28,13 +29,6 @@ import type { SettingsTabProps } from './types';
 // the sign-in-required state is most often reporting.
 type EmailOAuthProviderId = 'gmail' | 'microsoft' | 'yahoo' | 'sarv';
 
-// Friendly provider names for the "Signed in with …" auth badge.
-const OAUTH_PROVIDER_LABELS: Record<string, string> = {
-  gmail: 'Google',
-  microsoft: 'Microsoft',
-  yahoo: 'Yahoo',
-  sarv: 'Sarv',
-};
 
 export function AccountsTab({ settings, updateSetting, openAddAccount, onAddAccountConsumed }: SettingsTabProps & { openAddAccount?: boolean; onAddAccountConsumed?: () => void }) {
   // IMAP Account settings
@@ -42,8 +36,9 @@ export function AccountsTab({ settings, updateSetting, openAddAccount, onAddAcco
   const [showSmtpForm, setShowSmtpForm] = useState(false);
   const [showAddAccount, setShowAddAccount] = useState(false);
   const [showRemoveConfirm, setShowRemoveConfirm] = useState(false);
-  // An account was removed but its provider did not confirm the revocation.
-  const [revokeFailed, setRevokeFailed] = useState<{ email: string; provider: 'gmail' | 'sarv' } | null>(null);
+  // An account was removed but its provider did not confirm the revocation, or
+  // main could not read the account list, so its sign-in is still active.
+  const signInNotices = useSignInEndingNotices((signIn) => endUncheckedSignIn(signIn.provider, signIn.email));
   const [showSmtpRemoveConfirm, setShowSmtpRemoveConfirm] = useState(false);
   const [detailsOpen, setDetailsOpen] = useState(false);
   // Which account the popup is showing. Kept separate from activeAccountId so the
@@ -316,11 +311,10 @@ export function AccountsTab({ settings, updateSetting, openAddAccount, onAddAcco
       if (targetId) {
         const revocation = await removeAccountById(targetId);
         // Google and Sarv are the providers that revoke. If it didn't happen,
-        // the grant may still be live there, so the user is told.
+        // the grant may still be live there, so the user is told; and so they
+        // are when main could not check whether another mailbox uses it.
         const provider = target?.imapConfig?.oauthProvider;
-        if (revocation === 'failed' && target && revokeFailureWorthNoticing(provider)) {
-          setRevokeFailed({ email: target.email, provider });
-        }
+        if (target && provider) signInNotices.report({ email: target.email, provider }, revocation);
       } else await disconnect();
       setImapForm({ host: 'imap.gmail.com', port: '993', username: '', password: '', security: 'ssl' });
     } catch (err) {
@@ -394,7 +388,7 @@ export function AccountsTab({ settings, updateSetting, openAddAccount, onAddAcco
         </div>
       </div>
       {showAddAccount && <AddAccountModal onClose={() => setShowAddAccount(false)} />}
-      {revokeFailed && <RevokeFailedNotice {...revokeFailed} onDismiss={() => setRevokeFailed(null)} />}
+      {signInNotices.notices}
 
       {/* Remove-account confirmation — destructive, so confirm first and spell
           out that sending (SMTP) + locally cached mail go with it. */}

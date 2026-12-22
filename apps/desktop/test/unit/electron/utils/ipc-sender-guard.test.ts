@@ -1,7 +1,10 @@
 import { EventEmitter } from 'node:events';
 
+import { FAILURE_CODES, getLogLevel, setLogLevel, setLogSink, UserFacingError } from '@sarvinbox/core';
 import { describe, expect, it, vi } from 'vitest';
 
+import { captureLogs } from '../../../../../../packages/core/src/test-support/log-capture';
+import { FAILURE_MESSAGES, IPC_GENERIC_FAILURE_MESSAGE } from '../../../../electron/utils/ipc-failure';
 import { installIpcSenderGuard, isTrustedIpcSender, type IpcMainLike, type IpcSenderEvent } from '../../../../electron/utils/ipc-sender-guard';
 
 /**
@@ -155,5 +158,89 @@ describe('installIpcSenderGuard', () => {
     ipc.handle('ping', () => 'ok');
     for (let i = 0; i < 3; i++) expect(() => handlers.get('ping')!(foreign())).toThrow();
     expect(onRefused).toHaveBeenCalledTimes(1);
+  });
+});
+
+/**
+ * The handler safety net (CASA 6.2.1). Electron hands the window the message
+ * of any exception that escapes an invoke handler. What breaks if this block
+ * fails: a library error a handler did not catch (a server's reply, a file
+ * path, a host) reaches the window as written again; or a sentence our code
+ * wrote for the user is lost; or a working handler's answer is changed.
+ */
+describe('installIpcSenderGuard — what an escaped exception tells the window', () => {
+  const SENTINEL = 'sentinel NO [ALERT] imap.private-host.test /Users/sentinel/Mail';
+  const run = async (handler: (...a: unknown[]) => unknown): Promise<unknown> => {
+    const { ipc, handlers } = guarded();
+    ipc.handle('filters:list', handler);
+    try {
+      return await handlers.get('filters:list')!(appEvent());
+    } catch (error) {
+      return error;
+    }
+  };
+
+  // A handler that works is untouched, sync or async.
+  it('passes a value or a resolved promise through unchanged', async () => {
+    const answer = { success: true, data: [1] };
+    const { ipc, handlers } = guarded();
+    ipc.handle('sync', () => answer);
+    ipc.handle('async', async () => answer);
+    expect(handlers.get('sync')!(appEvent())).toBe(answer);
+    await expect(handlers.get('async')!(appEvent())).resolves.toBe(answer);
+  });
+
+  it.each([
+    ['a thrown library error', () => { throw new Error(SENTINEL); }],
+    ['a rejected promise', async () => { throw new Error(SENTINEL); }],
+    ['a thrown string', () => { throw SENTINEL; }],
+    ['a rejected non-Error', () => Promise.reject({ message: SENTINEL })],
+  ])('replaces %s with the generic sentence', async (_label, handler) => {
+    const caught = await run(handler);
+    expect(caught).toBeInstanceOf(Error);
+    expect((caught as Error).message).toBe(IPC_GENERIC_FAILURE_MESSAGE);
+  });
+
+  // Some libraries hand back a thenable that is not a Promise.
+  it('replaces a rejecting thenable too', async () => {
+    const thenable = { then: (_ok: unknown, fail: (e: unknown) => void) => fail(new Error(SENTINEL)) };
+    expect((await run(() => thenable) as Error).message).toBe(IPC_GENERIC_FAILURE_MESSAGE);
+  });
+
+  it('keeps a UserFacingError\'s own sentence, thrown or rejected', async () => {
+    expect((await run(() => { throw new UserFacingError('Type the exact confirmation.'); }) as Error).message).toBe('Type the exact confirmation.');
+    expect((await run(async () => { throw new UserFacingError('A sync is already running.', { code: FAILURE_CODES.ALREADY_IN_PROGRESS }); }) as Error).message)
+      .toBe('A sync is already running.');
+  });
+
+  it('words a recognised failure with its fixed sentence', async () => {
+    // Node's own shape: the code is in the message too (core's classifiers read both).
+    const offline = Object.assign(new Error(`getaddrinfo ENOTFOUND ${SENTINEL}`), { code: 'ENOTFOUND' });
+    expect((await run(async () => { throw offline; }) as Error).message).toBe(FAILURE_MESSAGES.NETWORK_UNREACHABLE);
+  });
+
+  // Breaks: the failure leaves no trace in app.log, is logged twice, or the
+  // log line quotes the error.
+  it('logs each escaped exception once, by channel, without its message', async () => {
+    const logs = captureLogs({ setLogSink, setLogLevel, getLogLevel });
+    try {
+      await run(async () => { throw Object.assign(new Error(SENTINEL), { code: 'SQLITE_ERROR' }); });
+      expect(logs.lines).toHaveLength(1);
+      expect(logs.lines[0]).toMatch(/^\[ERROR\] \[IPC\] filters:list failed /);
+      expect(logs.lines[0]).toContain("code: 'SQLITE_ERROR'");
+      expect(logs.containing('sentinel')).toEqual([]);
+    } finally {
+      logs.stop();
+    }
+  });
+
+  // The refusal of an untrusted sender is unchanged: it never runs the
+  // handler, so the net has nothing to replace.
+  it('still refuses an untrusted sender with its own reason, without running the handler', async () => {
+    const { ipc, handlers } = guarded();
+    const handler = vi.fn(() => { throw new Error(SENTINEL); });
+    ipc.handle('filters:list', handler);
+    expect(() => handlers.get('filters:list')!(foreign())).toThrow('Refused IPC "filters:list": not from the app window');
+    expect(handler).not.toHaveBeenCalled();
   });
 });

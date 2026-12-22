@@ -52,7 +52,11 @@ const h = vi.hoisted(() => {
 });
 
 vi.mock('electron', () => ({ Notification: h.FakeNotification }));
-vi.mock('@sarvinbox/core', () => ({ createLogger: () => h.logger, getEventBus: h.getEventBus }));
+vi.mock('@sarvinbox/core', async () => ({
+  // The real log helpers (errorDiagnostic): the warning below is built with them.
+  ...(await import('../../../helpers/core-log-helpers')),
+  createLogger: () => h.logger, getEventBus: h.getEventBus,
+}));
 vi.mock('../../../../electron/shared', () => ({ getMainWindow: () => h.state.window }));
 vi.mock('../../../../electron/utils/dev-mode', () => ({ isDevBuild: () => h.state.dev, isReleaseBundle: () => !h.state.dev }));
 vi.mock('../../../../electron/services/local-calendar-service', () => ({ getLocalCalendarService: () => h.service }));
@@ -176,7 +180,9 @@ describe('local calendar reminder delivery', () => {
     h.state.window!.webContents.send.mockImplementationOnce(() => { throw new Error('Renderer closed before delivery'); });
     expect(checkLocalCalendarReminders).not.toThrow();
     expect(h.service.markReminderDelivered).not.toHaveBeenCalled();
-    expect(h.logger.warn).toHaveBeenCalledWith('Could not check local calendar reminders', 'Renderer closed before delivery');
+    // Changed deliberately (logging rules): this used to log the error's message,
+    // which can quote an event's text; the line now says what kind of failure it was.
+    expect(h.logger.warn).toHaveBeenCalledWith('Could not check local calendar reminders', { name: 'Error' });
 
     checkLocalCalendarReminders();
     expect(h.state.window!.webContents.send).toHaveBeenCalledTimes(2);
@@ -192,11 +198,13 @@ describe('local calendar reminder delivery', () => {
   });
 
   it('retains every undelivered receipt when the calendar cannot be read', () => {
-    h.service.dueReminders.mockImplementationOnce(() => { throw new Error('Encrypted calendar is unavailable'); });
+    h.service.dueReminders.mockImplementationOnce(() => { throw Object.assign(new Error('Encrypted calendar is unavailable: SUMMARY:Sentinel review'), { code: 'SQLITE_NOTADB' }); });
     expect(checkLocalCalendarReminders).not.toThrow();
     expect(h.notices).toHaveLength(0);
     expect(h.service.markReminderDelivered).not.toHaveBeenCalled();
-    expect(h.logger.warn).toHaveBeenCalledWith('Could not check local calendar reminders', 'Encrypted calendar is unavailable');
+    // Changed deliberately (logging rules): this used to log the error's message.
+    expect(h.logger.warn).toHaveBeenCalledWith('Could not check local calendar reminders', { name: 'Error', code: 'SQLITE_NOTADB' });
+    expect(JSON.stringify(h.logger.warn.mock.calls)).not.toContain('Sentinel');
     checkLocalCalendarReminders();
     expect(h.notices).toHaveLength(1);
   });

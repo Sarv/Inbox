@@ -381,10 +381,12 @@ describe('a run that hits the five-minute limit', () => {
     expect(error).toMatchObject({ message: expect.stringContaining('Search took too long') as unknown, code: 'ASSISTANT_TIMEOUT' });
     const exchange = harness.chat().exchanges.at(-1)!;
     expect(exchange.status).toBe('failed');
-    expect(exchange.diagnostics).toMatchObject({ route: 'agent', outcome: 'failed', failure: { stage: 'agent', error: { name: 'Error', code: 'ASSISTANT_TIMEOUT' } } });
+    // Changed deliberately (CASA 6.2.1): the time limit is a sentence written
+    // for the user now, so its class is UserFacingError.
+    expect(exchange.diagnostics).toMatchObject({ route: 'agent', outcome: 'failed', failure: { stage: 'agent', error: { name: 'UserFacingError', code: 'ASSISTANT_TIMEOUT' } } });
     // The interrupted plan call is not also reported as a planner failure.
     expect(exchange.diagnostics).not.toHaveProperty('plan');
-    expect(harness.logs.some(line => line.includes('run=too-slow') && line.includes('failed_at=agent') && line.includes('error=Error/ASSISTANT_TIMEOUT'))).toBe(true);
+    expect(harness.logs.some(line => line.includes('run=too-slow') && line.includes('failed_at=agent') && line.includes('error=UserFacingError/ASSISTANT_TIMEOUT'))).toBe(true);
   });
 });
 

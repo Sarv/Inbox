@@ -1,17 +1,28 @@
 import { createLogger } from '@sarvinbox/core';
 import { app, dialog, safeStorage, type MessageBoxOptions } from 'electron';
 
-import { requestMacKeychainAccess } from './macos-keychain-access';
+import { checkMacKeychainState, requestMacKeychainAccess, type MacKeychainStateResult } from './macos-keychain-access';
 import { isOsBackedEncryption } from './os-encryption';
 
 const logger = createLogger('secure-storage-startup');
 const STORAGE_PROBE = 'Sarv Inbox secure-storage startup check';
 
-export type StartupRecoveryReason = 'unavailable' | 'authorization-cancelled' | 'saved-data-locked' | 'initialization-failed';
+/** 'keychain-open-unusable': macOS reported its keychain open and the probe still failed (macOS only). */
+export type StartupRecoveryReason = 'unavailable' | 'keychain-open-unusable' | 'authorization-cancelled' | 'saved-data-locked' | 'initialization-failed';
 
 export interface MacKeychainAuthorizationResult {
   status: number;
   outcome: 'authorized' | 'cancelled' | 'unavailable';
+}
+
+export interface MacKeychainReadiness extends MacKeychainAuthorizationResult {
+  /**
+   * macOS reports the default keychain open, or unlocked it on request. Never
+   * proof that encryption works: only the round-trip probe decides that.
+   */
+  ready: boolean;
+  /** The non-interactive check found the keychain open (ready without an unlock). */
+  keychainOpen: boolean;
 }
 
 export interface SecureStorageStartupDeps {
@@ -19,6 +30,8 @@ export interface SecureStorageStartupDeps {
   whenReady?: () => Promise<unknown>;
   /** Checks OS-backed availability and a nonsecret round trip; never reads profile secrets. */
   checkStorage?: () => boolean;
+  /** Asks, without any prompt, whether the default keychain is already unlocked and readable. */
+  checkMac?: () => Promise<MacKeychainStateResult>;
   /** Gives macOS an active app and a native event turn before its authorization UI. */
   foregroundMac?: () => Promise<void>;
   /** Only requests native authorization; a success status does not prove encryption works. */
@@ -54,18 +67,22 @@ export function startupRecoveryOptions(reason: StartupRecoveryReason, platform: 
         : 'Unlock your operating system’s secure credential store, then restart Sarv Inbox.';
   const secureFailure = reason !== 'initialization-failed';
   const macRecovery = platform === 'darwin' && secureFailure;
+  // The keychain needs no unlock, so Try again only restarts: no password, no prompt to wait for.
+  const openKeychain = platform === 'darwin' && reason === 'keychain-open-unusable';
   return {
     type: 'error',
     title: secureFailure ? 'Sarv Inbox needs secure storage' : 'Sarv Inbox could not start',
-    message: reason === 'unavailable' ? 'Your operating system’s secure storage is unavailable.'
+    message: openKeychain ? 'Sarv Inbox could not use your Mac’s keychain.'
       : reason === 'authorization-cancelled' ? 'Keychain authorization was cancelled.'
       : reason === 'saved-data-locked' ? 'Sarv Inbox could not unlock its saved data.'
-        : 'An initialization error prevented Sarv Inbox from opening.',
+      : reason === 'initialization-failed' ? 'An initialization error prevented Sarv Inbox from opening.'
+        : 'Your operating system’s secure storage is unavailable.',
     detail: [
-      secureFailure ? unlockAdvice : 'Restart Sarv Inbox to try again. If the problem continues, contact support with the app version and the time of this error.',
+      openKeychain ? 'macOS reports that your keychain is open, but Sarv Inbox could not use it to protect your saved data. Choose Try again to restart Sarv Inbox and check once more. If it keeps failing, sign out of your Mac and sign in again, or restart your Mac, then reopen Sarv Inbox.'
+        : secureFailure ? unlockAdvice : 'Restart Sarv Inbox to try again. If the problem continues, contact support with the app version and the time of this error.',
       '',
       'Your existing mail, accounts and settings have not been deleted or replaced. Sarv Inbox is stopping before continuing startup.',
-      macRecovery ? 'Authorization may help a locked keychain, but cannot repair every macOS secure-storage error.' : 'Restart only when you are ready to try again, or choose Quit.',
+      macRecovery && !openKeychain ? 'Authorization may help a locked keychain, but cannot repair every macOS secure-storage error.' : 'Restart only when you are ready to try again, or choose Quit.',
       ...(macRecovery && Number.isSafeInteger(macStatus) ? [`macOS Keychain status: ${macStatus}.`] : []),
     ].join('\n'),
     buttons: [macRecovery ? 'Try again' : 'Restart Sarv Inbox', 'Quit'],
@@ -98,6 +115,41 @@ async function authorizeMacKeychain(deps: SecureStorageStartupDeps): Promise<Mac
   }
 }
 
+async function checkMacKeychain(deps: SecureStorageStartupDeps): Promise<MacKeychainStateResult['state']> {
+  const { checkMac = checkMacKeychainState, log = message => logger.info(message) } = deps;
+  try {
+    const result = await checkMac();
+    // Numbers only, as with authorization: never echo what a native call said.
+    if (!Number.isSafeInteger(result.status) || !Number.isSafeInteger(result.flags) || !['open', 'locked', 'unavailable'].includes(result.state)) {
+      throw new Error('Invalid native keychain state');
+    }
+    log(`[Security] Native Keychain state: ${result.state}; OSStatus ${result.status}; flags ${result.flags}.`);
+    return result.state;
+  } catch {
+    log('[Security] Native Keychain state is unavailable.');
+    return 'unavailable';
+  }
+}
+
+/**
+ * Ask macOS to unlock its keychain only when it is not already open. An open
+ * keychain needs no unlock, and one whose password is out of sync with the
+ * login session refuses every unlock (errSecAuthFailed, -25293) while staying
+ * open and usable; startup must not stop on that refusal. A cancelled prompt
+ * is the person's answer and is never second-guessed.
+ */
+export async function prepareMacKeychain(deps: SecureStorageStartupDeps = {}): Promise<MacKeychainReadiness> {
+  const { log = message => logger.info(message) } = deps;
+  if (await checkMacKeychain(deps) === 'open') return { ready: true, keychainOpen: true, outcome: 'authorized', status: 0 };
+  const authorization = await authorizeMacKeychain(deps);
+  if (authorization.outcome === 'authorized' && authorization.status === 0) return { ...authorization, ready: true, keychainOpen: false };
+  if (authorization.outcome === 'unavailable' && await checkMacKeychain(deps) === 'open') {
+    log('[Security] The keychain is open although the unlock request failed; the secure-storage check decides.');
+    return { ...authorization, ready: true, keychainOpen: true };
+  }
+  return { ...authorization, ready: false, keychainOpen: false };
+}
+
 async function stopForRecovery(reason: StartupRecoveryReason, deps: SecureStorageStartupDeps, macStatus?: number): Promise<false> {
   const {
     platform = process.platform,
@@ -119,9 +171,10 @@ async function stopForRecovery(reason: StartupRecoveryReason, deps: SecureStorag
     if (platform === 'darwin' && reason !== 'initialization-failed') {
       // A failed synchronous native key lookup is cached for this process. Never
       // probe that cache again or loop automatically: one explicit native retry,
-      // then a clean process only after authorization succeeds.
-      const authorization = await authorizeMacKeychain(deps);
-      if (authorization.outcome !== 'authorized' || authorization.status !== 0) {
+      // then a clean process only once the keychain is open or authorized. That
+      // process probes once and, if it still fails, waits for this choice again.
+      const authorization = await prepareMacKeychain(deps);
+      if (!authorization.ready) {
         const retryOptions = startupRecoveryOptions(authorization.outcome === 'cancelled' ? 'authorization-cancelled' : 'unavailable', platform, authorization.status);
         try {
           showErrorBox(retryOptions.title!, `${retryOptions.message}\n\nSarv Inbox will quit without opening or replacing your saved data. Reopen the app to try the macOS prompt again. If macOS keeps rejecting access, sign out of your Mac and sign in again, or restart your Mac.\n\nmacOS Keychain status: ${authorization.status}.`);
@@ -143,18 +196,22 @@ async function stopForRecovery(reason: StartupRecoveryReason, deps: SecureStorag
 /** Runs after CI smoke checks and install-location handling, before ANY persistent mail/credential store opens. */
 export async function ensureSecureStorageForStartup(deps: SecureStorageStartupDeps = {}): Promise<boolean> {
   const { platform = process.platform, whenReady = () => app.whenReady(), checkStorage = probeSecureStorage } = deps;
+  let keychainOpen = false;
   try {
     await whenReady();
     if (platform === 'darwin') {
-      // Authorize before the first sync key lookup: its failure is process-cached.
-      const authorization = await authorizeMacKeychain(deps);
-      if (authorization.outcome !== 'authorized' || authorization.status !== 0) {
+      // An open keychain goes straight to the probe. Otherwise authorize before
+      // the first sync key lookup: its failure is process-cached.
+      const authorization = await prepareMacKeychain(deps);
+      if (!authorization.ready) {
         return stopForRecovery(authorization.outcome === 'cancelled' ? 'authorization-cancelled' : 'unavailable', deps, authorization.status);
       }
+      keychainOpen = authorization.keychainOpen;
     }
     if (checkStorage()) return true;
   } catch { /* Treat a failed availability probe as unavailable, never as permission to save unprotected data. */ }
-  return stopForRecovery('unavailable', deps);
+  // An open keychain that still fails is not one to unlock: say so, rather than ask for a password.
+  return stopForRecovery(keychainOpen ? 'keychain-open-unusable' : 'unavailable', deps);
 }
 
 /** The outer startup catch must not disappear into a log and a silently closed app. */

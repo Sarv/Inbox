@@ -6,14 +6,26 @@
  * Local-only, like AI-category tags — no IMAP keyword sync.
  */
 
-import { failureCause, labelLogLabel, createLogger, type LabelInput } from '@sarvinbox/core';
+import { errorDiagnostic, failureCause, labelLogLabel, createLogger, type LabelInput } from '@sarvinbox/core';
 import { ipcMain } from 'electron';
 
 import { resolveNamedOrActiveAccountTarget } from '../services/account-target';
 import { setEmailLabel } from '../services/email-labels';
 import { requireStorage } from '../shared';
+import { ipcFailure } from '../utils/ipc-failure';
 
 const logger = createLogger('label-handlers');
+
+/** What a create or rename answers when the name is already taken (labels.name is UNIQUE). */
+export const DUPLICATE_LABEL_MESSAGE = 'A label with this name already exists.';
+
+/**
+ * The sentence for a failed create or rename: a name already in use is
+ * better-sqlite3's UNIQUE refusal, told by its code (never its text, which
+ * names the table and column); anything else is `fallback`.
+ */
+const labelSaveFallback = (error: unknown, fallback: string): string =>
+  errorDiagnostic(error).code === 'SQLITE_CONSTRAINT_UNIQUE' ? DUPLICATE_LABEL_MESSAGE : fallback;
 
 // Labels live in each account's own DB. Resolve the target account's storage
 // (and engine, to mirror an opt-in label to the server) so the unified "All
@@ -29,7 +41,7 @@ export function registerLabelHandlers(): void {
       const { storage } = await resolveNamedOrActiveAccountTarget(accountId);
       return { success: true, data: await storage.getLabels() };
     } catch (error) {
-      return { success: false, error: (error as Error).message };
+      return ipcFailure('labels:list', error, 'Could not load your labels.');
     }
   });
 
@@ -57,8 +69,8 @@ export function registerLabelHandlers(): void {
       }
       return { success: true, data: await storage.createLabel({ name, color: input.color }, syncedToServer) };
     } catch (error) {
-      // UNIQUE(name) violation surfaces here.
-      return { success: false, error: (error as Error).message };
+      // A UNIQUE(name) violation surfaces here.
+      return ipcFailure('labels:create', error, labelSaveFallback(error, 'Could not create the label.'));
     }
   });
 
@@ -69,7 +81,7 @@ export function registerLabelHandlers(): void {
       if (!label) return { success: false, error: 'Label not found' };
       return { success: true, data: label };
     } catch (error) {
-      return { success: false, error: (error as Error).message };
+      return ipcFailure('labels:update', error, labelSaveFallback(error, 'Could not save the label.'));
     }
   });
 
@@ -79,7 +91,7 @@ export function registerLabelHandlers(): void {
       await storage.deleteLabel(id);
       return { success: true };
     } catch (error) {
-      return { success: false, error: (error as Error).message };
+      return ipcFailure('labels:delete', error, 'Could not delete the label.');
     }
   });
 
@@ -96,7 +108,7 @@ export function registerLabelHandlers(): void {
       if (await setEmailLabel(storage, emailId, label, on) === 'missing') return { success: false, error: 'Email not found' };
       return { success: true };
     } catch (error) {
-      return { success: false, error: (error as Error).message };
+      return ipcFailure('emails:setLabel', error, 'Could not change the label on this email.');
     }
   });
 }

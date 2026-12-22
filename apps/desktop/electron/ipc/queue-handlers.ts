@@ -6,7 +6,9 @@
  *  - opqueue:* → dead-lettered IMAP operations (pending_operations, status=failed)
  *
  * Each handler follows the repo convention: requireStorage() + try/catch +
- * { success, data? , error? }.
+ * { success, data? , error? }. A failure answers a fixed sentence per channel
+ * (`ipcFailure`, CASA 6.2.1), never the caught error's text: a database error
+ * names its tables and its file.
  *
  * Row ids are numbers in ONE account's database, so every action on a row
  * names the account whose row it is (`accountId`, which the lists below hand
@@ -28,6 +30,7 @@ import { listRegistryAccounts } from '../services/accounts-registry';
 import { isSendingConnected, notifyOutboxChanged, openOutboxes, retryEveryOutbox, retryOutboxOf, type OpenOutbox } from '../services/outbox-service';
 import { requireOutboxAccount, requireOutboxOwner, requireOutboxQueueFor, requireOutboxStorageFor } from '../services/outbox-target';
 import { requireStorage, getSyncEngine, getStorage, getCurrentAccountId } from '../shared';
+import { ipcFailure, publicFailure } from '../utils/ipc-failure';
 
 const logger = createLogger('queue-handlers');
 
@@ -40,6 +43,41 @@ const logger = createLogger('queue-handlers');
 type RetryOutcome = 'sent' | 'queued' | 'failed';
 const outcomeForSend = (send: { status: string; smtpAccepted?: boolean } | undefined): RetryOutcome =>
   !send || send.smtpAccepted ? 'sent' : send.status === 'failed' ? 'failed' : 'queued';
+
+/** What the Failed actions list says for an action the server refused, with no IMAP response code to name. */
+export const ACTION_NOT_ACCEPTED_MESSAGE = 'The server did not accept this change.';
+
+/**
+ * The response code of a tagged IMAP reply ("NO [TRYCREATE] …" → TRYCREATE,
+ * RFC 5530): an atom, not the server's text, so the list may name it. Only a
+ * bracket right after the status word counts.
+ */
+function imapResponseCode(response: string | null | undefined): string | undefined {
+  if (!response) return undefined;
+  const open = response.indexOf('[');
+  if (open < 0 || open > 4) return undefined;
+  const close = response.indexOf(']', open);
+  if (close < 0) return undefined;
+  const atom = response.slice(open + 1, close).split(' ')[0] ?? '';
+  return /^[A-Z][A-Z0-9-]{0,39}$/.test(atom) ? atom : undefined;
+}
+
+/**
+ * What the window is told about a dead-lettered IMAP action (CASA 6.2.1): a
+ * fixed sentence for a recognised failure (with its code), or "the server did
+ * not accept this change", naming the IMAP response code when there is one.
+ * The row's stored text (the client's message, the server's reply, the
+ * command we sent) stays in the database: it can quote the server, and the
+ * command names the folder and the message.
+ */
+export function failedActionText(op: { lastError?: string | null; serverResponse?: string | null }): { lastError: string | null; lastErrorCode?: string } {
+  if (!op.lastError && !op.serverResponse) return { lastError: null };
+  const code = imapResponseCode(op.serverResponse);
+  const fallback = code ? `The server did not accept this change (${code}).` : ACTION_NOT_ACCEPTED_MESSAGE;
+  // publicFailure's answer: a fixed sentence (and code), never the stored text.
+  const shown = publicFailure(new Error([op.lastError, op.serverResponse].filter(Boolean).join(' ')), fallback);
+  return shown.code ? { lastError: shown.message, lastErrorCode: shown.code } : { lastError: shown.message };
+}
 
 /** What `outbox:retry` answers for an id that names no send in the outbox. */
 export const RETRY_NOT_IN_OUTBOX_MESSAGE = 'This message is no longer in the Outbox.';
@@ -109,7 +147,7 @@ export function registerQueueHandlers(): void {
       }));
       return { success: true, data };
     } catch (error) {
-      return { success: false, error: (error as Error).message };
+      return ipcFailure('outbox:list', error, 'Could not load the Outbox.');
     }
   });
 
@@ -157,7 +195,7 @@ export function registerQueueHandlers(): void {
         },
       };
     } catch (error) {
-      return { success: false, error: (error as Error).message };
+      return ipcFailure('outbox:get', error, 'Could not open this message from the Outbox.');
     }
   });
 
@@ -171,7 +209,7 @@ export function registerQueueHandlers(): void {
       );
       return { success: true, data };
     } catch (error) {
-      return { success: false, error: (error as Error).message };
+      return ipcFailure('outbox:counts', error, 'Could not count the messages in the Outbox.');
     }
   });
 
@@ -213,7 +251,7 @@ export function registerQueueHandlers(): void {
         },
       };
     } catch (error) {
-      return { success: false, error: (error as Error).message };
+      return ipcFailure('outbox:retry', error, 'Could not retry sending this message.');
     }
   });
 
@@ -234,7 +272,7 @@ export function registerQueueHandlers(): void {
       const connected = rearmed.every(({ outbox, value }) => value === 0 || isSendingConnected(outbox.accountId));
       return { success: true, data: { retried, connected, drained } };
     } catch (error) {
-      return { success: false, error: (error as Error).message };
+      return ipcFailure('outbox:retryAll', error, 'Could not retry the messages in the Outbox.');
     }
   });
 
@@ -246,21 +284,11 @@ export function registerQueueHandlers(): void {
       notifyOutboxChanged();
       return { success: true };
     } catch (error) {
-      return { success: false, error: (error as Error).message };
+      return ipcFailure('outbox:delete', error, 'Could not discard this message.');
     }
   });
 
   // ========== IMAP operation dead-letter queue ==========
-
-  /** Pending + failed counts for IMAP flag/move/delete operations. */
-  ipcMain.handle('opqueue:counts', async () => {
-    try {
-      const storage = requireStorage();
-      return { success: true, data: await storage.getPendingOperationCounts() };
-    } catch (error) {
-      return { success: false, error: (error as Error).message };
-    }
-  });
 
   /** List dead-lettered IMAP operations. */
   ipcMain.handle('opqueue:failed', async () => {
@@ -269,9 +297,17 @@ export function registerQueueHandlers(): void {
       const accountId = getCurrentAccountId();
       const storage = requireStorage();
       const failed = await storage.getFailedOperations();
-      return { success: true, data: failed.map((op) => ({ ...op, accountId })) };
+      // Without the command we sent and the server's reply (failedActionText).
+      return {
+        success: true,
+        data: failed.map(({ attemptedCommand: _command, serverResponse, ...op }) => ({
+          ...op,
+          ...failedActionText({ lastError: op.lastError, serverResponse }),
+          accountId,
+        })),
+      };
     } catch (error) {
-      return { success: false, error: (error as Error).message };
+      return ipcFailure('opqueue:failed', error, 'Could not load the actions that failed on the server.');
     }
   });
 
@@ -283,7 +319,7 @@ export function registerQueueHandlers(): void {
       const count = await syncEngine.retryFailedOperations();
       return { success: true, data: { retried: count } };
     } catch (error) {
-      return { success: false, error: (error as Error).message };
+      return ipcFailure('opqueue:retry', error, 'Could not retry the failed actions.');
     }
   });
 
@@ -295,7 +331,7 @@ export function registerQueueHandlers(): void {
       notifyOutboxChanged();
       return { success: true, data: { removed } };
     } catch (error) {
-      return { success: false, error: (error as Error).message };
+      return ipcFailure('opqueue:discardAll', error, 'Could not discard the failed actions.');
     }
   });
 
@@ -308,7 +344,7 @@ export function registerQueueHandlers(): void {
       const ok = await syncEngine.retryFailedOperation(id);
       return { success: true, data: { retried: ok ? 1 : 0 } };
     } catch (error) {
-      return { success: false, error: (error as Error).message };
+      return ipcFailure('opqueue:retryOne', error, 'Could not retry this action.');
     }
   });
 
@@ -320,18 +356,25 @@ export function registerQueueHandlers(): void {
       notifyOutboxChanged();
       return { success: true, data: { removed } };
     } catch (error) {
-      return { success: false, error: (error as Error).message };
+      return ipcFailure('outbox:discardAll', error, 'Could not discard the failed messages.');
     }
   });
 
-  /** Discard a single dead-lettered IMAP operation. */
+  /**
+   * Discard a single dead-lettered IMAP operation — only while it is one. A
+   * pending or running operation is the user's change still on its way to the
+   * server (a move, a flag, a delete), and the Failed list is the only screen
+   * that names rows by id: deleting one of those silently undid that change on
+   * the server's side. Like `opqueue:retryOne`, an id that is no longer among
+   * the failed operations is a no-op (`deleted: 0`), not an error.
+   */
   ipcMain.handle('opqueue:delete', async (_event, id: number, accountId?: string) => {
     try {
       const storage = await requireOutboxStorageFor(accountId);
-      await storage.deletePendingOperation(id);
-      return { success: true };
+      const deleted = await storage.deleteFailedOperation(id);
+      return { success: true, data: { deleted: deleted ? 1 : 0 } };
     } catch (error) {
-      return { success: false, error: (error as Error).message };
+      return ipcFailure('opqueue:delete', error, 'Could not discard this action.');
     }
   });
 }

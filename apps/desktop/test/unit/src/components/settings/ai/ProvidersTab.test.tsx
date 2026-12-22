@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { ProvidersTab } from '../../../../../../src/components/settings/ai/ProvidersTab';
 import { setAiConsent } from '../../../../../../src/services/ai-consent';
-import { addValidatedProvider, loadAISettings, removeProvider, setDefaultProvider, syncAIProviderToMain, testProvider, type AIProvider } from '../../../../../../src/services/ai-service';
+import { addValidatedProvider, endUncheckedSarvSignIn, loadAISettings, removeProvider, removeProviderAndEndSignIn, setDefaultProvider, syncAIProviderToMain, testProvider, type AIProvider } from '../../../../../../src/services/ai-service';
 import { checkAIConnection, loadSarvAIConnection } from '../../../../../../src/services/onboarding-ai-connection';
 import type { SecureStorageStatus } from '../../../../../../src/types/secure-storage';
 import { cleanup, fire, render, settle, toggle, typeInto, type Mounted } from '../../../../../helpers/render';
@@ -18,7 +18,7 @@ vi.mock('../../../../../../src/services/ai-consent', async (importOriginal) => (
 }));
 vi.mock('../../../../../../src/services/ai-service', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../../../../../src/services/ai-service')>();
-  return { ...actual, loadAISettings: vi.fn(), addValidatedProvider: vi.fn(), removeProvider: vi.fn(), setDefaultProvider: vi.fn(), syncAIProviderToMain: vi.fn(), testProvider: vi.fn() };
+  return { ...actual, loadAISettings: vi.fn(), addValidatedProvider: vi.fn(), removeProvider: vi.fn(), removeProviderAndEndSignIn: vi.fn(), endUncheckedSarvSignIn: vi.fn(), setDefaultProvider: vi.fn(), syncAIProviderToMain: vi.fn(), testProvider: vi.fn() };
 });
 vi.mock('../../../../../../src/services/onboarding-ai-connection', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../../../../../src/services/onboarding-ai-connection')>();
@@ -57,6 +57,9 @@ beforeEach(() => {
     return provider;
   });
   vi.mocked(removeProvider).mockImplementation((id) => { stored = stored.filter((provider) => provider.id !== id); if (stored.length && !stored.some((provider) => provider.isDefault)) stored[0].isDefault = true; });
+  // The Remove button removes through removeProviderAndEndSignIn (it also ends a
+  // Sarv sign-in, CASA 2.2.1); here it removes as removeProvider does and ends nothing.
+  vi.mocked(removeProviderAndEndSignIn).mockImplementation(async (id) => { removeProvider(id); return null; });
   vi.mocked(setDefaultProvider).mockImplementation((id) => { stored = stored.map((provider) => ({ ...provider, isDefault: provider.id === id })); });
   storageStatus.mockReset().mockResolvedValue({ success: true, data: protectedStorage });
   window.electronAPI = { oauth: { cancel: vi.fn(async () => ({ success: true })) }, secureCreds: { status: storageStatus } } as unknown as typeof window.electronAPI;
@@ -132,6 +135,100 @@ describe('AI Providers settings onboarding flow', () => {
     expect(setDefaultProvider).toHaveBeenCalledWith('second'); expect(stored[1].isDefault).toBe(true);
     fire(view.byLabel('Remove Other AI'), 'click'); expect(stored).toHaveLength(1); expect(stored[0].isDefault).toBe(true);
     fire(view.byLabel('Remove Existing OpenAI'), 'click'); expect(view.container.textContent).toContain('No AI providers connected'); expect(syncAIProviderToMain).toHaveBeenCalledTimes(3);
+  });
+
+  // CASA 2.2.1: removing the last AI provider on a Sarv sign-in also ends the
+  // sign-in. Breaks: the provider waits in the list for Sarv's answer, or the
+  // user is not told when Sarv could not confirm (as removing a Sarv mailbox tells them).
+  describe('removing the last provider on a Sarv sign-in', () => {
+    const sarv = (): AIProvider => ({ id: 'sarv-ai', name: 'Sarv AI', type: 'sarv', apiKey: '', model: 'sarv-model', isDefault: true, authMethod: 'oauth', oauthProvider: 'sarv', oauthEmail: 'ai@sarv.com' });
+
+    it('leaves the list at once and says so when Sarv could not confirm the sign-in ended', async () => {
+      stored = [sarv()];
+      let finish!: (value: Awaited<ReturnType<typeof removeProviderAndEndSignIn>>) => void;
+      vi.mocked(removeProviderAndEndSignIn).mockImplementationOnce((id) => { removeProvider(id); return new Promise((done) => { finish = done; }); });
+      const view = render(<Harness />);
+      fire(view.byLabel('Remove Sarv AI'), 'click');
+      expect(removeProviderAndEndSignIn).toHaveBeenCalledExactlyOnceWith('sarv-ai');
+      expect(view.container.textContent).toContain('No AI providers connected');
+      expect(syncAIProviderToMain).toHaveBeenCalledOnce();
+      expect(view.find('[role="status"]')).toBeNull();
+
+      finish({ email: 'ai@sarv.com', revocation: 'failed' }); await settle();
+      const notice = view.find('[role="status"]');
+      expect(notice?.textContent).toContain('Sarv AI for ai@sarv.com was removed and its sign-in deleted from this device');
+      expect(notice?.textContent).toContain("couldn't confirm that Sarv ended it");
+      fire(view.byLabel('Dismiss'), 'click');
+      expect(view.find('[role="status"]')).toBeNull();
+    });
+
+    it.each(['revoked', 'skipped', 'unsupported'] as const)('says nothing more when the sign-in outcome is %s', async (revocation) => {
+      stored = [sarv()];
+      vi.mocked(removeProviderAndEndSignIn).mockImplementationOnce(async (id) => { removeProvider(id); return { email: 'ai@sarv.com', revocation }; });
+      const view = render(<Harness />);
+      fire(view.byLabel('Remove Sarv AI'), 'click'); await settle();
+      expect(view.container.textContent).toContain('No AI providers connected');
+      expect(view.find('[role="status"]')).toBeNull();
+    });
+
+    // R4 review, finding 3. Main could not read the account list, so it ended
+    // nothing ('unchecked'). Breaks: the provider is gone, the Sarv sign-in's
+    // tokens and grant stay live, nothing says so, and Settings has no entry
+    // left to end it (CASA 2.2.1).
+    describe('when main could not check whether a mailbox still uses the sign-in', () => {
+      const removeUnchecked = async () => {
+        stored = [sarv()];
+        vi.mocked(removeProviderAndEndSignIn).mockImplementationOnce(async (id) => { removeProvider(id); return { email: 'ai@sarv.com', revocation: 'unchecked' }; });
+        const view = render(<Harness />);
+        fire(view.byLabel('Remove Sarv AI'), 'click'); await settle();
+        return view;
+      };
+
+      it('says the sign-in is still active and offers to end it', async () => {
+        const view = await removeUnchecked();
+        const notice = view.find('[role="status"]');
+        expect(notice?.textContent).toContain('Sarv AI for ai@sarv.com was removed, but Sarv Inbox could not check');
+        expect(notice?.textContent).toContain('still active on this device');
+        expect(button(view, 'End sign-in')).not.toBeNull();
+      });
+
+      // Transient, then success.
+      it('ends it on "End sign-in" and then says nothing more', async () => {
+        vi.mocked(endUncheckedSarvSignIn).mockResolvedValueOnce('revoked');
+        const view = await removeUnchecked();
+        fire(button(view, 'End sign-in'), 'click'); await settle();
+        expect(endUncheckedSarvSignIn).toHaveBeenCalledExactlyOnceWith('ai@sarv.com');
+        expect(view.find('[role="status"]')).toBeNull();
+      });
+
+      // Still unreadable: the notice stays, and can be tried again (re-run).
+      it('keeps the notice while the list still cannot be read', async () => {
+        vi.mocked(endUncheckedSarvSignIn).mockResolvedValueOnce('unchecked').mockResolvedValueOnce('revoked');
+        const view = await removeUnchecked();
+        fire(button(view, 'End sign-in'), 'click'); await settle();
+        expect(view.find('[role="status"]')?.textContent).toContain('still active on this device');
+        fire(button(view, 'End sign-in'), 'click'); await settle();
+        expect(endUncheckedSarvSignIn).toHaveBeenCalledTimes(2);
+        expect(view.find('[role="status"]')).toBeNull();
+      });
+
+      // Ended here, but Sarv did not confirm: the existing notice takes over.
+      it('hands over to the "could not confirm" notice when Sarv does not answer', async () => {
+        vi.mocked(endUncheckedSarvSignIn).mockResolvedValueOnce('failed');
+        const view = await removeUnchecked();
+        fire(button(view, 'End sign-in'), 'click'); await settle();
+        const notices = view.all('[role="status"]');
+        expect(notices).toHaveLength(1);
+        expect(notices[0].textContent).toContain("couldn't confirm that Sarv ended it");
+      });
+
+      it('can be dismissed', async () => {
+        const view = await removeUnchecked();
+        fire(view.byLabel('Dismiss'), 'click');
+        expect(view.find('[role="status"]')).toBeNull();
+        expect(endUncheckedSarvSignIn).not.toHaveBeenCalled();
+      });
+    });
   });
 
   // The saved metadata, rather than the save envelope flag alone, establishes

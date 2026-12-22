@@ -1,5 +1,4 @@
-import { AttachmentSizeLimitError, isAttachmentSizeLimitError, type ExtensionSecurityBackend } from '@sarvinbox/core';
-import { safeStorage } from 'electron';
+import { AttachmentSizeLimitError, createLogger, FAILURE_CODES, isAttachmentSizeLimitError, UserFacingError, type ExtensionSecurityBackend } from '@sarvinbox/core';
 
 import { getMainWindow, getSyncEngineFor } from '../shared';
 import { isDevBuild } from '../utils/dev-mode';
@@ -10,16 +9,27 @@ import { initializeAntivirusScanService, type ScanSource, type ScannerConfigurat
 import { unscannedWarningPreferences } from './attachment-warning-preferences';
 import { getBlob, getCoreDb, setBlob, deleteBlob } from './core-db';
 import { isOsBackedEncryption } from './os-encryption';
-import { encryptProtectedString } from './safe-storage-envelope';
+import { isEncryptedEnvelope, noteFirstUnseal, openJson, sealJson, type EnvelopeErrors } from './safe-storage-envelope';
+
+const logger = createLogger('antivirus-desktop-backend');
+
+/**
+ * The one thing a saved scanner configuration that cannot be opened says, whatever the cause.
+ * Every sentence thrown in this file is fixed and written for the user (a
+ * `UserFacingError`, which the setup dialog and the panel show as it is); the
+ * one IMAP failure is wrapped in its own sentence and kept only as the cause.
+ */
+const UNREADABLE_CONFIGURATION = 'Scanner configuration cannot be securely read.';
+const ENVELOPE_ERRORS: EnvelopeErrors = { locked: UNREADABLE_CONFIGURATION, unknownFormat: UNREADABLE_CONFIGURATION };
 
 const key = (id: string) => {
-  if (!/^[a-z0-9][a-z0-9-]{0,127}$/.test(id)) throw new Error('Invalid scanner extension.');
+  if (!/^[a-z0-9][a-z0-9-]{0,127}$/.test(id)) throw new UserFacingError('Invalid scanner extension.');
   return `antivirus-config:${id}`;
 };
 
 export function requireScannerSecureStorage(): void {
   if (!isOsBackedEncryption()) {
-    throw new Error('An operating system secure key store is required for scanner credentials.');
+    throw new UserFacingError('An operating system secure key store is required for scanner credentials.');
   }
 }
 
@@ -43,16 +53,22 @@ function scannerConfigurationStore() {
     // Never turn an existing encrypted configuration that cannot be opened
     // into "setup missing", or silently replace/downgrade its saved secret.
     requireScannerSecureStorage();
-    if (blob.subarray(0, 5).toString() !== 'ENC1:') throw new Error('Scanner configuration cannot be securely read.');
-    try { return JSON.parse(safeStorage.decryptString(blob.subarray(5))) as ScannerConfiguration; }
-    catch { throw new Error('Scanner configuration cannot be securely read.'); }
+    // Only the OS-key-store form: a scanner credential has no plaintext fallback.
+    if (!isEncryptedEnvelope(blob)) throw new UserFacingError(UNREADABLE_CONFIGURATION);
+    let config: ScannerConfiguration;
+    try { config = openJson<ScannerConfiguration>(blob, ENVELOPE_ERRORS); }
+    catch { throw new UserFacingError(UNREADABLE_CONFIGURATION); }
+    // CASA 6.7.1: the first opening in a run is recorded — the store and its
+    // protection, never the credential, the scanner's address or which scanner.
+    noteFirstUnseal(logger, 'antivirus scanner credential store', blob);
+    return config;
   };
   const writeConfiguration = async (id: string, config: ScannerConfiguration | undefined, storage?: 'session' | 'os-keychain'): Promise<void> => {
     prepareScannerCredentialStorage();
     const storageKey = key(id);
     if (!config) {
       deleteBlob(storageKey);
-      if (getBlob(storageKey)) throw new Error('Scanner configuration could not be removed.');
+      if (getBlob(storageKey)) throw new UserFacingError('Scanner configuration could not be removed.');
       session.delete(id);
       unscannedWarningPreferences.resetAll();
       return;
@@ -66,9 +82,9 @@ function scannerConfigurationStore() {
       unscannedWarningPreferences.resetAll();
       return;
     }
-    const encoded = Buffer.concat([Buffer.from('ENC1:'), encryptProtectedString(JSON.stringify(config))]);
+    const encoded = sealJson(config);
     setBlob(storageKey, encoded);
-    if (!getBlob(storageKey)?.equals(encoded)) throw new Error('Scanner configuration could not be securely saved.');
+    if (!getBlob(storageKey)?.equals(encoded)) throw new UserFacingError('Scanner configuration could not be securely saved.');
     session.delete(id);
     unscannedWarningPreferences.resetAll();
   };
@@ -89,11 +105,11 @@ function names(value: string | null): string[] {
 }
 
 async function sources(messageId: string, accountId: string, signal?: AbortSignal): Promise<ScanSource[]> {
-  if (signal?.aborted) throw new Error('Attachment scan cancelled.');
-  if (!readRegistryAccounts().some(a => a.id === accountId)) throw new Error('This mailbox is no longer available.');
+  if (signal?.aborted) throw new UserFacingError('Attachment scan cancelled.', { code: FAILURE_CODES.CANCELLED });
+  if (!readRegistryAccounts().some(a => a.id === accountId)) throw new UserFacingError('This mailbox is no longer available.');
   const storage = await requireAccountStorage(accountId);
   const email = await storage.getEmail(messageId);
-  if (!email) throw new Error('The selected message was not found in its account.');
+  if (!email) throw new UserFacingError('The selected message was not found in its account.');
   const base = { accountId, messageId };
   if (email.pgpStatus === 'encrypted') {
     return [...names(email.attachmentNames).map(displayName => ({ ...base, kind: 'attachment' as const, displayName: displayName.slice(0, 512),
@@ -110,8 +126,8 @@ async function sources(messageId: string, accountId: string, signal?: AbortSigna
         byteLength: null, unavailableCode: !sync?.isConnected() ? 'account-offline' : 'attachment-location',
         unavailableReason: 'Connect this account to select exact attachment parts.' }));
     } else {
-      const parts = await sync.listAttachmentScanParts(folder.path, email.uid, signal).catch(() => { throw new Error('Attachment metadata could not be retrieved. Reconnect this account and try again.'); });
-      if (parts.length > 200) throw new Error('This message has too many attachment parts to scan.');
+      const parts = await sync.listAttachmentScanParts(folder.path, email.uid, signal).catch(() => { throw new UserFacingError('Attachment metadata could not be retrieved. Reconnect this account and try again.'); });
+      if (parts.length > 200) throw new UserFacingError('This message has too many attachment parts to scan.');
       attachments = parts.map(part => ({ ...base, kind: 'attachment', displayName: part.filename.slice(0, 512), partFilename: part.filename, partId: part.partId,
         byteLength: part.byteLength, folderPath: folder.path, uid: email.uid }));
     }
@@ -122,13 +138,13 @@ async function sources(messageId: string, accountId: string, signal?: AbortSigna
 }
 
 async function read(source: ScanSource, maxBytes: number, signal?: AbortSignal, onProgress?: (transferredBytes: number) => void): Promise<Buffer> {
-  if (signal?.aborted) throw new Error('Attachment scan cancelled.');
-  if (!readRegistryAccounts().some(a => a.id === source.accountId)) throw new Error('This mailbox is no longer available.');
+  if (signal?.aborted) throw new UserFacingError('Attachment scan cancelled.', { code: FAILURE_CODES.CANCELLED });
+  if (!readRegistryAccounts().some(a => a.id === source.accountId)) throw new UserFacingError('This mailbox is no longer available.');
   const storage = await requireAccountStorage(source.accountId);
   const email = await storage.getEmail(source.messageId);
-  if (!email || email.pgpStatus === 'encrypted') throw new Error('Message is unavailable or encrypted.');
+  if (!email || email.pgpStatus === 'encrypted') throw new UserFacingError('Message is unavailable or encrypted.');
   if (source.kind === 'email-body') {
-    if (!email.rawBody) throw new Error('Message text is unavailable.');
+    if (!email.rawBody) throw new UserFacingError('Message text is unavailable.');
     // Over the scanner's limit is its own failure (too large to scan), never "unavailable".
     if (Buffer.byteLength(email.rawBody, 'utf8') > maxBytes) throw new AttachmentSizeLimitError('Message text exceeds the scan limit.');
     return Buffer.from(email.rawBody, 'utf8');
@@ -136,7 +152,7 @@ async function read(source: ScanSource, maxBytes: number, signal?: AbortSignal, 
   const folder = await storage.getFolder(email.folderId);
   const sync = getSyncEngineFor(source.accountId);
   if (!folder || folder.path !== source.folderPath || email.uid !== source.uid || !source.partId || !sync?.isConnected()) {
-    throw new Error('The attachment location changed or this account is offline. Select the message again.');
+    throw new UserFacingError('The attachment location changed or this account is offline. Select the message again.');
   }
   const content = onProgress
     ? sync.fetchAttachmentScanPart(folder.path, email.uid, source.partId, source.partFilename ?? source.displayName, maxBytes, signal, onProgress)

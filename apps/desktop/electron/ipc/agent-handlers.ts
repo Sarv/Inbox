@@ -3,21 +3,30 @@
  *
  * Handles: action logging, agent decisions, behavior queries, sender metrics.
  * These handlers power the Email Agent's learning and autonomous capabilities.
+ *
+ * A failure answers with a fixed sentence per channel (`ipcFailure`), never
+ * the caught error's message (CASA 6.2.1): a storage error can name the
+ * database's tables or the file it lives in.
+ *
+ * Channels nothing in the app called were removed (CASA revalidation), among
+ * them `agent:draftReply`, which sent a thread to the AI provider without
+ * asking whether a filter's "Skip AI checks" kept that mail away from the AI.
+ * The pipeline drafts replies itself, after that check.
  */
 
 import type { UserActionType, ActionSource } from '@sarvinbox/core';
-import { accountLogLabel, aiActionKindForLoggedAction, createLogger, setEmailReadFlag } from '@sarvinbox/core';
+import { accountLogLabel, aiActionKindForLoggedAction, createLogger, errorDiagnostic, setEmailReadFlag } from '@sarvinbox/core';
 import { ipcMain } from 'electron';
 
-import { openAccountStorages, requireNamedOrActiveStorage, requireTargetAccountId } from '../services/account-target';
-import { resolveAccountIdentity } from '../services/accounts-registry';
+import { AccountUnavailableError, openAccountStorages, requireNamedOrActiveStorage } from '../services/account-target';
+import { isRegisteredAccountId } from '../services/accounts-registry';
 import { saveAgentConfig, loadAgentConfig } from '../services/agent-config-store';
-import { decisionActualAction, resolvedDecisionStatus } from '../services/agent-decision-values';
+import { decisionActualAction } from '../services/agent-decision-values';
 import { forgetAiActions, recordAiActions } from '../services/ai-action-record';
 import { refreshContactClassifications } from '../services/contact-classification-service';
-import { buildThreadMessages } from '../services/thread-context';
-import { getIntelligence, getUnifiedPipeline, setPipelineUserProfile, getPipelineAIConfig } from '../services/unified-pipeline-service';
+import { getUnifiedPipeline, setPipelineUserProfile } from '../services/unified-pipeline-service';
 import { requireStorage } from '../shared';
+import { ipcFailure } from '../utils/ipc-failure';
 // Static imports (NOT require()): the app bundles into a single dist-electron/
 // main.js, so a runtime require('../services/...') has no file to resolve and
 // throws "Cannot find module" — which silently broke every agent config/enable
@@ -67,7 +76,7 @@ function scheduleAgentLearning(userEmail: string): void {
       const m = agentRepo.buildAllSenderMemories(email);
       logger.info(`[Agent] Learning (deferred): +${bf.actionsCreated} actions, ${cl} contacts, ${m} sender memories`);
     } catch (e) {
-      logger.warn('[Agent] deferred learning failed:', (e as Error).message);
+      logger.warn('[Agent] deferred learning failed:', errorDiagnostic(e));
     }
   }, AGENT_LEARN_DELAY_MS);
   agentLearnTimer.unref?.();
@@ -101,7 +110,7 @@ function runBackfillForNewAccounts(limit: number): void {
       changed = true;
       logger.info(`[Agent] AI Assist on — re-queued ${n} existing Inbox emails for account ${accountLogLabel(id)}`);
     } catch (e) {
-      logger.error(`[Agent] backfill re-queue failed for account ${accountLogLabel(id)}:`, e);
+      logger.error(`[Agent] backfill re-queue failed for account ${accountLogLabel(id)}:`, errorDiagnostic(e));
     }
   }
   if (changed) saveAgentConfig({ backfillRequeuedAccounts: done });
@@ -163,8 +172,17 @@ export async function logUserAction(
     }
   } catch (error) {
     // Don't let action logging errors break the main flow
-    logger.error('[Agent] Failed to log action:', error);
+    logger.error('[Agent] Failed to log action:', errorDiagnostic(error));
   }
+}
+
+/**
+ * A named proposal account must still be configured: AccountUnavailableError
+ * (fixed words, never the id) otherwise. A registry that cannot be read throws
+ * its own error, which the handler logs and answers with its fallback.
+ */
+function requireProposalAccount(accountId: string): void {
+  if (!isRegisteredAccountId(accountId)) throw new AccountUnavailableError();
 }
 
 export function registerAgentHandlers(): void {
@@ -174,34 +192,14 @@ export function registerAgentHandlers(): void {
   // answered success when the write failed. Actions are logged by main, where
   // they happen (`logUserAction`).
 
-  // ========== Action Queries ==========
-
-  ipcMain.handle('agent:getRecentActions', async (_event, limit?: number, since?: number) => {
-    try {
-      const agentRepo = getAgentRepo();
-      const actions = await agentRepo.getRecentActions(limit, since);
-      return { success: true, data: actions };
-    } catch (error) {
-      return { success: false, error: (error as Error).message };
-    }
-  });
-
-  ipcMain.handle('agent:getActionsByEmail', async (_event, emailId: string) => {
-    try {
-      const agentRepo = getAgentRepo();
-      const actions = await agentRepo.getActionsByEmail(emailId);
-      return { success: true, data: actions };
-    } catch (error) {
-      return { success: false, error: (error as Error).message };
-    }
-  });
+  // ========== Action Counts ==========
 
   // The AI section's counts of what the AI did (emails.ai_actions).
   ipcMain.handle('agent:getAiActionCounts', async () => {
     try {
       return { success: true, data: getAgentRepo().getAiActionCounts() };
     } catch (error) {
-      return { success: false, error: (error as Error).message };
+      return ipcFailure('agent:getAiActionCounts', error, 'Could not count what the AI did.');
     }
   });
 
@@ -211,36 +209,11 @@ export function registerAgentHandlers(): void {
       const stats = await agentRepo.getActionStats(since);
       return { success: true, data: stats };
     } catch (error) {
-      return { success: false, error: (error as Error).message };
+      return ipcFailure('agent:getActionStats', error, 'Could not load your activity statistics.');
     }
   });
 
   // ========== Agent Decisions ==========
-
-  ipcMain.handle('agent:getPendingDecisions', async () => {
-    try {
-      const agentRepo = getAgentRepo();
-      const decisions = await agentRepo.getPendingDecisions();
-      return { success: true, data: decisions };
-    } catch (error) {
-      return { success: false, error: (error as Error).message };
-    }
-  });
-
-  ipcMain.handle('agent:resolveDecision', async (_event, decisionId: string, status: unknown, actualAction?: unknown, feedback?: string) => {
-    try {
-      // Only the enums' own values reach the row (see agent-decision-values).
-      const resolved = resolvedDecisionStatus(status);
-      if (!resolved) return { success: false, error: 'Unknown decision status' };
-      const action = decisionActualAction(actualAction);
-      if (!action.ok) return { success: false, error: 'Unknown action' };
-      const agentRepo = getAgentRepo();
-      await agentRepo.updateDecisionStatus(decisionId, resolved, action.action ?? undefined, feedback);
-      return { success: true };
-    } catch (error) {
-      return { success: false, error: (error as Error).message };
-    }
-  });
 
   ipcMain.handle('agent:getDecisionHistory', async (_event, limit?: number, offset?: number) => {
     try {
@@ -248,31 +221,11 @@ export function registerAgentHandlers(): void {
       const decisions = await agentRepo.getDecisionHistory(limit, offset);
       return { success: true, data: decisions };
     } catch (error) {
-      return { success: false, error: (error as Error).message };
+      return ipcFailure('agent:getDecisionHistory', error, "Could not load the AI's past suggestions.");
     }
   });
 
-  ipcMain.handle('agent:getDecisionAccuracy', async (_event, since?: number) => {
-    try {
-      const agentRepo = getAgentRepo();
-      const accuracy = await agentRepo.getDecisionAccuracy(since);
-      return { success: true, data: accuracy };
-    } catch (error) {
-      return { success: false, error: (error as Error).message };
-    }
-  });
-
-  // ========== Behavior Analysis ==========
-
-  ipcMain.handle('agent:getSenderPattern', async (_event, senderEmail: string) => {
-    try {
-      const agentRepo = getAgentRepo();
-      const pattern = agentRepo.getSenderResponsePattern(senderEmail);
-      return { success: true, data: pattern };
-    } catch (error) {
-      return { success: false, error: (error as Error).message };
-    }
-  });
+  // ========== Sender Behaviour ==========
 
   ipcMain.handle('agent:getSenderTiers', async () => {
     try {
@@ -280,7 +233,7 @@ export function registerAgentHandlers(): void {
       const tiers = agentRepo.getSenderTiers();
       return { success: true, data: tiers };
     } catch (error) {
-      return { success: false, error: (error as Error).message };
+      return ipcFailure('agent:getSenderTiers', error, 'Could not load your sender groups.');
     }
   });
 
@@ -290,62 +243,11 @@ export function registerAgentHandlers(): void {
       const hours = agentRepo.getPeakActivityHours();
       return { success: true, data: hours };
     } catch (error) {
-      return { success: false, error: (error as Error).message };
+      return ipcFailure('agent:getPeakHours', error, 'Could not load your busiest hours.');
     }
   });
 
-  ipcMain.handle('agent:predictAction', async (_event, senderAddress: string) => {
-    try {
-      const agentRepo = getAgentRepo();
-      const prediction = agentRepo.predictAction(senderAddress);
-      return { success: true, data: prediction };
-    } catch (error) {
-      return { success: false, error: (error as Error).message };
-    }
-  });
-
-  // ========== Sender Metrics ==========
-
-  ipcMain.handle('agent:getSenderMetrics', async (_event, senderEmail: string, days?: number) => {
-    try {
-      const agentRepo = getAgentRepo();
-      const metrics = await agentRepo.getSenderMetrics(senderEmail, days);
-      return { success: true, data: metrics };
-    } catch (error) {
-      return { success: false, error: (error as Error).message };
-    }
-  });
-
-  ipcMain.handle('agent:getTopSenders', async (_event, actionType: UserActionType, limit?: number, since?: number) => {
-    try {
-      const agentRepo = getAgentRepo();
-      const senders = await agentRepo.getTopSendersByAction(actionType, limit, since);
-      return { success: true, data: senders };
-    } catch (error) {
-      return { success: false, error: (error as Error).message };
-    }
-  });
-
-  // ========== Pipeline Events ==========
-
-  ipcMain.handle('agent:getPipelineEvents', async (_event, eventType?: string, limit?: number, since?: number) => {
-    try {
-      const agentRepo = getAgentRepo();
-      const events = await agentRepo.getPipelineEvents(eventType, limit, since);
-      return { success: true, data: events };
-    } catch (error) {
-      return { success: false, error: (error as Error).message };
-    }
-  });
-
-  // ========== Agent Service (moved from deleted email-agent-service.ts) ==========
-
-  ipcMain.handle('agent:getConfig', async () => {
-    try {
-      const p = getUnifiedPipeline();
-      return { success: true, data: p?.getConfig() || {} };
-    } catch (error) { return { success: false, error: (error as Error).message }; }
-  });
+  // ========== Agent Service ==========
 
   ipcMain.handle('agent:setConfig', async (_event, config: any) => {
     try {
@@ -384,7 +286,7 @@ export function registerAgentHandlers(): void {
       // connected"), and the renderer pushes setConfig repeatedly so it ran N times.
       if (config.userEmail) scheduleAgentLearning(config.userEmail);
       return { success: true };
-    } catch (error) { return { success: false, error: (error as Error).message }; }
+    } catch (error) { return ipcFailure('agent:setConfig', error, 'Could not save the AI Assist settings.'); }
   });
 
   ipcMain.handle('agent:setEnabled', async (_event, enabled: boolean) => {
@@ -396,35 +298,21 @@ export function registerAgentHandlers(): void {
       // Same per-account backfill as setConfig.
       if (enabled) runBackfillForNewAccounts(500);
       return { success: true };
-    } catch (error) { return { success: false, error: (error as Error).message }; }
-  });
-
-  ipcMain.handle('agent:isReady', async () => {
-    // "Ready" now means "at least one category has enough signal to
-    // auto-act" — the old totalActions >= 50 gate was a coarse global
-    // heuristic that ignored per-category sample quality. Auto-actions
-    // have always been gated per-category (see getCategoryReadiness);
-    // this handler now reports the same fact the Dashboard renders.
-    try {
-      const agentRepo = getAgentRepo();
-      const readiness = agentRepo.getCategoryReadiness();
-      const anyReady = readiness.some((r: { ready: boolean }) => r.ready);
-      return { success: true, data: anyReady };
-    } catch { return { success: true, data: false }; }
+    } catch (error) { return ipcFailure('agent:setEnabled', error, 'Could not save the AI Assist settings.'); }
   });
 
   ipcMain.handle('agent:getProposals', async (_event, accountId?: string) => {
     try {
       if (accountId !== undefined && (typeof accountId !== 'string' || !accountId || accountId.length > 500)) {
-        throw new Error('Invalid proposal account.');
+        throw new AccountUnavailableError();
       }
-      if (accountId !== undefined) requireTargetAccountId(accountId);
+      if (accountId !== undefined) requireProposalAccount(accountId);
       const storage = await requireNamedOrActiveStorage(accountId);
       const assertCurrent = async () => {
         if (accountId === undefined) return;
-        requireTargetAccountId(accountId);
+        requireProposalAccount(accountId);
         if (await requireNamedOrActiveStorage(accountId) !== storage) {
-          throw new Error('The proposal account changed while loading.');
+          throw new AccountUnavailableError('The proposal account changed while loading.');
         }
       };
       await assertCurrent();
@@ -450,7 +338,7 @@ export function registerAgentHandlers(): void {
         };
       });
       return { success: true, data: enriched };
-    } catch (error) { return { success: false, error: (error as Error).message }; }
+    } catch (error) { return ipcFailure('agent:getProposals', error, "Could not load the AI's suggestions."); }
   });
 
   ipcMain.handle('agent:resolveProposal', async (_event, proposalId: string, approved: boolean, actualAction?: unknown, feedback?: string) => {
@@ -460,7 +348,7 @@ export function registerAgentHandlers(): void {
       const agentRepo = getAgentRepo();
       await agentRepo.updateDecisionStatus(proposalId, approved ? 'approved' : 'rejected', action.action ?? undefined, feedback);
       return { success: true };
-    } catch (error) { return { success: false, error: (error as Error).message }; }
+    } catch (error) { return ipcFailure('agent:resolveProposal', error, "Could not save your answer to the AI's suggestion."); }
   });
 
   ipcMain.handle('agent:getAccuracyMetrics', async (_event, days?: number) => {
@@ -469,25 +357,7 @@ export function registerAgentHandlers(): void {
       const since = days ? Math.floor(Date.now() / 1000) - (days * 86400) : undefined;
       const accuracy = await agentRepo.getDecisionAccuracy(since);
       return { success: true, data: accuracy };
-    } catch (error) { return { success: false, error: (error as Error).message }; }
-  });
-
-  ipcMain.handle('agent:getBehaviorProfile', async () => {
-    try {
-      // Return learning summary as profile
-      const agentRepo = getAgentRepo();
-      const summary = agentRepo.getLearningSummary();
-      const tiers = agentRepo.getSenderTiers();
-      return { success: true, data: { ...summary, ...tiers } };
-    } catch (error) { return { success: false, error: (error as Error).message }; }
-  });
-
-  ipcMain.handle('agent:getReplyStyleProfile', async () => {
-    return { success: true, data: null }; // TODO: implement when reply generation is active
-  });
-
-  ipcMain.handle('agent:generateReply', async () => {
-    return { success: false, error: 'Reply generation not yet connected' };
+    } catch (error) { return ipcFailure('agent:getAccuracyMetrics', error, 'Could not load how often the AI was right.'); }
   });
 
   // ========== Agent Activity Log + Undo ==========
@@ -514,7 +384,7 @@ export function registerAgentHandlers(): void {
       });
 
       return { success: true, data: enriched };
-    } catch (error) { return { success: false, error: (error as Error).message }; }
+    } catch (error) { return ipcFailure('agent:getAgentActions', error, 'Could not load the AI activity.'); }
   });
 
   ipcMain.handle('agent:undoAction', async (_event, actionId: string) => {
@@ -598,7 +468,7 @@ export function registerAgentHandlers(): void {
 
       logger.info(`[Agent] Undo: reversed ${action.actionType} on ${action.emailId}`);
       return { success: true, data: { undone: action.actionType, emailId: action.emailId } };
-    } catch (error) { return { success: false, error: (error as Error).message }; }
+    } catch (error) { return ipcFailure('agent:undoAction', error, 'Could not undo that action.'); }
   });
 
   // ========== Contact Notes ==========
@@ -608,7 +478,7 @@ export function registerAgentHandlers(): void {
       const agentRepo = getAgentRepo();
       const notes = agentRepo.getNotes(email, limit);
       return { success: true, data: notes };
-    } catch (error) { return { success: false, error: (error as Error).message }; }
+    } catch (error) { return ipcFailure('agent:getNotes', error, 'Could not load the notes for this contact.'); }
   });
 
   ipcMain.handle('agent:addNote', async (_event, email: string, note: string, category: string) => {
@@ -616,7 +486,7 @@ export function registerAgentHandlers(): void {
       const agentRepo = getAgentRepo();
       const id = agentRepo.addNote(email, note, category);
       return { success: true, data: { id } };
-    } catch (error) { return { success: false, error: (error as Error).message }; }
+    } catch (error) { return ipcFailure('agent:addNote', error, 'Could not save the note.'); }
   });
 
   ipcMain.handle('agent:editNote', async (_event, id: number, note: string) => {
@@ -624,7 +494,7 @@ export function registerAgentHandlers(): void {
       const agentRepo = getAgentRepo();
       agentRepo.updateNote(id, note);
       return { success: true };
-    } catch (error) { return { success: false, error: (error as Error).message }; }
+    } catch (error) { return ipcFailure('agent:editNote', error, 'Could not save the note.'); }
   });
 
   ipcMain.handle('agent:deleteNote', async (_event, id: number) => {
@@ -632,87 +502,10 @@ export function registerAgentHandlers(): void {
       const agentRepo = getAgentRepo();
       agentRepo.deactivateNote(id);
       return { success: true };
-    } catch (error) { return { success: false, error: (error as Error).message }; }
+    } catch (error) { return ipcFailure('agent:deleteNote', error, 'Could not delete the note.'); }
   });
 
-  ipcMain.handle('agent:getNotesCount', async (_event, email: string) => {
-    try {
-      const agentRepo = getAgentRepo();
-      return { success: true, data: agentRepo.getNotesCount(email) };
-    } catch (error) { return { success: false, error: (error as Error).message }; }
-  });
-
-  // ========== Agentic Reply Drafting ==========
-
-  // `accountId` names the account the email belongs to (a row in the unified
-  // view can be any account's). Resolved STRICTLY: an account that cannot be
-  // resolved is an error, never the active account's database, where the id
-  // does not exist (or, worse, the same thread id holds another conversation).
-  ipcMain.handle('agent:draftReply', async (_event, emailId: string, accountId?: string) => {
-    try {
-      const storage = await requireNamedOrActiveStorage(accountId);
-      const email = await storage.getEmail(emailId);
-      if (!email) return { success: false, error: 'Email not found' };
-
-      const agentRepo = (storage as any).getRepositories().agent;
-
-      // Build drafter deps
-      const { AgentReplyDrafter } = require('@sarvinbox/core');
-      const { callAIWithRetry } = require('@sarvinbox/core');
-
-      // Shared identity resolver (registry-first) — same source as the pipeline.
-      const identity = resolveAccountIdentity(storage);
-      const userEmail = identity.email;
-
-      const drafter = new AgentReplyDrafter({
-        userEmail,
-        userName: userEmail.split('@')[0] || '',
-        userAliases: identity.aliases,
-        callAI: async (sys: string, msg: string) => {
-          // aiConfig is module-local in the pipeline service — reach it via
-          // the exported getter (svc.aiConfig was always undefined).
-          const cfg = getPipelineAIConfig();
-          if (!cfg) throw new Error('No AI provider configured');
-          return callAIWithRetry(cfg, sys, msg);
-        },
-        getNotes: (e: string) => agentRepo.getNotesForPrompt(e),
-        // The ONE thread builder the pipeline's drafter uses too
-        // (thread-context.ts): real ThreadMessage objects, conversation members
-        // only (never a draft), from THIS account's storage.
-        getThreadMessages: (threadId: string) => buildThreadMessages(storage, threadId, { userAliases: identity.aliases }),
-        getSenderMemory: (e: string) => {
-          try {
-            const row = (storage as any).db?.prepare?.(
-              'SELECT greeting, closing, tone FROM sender_stats WHERE email = ?'
-            )?.get(e.toLowerCase()) as any;
-            return { greeting: row?.greeting || null, closing: row?.closing || null, tone: row?.tone || null };
-          } catch { return { greeting: null, closing: null, tone: null }; }
-        },
-        searchEmails: (query: string, options?: { from?: string; limit?: number }) => {
-          try {
-            const results = (storage as any).fullTextSearch?.(query, {
-              from: options?.from,
-              limit: options?.limit || 5,
-            }) || [];
-            return results.map((r: any) => ({
-              id: r.id,
-              subject: r.subject || '',
-              from: r.fromAddress || '',
-              date: r.date,
-              snippet: (r.cleanBody || '').substring(0, 200),
-            }));
-          } catch { return []; }
-        },
-      });
-
-      const result = await drafter.draftReply(email);
-      return { success: true, data: result };
-    } catch (error) {
-      return { success: false, error: (error as Error).message };
-    }
-  });
-
-  // ========== Pipeline Stats ==========
+  // ========== Pipeline Stats + Learning ==========
 
   ipcMain.handle('agent:getPipelineStats', async () => {
     try {
@@ -720,7 +513,7 @@ export function registerAgentHandlers(): void {
       const stats = agentRepo.getPipelineStats();
       return { success: true, data: stats };
     } catch (error) {
-      return { success: false, error: (error as Error).message };
+      return ipcFailure('agent:getPipelineStats', error, 'Could not load the AI progress.');
     }
   });
 
@@ -730,103 +523,7 @@ export function registerAgentHandlers(): void {
       const data = agentRepo.getCategoryReadiness();
       return { success: true, data };
     } catch (error) {
-      return { success: false, error: (error as Error).message };
-    }
-  });
-
-  ipcMain.handle('agent:getEmailsByPriority', async (_event, limit?: number, minScore?: number) => {
-    try {
-      const agentRepo = getAgentRepo();
-      const emails = agentRepo.getEmailsByPriority(limit, minScore);
-      return { success: true, data: emails };
-    } catch (error) {
-      return { success: false, error: (error as Error).message };
-    }
-  });
-
-  // ========== Priority Scoring ==========
-
-  ipcMain.handle('agent:scoreEmail', async (_event, emailId: string) => {
-    try {
-      const intel = getIntelligence();
-      if (!intel) return { success: false, error: 'Intelligence not initialized' };
-
-      const storage = requireStorage();
-      const email = await storage.getEmail(emailId);
-      if (!email) return { success: false, error: 'Email not found' };
-
-      const score = intel.scoreEmail(email);
-      return { success: true, data: score };
-    } catch (error) {
-      return { success: false, error: (error as Error).message };
-    }
-  });
-
-  ipcMain.handle('agent:scoreWaitingEmails', async (_event, limit?: number) => {
-    try {
-      const intel = getIntelligence();
-      if (!intel) return { success: false, error: 'Intelligence not initialized' };
-
-      const storage = requireStorage();
-      // Get unread emails from last 7 days, excluding noise folders
-      const agentRepo = getAgentRepo();
-      const waiting = agentRepo.getWaitingUserActions(limit || 50);
-
-      // Batch-load every waiting email in one query, indexed by id — replaces
-      // up to `limit` sequential getEmail calls (N+1).
-      const emailIds = [...new Set(waiting.map((item: any) => item.emailId).filter(Boolean))];
-      const emails = await storage.getEmailsByIds(emailIds as string[]);
-      const emailById = new Map(emails.map((e) => [e.id, e]));
-
-      const scored: any[] = [];
-      for (const item of waiting) {
-        const email = emailById.get(item.emailId);
-        if (!email) continue;
-
-        try {
-          const score = intel.scoreEmail(email);
-          scored.push({
-            emailId: item.emailId,
-            subject: item.subject,
-            fromAddress: item.fromAddress,
-            fromName: item.fromName,
-            ...score,
-          });
-        } catch {
-          // Skip emails that fail scoring
-        }
-      }
-
-      // Sort by priority score descending
-      scored.sort((a: any, b: any) => b.score - a.score);
-      return { success: true, data: scored };
-    } catch (error) {
-      return { success: false, error: (error as Error).message };
-    }
-  });
-
-  // ========== Historical Learning ==========
-
-  ipcMain.handle('agent:backfillHistory', async (_event, force?: boolean) => {
-    try {
-      const agentRepo = getAgentRepo();
-      if (force) {
-        // Clear old backfill data to re-learn
-        (agentRepo as any).db?.prepare?.("DELETE FROM user_action_log WHERE source = 'history'")?.run();
-      }
-      const result = agentRepo.backfillFromHistory();
-      return { success: true, data: result };
-    } catch (error) {
-      return { success: false, error: (error as Error).message };
-    }
-  });
-
-  ipcMain.handle('agent:isBackfilled', async () => {
-    try {
-      const agentRepo = getAgentRepo();
-      return { success: true, data: agentRepo.isBackfilled() };
-    } catch (error) {
-      return { success: false, error: (error as Error).message };
+      return ipcFailure('agent:getCategoryReadiness', error, 'Could not load which categories the AI is ready to act on.');
     }
   });
 
@@ -836,23 +533,23 @@ export function registerAgentHandlers(): void {
       const summary = agentRepo.getLearningSummary();
       return { success: true, data: summary };
     } catch (error) {
-      return { success: false, error: (error as Error).message };
+      return ipcFailure('agent:getLearningSummary', error, 'Could not load what the AI has learned.');
     }
   });
 
   // ========== Contact Classification ==========
 
   ipcMain.handle('agent:setContactType', async (_event, email: string, contactType: string, source?: string) => {
+    // This renderer operation is an explicit user edit. Automated pipelines
+    // use the repository directly and may never masquerade as a user here.
+    if (source && source !== 'user') return { success: false, error: 'Contact edits must use the user source' };
     try {
-      // This renderer operation is an explicit user edit. Automated pipelines
-      // use the repository directly and may never masquerade as a user here.
-      if (source && source !== 'user') throw new Error('Contact edits must use the user source');
       for (const { storage } of openAccountStorages()) {
         getAgentRepo(storage).setContactType(email, contactType as any, 1.0, 'user');
       }
       return { success: true };
     } catch (error) {
-      return { success: false, error: (error as Error).message };
+      return ipcFailure('agent:setContactType', error, 'Could not save the contact category.');
     }
   });
 
@@ -861,18 +558,7 @@ export function registerAgentHandlers(): void {
       const count = refreshContactClassifications(userEmail, true);
       return { success: true, data: { classified: count } };
     } catch (error) {
-      return { success: false, error: (error as Error).message };
-    }
-  });
-
-  ipcMain.handle('agent:getContactsByType', async (_event, contactType: string, options?: { limit?: number; offset?: number; search?: string }) => {
-    try {
-      refreshContactClassifications();
-      const agentRepo = getAgentRepo();
-      const contacts = agentRepo.getContactsByType(contactType as any, options);
-      return { success: true, data: contacts };
-    } catch (error) {
-      return { success: false, error: (error as Error).message };
+      return ipcFailure('agent:autoClassifyContacts', error, 'Could not classify your contacts.');
     }
   });
 
@@ -883,39 +569,7 @@ export function registerAgentHandlers(): void {
       const counts = agentRepo.getContactTypeCounts();
       return { success: true, data: counts };
     } catch (error) {
-      return { success: false, error: (error as Error).message };
-    }
-  });
-
-  ipcMain.handle('agent:getContactsNeedingResponse', async (_event, limit?: number) => {
-    try {
-      const agentRepo = getAgentRepo();
-      const contacts = agentRepo.getContactsNeedingResponse(limit);
-      return { success: true, data: contacts };
-    } catch (error) {
-      return { success: false, error: (error as Error).message };
-    }
-  });
-
-  ipcMain.handle('agent:refreshNeedsResponse', async () => {
-    try {
-      const agentRepo = getAgentRepo();
-      const count = agentRepo.refreshNeedsResponse();
-      return { success: true, data: { updated: count } };
-    } catch (error) {
-      return { success: false, error: (error as Error).message };
-    }
-  });
-
-  // ========== Waiting Actions & Activity ==========
-
-  ipcMain.handle('agent:getWaitingActions', async (_event, limit?: number) => {
-    try {
-      const agentRepo = getAgentRepo();
-      const actions = agentRepo.getWaitingUserActions(limit);
-      return { success: true, data: actions };
-    } catch (error) {
-      return { success: false, error: (error as Error).message };
+      return ipcFailure('agent:getContactTypeCounts', error, 'Could not count your contacts by category.');
     }
   });
 

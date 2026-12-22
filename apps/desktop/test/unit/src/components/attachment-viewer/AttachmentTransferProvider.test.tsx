@@ -6,12 +6,17 @@ import type { AttachmentDownloadProgress } from '../../../../../electron/preload
 import { AttachmentPills } from '../../../../../src/components/attachment-viewer/AttachmentPills';
 import { AttachmentTransferProvider } from '../../../../../src/components/attachment-viewer/AttachmentTransferProvider';
 import { useAttachmentActions, type AttachmentActions } from '../../../../../src/components/attachment-viewer/useAttachmentActions';
+import { NO_APP_TO_OPEN_MESSAGE } from '../../../../../src/utils/attachment-open-failures';
 import { act, cleanup, fire, render, settle } from '../../../../helpers/render';
+
+// Changed deliberately (CASA 6.2.1): main marks a cancel with code CANCELLED and the
+// window branches on that code, never the words; this fixture mirrors what main sends.
 
 interface HostResult {
   success: boolean;
   url?: string;
   error?: string;
+  code?: string;
   filePath?: string;
   savedFileId?: string;
   canOpenSavedFile?: boolean;
@@ -24,7 +29,7 @@ const downloadAttachmentToDownloads = vi.fn<HostOperation>();
 const previewAttachment = vi.fn<HostOperation>();
 const cancelAttachmentDownload = vi.fn<(id: string) => Promise<{ success: boolean }>>();
 const releaseAttachmentPreview = vi.fn<(url: string) => Promise<{ success: boolean }>>();
-const openSavedAttachment = vi.fn<(id: string) => Promise<{ success: boolean; error?: string }>>();
+const openSavedAttachment = vi.fn<(id: string) => Promise<{ success: boolean; error?: string; code?: string }>>();
 const revealSavedAttachment = vi.fn<(id: string) => Promise<{ success: boolean }>>();
 let listeners: Set<(progress: AttachmentDownloadProgress) => void>;
 let shared: AttachmentActions;
@@ -102,7 +107,7 @@ describe('attachment chips beside the Attachments panel', () => {
     fire(mounted.byLabel('Stop download of report.pdf'), 'click');
     await settle();
     expect(cancelAttachmentDownload).toHaveBeenCalledWith(requestId);
-    await resolve(pending, { success: false, error: 'Download cancelled.' });
+    await resolve(pending, { success: false, error: 'Download cancelled.', code: 'CANCELLED' });
     expect(mounted.byLabel('Stop download of report.pdf')).toBeNull();
     expect(mounted.byLabel('Open report.pdf')).not.toBeNull();
   });
@@ -139,7 +144,7 @@ describe('App-owned nonblocking attachment preparation', () => {
       }
       expect(received).toEqual(['Escape', 'ArrowLeft', 'ArrowRight']);
     } finally { document.removeEventListener('keydown', mailKey); }
-    await resolve(pending, { success: false, error: 'Download cancelled.' });
+    await resolve(pending, { success: false, error: 'Download cancelled.', code: 'CANCELLED' });
   });
 
   it('keeps the requested preview alive after its message unmounts, then opens the correct prepared file', async () => {
@@ -237,7 +242,7 @@ describe('App-owned nonblocking attachment preparation', () => {
     expect((mounted.byLabel('Cancel transfer of report.pdf') as HTMLButtonElement).disabled).toBe(false);
     fire(mounted.byLabel('Cancel transfer of report.pdf'), 'click');
     expect(cancelAttachmentDownload.mock.calls).toEqual([[requestId], [requestId]]);
-    await resolve(pending, { success: false, error: 'Download cancelled.' });
+    await resolve(pending, { success: false, error: 'Download cancelled.', code: 'CANCELLED' });
     expect(mounted.byLabel('Attachment transfers')?.textContent).toContain('Cancelled');
     expect(mounted.find('[role="dialog"]')).toBeNull();
   });
@@ -543,7 +548,9 @@ describe('Dismissed attachment transfers', () => {
 // reported as a vanished file.
 describe('attachments whose contents are not their type', () => {
   it('says why in the panel and saves a copy from there instead of retrying', async () => {
-    prepareAttachmentPreview.mockResolvedValueOnce({ success: false, error: ATTACHMENT_CONTENT_MISMATCH_MESSAGE });
+    // Changed deliberately (CASA 6.2.1): main codes the mismatch and the window
+    // reads the code, no longer the sentence.
+    prepareAttachmentPreview.mockResolvedValueOnce({ success: false, error: ATTACHMENT_CONTENT_MISMATCH_MESSAGE, code: 'ATTACHMENT_CONTENT_MISMATCH' });
     const mounted = render(screen());
     fire(mounted.byLabel('Open report.pdf'), 'click');
     await settle();
@@ -558,7 +565,8 @@ describe('attachments whose contents are not their type', () => {
 
   it('reports a refused saved-file open as a type mismatch and withdraws Open file', async () => {
     downloadAttachmentToDownloads.mockResolvedValueOnce({ success: true, filePath: '/Users/me/Downloads/report.pdf', savedFileId: 'saved-1', canOpenSavedFile: true });
-    openSavedAttachment.mockResolvedValueOnce({ success: false, error: ATTACHMENT_CONTENT_MISMATCH_MESSAGE });
+    // Changed deliberately (CASA 6.2.1): told by the code, no longer the sentence.
+    openSavedAttachment.mockResolvedValueOnce({ success: false, error: ATTACHMENT_CONTENT_MISMATCH_MESSAGE, code: 'ATTACHMENT_CONTENT_MISMATCH' });
     const mounted = render(screen());
     fire(mounted.byLabel('Save a copy of report.pdf'), 'click');
     await settle();
@@ -567,5 +575,30 @@ describe('attachments whose contents are not their type', () => {
     expect(mounted.find('[role="alert"]')?.textContent).toBe(ATTACHMENT_CONTENT_MISMATCH_MESSAGE);
     expect(openButton('Open file')).toBeNull();
     expect(openButton('Show in folder')).not.toBeNull();
+  });
+
+  // Breaks (R1 review): a saved file no app on this computer can open is
+  // reported as gone ("Download it again"), which fails the same way; the
+  // file is there, and Show in folder still works.
+  it('says no app can open a saved file, not that the file is gone', async () => {
+    downloadAttachmentToDownloads.mockResolvedValueOnce({ success: true, filePath: '/Users/me/Downloads/report.pdf', savedFileId: 'saved-1', canOpenSavedFile: true });
+    openSavedAttachment.mockResolvedValueOnce({ success: false, error: NO_APP_TO_OPEN_MESSAGE });
+    const mounted = render(screen());
+    fire(mounted.byLabel('Save a copy of report.pdf'), 'click');
+    await settle();
+    fire(openButton('Open file'), 'click');
+    await settle();
+    expect(mounted.find('[role="alert"]')?.textContent).toBe(NO_APP_TO_OPEN_MESSAGE);
+    expect(openButton('Show in folder')).not.toBeNull();
+  });
+
+  // CASA 6.2.1. Breaks: the window decides "contents are not its type" from
+  // an answer's words again; only the code may say so.
+  it('does not read a mismatch from the words alone', async () => {
+    prepareAttachmentPreview.mockResolvedValueOnce({ success: false, error: ATTACHMENT_CONTENT_MISMATCH_MESSAGE });
+    const mounted = render(screen());
+    fire(mounted.byLabel('Open report.pdf'), 'click');
+    await settle();
+    expect(mounted.find('[role="alert"]')?.textContent).toBe('The attachment could not be opened. Try again.');
   });
 });

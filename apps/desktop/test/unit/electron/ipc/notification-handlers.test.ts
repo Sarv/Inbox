@@ -16,7 +16,9 @@ vi.mock('electron', () => ({
   ipcMain: { handle: (name: string, fn: (...a: any[]) => any) => h.handlers.set(name, fn) },
   app: { getPath: (name: string) => (name === 'home' ? '/Users/someone' : '/tmp') },
 }));
-vi.mock('@sarvinbox/core', () => ({
+vi.mock('@sarvinbox/core', async () => ({
+  // The real failure-answer pieces ipcFailure uses (UserFacingError, the classifiers).
+  ...(await import('../../../helpers/core-log-helpers')),
   createLogger: () => ({ info: (m: string) => h.logged.push(m), warn: () => {}, error: () => {}, debug: () => {} }),
 }));
 vi.mock('../../../../electron/services/notification-service', () => ({
@@ -67,7 +69,8 @@ describe('notifications:test', () => {
   it('turns a failure into success:false', async () => {
     h.showTestNotification.mockImplementation(() => { throw new Error('no Notification'); });
 
-    await expect(test()()).resolves.toEqual({ success: false, error: 'no Notification' });
+    // Changed deliberately (CASA 6.2.1): this used to return the error's message.
+    await expect(test()()).resolves.toEqual({ success: false, error: 'Could not show a test notification.' });
   });
 });
 
@@ -82,6 +85,7 @@ describe('notifications:setConfig', () => {
   // Breaks: a throwing config push rejects in the renderer.
   it('turns a failure into success:false', () => {
     h.setNotificationConfig.mockImplementation(() => { throw new Error('bad'); });
-    expect(setConfig()(null, {})).toEqual({ success: false, error: 'bad' });
+    // Changed deliberately (CASA 6.2.1): this used to return the error's message.
+    expect(setConfig()(null, {})).toEqual({ success: false, error: 'Could not apply your notification settings.' });
   });
 });

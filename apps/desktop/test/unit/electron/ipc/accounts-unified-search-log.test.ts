@@ -91,8 +91,12 @@ describe('accounts:unifiedSearch — what reaches the log', () => {
 
     expect(result.success).toBe(false);
     expect(logs.containing(SENTINEL)).toEqual([]);
-    expect(logs.containing('unifiedSearch failed:')).toEqual([
-      "[ERROR] [accounts-handlers] [Accounts] unifiedSearch failed: { name: 'Error', code: 'SQLITE_ERROR' }",
+    // Changed deliberately (CASA 6.2.1): the line is now the shared IPC
+    // failure line (still the class and code only), and the answer a fixed
+    // sentence rather than the error's message.
+    expect(logs.containing('unifiedSearch failed')).toEqual([
+      "[ERROR] [IPC] accounts:unifiedSearch failed { name: 'Error', code: 'SQLITE_ERROR' }",
     ]);
+    expect(result).toEqual({ success: false, error: 'Could not search All Inboxes.' });
   });
 });

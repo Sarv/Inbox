@@ -4,6 +4,7 @@
 // imports at all), so the renderer shares the one implementation. Alias is
 // declared in vite.config.ts, vitest.config.ts and tsconfig.json.
 import { conversationFoldersOf, isDraftRow } from '@sarvinbox/core/conversation-membership';
+import { errorDiagnostic } from '@sarvinbox/core/error-diagnostic';
 import { classifyFolder, isStarredFolder } from '@sarvinbox/core/folder-mapping';
 import { accountLogLabel } from '@sarvinbox/core/log-labels';
 import { createLogger } from '@sarvinbox/core/logger';
@@ -474,6 +475,93 @@ function bulkRemovalViewKey(state: EmailStore): string {
     state.searchQuery, state.searchInterpretation, state.activeInboxFilter,
     state.emailsPage, state.searchPage, state.inboxType,
   ]);
+}
+
+/** Main's answer to one message's delete (emails:delete or emails:moveToTrash). */
+type SingleDeleteAnswer = { success: boolean; error?: string; movedToTrash?: boolean; gone?: boolean };
+
+/**
+ * What the user is told when a confirmed "Delete forever" found the message
+ * filed outside Trash (a conversation's message still in Inbox or Sent, shown
+ * in the Trash view) and main moved it to Trash instead.
+ */
+export const MOVED_TO_TRASH_INSTEAD_MESSAGE =
+  'This email was not in Trash yet, so it was moved to Trash instead of being deleted forever. Delete it from Trash to remove it for good.';
+
+/** A refused single delete's sentence when main's answer carried none. */
+export const SINGLE_DELETE_FAILED_MESSAGE = 'Could not delete the email. Try again.';
+
+/**
+ * Put a row a single delete took off the screen back into the flat list (and
+ * the search results while a search is showing), and reload sectioned views,
+ * which render from sectionData. Undo and a delete main refused share it.
+ * `extra` rides along in the same `set`.
+ */
+function putDeletedRowBack(
+  get: () => EmailStore,
+  set: (partial: Partial<EmailStore>) => void,
+  email: any,
+  extra: Partial<EmailStore> = {},
+): void {
+  const { emails, searchQuery, searchResults } = get();
+  const updates: any = { ...extra };
+  if (!emails.some((e) => e.id === email.id)) {
+    updates.emails = [...emails, email].sort((a, b) => b.date - a.date);
+  }
+  if (searchQuery && !searchResults.some((e) => e.id === email.id)) {
+    updates.searchResults = [...searchResults, email].sort((a, b) => b.date - a.date);
+  }
+  set(updates);
+
+  // The email is still in the DB (the delete was never committed or was
+  // refused), so a sectioned inbox gets it back by reloading its sections.
+  if (Object.keys(get().sectionData).length > 0) {
+    const { selectedFolderId, folders } = get();
+    const folderPath = selectedFolderId ? folders.find(f => f.id === selectedFolderId)?.path : undefined;
+    get().loadAllSections(folderPath).catch(() => {});
+  }
+}
+
+/**
+ * Settle a single delete with main's answer. Never silent: a refusal puts the
+ * row back on screen (only into the view it was taken from; a different view
+ * was read from the database, which still holds it) and shows main's sentence;
+ * a "Delete forever" main turned into a move to Trash says so. An email main
+ * no longer holds (`gone`) stays off the screen without a message.
+ */
+function settleSingleDelete(
+  get: () => EmailStore,
+  set: (partial: Partial<EmailStore>) => void,
+  pending: { email?: any; viewKey?: string },
+  answer: SingleDeleteAnswer,
+): void {
+  if (answer.success) {
+    if (answer.movedToTrash) window.alert(MOVED_TO_TRASH_INSTEAD_MESSAGE);
+    return;
+  }
+  if (answer.gone) return;
+  const email = pending.email;
+  if (email && pending.viewKey === bulkRemovalViewKey(get())) {
+    putDeletedRowBack(get, set, email);
+    // The open conversation lost the bubble too: re-read it from the database.
+    if (email.threadId && get().threadEmails.some((e) => e.threadId === email.threadId)) {
+      void get().loadThread(email.threadId);
+    }
+  }
+  window.alert(answer.error || SINGLE_DELETE_FAILED_MESSAGE);
+}
+
+/** Ask main to delete one message: forever when the user confirmed it (`inTrash`), else to Trash. */
+async function requestSingleDelete(get: () => EmailStore, emailId: string, inTrash: boolean): Promise<SingleDeleteAnswer> {
+  try {
+    // `true`: deleteEmail asked "delete forever" before queueing an inTrash delete.
+    return inTrash
+      ? await window.electronAPI.emails.delete(emailId, get()._accountIdFor(emailId), true)
+      : await window.electronAPI.emails.moveToTrash(emailId, get()._accountIdFor(emailId));
+  } catch (error) {
+    log.warn('deleteEmail request failed:', errorDiagnostic(error));
+    return { success: false };
+  }
 }
 
 // The next page can be deleted while a previous batch is still syncing. Any
@@ -1256,6 +1344,7 @@ export const createEmailActionsSlice: SliceCreator<EmailActionsSlice> = (set, ge
           folderId: selectedFolderId,
           timeoutId,
           inTrash,
+          viewKey: bulkRemovalViewKey(get()),
         };
         updates.pendingDeletes = [...get().pendingDeletes, newEntry];
       }
@@ -1276,12 +1365,8 @@ export const createEmailActionsSlice: SliceCreator<EmailActionsSlice> = (set, ge
       // If no snapshot (couldn't find email), execute immediately
       if (!emailSnapshot) {
         clearTimeout(timeoutId);
-        const result = inTrash
-          ? await window.electronAPI.emails.delete(emailId, get()._accountIdFor(emailId))
-          : await window.electronAPI.emails.moveToTrash(emailId, get()._accountIdFor(emailId));
-        if (!result.success) {
-          console.warn(`[Store] deleteEmail failed:`, result.error);
-        }
+        // No row on screen to put back, but a refusal is still shown.
+        settleSingleDelete(get, set, {}, await requestSingleDelete(get, emailId, inTrash));
         get().loadFolders();
       }
     } catch (error) {
@@ -1733,29 +1818,11 @@ export const createEmailActionsSlice: SliceCreator<EmailActionsSlice> = (set, ge
 
     clearTimeout(pending.timeoutId);
 
-    // Restore email to the emails array at its original position
-    const { emails, searchQuery, searchResults } = get();
-    const restoredEmails = [...emails, pending.email].sort((a, b) => b.date - a.date);
-
-    const restoreUpdates: any = {
+    // Restore email to the lists it was taken out of (flat list, search
+    // results, sections), in the same update that drops the pending entry.
+    putDeletedRowBack(get, set, pending.email, {
       pendingDeletes: pendingDeletes.filter(p => p.emailId !== targetId),
-      emails: restoredEmails,
-    };
-
-    // deleteEmail also removed it from searchResults — restore there if a search is active
-    if (searchQuery && !searchResults.some(e => e.id === pending.emailId)) {
-      restoreUpdates.searchResults = [...searchResults, pending.email].sort((a, b) => b.date - a.date);
-    }
-
-    set(restoreUpdates);
-
-    // Sectioned inbox renders from sectionData — reload sections so the row
-    // reappears (the email is still in the DB; the delete was never committed)
-    if (Object.keys(get().sectionData).length > 0) {
-      const { selectedFolderId, folders } = get();
-      const folderPath = selectedFolderId ? folders.find(f => f.id === selectedFolderId)?.path : undefined;
-      get().loadAllSections(folderPath).catch(() => {});
-    }
+    });
 
     // Re-open the restored email
     get().selectEmail(pending.emailId);
@@ -1770,12 +1837,9 @@ export const createEmailActionsSlice: SliceCreator<EmailActionsSlice> = (set, ge
 
     set({ pendingDeletes: pendingDeletes.filter(p => p.emailId !== emailId) });
 
-    const result = pending.inTrash
-      ? await window.electronAPI.emails.delete(emailId, get()._accountIdFor(emailId))
-      : await window.electronAPI.emails.moveToTrash(emailId, get()._accountIdFor(emailId));
-    if (!result.success) {
-      console.warn(`[Store] commitDelete ${pending.inTrash ? 'permanent delete' : 'move to trash'} failed:`, result.error);
-    }
+    // A refusal puts the row back and says why; a "delete forever" main turned
+    // into a move to Trash says that (it used to vanish, then return on reload).
+    settleSingleDelete(get, set, pending, await requestSingleDelete(get, emailId, pending.inTrash));
     get().loadFolders();
     // DB row removed/trashed → refresh unread-per-category badges.
     get().refreshCategoryCounts();

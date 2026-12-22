@@ -12,12 +12,14 @@ import { cleanup, fire, render, settle } from '../../../../helpers/render';
 const h = vi.hoisted(() => ({
   processEmailsForAICategorization: vi.fn(async () => {}),
   loadAICategoryEmails: vi.fn(async (_category: string) => {}),
+  aiProcessingError: null as string | null,
 }));
 
 vi.mock('../../../../../src/store/email-store', () => {
   const state = {
     aiCategoryCountsLastUpdate: 0,
     aiProcessing: false,
+    get aiProcessingError() { return h.aiProcessingError; },
     loadAICategoryEmails: h.loadAICategoryEmails,
     processEmailsForAICategorization: h.processEmailsForAICategorization,
   };
@@ -47,6 +49,7 @@ const mount = async () => {
 beforeEach(() => {
   localStorage.clear();
   vi.clearAllMocks();
+  h.aiProcessingError = null;
   vi.stubGlobal('window', Object.assign(globalThis.window, { electronAPI: api }));
   vi.spyOn(console, 'warn').mockImplementation(() => {});
 });
@@ -76,8 +79,24 @@ describe('AIBoxDashboard "Start Processing" and AI Assist', () => {
     expect(note).toBeNull();
     fire(button, 'click');
     expect(h.processEmailsForAICategorization).toHaveBeenCalledTimes(1);
+    expect(startFailureNote()).toBeNull();
+  });
+
+  // Breaks: a run that did not start leaves the user with the button back and
+  // no word of why (the start used to fail silently).
+  it("shows main's sentence when the last run did not start, with the button back", async () => {
+    h.aiProcessingError = 'Could not start categorizing your emails.';
+    const { button } = await mount();
+    expect(button.disabled).toBe(false);
+    const error = startFailureNote();
+    expect(error?.textContent).toBe('Could not start categorizing your emails.');
+    expect(error?.getAttribute('role')).toBe('alert');
   });
 });
+
+function startFailureNote(): Element | null {
+  return document.querySelector('[data-testid="ai-processing-error"]');
+}
 
 describe('AI Dashboard category navigation and processing scopes', () => {
   it('lets app navigation guard the category action before changing the mail view', async () => {

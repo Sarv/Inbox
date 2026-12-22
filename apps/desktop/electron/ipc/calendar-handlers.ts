@@ -1,3 +1,13 @@
+/**
+ * Local calendar IPC handlers.
+ *
+ * A failure answers with a fixed sentence (`ipcFailure`), never the caught
+ * error's message (CASA 6.2.1): an invitation parser quotes the invitation, a
+ * database names its tables, the outbox's error can quote the mail server.
+ * The calendar services word what the user must fix (a date, a time zone, a
+ * changed invitation) as `UserFacingError`s, which are shown as they are.
+ */
+import { FAILURE_CODES, UserFacingError } from '@sarvinbox/core';
 import { ipcMain, type IpcMainInvokeEvent } from 'electron';
 
 import type { LocalCalendarInvitationEmailRequest, LocalCalendarInvitationResponseRequest } from '../../src/types/calendar-invitations';
@@ -9,11 +19,17 @@ import { getLocalCalendarInvitationService } from '../services/local-calendar-in
 import { getLocalCalendarService } from '../services/local-calendar-service';
 import { getOutboxQueueForAccount, notifyOutboxChanged } from '../services/outbox-service';
 import { getMainWindow, getStorageFor } from '../shared';
+import { ipcFailure } from '../utils/ipc-failure';
+
+/** What a calendar channel answers when it failed for a reason not worded for the user. */
+const CALENDAR_FAILED = 'The local calendar could not complete this request.';
+/** A meeting response the outbox could not send. */
+export const RESPONSE_NOT_SENT = 'Your response could not be sent.';
 
 function authorize(event: IpcMainInvokeEvent): void {
   const window = getMainWindow();
   if (!window || event.sender !== window.webContents || event.senderFrame !== window.webContents.mainFrame) {
-    throw new Error('Calendar requests must come from the main Sarv Inbox window.');
+    throw new UserFacingError('Calendar requests must come from the main Sarv Inbox window.');
   }
 }
 
@@ -29,16 +45,16 @@ export function registerCalendarHandlers(): void {
         }
         return { success: true, data };
       } catch (error) {
-        return { success: false, error: error instanceof Error ? error.message : 'The local calendar could not complete this request.' };
+        return ipcFailure(channel, error, CALENDAR_FAILED);
       }
     });
   };
   const id = (value: unknown) => {
-    if (typeof value !== 'string' || !value || value.length > 200) throw new Error('Choose a valid local calendar.');
+    if (typeof value !== 'string' || !value || value.length > 200) throw new UserFacingError('Choose a valid local calendar.');
     return value;
   };
   const invitationRequest = (value: unknown): LocalCalendarInvitationEmailRequest => {
-    if (!value || typeof value !== 'object') throw new Error('Choose a meeting invitation.');
+    if (!value || typeof value !== 'object') throw new UserFacingError('Choose a meeting invitation.');
     const request = value as LocalCalendarInvitationEmailRequest;
     return { accountId: id(request.accountId), emailId: id(request.emailId) };
   };
@@ -51,17 +67,17 @@ export function registerCalendarHandlers(): void {
   });
   register('calendar:respondToInvitation', async value => {
     const request = { ...invitationRequest(value), response: (value as LocalCalendarInvitationResponseRequest).response };
-    if (!['accepted', 'tentative', 'declined'].includes(request.response)) throw new Error('Choose Accept, Tentative or Decline.');
+    if (!['accepted', 'tentative', 'declined'].includes(request.response)) throw new UserFacingError('Choose Accept, Tentative or Decline.');
     const service = getLocalCalendarInvitationService();
     const linked = service.lookup(request);
-    if (!linked) throw new Error('This email has no linked meeting invitation.');
+    if (!linked) throw new UserFacingError('This email has no linked meeting invitation.');
     const key = JSON.stringify([request.accountId, linked.id]);
-    if (responding.has(key)) throw new Error('Your meeting response is already being sent.');
+    if (responding.has(key)) throw new UserFacingError('Your meeting response is already being sent.', { code: FAILURE_CODES.ALREADY_IN_PROGRESS });
     responding.add(key);
     try {
-      if (!getStorageFor(request.accountId)) throw new Error('The invitation account is not available.');
+      if (!getStorageFor(request.accountId)) throw new UserFacingError('The invitation account is not available.', { code: FAILURE_CODES.ACCOUNT_UNAVAILABLE });
       const prepared = service.prepareResponse(request);
-      if (registryAccountEmail(request.accountId).toLowerCase() !== prepared.accountEmail.toLowerCase()) throw new Error('The invitation account has changed. Refresh this email before responding.');
+      if (registryAccountEmail(request.accountId).toLowerCase() !== prepared.accountEmail.toLowerCase()) throw new UserFacingError('The invitation account has changed. Refresh this email before responding.');
       const deliveryToken = service.reserveResponseDelivery({ invitationId: prepared.invitationId, versionToken: prepared.versionToken });
       const result = await getOutboxQueueForAccount(request.accountId).enqueueAndSend({
         accountId: request.accountId, from: prepared.accountEmail, to: [prepared.organizer],
@@ -71,7 +87,8 @@ export function registerCalendarHandlers(): void {
         attachments: [{ filename: 'reply.ics', content: prepared.replyIcs, contentType: 'text/calendar; charset=utf-8; method=REPLY', encoding: 'utf-8' }],
       });
       notifyOutboxChanged();
-      if (result.status === 'failed') throw new Error(result.error || 'Your response could not be sent.');
+      // The outbox's error can quote the mail server's reply: never shown (CASA 6.2.1).
+      if (result.status === 'failed') throw new UserFacingError(RESPONSE_NOT_SENT);
       const invitation = service.commitResponse({ invitationId: prepared.invitationId, versionToken: prepared.versionToken, response: request.response });
       return { invitation, delivery: result.status === 'success' ? 'sent' : 'queued' };
     } finally { responding.delete(key); }

@@ -6,7 +6,7 @@
 // preload script. Safe/no-op when Sentry has no DSN configured.
 import '@sentry/electron/preload';
 
-import type { AiAction, AiActionKind, AntivirusSetupStatus, IMAPConfig, SyncEngineOptions, SyncStatus, RealtimeEvent, SMTPConfig, SendEmailOptions, FilterRule, FilterRuleInput, FilterCondition, Label, LabelInput, EmailRecord, ViewFilter , SpamUserVerdict, AvailablePanel, PanelResponse, AccountFollowUp, DraftResult, FirstSplitClearAllResult, FirstSplitGetResult, FirstSplitSaveRequest, FirstSplitSaveResult, SarvCatalogResult } from '@sarvinbox/core';
+import type { AiAction, AiActionKind, AntivirusSetupStatus, IMAPConfig, SyncEngineOptions, SyncStatus, RealtimeEvent, SMTPConfig, SendEmailOptions, FilterRule, FilterRuleInput, FilterCondition, Label, LabelInput, EmailRecord, ViewFilter , SpamUserVerdict, AvailablePanel, PanelResponse, AccountFollowUp, FirstSplitClearAllResult, FirstSplitGetResult, FirstSplitSaveRequest, FirstSplitSaveResult, SarvCatalogResult } from '@sarvinbox/core';
 import { contextBridge, ipcRenderer, webFrame } from 'electron';
 
 import type { DefaultAppsAPI } from '../src/types/default-apps';
@@ -186,11 +186,9 @@ contextBridge.exposeInMainWorld('electronAPI', {
     rewindChat: (request: { chatId: string; exchangeId: string }) => ipcRenderer.invoke('inboxAssistant:rewindChat', request),
     restoreRewindChat: (request: { chatId: string }) => ipcRenderer.invoke('inboxAssistant:restoreRewindChat', request),
     draftEmail: (request: InboxAssistantDraftRequest) => ipcRenderer.invoke('inboxAssistant:draftEmail', request),
-    history: () => ipcRenderer.invoke('inboxAssistant:history'),
     ask: (request: InboxAssistantRequest) => ipcRenderer.invoke('inboxAssistant:ask', request),
     changeSet: (request: InboxAgentChangeSetRequest) => ipcRenderer.invoke('inboxAssistant:changeSet', request),
     cancel: (requestId: string) => ipcRenderer.invoke('inboxAssistant:cancel', requestId),
-    clearHistory: () => ipcRenderer.invoke('inboxAssistant:clearHistory'),
     onActivity: (listener: (activity: InboxAssistantActivity) => void) => {
       const handler = (_event: Electron.IpcRendererEvent, activity: InboxAssistantActivity) => listener(activity);
       ipcRenderer.on('inboxAssistant:activity', handler);
@@ -286,7 +284,6 @@ contextBridge.exposeInMainWorld('electronAPI', {
     sync: (options?: SyncEngineOptions) => ipcRenderer.invoke('imap:sync', options),
     backfillChunk: (folderPath: string) => ipcRenderer.invoke('imap:backfillChunk', folderPath),
     stopSync: () => ipcRenderer.invoke('imap:stopSync'),
-    getStatus: () => ipcRenderer.invoke('imap:status'),
     isConnected: () => ipcRenderer.invoke('imap:isConnected'),
     ensureConnection: () => ipcRenderer.invoke('imap:ensureConnection'),
     resetAndReconnect: () => ipcRenderer.invoke('imap:resetAndReconnect'),
@@ -299,8 +296,6 @@ contextBridge.exposeInMainWorld('electronAPI', {
     // IDLE (real-time updates)
     startIdle: (folderPath: string) => ipcRenderer.invoke('imap:startIdle', folderPath),
     stopIdle: () => ipcRenderer.invoke('imap:stopIdle'),
-    isIdleActive: () => ipcRenderer.invoke('imap:isIdleActive'),
-    refreshFlags: (folderPath: string) => ipcRenderer.invoke('imap:refreshFlags', folderPath),
     onRealtimeEvent: (callback: (event: RealtimeEvent) => void) => {
       ipcRenderer.on('idle:event', (_event, idleEvent) => callback(idleEvent));
     },
@@ -369,7 +364,6 @@ contextBridge.exposeInMainWorld('electronAPI', {
       ipcRenderer.invoke('emails:list', folderId, limit, offset),
     get: (emailId: string) => ipcRenderer.invoke('emails:get', emailId),
     getThread: (threadId: string, accountId?: string) => ipcRenderer.invoke('emails:thread', threadId, accountId),
-    rebuildThreads: () => ipcRenderer.invoke('threads:rebuild'),
     repairThreading: (options?: { dryRun?: boolean }) => ipcRenderer.invoke('threads:repair', options || {}),
     search: (query: string) => ipcRenderer.invoke('emails:search', query),
     // Server-side search escalation — pulls the newest server matches the local
@@ -499,8 +493,11 @@ contextBridge.exposeInMainWorld('electronAPI', {
       ipcRenderer.invoke('emails:moveFromSpam', emailId, accountId),
     archive: (emailId: string, accountId?: string) =>
       ipcRenderer.invoke('emails:archive', emailId, accountId),
-    delete: (emailId: string, accountId?: string) =>
-      ipcRenderer.invoke('emails:delete', emailId, accountId),
+    // `allowPermanent`: the user confirmed "delete forever". Main refuses
+    // without it; a row whose own folder is not Trash is moved to Trash
+    // instead, answered `{ success: true, movedToTrash: true }`.
+    delete: (emailId: string, accountId?: string, allowPermanent?: boolean) =>
+      ipcRenderer.invoke('emails:delete', emailId, accountId, allowPermanent),
     bulkAction: (emailIds: string[], action: string, accountId?: string, allowPermanent?: boolean, requestId?: string) =>
       ipcRenderer.invoke('emails:bulkAction', emailIds, action, accountId, allowPermanent, requestId),
     onBulkActionProgress: (callback: (progress: BulkActionProgress) => void) => {
@@ -582,7 +579,6 @@ contextBridge.exposeInMainWorld('electronAPI', {
   // contact's confirmed photo — cached in main, never fetched by the renderer.
   identity: {
     getSender: (address: string) => ipcRenderer.invoke('identity:getSender', address),
-    getPolicy: () => ipcRenderer.invoke('identity:getPolicy'),
     setPolicy: (policy: SenderIdentityPolicy) => ipcRenderer.invoke('identity:setPolicy', policy),
     list: (limit?: number) => ipcRenderer.invoke('identity:list', limit),
     refresh: (domain: string) => ipcRenderer.invoke('identity:refresh', domain),
@@ -617,7 +613,6 @@ contextBridge.exposeInMainWorld('electronAPI', {
 
   // Storage operations
   storage: {
-    getStats: () => ipcRenderer.invoke('storage:stats'),
     // Per-account file size and reclaimable (freelist) space.
     getUsage: () => ipcRenderer.invoke('storage:usage'),
     // Runs VACUUM. Minutes on a large account, and mail sync is paused for it.
@@ -657,8 +652,6 @@ contextBridge.exposeInMainWorld('electronAPI', {
       ipcRenderer.on('contacts:updated', handler);
       return () => ipcRenderer.removeListener('contacts:updated', handler);
     },
-    getEnrichmentHistory: (contactId: string) =>
-      ipcRenderer.invoke('contacts:getEnrichmentHistory', contactId),
     getRelatedByPerson: (contactId: string) =>
       ipcRenderer.invoke('contacts:getRelatedByPerson', contactId),
   },
@@ -675,7 +668,6 @@ contextBridge.exposeInMainWorld('electronAPI', {
       ipcRenderer.invoke('contact-enrichment:report-progress', payload),
     reportBatchDone: (payload?: { batchId?: string; continue?: boolean }) => ipcRenderer.invoke('contact-enrichment:report-batch-done', payload),
     setReady: (ready: boolean, sessionId?: string, providerRevision?: string) => ipcRenderer.invoke('contact-enrichment:set-ready', ready, sessionId, providerRevision),
-    triggerNow: () => ipcRenderer.invoke('contact-enrichment:trigger-now'),
   },
 
   // SMTP operations (sending emails)
@@ -684,8 +676,6 @@ contextBridge.exposeInMainWorld('electronAPI', {
     // Connect a specific account's SMTP on demand (send-as another account).
     connectFor: (accountId: string, config: SMTPConfig) => ipcRenderer.invoke('smtp:connectFor', accountId, config),
     disconnect: () => ipcRenderer.invoke('smtp:disconnect'),
-    isConnected: () => ipcRenderer.invoke('smtp:isConnected'),
-    send: (options: SendEmailOptions) => ipcRenderer.invoke('smtp:send', options),
     // Persist-first undo-send: enqueue held (durable) → commit when the undo
     // window elapses, or cancel on Undo. See smtp-handlers for the crash-safety.
     sendWithUndo: (options: SendEmailOptions, undoDelayMs: number) => ipcRenderer.invoke('smtp:sendWithUndo', options, undoDelayMs),
@@ -741,28 +731,16 @@ contextBridge.exposeInMainWorld('electronAPI', {
     list: (options?: { limit?: number; offset?: number }) =>
       ipcRenderer.invoke('signatures:list', options),
     getByEmail: (email: string) => ipcRenderer.invoke('signatures:getByEmail', email),
-    getBySelector: (selector: string) => ipcRenderer.invoke('signatures:getBySelector', selector),
     save: (pattern: { email: string; htmlSelector: string; sampleHtml?: string; emailId?: string; confidence: 'high' | 'medium' | 'low' }) =>
       ipcRenderer.invoke('signatures:save', pattern),
     delete: (id: string) => ipcRenderer.invoke('signatures:delete', id),
     clear: () => ipcRenderer.invoke('signatures:clear'),
   },
 
-  // Email importance processor
-  processor: {
-    processEmails: (options?: { limit?: number; emailIds?: string[] }) =>
-      ipcRenderer.invoke('processor:processEmails', options),
-    processEmail: (emailId: string, userEmail: string, userDomain: string) =>
-      ipcRenderer.invoke('processor:processEmail', emailId, userEmail, userDomain),
-  },
-
   // Sender statistics and management
   sender: {
     getStats: (email: string) => ipcRenderer.invoke('sender:getStats', email),
-    setVip: (email: string, isVip: boolean) => ipcRenderer.invoke('sender:setVip', email, isVip),
-    setBlocked: (email: string, isBlocked: boolean) => ipcRenderer.invoke('sender:setBlocked', email, isBlocked),
     listVip: () => ipcRenderer.invoke('sender:listVip'),
-    listBlocked: () => ipcRenderer.invoke('sender:listBlocked'),
   },
 
   // Snooze operations
@@ -770,13 +748,9 @@ contextBridge.exposeInMainWorld('electronAPI', {
     set: (emailId: string, snoozeUntil: number) =>
       ipcRenderer.invoke('snooze:set', emailId, snoozeUntil),
     remove: (emailId: string) => ipcRenderer.invoke('snooze:remove', emailId),
-    list: (options?: { limit?: number; offset?: number }) =>
-      ipcRenderer.invoke('snooze:list', options),
     listEmails: (options?: { limit?: number; offset?: number }) =>
       ipcRenderer.invoke('snooze:listEmails', options),
-    get: (emailId: string) => ipcRenderer.invoke('snooze:get', emailId),
     count: () => ipcRenderer.invoke('snooze:count'),
-    checkDue: () => ipcRenderer.invoke('snooze:checkDue'),
     onWakeup: (callback: (data: { count: number; emailIds: string[] }) => void) => {
       ipcRenderer.on('snooze:wakeup', (_event, data) => callback(data));
     },
@@ -821,19 +795,12 @@ contextBridge.exposeInMainWorld('electronAPI', {
       ipcRenderer.invoke('ai:firstSplit:save', accountId, request),
     clearAllFirstSplits: () =>
       ipcRenderer.invoke('ai:firstSplit:clearAll'),
-    saveCategory: (category: any) =>
-      ipcRenderer.invoke('ai:saveCategory', category),
     removeCategory: (emailId: string) =>
       ipcRenderer.invoke('ai:removeCategory', emailId),
-    getUnprocessedEmails: (limit?: number) =>
-      ipcRenderer.invoke('ai:getUnprocessedEmails', limit),
     getUnprocessedEmailCount: (limit?: number, skipRead?: boolean) =>
       ipcRenderer.invoke('ai:getUnprocessedEmailCount', limit, skipRead ?? true),
     getProcessingBreakdown: () => ipcRenderer.invoke('ai:getProcessingBreakdown'),
     setBacklogCap: (cap: number) => ipcRenderer.invoke('ai:setBacklogCap', cap),
-    getBacklogCap: () => ipcRenderer.invoke('ai:getBacklogCap'),
-    saveCategoriesBatch: (categories: any[]) =>
-      ipcRenderer.invoke('ai:saveCategoriesBatch', categories),
     search: (searchQuery: SearchQuery) =>
       ipcRenderer.invoke('ai:search', searchQuery),
     searchCount: (searchQuery: SearchQuery) =>
@@ -864,10 +831,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
     add: (spammer: { email: string; name?: string; reason?: string }) =>
       ipcRenderer.invoke('spammers:add', spammer),
     remove: (email: string) => ipcRenderer.invoke('spammers:remove', email),
-    isSpammer: (email: string) => ipcRenderer.invoke('spammers:isSpammer', email),
     list: (options?: { limit?: number; offset?: number; search?: string }) =>
       ipcRenderer.invoke('spammers:list', options),
-    count: () => ipcRenderer.invoke('spammers:count'),
   },
 
   // Outbox (SMTP send retry queue) + IMAP operation dead-letter queue
@@ -887,7 +852,6 @@ contextBridge.exposeInMainWorld('electronAPI', {
     },
   },
   opQueue: {
-    counts: () => ipcRenderer.invoke('opqueue:counts'),
     failed: () => ipcRenderer.invoke('opqueue:failed'),
     retry: () => ipcRenderer.invoke('opqueue:retry'),
     retryOne: (id: number, accountId: string | null) => ipcRenderer.invoke('opqueue:retryOne', id, accountId),
@@ -938,10 +902,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
   secureCreds: {
     set: (accountId: string, secrets: SecureAccountSecrets) => ipcRenderer.invoke('secureCreds:set', accountId, secrets),
     delete: (accountId: string) => ipcRenderer.invoke('secureCreds:delete', accountId),
-    has: (accountId: string) => ipcRenderer.invoke('secureCreds:has', accountId),
     hasPassword: (accountId: string, kind?: 'imap' | 'smtp') => ipcRenderer.invoke('secureCreds:hasPassword', accountId, kind),
     reveal: (accountId: string, kind?: 'imap' | 'smtp') => ipcRenderer.invoke('secureCreds:reveal', accountId, kind),
-    available: () => ipcRenderer.invoke('secureCreds:available'),
     status: () => ipcRenderer.invoke('secureCreds:status'),
     requestAccess: () => ipcRenderer.invoke('secureCreds:requestAccess'),
   },
@@ -1044,10 +1006,6 @@ contextBridge.exposeInMainWorld('electronAPI', {
     start: (config: any, mode: string, options?: any) =>
       ipcRenderer.invoke('ai-categorization:start', config, mode, options),
     stop: () => ipcRenderer.invoke('ai-categorization:stop'),
-    startAuto: (config: any, options?: any) =>
-      ipcRenderer.invoke('ai-categorization:startAuto', config, options),
-    stopAuto: () => ipcRenderer.invoke('ai-categorization:stopAuto'),
-    getStatus: () => ipcRenderer.invoke('ai-categorization:status'),
     onProgress: (callback: (data: any) => void) => {
       ipcRenderer.on('ai-categorization:progress', (_event, data) => callback(data));
     },
@@ -1075,11 +1033,9 @@ contextBridge.exposeInMainWorld('electronAPI', {
     getCalendarAvailability: (messageId: string, accountId?: string) => ipcRenderer.invoke('drafts:get-calendar-availability', messageId, accountId),
     delete: (options: { messageId?: string; subject?: string; to?: string; threadId?: string; accountId?: string; savedAt?: number }) =>
       ipcRenderer.invoke('drafts:delete', options),
-    getFolder: (accountId?: string) => ipcRenderer.invoke('drafts:get-folder', accountId),
     findForThread: (messageIds: string[], accountId?: string) =>
       ipcRenderer.invoke('drafts:find-for-thread', messageIds, accountId),
     debug: (event: string, data?: Record<string, unknown>) => ipcRenderer.invoke('drafts:debug', event, data),
-    cleanup: (opts: { sinceMs?: number; beforeMs?: number; accountId?: string }) => ipcRenderer.invoke('drafts:cleanup', opts),
     // Main deleted draft(s) (e.g. the thread's lingering draft after a reply was
     // sent) — drop them from any open view.
     onRemoved: (callback: (data: { threadId: string; messageIds: string[] }) => void) => {
@@ -1096,52 +1052,23 @@ contextBridge.exposeInMainWorld('electronAPI', {
 
   // Email Agent operations (behavior tracking, decisions, learning)
   agent: {
-    getRecentActions: (limit?: number, since?: number) =>
-      ipcRenderer.invoke('agent:getRecentActions', limit, since),
-    getActionsByEmail: (emailId: string) =>
-      ipcRenderer.invoke('agent:getActionsByEmail', emailId),
     getActionStats: (since?: number) =>
       ipcRenderer.invoke('agent:getActionStats', since),
     getAiActionCounts: () =>
       ipcRenderer.invoke('agent:getAiActionCounts'),
     // Agent decisions
-    getPendingDecisions: () => ipcRenderer.invoke('agent:getPendingDecisions'),
-    resolveDecision: (decisionId: string, status: string, actualAction?: string, feedback?: string) =>
-      ipcRenderer.invoke('agent:resolveDecision', decisionId, status, actualAction, feedback),
     getDecisionHistory: (limit?: number, offset?: number) =>
       ipcRenderer.invoke('agent:getDecisionHistory', limit, offset),
-    getDecisionAccuracy: (since?: number) =>
-      ipcRenderer.invoke('agent:getDecisionAccuracy', since),
     // Behavior analysis
-    getSenderPattern: (senderEmail: string) =>
-      ipcRenderer.invoke('agent:getSenderPattern', senderEmail),
     getSenderTiers: () => ipcRenderer.invoke('agent:getSenderTiers'),
     getPeakHours: () => ipcRenderer.invoke('agent:getPeakHours'),
-    predictAction: (senderAddress: string) =>
-      ipcRenderer.invoke('agent:predictAction', senderAddress),
-    // Sender metrics
-    getSenderMetrics: (senderEmail: string, days?: number) =>
-      ipcRenderer.invoke('agent:getSenderMetrics', senderEmail, days),
-    getTopSenders: (actionType: string, limit?: number, since?: number) =>
-      ipcRenderer.invoke('agent:getTopSenders', actionType, limit, since),
-    // Pipeline events
-    getPipelineEvents: (eventType?: string, limit?: number, since?: number) =>
-      ipcRenderer.invoke('agent:getPipelineEvents', eventType, limit, since),
-    // Historical learning
-    backfillHistory: () => ipcRenderer.invoke('agent:backfillHistory'),
-    isBackfilled: () => ipcRenderer.invoke('agent:isBackfilled'),
     getLearningSummary: () => ipcRenderer.invoke('agent:getLearningSummary'),
     // Contact classification
     setContactType: (email: string, contactType: string, source?: string) =>
       ipcRenderer.invoke('agent:setContactType', email, contactType, source),
     autoClassifyContacts: (userEmail: string) =>
       ipcRenderer.invoke('agent:autoClassifyContacts', userEmail),
-    getContactsByType: (contactType: string, options?: { limit?: number; offset?: number; search?: string }) =>
-      ipcRenderer.invoke('agent:getContactsByType', contactType, options),
     getContactTypeCounts: () => ipcRenderer.invoke('agent:getContactTypeCounts'),
-    getContactsNeedingResponse: (limit?: number) =>
-      ipcRenderer.invoke('agent:getContactsNeedingResponse', limit),
-    refreshNeedsResponse: () => ipcRenderer.invoke('agent:refreshNeedsResponse'),
     // Agent activity + undo
     getAgentActions: (limit?: number) =>
       ipcRenderer.invoke('agent:getAgentActions', limit),
@@ -1156,11 +1083,6 @@ contextBridge.exposeInMainWorld('electronAPI', {
       ipcRenderer.invoke('agent:editNote', id, note),
     deleteNote: (id: number) =>
       ipcRenderer.invoke('agent:deleteNote', id),
-    getNotesCount: (email: string) =>
-      ipcRenderer.invoke('agent:getNotesCount', email),
-    // Agentic reply drafting
-    draftReply: (emailId: string, accountId?: string) =>
-      ipcRenderer.invoke('agent:draftReply', emailId, accountId),
     // Pipeline control
     setAIConfig: (config: { type: string; apiKey: string; providerId?: string; model: string; baseUrl?: string; authMethod?: 'apiKey' | 'oauth'; oauthProvider?: 'sarv'; oauthEmail?: string }) =>
       ipcRenderer.invoke('pipeline:setAIConfig', config),
@@ -1188,22 +1110,9 @@ contextBridge.exposeInMainWorld('electronAPI', {
     // Pipeline stats
     getPipelineStats: () => ipcRenderer.invoke('agent:getPipelineStats'),
     getCategoryReadiness: () => ipcRenderer.invoke('agent:getCategoryReadiness'),
-    getEmailsByPriority: (limit?: number, minScore?: number) =>
-      ipcRenderer.invoke('agent:getEmailsByPriority', limit, minScore),
-    // Priority scoring
-    scoreEmail: (emailId: string) => ipcRenderer.invoke('agent:scoreEmail', emailId),
-    scoreWaitingEmails: (limit?: number) => ipcRenderer.invoke('agent:scoreWaitingEmails', limit),
-    // Waiting actions
-    getWaitingActions: (limit?: number) =>
-      ipcRenderer.invoke('agent:getWaitingActions', limit),
     // Agent service (autonomous agent)
-    getConfig: () => ipcRenderer.invoke('agent:getConfig'),
     setConfig: (config: any) => ipcRenderer.invoke('agent:setConfig', config),
     setEnabled: (enabled: boolean) => ipcRenderer.invoke('agent:setEnabled', enabled),
-    isReady: () => ipcRenderer.invoke('agent:isReady'),
-    getBehaviorProfile: () => ipcRenderer.invoke('agent:getBehaviorProfile'),
-    getReplyStyleProfile: () => ipcRenderer.invoke('agent:getReplyStyleProfile'),
-    generateReply: (emailId: string) => ipcRenderer.invoke('agent:generateReply', emailId),
     getProposals: (accountId?: string) => accountId === undefined
       ? ipcRenderer.invoke('agent:getProposals') : ipcRenderer.invoke('agent:getProposals', accountId),
     resolveProposal: (proposalId: string, approved: boolean, actualAction?: string, feedback?: string) =>
@@ -1259,13 +1168,11 @@ contextBridge.exposeInMainWorld('electronAPI', {
     disable: (extensionId: string) => ipcRenderer.invoke('extensions:disable', extensionId),
     uninstall: (extensionId: string) => ipcRenderer.invoke('extensions:uninstall', extensionId),
     selectAndInstall: () => ipcRenderer.invoke('extensions:selectAndInstall'),
-    getWorkflows: () => ipcRenderer.invoke('extensions:getWorkflows'),
     browse: (options?: { force?: boolean }) => ipcRenderer.invoke('extensions:browse', options),
     registryDetail: (extensionId: string) =>
       ipcRenderer.invoke('extensions:registryDetail', extensionId),
     installFromRegistry: (extensionId: string, permissions: string[]) =>
       ipcRenderer.invoke('extensions:installFromRegistry', extensionId, permissions),
-    getRegistries: () => ipcRenderer.invoke('extensions:getRegistries'),
     // Panels. `listPanels` is re-read whenever extensions change: a disabled
     // extension's panel has to disappear straight away.
     listPanels: () => ipcRenderer.invoke('extensions:listPanels'),
@@ -1328,8 +1235,6 @@ contextBridge.exposeInMainWorld('electronAPI', {
     // extension serves it; nothing in the renderer names an extension.
     invoke: (capability: string, ...args: unknown[]) =>
       ipcRenderer.invoke('extensions:invoke', capability, args),
-    capabilities: () => ipcRenderer.invoke('extensions:capabilities'),
-    isAvailable: (extensionId: string) => ipcRenderer.invoke('extension:isAvailable', extensionId),
     // Listen for AI complete requests from main process (for extension AI backend)
     onAICompleteRequest: (callback: (request: { requestId: string; systemPrompt: string; userPrompt: string; maxTokens?: number }) => void) => {
       ipcRenderer.on('ai:complete-request', (_event, request) => callback(request));
@@ -1453,13 +1358,14 @@ export interface ElectronAPI {
     disconnect: () => Promise<{ success: boolean; error?: string }>;
     getSavedConfig: () => Promise<{ success: boolean; data?: any; error?: string }>;
     clearSavedConfig: () => Promise<{ success: boolean; error?: string }>;
-    sync: (options?: SyncEngineOptions) => Promise<{ success: boolean; error?: string }>;
+    /** `code` 'ALREADY_IN_PROGRESS' (with `alreadyRunning`): another sync is running and this
+     *  request was a no-op, not a failure. `error` is a sentence safe to show, never the error's text. */
+    sync: (options?: SyncEngineOptions) => Promise<{ success: boolean; error?: string; code?: string; alreadyRunning?: boolean; timedOut?: boolean }>;
     /** Pull one bounded chunk of older mail for a folder via the background
      *  backfill (used by scroll-to-bottom instead of a growing full sync).
      *  `data` is null when it couldn't run (disconnected / a sync is in flight). */
     backfillChunk: (folderPath: string) => Promise<{ success: boolean; data?: { fetched: number; inserted: number; done: boolean } | null; error?: string }>;
     stopSync: () => Promise<{ success: boolean; error?: string }>;
-    getStatus: () => Promise<{ success: boolean; data?: SyncStatus; error?: string }>;
     isConnected: () => Promise<{ success: boolean; data?: boolean; error?: string }>;
     ensureConnection: () => Promise<{ success: boolean; data?: { connected: boolean; reconnected: boolean }; error?: string }>;
     resetAndReconnect: () => Promise<{ success: boolean; data?: { connected: boolean }; error?: string }>;
@@ -1468,8 +1374,6 @@ export interface ElectronAPI {
     // IDLE (real-time updates)
     startIdle: (folderPath: string) => Promise<{ success: boolean; data?: boolean; error?: string }>;
     stopIdle: () => Promise<{ success: boolean; error?: string }>;
-    isIdleActive: () => Promise<{ success: boolean; data?: boolean; error?: string }>;
-    refreshFlags: (folderPath: string) => Promise<{ success: boolean; data?: number; error?: string }>;
     onRealtimeEvent: (callback: (event: RealtimeEvent) => void) => void;
     removeRealtimeEventListener: () => void;
     onFoldersUpdated: (callback: (info: { accountId?: string; folderPath?: string }) => void) => () => void;
@@ -1500,7 +1404,6 @@ export interface ElectronAPI {
       threadId: string,
       accountId?: string
     ) => Promise<{ success: boolean; data?: any[]; error?: string }>;
-    rebuildThreads: () => Promise<{ success: boolean; data?: { emailsUpdated: number; threadsCreated: number }; error?: string }>;
     repairThreading: (options?: { dryRun?: boolean }) => Promise<{
       success: boolean;
       data?: {
@@ -1527,7 +1430,13 @@ export interface ElectronAPI {
     listBySection: (filter: string, limit: number, offset: number, folderPath?: string, viewFilter?: any) => Promise<{ success: boolean; data?: any[]; error?: string }>;
     sectionCounts: (filters: string[], folderPath?: string, viewFilter?: any) => Promise<{ success: boolean; data?: Record<string, number>; error?: string }>;
     folderThreadCount: (folderPath?: string, viewFilter?: any) => Promise<{ success: boolean; data?: number | null; error?: string }>;
-    fetchBody: (emailId: string, accountId?: string) => Promise<{ success: boolean; data?: any; error?: string }>;
+    /**
+     * A failure carries a fixed sentence and two flags main chose from the
+     * error (body-fetch-answer.ts): `retryable` (no answer yet: ask again) and
+     * `maybeGone` (may have left this folder: reconcile). Decide from those,
+     * never the words.
+     */
+    fetchBody: (emailId: string, accountId?: string) => Promise<{ success: boolean; data?: any; error?: string; code?: string; retryable?: boolean; maybeGone?: boolean }>;
     startBodyDownload: (target: number) =>
       Promise<{ success: boolean; data?: BodyDownloadState; error?: string }>;
     stopBodyDownload: () =>
@@ -1541,18 +1450,18 @@ export interface ElectronAPI {
     downloadBodies: (limit?: number) => Promise<{ success: boolean; data?: { downloaded: number }; error?: string }>;
     onBodyFetched: (callback: (email: any) => void) => () => void;
     removeBodyFetchedListener: () => void;
-    downloadAttachment: (emailId: string, filename: string, accountId?: string, requestId?: string) => Promise<{ success: boolean; filePath?: string; savedFileId?: string; canOpenSavedFile?: boolean; notScanned?: boolean; error?: string }>;
-    downloadAttachmentToDownloads: (emailId: string, filename: string, accountId?: string, requestId?: string) => Promise<{ success: boolean; filePath?: string; savedFileId?: string; canOpenSavedFile?: boolean; notScanned?: boolean; error?: string }>;
-    openSavedAttachment: (savedFileId: string) => Promise<{ success: boolean; error?: string }>;
-    revealSavedAttachment: (savedFileId: string) => Promise<{ success: boolean; error?: string }>;
+    downloadAttachment: (emailId: string, filename: string, accountId?: string, requestId?: string) => Promise<{ success: boolean; filePath?: string; savedFileId?: string; canOpenSavedFile?: boolean; notScanned?: boolean; error?: string; code?: string }>;
+    downloadAttachmentToDownloads: (emailId: string, filename: string, accountId?: string, requestId?: string) => Promise<{ success: boolean; filePath?: string; savedFileId?: string; canOpenSavedFile?: boolean; notScanned?: boolean; error?: string; code?: string }>;
+    openSavedAttachment: (savedFileId: string) => Promise<{ success: boolean; error?: string; code?: string }>;
+    revealSavedAttachment: (savedFileId: string) => Promise<{ success: boolean; error?: string; code?: string }>;
     onAttachmentDownloadProgress: (callback: (progress: AttachmentDownloadProgress) => void) => () => void;
-    cancelAttachmentDownload: (requestId: string) => Promise<{ success: boolean; error?: string }>;
-    getAttachmentBase64: (emailId: string, filename: string, accountId?: string) => Promise<{ success: boolean; base64?: string; error?: string }>;
-    prepareAttachmentPreview: (emailId: string, filename: string, accountId?: string, requestId?: string) => Promise<{ success: boolean; url?: string; notScanned?: boolean; error?: string }>;
+    cancelAttachmentDownload: (requestId: string) => Promise<{ success: boolean; error?: string; code?: string }>;
+    getAttachmentBase64: (emailId: string, filename: string, accountId?: string) => Promise<{ success: boolean; base64?: string; error?: string; code?: string }>;
+    prepareAttachmentPreview: (emailId: string, filename: string, accountId?: string, requestId?: string) => Promise<{ success: boolean; url?: string; notScanned?: boolean; error?: string; code?: string }>;
     releaseAttachmentPreview: (url: string) => Promise<{ success: boolean; error?: string }>;
-    previewAttachment: (emailId: string, filename: string, accountId?: string, requestId?: string) => Promise<{ success: boolean; notScanned?: boolean; error?: string }>;
+    previewAttachment: (emailId: string, filename: string, accountId?: string, requestId?: string) => Promise<{ success: boolean; notScanned?: boolean; error?: string; code?: string }>;
     getCalendarInvite: (emailId: string, accountId?: string) => Promise<{ success: boolean; ics?: string | null; error?: string }>;
-    openCalendarInvite: (emailId: string, accountId?: string) => Promise<{ success: boolean; noHandler?: boolean; notScanned?: boolean; error?: string }>;
+    openCalendarInvite: (emailId: string, accountId?: string) => Promise<{ success: boolean; noHandler?: boolean; notScanned?: boolean; error?: string; code?: string }>;
     setCalendarAdded: (emailId: string, added: boolean, accountId?: string) => Promise<{ success: boolean; error?: string }>;
     markRead: (emailId: string, read: boolean, accountId?: string) => Promise<{ success: boolean; error?: string }>;
     onTagsUpdated: (
@@ -1573,7 +1482,7 @@ export interface ElectronAPI {
     moveToSpam: (emailId: string, accountId?: string) => Promise<{ success: boolean; error?: string }>;
     moveFromSpam: (emailId: string, accountId?: string) => Promise<{ success: boolean; error?: string }>;
     archive: (emailId: string, accountId?: string) => Promise<{ success: boolean; error?: string }>;
-    delete: (emailId: string, accountId?: string) => Promise<{ success: boolean; error?: string }>;
+    delete: (emailId: string, accountId?: string, allowPermanent?: boolean) => Promise<{ success: boolean; error?: string }>;
     bulkAction: (emailIds: string[], action: string, accountId?: string, allowPermanent?: boolean, requestId?: string) => Promise<{ success: boolean; data?: { processedIds: string[]; queuedIds?: string[]; failedIds: string[] }; error?: string }>;
     onBulkActionProgress?: (callback: (progress: BulkActionProgress) => void) => () => void;
     allowImagesForSender: (address: string, accountId?: string) => Promise<{ success: boolean; error?: string }>;
@@ -1623,7 +1532,6 @@ export interface ElectronAPI {
   };
   identity: {
     getSender: (address: string) => Promise<{ success: boolean; data?: SenderIdentity; error?: string }>;
-    getPolicy: () => Promise<{ success: boolean; data?: SenderIdentityPolicy; error?: string }>;
     setPolicy: (policy: SenderIdentityPolicy) => Promise<{ success: boolean; data?: SenderIdentityPolicy; error?: string }>;
     list: (limit?: number) => Promise<{ success: boolean; data?: DomainIdentityRow[]; error?: string }>;
     refresh: (domain: string) => Promise<{ success: boolean; data?: DomainIdentityRow | null; error?: string }>;
@@ -1644,7 +1552,6 @@ export interface ElectronAPI {
     onReputationProgress: (cb: (state: SpamReputationState) => void) => () => void;
   };
   storage: {
-    getStats: () => Promise<{ success: boolean; data?: any; error?: string }>;
     getUsage: () => Promise<{
       success: boolean;
       data?: Array<{
@@ -1700,8 +1607,6 @@ export interface ElectronAPI {
     }) => Promise<{ success: boolean; data?: any; error?: string }>;
     recordEnrichmentWatermark: (contactId: string, throughEmailAt: number, accountId?: string, review?: { version: number; signatureFingerprint?: string }) =>
       Promise<{ success: boolean; error?: string }>;
-    getEnrichmentHistory: (contactId: string) =>
-      Promise<{ success: boolean; data?: any[]; error?: string }>;
     getRelatedByPerson: (contactId: string) =>
       Promise<{ success: boolean; data?: any[]; error?: string }>;
   };
@@ -1711,7 +1616,6 @@ export interface ElectronAPI {
       Promise<{ success: boolean }>;
     reportBatchDone: (payload?: { batchId?: string; continue?: boolean }) => Promise<{ success: boolean }>;
     setReady: (ready: boolean, sessionId?: string, providerRevision?: string) => Promise<{ success: boolean }>;
-    triggerNow: () => Promise<{ success: boolean; data?: { queued: number }; error?: string }>;
   };
   smtp: {
     /** `code` 'STARTTLS_UNAVAILABLE': the sending server would not encrypt a
@@ -1720,16 +1624,11 @@ export interface ElectronAPI {
     connect: (config: SMTPConfig, accountId?: string) => Promise<{ success: boolean; error?: string; code?: SecurityRefusalCode }>;
     connectFor: (accountId: string, config: SMTPConfig) => Promise<{ success: boolean; error?: string; code?: SecurityRefusalCode }>;
     disconnect: () => Promise<{ success: boolean; error?: string }>;
-    isConnected: () => Promise<{ success: boolean; data?: boolean; error?: string }>;
-    /**
-     * `code` 'attachment': nothing was queued, and `error` is a plain note saying why — the user
-     * declined main's question about an attachment (a program, or a file whose contents don't
-     * match its type), or an attachment carried no file content.
-     */
-    send: (options: SendEmailOptions) => Promise<{ success: boolean; queued?: boolean; messageId?: string; error?: string; code?: 'attachment' }>;
     /**
      * `code` 'locked': the send asked to be signed with a key still locked this session; nothing was queued.
-     * 'attachment': as for `send`; `error` is the plain note, naming the file when there is one.
+     * 'attachment': nothing was queued, and `error` is a plain note saying why — the user declined
+     * main's question about an attachment (a program, or a file whose contents don't match its
+     * type), or an attachment carried no file content; it names the file when there is one.
      * `id` is a row of `accountId`'s outbox (decided by main): name that account to commit or cancel it.
      */
     sendWithUndo: (options: SendEmailOptions, undoDelayMs: number) => Promise<{ success: boolean; id?: number; accountId?: string; error?: string; code?: 'locked' | 'attachment' }>;
@@ -1778,24 +1677,14 @@ export interface ElectronAPI {
     list: (options?: { limit?: number; offset?: number }) =>
       Promise<{ success: boolean; data?: { patterns: SignaturePattern[]; total: number }; error?: string }>;
     getByEmail: (email: string) => Promise<{ success: boolean; data?: SignaturePattern | null; error?: string }>;
-    getBySelector: (selector: string) => Promise<{ success: boolean; data?: SignaturePattern | null; error?: string }>;
     save: (pattern: { email: string; htmlSelector: string; sampleHtml?: string; emailId?: string; confidence: 'high' | 'medium' | 'low' }) =>
       Promise<{ success: boolean; data?: SignaturePattern; error?: string }>;
     delete: (id: string) => Promise<{ success: boolean; error?: string }>;
     clear: () => Promise<{ success: boolean; error?: string }>;
   };
-  processor: {
-    processEmails: (options?: { limit?: number; emailIds?: string[] }) =>
-      Promise<{ success: boolean; data?: { processed: number }; error?: string }>;
-    processEmail: (emailId: string, userEmail: string, userDomain: string) =>
-      Promise<{ success: boolean; data?: ImportanceResult; error?: string }>;
-  };
   sender: {
     getStats: (email: string) => Promise<{ success: boolean; data?: SenderStats | null; error?: string }>;
-    setVip: (email: string, isVip: boolean) => Promise<{ success: boolean; error?: string }>;
-    setBlocked: (email: string, isBlocked: boolean) => Promise<{ success: boolean; error?: string }>;
     listVip: () => Promise<{ success: boolean; data?: SenderStats[]; error?: string }>;
-    listBlocked: () => Promise<{ success: boolean; data?: SenderStats[]; error?: string }>;
   };
   followUps: {
     /** Every open reminder across all accounts, due ones first. */
@@ -1806,13 +1695,9 @@ export interface ElectronAPI {
   snooze: {
     set: (emailId: string, snoozeUntil: number) => Promise<{ success: boolean; data?: SnoozedEmail; error?: string }>;
     remove: (emailId: string) => Promise<{ success: boolean; error?: string }>;
-    list: (options?: { limit?: number; offset?: number }) =>
-      Promise<{ success: boolean; data?: SnoozedEmail[]; error?: string }>;
     listEmails: (options?: { limit?: number; offset?: number }) =>
       Promise<{ success: boolean; data?: any[]; error?: string }>;
-    get: (emailId: string) => Promise<{ success: boolean; data?: SnoozedEmail | null; error?: string }>;
     count: () => Promise<{ success: boolean; data?: number; error?: string }>;
-    checkDue: () => Promise<{ success: boolean; data?: { unsnoozed: number }; error?: string }>;
     onWakeup: (callback: (data: { count: number; emailIds: string[] }) => void) => void;
     removeWakeupListener: () => void;
   };
@@ -1859,12 +1744,8 @@ export interface ElectronAPI {
     /** Clear the cache in every account; accounts that could not be cleared are listed. */
     clearAllFirstSplits: () =>
       Promise<{ success: boolean; data?: FirstSplitClearAllResult; error?: string }>;
-    saveCategory: (category: any) =>
-      Promise<{ success: boolean; error?: string }>;
     removeCategory: (emailId: string) =>
       Promise<{ success: boolean; error?: string }>;
-    getUnprocessedEmails: (limit?: number) =>
-      Promise<{ success: boolean; data?: any[]; error?: string }>;
     getUnprocessedEmailCount: (limit?: number, skipRead?: boolean) =>
       Promise<{ success: boolean; data?: number; error?: string }>;
     /** The breakdown behind the AI dashboard's "processing breakdown" panel. */
@@ -1873,10 +1754,6 @@ export interface ElectronAPI {
     /** Push the "AI Processing Limit" setting to the background pipeline. */
     setBacklogCap: (cap: number) =>
       Promise<{ success: boolean; data?: { cap: number }; error?: string }>;
-    getBacklogCap: () =>
-      Promise<{ success: boolean; data?: { cap: number }; error?: string }>;
-    saveCategoriesBatch: (categories: any[]) =>
-      Promise<{ success: boolean; data?: { saved: number }; error?: string }>;
     search: (searchQuery: SearchQuery) =>
       Promise<{ success: boolean; data?: any[]; error?: string }>;
     searchCount: (searchQuery: SearchQuery) =>
@@ -1910,11 +1787,8 @@ export interface ElectronAPI {
     add: (spammer: { email: string; name?: string; reason?: string }) =>
       Promise<{ success: boolean; error?: string }>;
     remove: (email: string) => Promise<{ success: boolean; error?: string }>;
-    isSpammer: (email: string) =>
-      Promise<{ success: boolean; data?: boolean; error?: string }>;
     list: (options?: { limit?: number; offset?: number; search?: string }) =>
       Promise<{ success: boolean; data?: { spammers: SpammerRecord[]; total: number }; error?: string }>;
-    count: () => Promise<{ success: boolean; data?: number; error?: string }>;
   };
   outbox: {
     list: () => Promise<{ success: boolean; data?: OutboxSend[]; error?: string }>;
@@ -1927,11 +1801,11 @@ export interface ElectronAPI {
     onChanged: (callback: () => void) => () => void;
   };
   opQueue: {
-    counts: () => Promise<{ success: boolean; data?: { pending: number; failed: number }; error?: string }>;
     failed: () => Promise<{ success: boolean; data?: FailedOperation[]; error?: string }>;
     retry: () => Promise<{ success: boolean; data?: { retried: number }; error?: string }>;
     retryOne: (id: number, accountId: string | null) => Promise<{ success: boolean; data?: { retried: number }; error?: string }>;
-    delete: (id: number, accountId: string | null) => Promise<{ success: boolean; error?: string }>;
+    /** Discards the row only while it is a FAILED operation; `deleted: 0` when it no longer is one. */
+    delete: (id: number, accountId: string | null) => Promise<{ success: boolean; data?: { deleted: number }; error?: string }>;
     discardAll: () => Promise<{ success: boolean; data?: { removed: number }; error?: string }>;
   };
   accounts: {
@@ -1968,12 +1842,11 @@ export interface ElectronAPI {
     delete: (key: string) => Promise<{ success: boolean; error?: string }>;
   };
   secureCreds: {
-    set: (accountId: string, secrets: SecureAccountSecrets) => Promise<{ success: boolean; encrypted?: boolean; error?: string }>;
-    delete: (accountId: string) => Promise<{ success: boolean; error?: string }>;
-    has: (accountId: string) => Promise<{ success: boolean; data?: boolean; error?: string }>;
+    set: (accountId: string, secrets: SecureAccountSecrets) => Promise<{ success: boolean; encrypted?: boolean; error?: string; code?: string }>;
+    delete: (accountId: string) => Promise<{ success: boolean; error?: string; code?: string }>;
     hasPassword: (accountId: string, kind?: 'imap' | 'smtp') => Promise<{ success: boolean; data?: boolean; error?: string }>;
-    reveal: (accountId: string, kind?: 'imap' | 'smtp') => Promise<{ success: boolean; data?: { password: string }; error?: string }>;
-    available: () => Promise<{ success: boolean; data?: boolean; error?: string }>;
+    /** `error` is a token: 'biometric-unavailable' | 'auth-cancelled' | 'no-stored-password' | 'account-unavailable' (not a configured account), or a sentence. */
+    reveal: (accountId: string, kind?: 'imap' | 'smtp') => Promise<{ success: boolean; data?: { password: string }; error?: string; code?: string }>;
     status: () => Promise<{ success: boolean; data?: SecureStorageStatus; error?: string }>;
     requestAccess: () => Promise<{ success: boolean; data?: SecureStorageAccessResult; error?: string }>;
   };
@@ -2026,9 +1899,6 @@ export interface ElectronAPI {
   aiCategorization: {
     start: (config: any, mode: string, options?: any) => Promise<{ success: boolean; error?: string }>;
     stop: () => Promise<{ success: boolean; error?: string }>;
-    startAuto: (config: any, options?: any) => Promise<{ success: boolean; error?: string }>;
-    stopAuto: () => Promise<{ success: boolean; error?: string }>;
-    getStatus: () => Promise<{ success: boolean; data?: { running: boolean; progress: any; autoProcessing: boolean } }>;
     onProgress: (callback: (data: any) => void) => void;
     onComplete: (callback: (data: any) => void) => void;
     onError: (callback: (data: any) => void) => void;
@@ -2041,9 +1911,7 @@ export interface ElectronAPI {
     getCalendarAvailability: (messageId: string, accountId?: string) => Promise<{ success: true; data?: LocalCalendarAvailability } | { success: false; error: string }>;
     delete: (options: { messageId?: string; subject?: string; to?: string; threadId?: string; accountId?: string; savedAt?: number }) =>
       Promise<{ success: boolean; error?: string }>;
-    getFolder: (accountId?: string) => Promise<{ success: boolean; data?: string | null; error?: string }>;
     debug: (event: string, data?: Record<string, unknown>) => Promise<{ success: boolean }>;
-    cleanup: (opts: { sinceMs?: number; beforeMs?: number; accountId?: string }) => Promise<{ success: boolean; results: Array<{ accountId?: string; dbFile?: string; localDeleted?: number; imapDeleted?: number; error?: string }> }>;
     onRemoved: (callback: (data: { threadId: string; messageIds: string[] }) => void) => () => void;
     onSaved: (callback: (data: { messageId: string; threadId?: string }) => void) => () => void;
     findForThread: (messageIds: string[], accountId?: string) => Promise<{
@@ -2060,66 +1928,27 @@ export interface ElectronAPI {
     }>;
   };
   agent: {
-    getRecentActions: (limit?: number, since?: number) =>
-      Promise<{ success: boolean; data?: any[]; error?: string }>;
-    getActionsByEmail: (emailId: string) =>
-      Promise<{ success: boolean; data?: any[]; error?: string }>;
     getActionStats: (since?: number) =>
       Promise<{ success: boolean; data?: any; error?: string }>;
     /** What the AI did in the active account: by kind, emails it touched, and emails it categorized. */
     getAiActionCounts: () =>
       Promise<{ success: boolean; data?: { byKind: Record<AiActionKind, number>; emails: number; categorized: number }; error?: string }>;
-    getPendingDecisions: () =>
-      Promise<{ success: boolean; data?: any[]; error?: string }>;
-    resolveDecision: (decisionId: string, status: string, actualAction?: string, feedback?: string) =>
-      Promise<{ success: boolean; error?: string }>;
     getDecisionHistory: (limit?: number, offset?: number) =>
       Promise<{ success: boolean; data?: any[]; error?: string }>;
-    getDecisionAccuracy: (since?: number) =>
-      Promise<{ success: boolean; data?: { total: number; approved: number; rejected: number; accuracy: number }; error?: string }>;
-    getSenderPattern: (senderEmail: string) =>
-      Promise<{ success: boolean; data?: any; error?: string }>;
     getSenderTiers: () =>
       Promise<{ success: boolean; data?: { vip: string[]; noise: string[]; regular: string[] }; error?: string }>;
     getPeakHours: () =>
       Promise<{ success: boolean; data?: number[]; error?: string }>;
-    predictAction: (senderAddress: string) =>
-      Promise<{ success: boolean; data?: { action: string; confidence: number } | null; error?: string }>;
-    getSenderMetrics: (senderEmail: string, days?: number) =>
-      Promise<{ success: boolean; data?: any[]; error?: string }>;
-    getTopSenders: (actionType: string, limit?: number, since?: number) =>
-      Promise<{ success: boolean; data?: { email: string; count: number }[]; error?: string }>;
-    getPipelineEvents: (eventType?: string, limit?: number, since?: number) =>
-      Promise<{ success: boolean; data?: any[]; error?: string }>;
     // Contact classification
     setContactType: (email: string, contactType: string, source?: string) =>
       Promise<{ success: boolean; error?: string }>;
     autoClassifyContacts: (userEmail: string) =>
       Promise<{ success: boolean; data?: { classified: number }; error?: string }>;
-    getContactsByType: (contactType: string, options?: { limit?: number; offset?: number; search?: string }) =>
-      Promise<{ success: boolean; data?: any[]; error?: string }>;
     getContactTypeCounts: () =>
       Promise<{ success: boolean; data?: Record<string, number>; error?: string }>;
-    getContactsNeedingResponse: (limit?: number) =>
-      Promise<{ success: boolean; data?: any[]; error?: string }>;
-    refreshNeedsResponse: () =>
-      Promise<{ success: boolean; data?: { updated: number }; error?: string }>;
-    getWaitingActions: (limit?: number) =>
-      Promise<{ success: boolean; data?: any[]; error?: string }>;
     // Agent service
-    getConfig: () => Promise<{ success: boolean; data?: any; error?: string }>;
     setConfig: (config: any) => Promise<{ success: boolean; error?: string }>;
     setEnabled: (enabled: boolean) => Promise<{ success: boolean; error?: string }>;
-    isReady: () => Promise<{ success: boolean; data?: boolean; error?: string }>;
-    getBehaviorProfile: () => Promise<{ success: boolean; data?: any; error?: string }>;
-    getReplyStyleProfile: () => Promise<{ success: boolean; data?: any; error?: string }>;
-    generateReply: (emailId: string) => Promise<{ success: boolean; data?: { subject: string; body: string; confidence: number } | null; error?: string }>;
-    /**
-     * Agentic reply draft for one email. With `accountId`, the email is read
-     * from THAT account (and fails if it cannot be resolved); without it, the
-     * active account.
-     */
-    draftReply: (emailId: string, accountId?: string) => Promise<{ success: boolean; data?: DraftResult; error?: string }>;
     /** Pending drafts from the named owning account; omitted keeps the active-account dashboard. */
     getProposals: (accountId?: string) => Promise<{ success: boolean; data?: any[]; error?: string }>;
     resolveProposal: (proposalId: string, approved: boolean, actualAction?: string, feedback?: string) =>
@@ -2134,7 +1963,6 @@ export interface ElectronAPI {
     // Methods exposed at runtime via the agent block of contextBridge
     // but missing from this type surface. Loosely typed since callers
     // treat the payload as opaque dashboard data.
-    scoreWaitingEmails: (limit?: number) => Promise<{ success: boolean; data?: any[]; error?: string }>;
     getLearningSummary: () => Promise<{ success: boolean; data?: any; error?: string }>;
     getPipelineStats: () => Promise<{ success: boolean; data?: any; error?: string }>;
     getCategoryReadiness: () => Promise<{ success: boolean; data?: any; error?: string }>;
@@ -2179,8 +2007,14 @@ export interface ElectronAPI {
       data?: Array<{ provider: 'gmail' | 'microsoft' | 'yahoo' | 'sarv'; email: string; reason: string; since: string }>;
       error?: string;
     }>;
+    /**
+     * End a sign-in no AI provider uses any more: its tokens are deleted and the
+     * grant revoked, unless a configured mailbox still signs in with it
+     * (`revocation: 'skipped'`) or the account list could not be read
+     * (`'unchecked'`: kept, still active). Otherwise `accounts.remove`'s outcomes.
+     */
     signOut: (providerId: 'gmail' | 'microsoft' | 'yahoo' | 'sarv', email: string) =>
-      Promise<{ success: boolean; error?: string }>;
+      Promise<{ success: boolean; error?: string; data?: { revocation: AccountRevocation } }>;
     /** Plain data: `{ ok, body }` or `{ ok: false, status, code, message }`. */
     sarvCatalog: (request: SarvCatalogIpcRequest) => Promise<SarvCatalogResult>;
   };
@@ -2191,15 +2025,12 @@ export interface ElectronAPI {
     disable: (extensionId: string) => Promise<{ success: boolean; error?: string }>;
     uninstall: (extensionId: string) => Promise<{ success: boolean; error?: string }>;
     selectAndInstall: () => Promise<{ success: boolean; data?: InstalledExtension; error?: string }>;
-    getWorkflows: () => Promise<{ success: boolean; data?: string[]; error?: string }>;
     browse: (options?: { force?: boolean }) =>
       Promise<{ success: boolean; data?: MarketplaceCatalog; error?: string }>;
     registryDetail: (extensionId: string) =>
       Promise<{ success: boolean; data?: MarketplaceExtensionDetail; error?: string }>;
     installFromRegistry: (extensionId: string, permissions: string[]) =>
       Promise<{ success: boolean; data?: { id: string; version: string }; error?: string }>;
-    getRegistries: () =>
-      Promise<{ success: boolean; data?: { registries: string[]; systemExtensions: string[] }; error?: string }>;
     listPanels: () => Promise<{ success: boolean; data?: AvailablePanel[]; error?: string }>;
     /** Cards about extensions that stopped working before the window was listening. */
     takeHeldProblems: () => Promise<ExtensionNotificationCard[]>;
@@ -2234,12 +2065,6 @@ export interface ElectronAPI {
       data?: { served: true; extensionId: string; value: T } | { served: false };
       error?: string;
     }>;
-    capabilities: () => Promise<{
-      success: boolean;
-      data?: { id: string; extensionId: string; description?: string }[];
-      error?: string;
-    }>;
-    isAvailable: (extensionId: string) => Promise<{ success: boolean; data?: boolean; error?: string }>;
     // AI bridge for extension backend
     onAICompleteRequest: (callback: (request: { requestId: string; systemPrompt: string; userPrompt: string; maxTokens?: number }) => void) => void;
     sendAICompleteResponse: (response: { requestId: string; success: boolean; result?: string; error?: string }) => void;
@@ -2276,25 +2101,6 @@ export interface AuthStatus {
   dkim: 'pass' | 'fail' | 'none' | 'unknown';
   dmarc: 'pass' | 'fail' | 'none' | 'unknown';
   overall: 'pass' | 'partial' | 'fail' | 'none';
-}
-
-/**
- * Importance factor contributing to score
- */
-export interface ImportanceFactor {
-  name: string;
-  weight: number;
-  reason: string;
-}
-
-/**
- * Result of importance calculation
- */
-export interface ImportanceResult {
-  score: number;
-  factors: ImportanceFactor[];
-  isImportant: boolean;
-  authStatus: AuthStatus;
 }
 
 /**
@@ -2491,7 +2297,10 @@ export interface FailedOperation {
   uid: number;
   status: string;
   retryCount: number;
+  /** What failed, in fixed words (CASA 6.2.1): never the server's reply or the command sent. */
   lastError: string | null;
+  /** The FAILURE_CODES code when the failure was recognised. */
+  lastErrorCode?: string;
   createdAt: number;
 }
 

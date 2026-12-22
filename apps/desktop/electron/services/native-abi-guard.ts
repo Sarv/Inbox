@@ -17,16 +17,38 @@
  *
  * The message builder is pure so it can be asserted on without an actually
  * broken binding — the text IS the feature.
+ *
+ * Who reads it decides what it says (CASA 6.2.1). A developer, who flipped
+ * the ABI by running the tests, gets the rebuild command and the raw load
+ * error in the box. A user of a release cannot run that command and gets a
+ * fixed plain message ({@link ABI_FAILURE_RELEASE_MESSAGE}); the load error
+ * (which names the install folder, and so the user on Windows and Linux) goes
+ * to app.log only, with the home folder written as `~`.
  */
 
-import { createLogger } from '@sarvinbox/core';
+import { createLogger, failureCause } from '@sarvinbox/core';
 import { describeNativeAbiFailure, probeBundledSqlite, type NativeSqliteProbe } from '@sarvinbox/storage-node';
 import { app, dialog } from 'electron';
+
+import { isReleaseBundle } from '../utils/dev-mode';
+import { withoutHomeDir } from '../utils/log-path';
 
 const logger = createLogger('native-abi-guard');
 
 /** Title of the error dialog. Shown by name on all three platforms. */
 export const ABI_FAILURE_TITLE = 'Sarv Inbox cannot open its databases';
+
+/**
+ * What a release's box says, whatever the cause: no command, no file path, no
+ * error text. Still says that nothing was deleted (see abiFailureReport).
+ */
+export const ABI_FAILURE_RELEASE_MESSAGE = [
+  'Sarv Inbox could not load a part it needs to open its databases, so it has stopped.',
+  '',
+  'Nothing has been read, changed or deleted: your accounts and mail are still on this computer.',
+  '',
+  'Install Sarv Inbox again, then start it.',
+].join('\n');
 
 /**
  * What the user (or the developer who flipped the ABI) is told.
@@ -54,11 +76,25 @@ export function abiFailureReport(cause: unknown): string {
   ].join('\n');
 }
 
+/**
+ * The app.log line for a failed load in a release: which ABIs (numbers only),
+ * the failure's code or class, and the load error with the home folder
+ * written as `~` — what a bug report needs, and nothing the box shows. The
+ * loader's message is the diagnosis (wrong ABI, wrong CPU, a missing
+ * library); it carries a file path and the system's reason, never mail.
+ */
+export function abiFailureLogLine(cause: unknown, redactHome: (text: string) => string = withoutHomeDir): string {
+  const detail = cause instanceof Error ? cause.message : String(cause);
+  return `${describeNativeAbiFailure(cause)} (${failureCause(cause)}) Load error: ${redactHome(detail)}`;
+}
+
 export interface NativeAbiGuardDeps {
   probe?: () => NativeSqliteProbe;
   showErrorBox?: (title: string, content: string) => void;
   quit?: () => void;
   log?: (message: string) => void;
+  /** Whether this bundle was built for release (`isReleaseBundle()`): decides what the box says. */
+  releaseBundle?: boolean;
 }
 
 /**
@@ -71,21 +107,24 @@ export function ensureNativeSqliteLoadable(deps: NativeAbiGuardDeps = {}): boole
     showErrorBox = (title: string, content: string) => dialog.showErrorBox(title, content),
     quit = () => app.quit(),
     log = (message: string) => logger.error(message),
+    releaseBundle = isReleaseBundle(),
   } = deps;
 
   const result = probe();
   if (result.ok) return true;
 
-  const report = abiFailureReport(result.cause);
   // The log first: a headless or auto-started run may never see the dialog, and
   // an error box the user dismisses leaves nothing behind to diagnose from.
-  log(`[Main] ${ABI_FAILURE_TITLE}\n${report}`);
+  // A dev build logs the whole report, rebuild command included; a release
+  // logs the diagnosis and shows a fixed message (CASA 6.2.1).
+  const report = releaseBundle ? ABI_FAILURE_RELEASE_MESSAGE : abiFailureReport(result.cause);
+  log(`[Main] ${ABI_FAILURE_TITLE}\n${releaseBundle ? abiFailureLogLine(result.cause) : report}`);
   // Best-effort — a dialog can fail on a Linux session with no display server,
   // and a guard that throws on the way to reporting a failure reports nothing.
   try {
     showErrorBox(ABI_FAILURE_TITLE, report);
   } catch (err) {
-    log(`[Main] could not show the native-module error dialog: ${(err as Error)?.message}`);
+    log(`[Main] could not show the native-module error dialog (${failureCause(err)})`);
   }
   quit();
   return false;

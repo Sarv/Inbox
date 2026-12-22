@@ -6,6 +6,9 @@ import { join } from 'path';
 import { createSync as createTarSync } from 'tar';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { captureLogs } from '../../../../../../packages/core/src/test-support/log-capture';
+import { getLogLevel, setLogLevel, setLogSink } from '../../../../../../packages/core/src/utils/logger';
+
 /**
  * Installing an extension published on GitHub.
  *
@@ -26,6 +29,8 @@ const h = vi.hoisted(() => ({
     { status?: number; body?: string | Buffer; fail?: boolean; etag?: string }
   >(),
   requested: [] as string[],
+  /** What a `fail: true` fetch throws instead of the default "offline" error. */
+  failWith: null as Error | null,
   /** Every request with the headers it carried, so conditional GETs are visible. */
   requests: [] as { url: string; headers: Record<string, string> }[],
   installed: [] as {
@@ -67,7 +72,7 @@ vi.mock('../../../../electron/services/net-fetch', () => ({
     h.requested.push(url);
     h.requests.push({ url, headers });
     const canned = h.responses.get(url);
-    if (!canned || canned.fail) throw new Error(`offline: ${url}`);
+    if (!canned || canned.fail) throw h.failWith ?? new Error(`offline: ${url}`);
     // A canned `etag` makes the endpoint behave like a real conditional
     // resource: a matching `If-None-Match` gets 304 and no body at all.
     const conditional = canned.etag !== undefined && headers['if-none-match'] === canned.etag;
@@ -344,7 +349,30 @@ describe('fetchCatalog', () => {
     expect(catalog.items).toHaveLength(1);
     expect(catalog.registries[0].ok).toBe(false);
     expect(catalog.registries[0].fromCache).toBe(true);
-    expect(catalog.registries[0].error).toMatch(/offline/);
+    // Changed deliberately (CASA 6.2.1): this used to return the error's message
+    // ("offline: <registry url>"); the Browse tab now gets a fixed sentence.
+    expect(catalog.registries[0].error).toBe(second.REGISTRY_REFRESH_FAILED);
+    expect(catalog.registries[0].error).not.toContain('offline');
+  });
+
+  // CASA 6.2.1: a recognised network failure reads its own fixed sentence, and
+  // still never the error's text (which names the host). Breaks if the
+  // registry status quotes the error again.
+  it('words a dead network as one, without the error text', async () => {
+    h.responses.set(REGISTRY_URL, { body: registryFor(archiveFor()) });
+    const first = await loadService();
+    await first.fetchCatalog();
+    await first.flushRegistryCache();
+
+    h.responses.set(REGISTRY_URL, { fail: true });
+    h.failWith = Object.assign(new Error(`getaddrinfo ENOTFOUND sentinel.${REGISTRY_URL}`), { code: 'ENOTFOUND' });
+    const second = await loadService();
+    const catalog = await second.fetchCatalog({ force: true });
+    h.failWith = null;
+
+    expect(catalog.registries[0].ok).toBe(false);
+    expect(catalog.registries[0].error).toMatch(/could not reach the server/);
+    expect(catalog.registries[0].error).not.toContain('sentinel');
   });
 
   it('returns an empty catalogue, not a throw, when there is no cache either', async () => {
@@ -440,7 +468,9 @@ describe('registry conditional GET', () => {
 
     expect(catalog.items).toEqual([]);
     expect(catalog.registries[0].ok).toBe(false);
-    expect(catalog.registries[0].error).toMatch(/304/);
+    // Changed deliberately (CASA 6.2.1): this used to return the error's message
+    // ("304 Not Modified without a cached registry"); now a fixed sentence.
+    expect(catalog.registries[0].error).toMatch(/Could not refresh this registry/);
   });
 
   // Breaks: a 304 leaves the cache entry stale-dated, so the next refresh - and
@@ -1164,6 +1194,27 @@ describe('installSystemExtensions', () => {
     await installSystemExtensions();
 
     expect(h.installCalls).toHaveLength(1);
+  });
+
+  // CASA 6.2.1 / log privacy. Breaks: a failed install or fetch writes the
+  // error's own text (a path in the user's profile, a host the resolver named)
+  // to app.log instead of its class and code.
+  it('logs a failed seed install and an unreachable registry without the error text', async () => {
+    appWithSeed('0.9.0');
+    h.installThrows = 'SENTINEL /Users/someone/Library/disk full';
+    h.failWith = Object.assign(new Error('getaddrinfo ENOTFOUND sentinel.example'), { code: 'ENOTFOUND' });
+    const logs = captureLogs({ setLogSink, setLogLevel, getLogLevel });
+    try {
+      const { installSystemExtensions } = await loadService();
+      await installSystemExtensions();
+
+      expect(logs.lines.some((line) => line.includes('Could not install the bundled copy'))).toBe(true);
+      expect(logs.containing('SENTINEL')).toEqual([]);
+      expect(logs.containing('sentinel.example')).toEqual([]);
+    } finally {
+      logs.stop();
+      h.failWith = null;
+    }
   });
 
   // Regression: existing installs keep their own version and their Update

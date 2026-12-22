@@ -115,9 +115,12 @@ describe('ai:search and ai:searchCount — what reaches the log', () => {
 
     const res = await search({ textQuery: `${SENTINEL} (` });
 
-    expect(res).toEqual({ success: false, error: `fts5: syntax error near "${SENTINEL}"` });
+    // Changed deliberately (CASA 6.2.1): the answer was the error's message,
+    // which quoted the query's words; now the channel's sentence, and the one
+    // line is the shared IPC failure line.
+    expect(res).toEqual({ success: false, error: 'Could not search your mail.' });
     expect(logs.containing(SENTINEL)).toEqual([]);
-    expect(logs.containing("[AI Search] Error: { name: 'Error', code: 'SQLITE_ERROR' }")).toHaveLength(1);
+    expect(logs.containing("[IPC] ai:search failed { name: 'Error', code: 'SQLITE_ERROR' }")).toHaveLength(1);
   });
 
   // Breaks (failure path, the sibling handler): the renderer sends the same
@@ -127,10 +130,11 @@ describe('ai:search and ai:searchCount — what reaches the log', () => {
 
     const res = await searchCount({ textQuery: `${SENTINEL} (`, subject: SENTINEL });
 
-    expect(res).toEqual({ success: false, error: `fts5: syntax error near "${SENTINEL}"` });
+    // Changed deliberately (CASA 6.2.1): as for ai:search above.
+    expect(res).toEqual({ success: false, error: 'Could not count the search results.' });
     expect(h.searchEmailsCount).toHaveBeenCalledWith(expect.objectContaining({ query: `${SENTINEL} (`, subject: SENTINEL }));
     expect(logs.containing(SENTINEL)).toEqual([]);
-    expect(logs.lines).toEqual(["[ERROR] [ai-handlers] [AI Search] Count error: { name: 'Error', code: 'SQLITE_ERROR' }"]);
+    expect(logs.lines).toEqual(["[ERROR] [IPC] ai:searchCount failed { name: 'Error', code: 'SQLITE_ERROR' }"]);
   });
 
   // Breaks: a successful count starts logging the query (it logs nothing today).
@@ -202,8 +206,9 @@ describe('ai:search and ai:searchCount — a folder this mailbox does not have',
   it('answers an error when the folder lookup fails', async () => {
     h.getFolder.mockRejectedValue(Object.assign(new Error('database is locked'), { code: 'SQLITE_BUSY' }));
 
-    await expect(search({ folderId: 'folder-1' })).resolves.toEqual({ success: false, error: 'database is locked' });
-    await expect(searchCount({ folderId: 'folder-1' })).resolves.toEqual({ success: false, error: 'database is locked' });
+    // Changed deliberately (CASA 6.2.1): each channel's sentence, not the error's message.
+    await expect(search({ folderId: 'folder-1' })).resolves.toEqual({ success: false, error: 'Could not search your mail.' });
+    await expect(searchCount({ folderId: 'folder-1' })).resolves.toEqual({ success: false, error: 'Could not count the search results.' });
     expect(h.searchEmails).not.toHaveBeenCalled();
     expect(h.searchEmailsCount).not.toHaveBeenCalled();
   });

@@ -24,6 +24,7 @@ const h = vi.hoisted(() => ({
   state: {} as Record<string, any>,
   removeAccountById: vi.fn(),
   openExternal: vi.fn(async () => ({ success: true })),
+  signOut: vi.fn(),
 }));
 
 vi.mock('../../../../../src/store/email-store', () => {
@@ -77,8 +78,10 @@ const note = (dialog: HTMLElement) => dialog.querySelector('[data-testid="remova
 beforeEach(() => {
   h.removeAccountById.mockReset().mockResolvedValue('revoked');
   h.openExternal.mockClear();
+  h.signOut.mockReset().mockResolvedValue({ success: true, data: { revocation: 'revoked' } });
+  localStorage.clear();
   window.electronAPI = {
-    oauth: { listProviders: vi.fn(async () => ({ success: true, data: [] })) },
+    oauth: { listProviders: vi.fn(async () => ({ success: true, data: [] })), signOut: h.signOut },
     imap: { getSavedConfig: vi.fn(async () => ({ success: false })), clearSavedConfig: vi.fn() },
     app: { openExternal: h.openExternal },
   } as unknown as typeof window.electronAPI;
@@ -187,9 +190,79 @@ describe('after removing — Google revocation that did not go through', () => {
     ['sarv', 'revoked'],
     ['sarv', 'skipped'],
     ['password', undefined],
+    ['password', 'unchecked'],
   ] as const)('shows nothing for %s with outcome %s', async (which, outcome) => {
     h.removeAccountById.mockResolvedValue(outcome);
     await confirm(await openRemoveDialog(which));
     expect(notice()).toBeNull();
+  });
+});
+
+// R4 follow-up (4a). Main removed the account but could not read the account
+// list afterwards, so it could not tell whether another mailbox signs in with
+// the same grant and ended nothing ('unchecked'). Breaks: the account is gone
+// from Settings while its tokens and grant stay live on this device, nothing
+// says so, and nothing is left in Settings to end it (CASA 2.2.1).
+describe('after removing — the account list could not be read', () => {
+  const confirm = async (dialog: HTMLElement) => {
+    fire([...dialog.querySelectorAll('button')].find((b) => b.textContent?.includes('Remove'))!, 'click');
+    await settle();
+  };
+  const notices = () => view.all('[role="status"]');
+  const removeUnchecked = async (which: 'gmail' | 'sarv' | 'microsoft') => {
+    h.removeAccountById.mockResolvedValue('unchecked');
+    await confirm(await openRemoveDialog(which));
+  };
+
+  it.each([
+    ['gmail', 'me@gmail.com', 'Google'],
+    ['sarv', 'me@sarv.com', 'Sarv'],
+    ['microsoft', 'me@outlook.com', 'Microsoft'],
+  ] as const)('%s: says the sign-in is still active and offers to end it', async (which, email, providerName) => {
+    await removeUnchecked(which);
+    expect(notices()).toHaveLength(1);
+    expect(notices()[0].textContent).toContain(`${email} was removed, but Sarv Inbox could not check whether a mailbox still uses its ${providerName} sign-in`);
+    expect(notices()[0].textContent).toContain('still active on this device');
+    expect(buttonWithText('End sign-in')).not.toBeNull();
+    expect(h.signOut).not.toHaveBeenCalled();
+  });
+
+  // Transient, then success: the same sign-out a removal runs, for that grant.
+  it('ends it on "End sign-in" and then says nothing more', async () => {
+    await removeUnchecked('gmail');
+    fire(buttonWithText('End sign-in')!, 'click'); await settle();
+    expect(h.signOut).toHaveBeenCalledExactlyOnceWith('gmail', 'me@gmail.com');
+    expect(notices()).toHaveLength(0);
+  });
+
+  // Still unreadable (re-run), then Google unreachable: the notice stays until
+  // main can check, then the "couldn't revoke" notice takes over.
+  it('keeps the notice while the list still cannot be read, then hands over to a failed revocation', async () => {
+    h.signOut
+      .mockResolvedValueOnce({ success: true, data: { revocation: 'unchecked' } })
+      .mockResolvedValueOnce({ success: true, data: { revocation: 'failed' } });
+    await removeUnchecked('gmail');
+    fire(buttonWithText('End sign-in')!, 'click'); await settle();
+    expect(notices()[0].textContent).toContain('still active on this device');
+    fire(buttonWithText('End sign-in')!, 'click'); await settle();
+    expect(h.signOut).toHaveBeenCalledTimes(2);
+    expect(notices()).toHaveLength(1);
+    expect(notices()[0].textContent).toContain("me@gmail.com was removed, but Sarv Inbox couldn't revoke its access at Google.");
+  });
+
+  // A main that could not be asked is not a sign-in that ended.
+  it('reads an "End sign-in" that could not reach main as failed', async () => {
+    h.signOut.mockRejectedValueOnce(new Error('IPC down'));
+    await removeUnchecked('sarv');
+    fire(buttonWithText('End sign-in')!, 'click'); await settle();
+    expect(notices()).toHaveLength(1);
+    expect(notices()[0].textContent).toContain("couldn't confirm that Sarv ended it");
+  });
+
+  it('can be dismissed without ending anything', async () => {
+    await removeUnchecked('gmail');
+    fire(view.byLabel('Dismiss')!, 'click');
+    expect(notices()).toHaveLength(0);
+    expect(h.signOut).not.toHaveBeenCalled();
   });
 });

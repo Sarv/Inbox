@@ -1,29 +1,20 @@
 /**
- * The values a renderer may write into an agent decision row when it resolves
- * one (`agent:resolveDecision`, `agent:resolveProposal`).
+ * The action a renderer may record in an agent decision row when it resolves
+ * one (`agent:resolveProposal`; its status is approved or rejected, chosen by
+ * the handler).
  *
- * Both handlers used to cast whatever arrived (`as any`) straight into the
+ * The handler used to cast whatever arrived (`as any`) straight into the
  * parameterized UPDATE. The SQL was safe, but any string became the row's
- * status or action, and the learning code reads those back as its enums — an
- * unknown status is a decision no query counts, and a bogus action a user
- * correction nothing understands. Each set below is the full enum, checked by
- * the compiler (a `Record` over the union fails to build when the core type
- * gains or loses a member), so a renderer value outside it is refused.
+ * action, and the learning code reads it back as its enum — a bogus action is
+ * a user correction nothing understands. The set below is the full enum,
+ * checked by the compiler (a `Record` over the union fails to build when the
+ * core type gains or loses a member), so a renderer value outside it is
+ * refused.
+ *
+ * `agent:resolveDecision`, which also took a status from the renderer, was
+ * removed (CASA revalidation): nothing in the app called it.
  */
-import type { AgentDecisionStatus, UserActionType } from '@sarvinbox/core';
-
-/**
- * The statuses a decision can be RESOLVED to. `pending` is the unresolved
- * state: writing it from a resolve call would stamp `resolved_at` on a row that
- * then reads as still waiting.
- */
-const RESOLVED_STATUSES: Readonly<Record<Exclude<AgentDecisionStatus, 'pending'>, true>> = {
-  approved: true,
-  rejected: true,
-  auto: true,
-  expired: true,
-  overridden: true,
-};
+import type { UserActionType } from '@sarvinbox/core';
 
 /**
  * What the user actually did instead, recorded with the resolution: any
@@ -58,11 +49,6 @@ const ACTUAL_ACTIONS: Readonly<Record<UserActionType | 'dismissed', true>> = {
 
 function isOwnKey<T extends object>(table: T, value: unknown): value is keyof T {
   return typeof value === 'string' && Object.prototype.hasOwnProperty.call(table, value);
-}
-
-/** `value` as a resolved decision status, or null when it is not one. */
-export function resolvedDecisionStatus(value: unknown): Exclude<AgentDecisionStatus, 'pending'> | null {
-  return isOwnKey(RESOLVED_STATUSES, value) ? value : null;
 }
 
 /**
