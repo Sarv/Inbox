@@ -638,6 +638,8 @@ export class ImapFlowClient extends EventEmitter implements IIMAPClient {
       responseText?: string;
       executedCommand?: string;
       throttleReset?: number;
+      authenticationFailed?: boolean;
+      serverResponseCode?: string;
     };
     const detail = [
       e?.responseStatus ? `${e.responseStatus}` : null,
@@ -659,6 +661,15 @@ export class ImapFlowClient extends EventEmitter implements IIMAPClient {
     );
     if (typeof e?.throttleReset === 'number') {
       (imapError as IMAPError & { throttleReset?: number }).throttleReset = e.throttleReset;
+    }
+    // ImapFlow marks a refused LOGIN / AUTHENTICATE with these, and the
+    // bracketed code is not in `responseText`. Dropping them left only the
+    // server's wording for isAuthError, which misses replies such as
+    // Microsoft 365's "NO AUTHENTICATE failed." — and with it the re-auth
+    // prompt, the connection manager's latch and the OAuth refresh-once retry.
+    if (e?.authenticationFailed === true) imapError.authenticationFailed = true;
+    if (typeof e?.serverResponseCode === 'string' && e.serverResponseCode) {
+      imapError.serverResponseCode = e.serverResponseCode.toUpperCase();
     }
     return imapError;
   }

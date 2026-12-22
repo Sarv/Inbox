@@ -1,3 +1,4 @@
+import { getLogLevel, setLogLevel, setLogSink } from '@sarvinbox/core';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 /**
@@ -76,6 +77,7 @@ vi.mock('../../../../electron/services/unsubscribe-service', () => ({
   postOneClick: (url: string, body: string) => h.postOneClick(url, body),
 }));
 
+import { captureLogs } from '../../../../../../packages/core/src/test-support/log-capture';
 import { registerUnsubscribeHandlers } from '../../../../electron/ipc/unsubscribe-handlers';
 import { ACCOUNT_UNAVAILABLE_MESSAGE } from '../../../../electron/services/account-target';
 
@@ -186,7 +188,8 @@ describe('unsubscribe:run', () => {
     h.emails.set('list-1', { id: 'list-1', listUnsubscribe: '<mailto:leave@brand.example>' });
 
     for (const [emailId, route] of [['bulk-1', 'one-click'], ['bulk-1', 'page'], ['list-1', 'mailto']]) {
-      expect(await run(emailId, route, accountId)).toEqual({ success: false, error: ACCOUNT_UNAVAILABLE_MESSAGE });
+      // Changed deliberately (CASA 6.2.1): ipcFailure adds the refusal's code.
+      expect(await run(emailId, route, accountId)).toEqual({ success: false, error: ACCOUNT_UNAVAILABLE_MESSAGE, code: 'ACCOUNT_UNAVAILABLE' });
     }
     expect(h.postOneClick).not.toHaveBeenCalled();
     expect(h.openExternal).not.toHaveBeenCalled();
@@ -240,10 +243,34 @@ describe('unsubscribe:run', () => {
     expect(await run('bulk-1', 'one-click')).toEqual({ success: false, error: 'ETIMEDOUT' });
   });
 
+  // Changed deliberately (CASA 6.2.1): the answer used to be the outbox
+  // error's own text; it is now the handler's fixed sentence.
   it('answers rather than throwing when the outbox rejects the mail', async () => {
     h.emails.set('list-1', { id: 'list-1', listUnsubscribe: '<mailto:leave@brand.example>' });
     h.enqueueAndSend.mockRejectedValue(new Error('SendQueue not initialized'));
 
-    expect(await run('list-1', 'mailto')).toEqual({ success: false, error: 'SendQueue not initialized' });
+    expect(await run('list-1', 'mailto')).toEqual({ success: false, error: 'The unsubscribe request failed.' });
+  });
+
+  // CASA 6.2.1. Breaks: a failure whose text quotes a path or the server's
+  // reply reaches the window or app.log again, or leaves no (or two) lines.
+  it('answers a thrown failure with the fixed sentence and logs one line without its text', async () => {
+    h.emails.set('list-1', { id: 'list-1', listUnsubscribe: '<mailto:leave@brand.example>' });
+    h.enqueueAndSend.mockRejectedValue(Object.assign(
+      new Error('SQLITE_ERROR: no such table: sentinel_outbox in /Users/sentinel/outbox.db'), { code: 'SQLITE_ERROR' },
+    ));
+    const logs = captureLogs({ setLogSink, setLogLevel, getLogLevel });
+    let answer: unknown;
+    try {
+      answer = await run('list-1', 'mailto');
+    } finally {
+      logs.stop();
+    }
+
+    expect(answer).toEqual({ success: false, error: 'The unsubscribe request failed.' });
+    expect(JSON.stringify(answer)).not.toContain('sentinel');
+    expect(logs.containing('[IPC] unsubscribe:run mailto failed')).toHaveLength(1);
+    expect(logs.containing("code: 'SQLITE_ERROR'")).toHaveLength(1);
+    expect(logs.containing('sentinel')).toEqual([]);
   });
 });

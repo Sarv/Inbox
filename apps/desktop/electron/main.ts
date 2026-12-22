@@ -17,8 +17,9 @@
 // can read them. See app-identity.ts.
 import './app-identity';
 // Second, and bare for the same reason: a release build refuses a debugging
-// switch, clears the debug variables and caps the log level before any other
-// module's top level runs (CASA 6.2.1). See release-debug-boot.ts.
+// switch (CASA 6.2.1) or one that turns certificate checks off (CASA 4.1.2),
+// clears the debug variables and caps the log level before any other
+// module's top level runs. See release-debug-boot.ts.
 import './release-debug-boot';
 
 import { existsSync, readFileSync } from 'fs';
@@ -90,13 +91,13 @@ import { createSandboxChannel, SANDBOX_SCHEME_PRIVILEGES } from './services/exte
 import { createExtensionUIBackend, noteWindowGone } from './services/extension-ui-backend';
 import { startExtensionWorkflowRunner, stopExtensionWorkflowRunner } from './services/extension-workflow-runner';
 import { openExternalUrl } from './services/external-link-gate';
-import { getExternalOpenService } from './services/external-open-service';
+import { calendarFileErrorBox, getExternalOpenService } from './services/external-open-service';
 import { wireFolderCountBroadcast } from './services/folder-count-broadcast';
 import { startFollowUpChecker, stopFollowUpChecker } from './services/follow-up-checker';
 import { startHeaderBackfill, stopHeaderBackfill } from './services/header-backfill';
 import { useSystemHostResolver } from './services/host-resolver';
 import { startLocalCalendarReminders, stopLocalCalendarReminders } from './services/local-calendar-reminders';
-import { initializeLocalDataReset, isLocalDataResetRestarting } from './services/local-data-reset';
+import { initializeLocalDataReset, isLocalDataResetRestarting, localDataResetErrorBox } from './services/local-data-reset';
 import { offerMoveToApplications } from './services/mac-install-location';
 import { ensureNativeSqliteLoadable } from './services/native-abi-guard';
 import { installNativeAttachmentDownloadGuard } from './services/native-attachment-download-guard';
@@ -152,7 +153,6 @@ import {
   getAllAccountRuntimes,
   getSmtpClient,
   getExtensionManager,
-  getAICategorizationService,
   getIsQuitting,
   getSystemSuspended,
   setSystemSuspended,
@@ -214,14 +214,16 @@ const APP_NAME = app.name;
 // A confirmed reset runs only in a fresh process, before a logger, crash queue,
 // encrypted database or browser session can retain/recreate the old profile.
 // Every ordinary launch also checks the external reset lock before touching it.
-const localDataStartup = (() => {
-  try { return { ...initializeLocalDataReset(), error: null }; }
-  catch (error) { return { erased: false, error: error instanceof Error ? error.message : 'Local data reset could not be completed.' }; }
+// `failure` wraps what was thrown, so even a thrown falsy value still stops
+// this launch before it opens any data.
+const localDataStartup: { erased: boolean; failure: { error: unknown } | null } = (() => {
+  try { return { ...initializeLocalDataReset(), failure: null }; }
+  catch (error) { return { erased: false, failure: { error } }; }
 })();
 // Vite exits when its old Electron child quits. A development reset therefore
 // finishes in a native reset-only process; it never starts a doomed renderer or
 // the orphan watchdog. The user restarts the development server afterward.
-const localDataBootstrapOnly = !!localDataStartup.error || (isDev && localDataStartup.erased);
+const localDataBootstrapOnly = localDataStartup.failure !== null || (isDev && localDataStartup.erased);
 
 // Windows requires an explicit AppUserModelID for toast notifications to show
 // (and to group under the right taskbar identity). Harmless no-op on macOS/Linux.
@@ -342,7 +344,6 @@ function stopBackgroundTimers(): void {
   try { stopCalendarMailSync(); } catch {}
   try { stopUpdateService(); } catch {}
   try { stopOAuthRefreshScheduler(); } catch {}
-  try { getAICategorizationService()?.stopAutoProcess(); } catch {}
 }
 
 logger.info('==============================================');
@@ -857,6 +858,10 @@ async function initializeExtensionManager(): Promise<void> {
     // process. Main keeps the database key, the credential vault and the IMAP
     // connections; a sandbox gets a message port and has to ask for everything else.
     createChannel: createSandboxChannel,
+    // An extension's own failure text (a path, whatever its code threw) only in
+    // a development build, for its author; a release shows fixed words and a
+    // code (CASA 6.2.1).
+    showErrorDetails: !isReleaseBundle(),
   });
 
   try {
@@ -999,8 +1004,12 @@ app.on('open-url', (event, url) => {
 app.on('open-file', (event, path) => {
   event.preventDefault();
   void getExternalOpenService().enqueueFile(path).then(showExternalOpenWindow).catch(error => {
-    logger.warn('[Main] A calendar file could not be read.');
-    if (externalOpenReady) dialog.showErrorBox('Calendar file could not be opened', error instanceof Error ? error.message : 'Choose a valid local .ics calendar file.');
+    // The error's kind only: its text can quote the file's path (CASA 6.2.1).
+    logger.warn('[Main] A calendar file could not be read.', errorDiagnostic(error));
+    if (externalOpenReady) {
+      const box = calendarFileErrorBox(error, isReleaseBundle());
+      dialog.showErrorBox(box.title, box.message);
+    }
   });
 });
 if (!localDataBootstrapOnly) restoreSecureStorageLaunchInputs();
@@ -1014,8 +1023,13 @@ let stopEventLoopMonitor: (() => void) | null = null;
 
 app.whenReady().then(async () => {
   if (localDataBootstrapOnly) {
-    if (localDataStartup.error) {
-      dialog.showErrorBox('Local data reset could not be completed', `${localDataStartup.error}\n\nInbox has stopped before opening your data. Close other Inbox instances and retry the reset. A failed deletion may be incomplete; do not assume the profile has been erased.`);
+    if (localDataStartup.failure) {
+      // The error's kind only: its text can name a folder in the profile. No
+      // file logger runs in this launch (it would recreate the profile), so
+      // the line goes to the terminal.
+      logger.error('[Main] Local data reset could not be completed.', errorDiagnostic(localDataStartup.failure.error));
+      const box = localDataResetErrorBox(localDataStartup.failure.error, isReleaseBundle());
+      dialog.showErrorBox(box.title, box.message);
       app.exit(1);
     } else {
       await dialog.showMessageBox({ type: 'info', title: 'Development data erased', message: 'Sarv Inbox development data has been erased.', detail: 'Restart your development server to open a fresh profile. Production data has not been changed.', buttons: ['Done'], noLink: true });
@@ -1170,7 +1184,8 @@ app.whenReady().then(async () => {
     // from_address, which used to pick vendor/no-reply senders). On connect,
     // sync-handlers additionally sets it from the live IMAP username.
     const userEmail = resolveAccountEmail(getStorage());
-    logger.info(`[Main] Pipeline userEmail: "${userEmail || '(none)'}"`);
+    // Whether we know it, never the address itself: this line is in every release log.
+    logger.info(`[Main] Pipeline userEmail ${userEmail ? 'known' : 'not known yet'}`);
     // Restore the persisted AI Assist state so it survives a restart. Default
     // is OFF (empty or unreadable store) — an install that never turned AI
     // Assist on stays off; but once the user enables it, new mail keeps

@@ -43,7 +43,7 @@ vi.mock('../../../../electron/services/db-key-store', () => ({ getDbEncryptionKe
 
 // eslint-disable-next-line import/order -- see local-mirror-content-hash.test.ts
 import { newMigratedDb } from '../../../../../../packages/storage-node/src/test-support/test-db';
-import { deleteDraftsForThread, draftRowsByMessageId, draftRowsForLiveSpace, messageIdOnlyRows, registerDraftHandlers, saveDraftToIMAP } from '../../../../electron/ipc/draft-handlers';
+import { DRAFT_SERVER_SAVE_FAILED_MESSAGE, deleteDraftsForThread, draftRowsByMessageId, draftRowsForLiveSpace, messageIdOnlyRows, registerDraftHandlers, saveDraftToIMAP } from '../../../../electron/ipc/draft-handlers';
 import { resolveNamedOrActiveAccountTarget } from '../../../../electron/services/account-target';
 import { appendClient } from '../../../helpers/append-client';
 
@@ -315,23 +315,8 @@ describe('a draft row filed outside Drafts never lends its UID to the Drafts exp
     expect(conn.deleteAndExpunge).toHaveBeenCalledWith([41]);
   });
 
-  // Breaks: the junk-draft sweep made the same mistake.
-  it('drafts:cleanup expunges only Drafts UIDs and deletes only drafts', async () => {
-    const db = mailbox();
-    addRow(db, { id: 'draft', folder: 'f-drafts', tags: '|Drafts|draft|', uid: 41 });
-    addRow(db, { id: 'trashed', folder: 'f-trash', tags: '|Trash|draft|', uid: 3 });
-    addRow(db, { id: 'sentcopy', folder: 'f-sent', tags: '|Sent|', uid: 900 });
-    const conn = { selectFolder: vi.fn(async () => {}), fetchMessageIdToUidMap: vi.fn(async () => new Map()), deleteAndExpunge: vi.fn(async () => {}), search: vi.fn(async () => []) };
-    vi.mocked(resolveNamedOrActiveAccountTarget).mockResolvedValue({
-      storage: storageOver(db),
-      syncEngine: { isConnected: () => true, connectionPool: { withConnection: async (fn: (c: unknown) => unknown) => fn(conn) } },
-    } as any);
-
-    await call('drafts:cleanup', { accountId: 'acct-1' });
-
-    expect(idsLeft(db)).toEqual(['sentcopy']);
-    expect(conn.deleteAndExpunge).toHaveBeenCalledWith([41]);
-  });
+  // (The drafts:cleanup sweep and its test are gone: nothing in the app called
+  // it. Drafts-only expunging stays covered by the two cases above.)
 });
 
 describe('draftRowsByMessageId', () => {
@@ -391,16 +376,6 @@ describe('a draft delete never trusts a Drafts UID from before a reset', () => {
     vi.mocked(resolveNamedOrActiveAccountTarget).mockResolvedValue({ storage: storageOver(db), syncEngine: engine } as any);
 
     await deleteDraftsForThread('acct-1', 't-1');
-
-    expect(conn.deleteAndExpunge.mock.calls).toEqual([[[64]]]);
-  });
-
-  it('the junk-draft sweep does the same', async () => {
-    const db = resetMailbox();
-    const { conn, engine } = engineReporting(2);
-    vi.mocked(resolveNamedOrActiveAccountTarget).mockResolvedValue({ storage: storageOver(db), syncEngine: engine } as any);
-
-    await call('drafts:cleanup', { accountId: 'acct-1' });
 
     expect(conn.deleteAndExpunge.mock.calls).toEqual([[[64]]]);
   });
@@ -548,14 +523,16 @@ describe('drafts:save when the APPEND did not happen', () => {
     const res = await save(client, db);
 
     expect(inner.append).toHaveBeenCalledTimes(1);
-    expect(res).toMatchObject({ success: true, error: expect.stringMatching(/^IMAP append failed/) });
+    // Changed deliberately (CASA 6.2.1): this used to return the error's message.
+    expect(res).toMatchObject({ success: true, error: DRAFT_SERVER_SAVE_FAILED_MESSAGE });
     expect(draftRow(db, res.messageId)).toMatchObject({ folder_id: 'f-drafts', uid: 0 });
   });
 
   it('keeps the local draft and reports a refused APPEND too', async () => {
     const db = mailbox();
     const res = await save(appendClient('refused').client, db);
-    expect(res.error).toMatch(/^IMAP append failed/);
+    // Changed deliberately (CASA 6.2.1): this used to return the error's message.
+    expect(res.error).toBe(DRAFT_SERVER_SAVE_FAILED_MESSAGE);
     expect(draftRow(db, res.messageId)).toBeDefined();
   });
 

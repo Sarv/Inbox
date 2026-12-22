@@ -131,6 +131,9 @@ export interface ExtensionManagerOptions {
    * permission checks, but nothing confining the code.
    */
   createChannel?: ExtensionHostOptions['createChannel'];
+
+  /** Show an extension's own failure text (a development build only): see `ExtensionHostOptions`. */
+  showErrorDetails?: ExtensionHostOptions['showErrorDetails'];
 }
 
 /**
@@ -184,6 +187,7 @@ export class ExtensionManager {
       networkBackend: options.networkBackend,
       extensionStoragePath: this.storageDir,
       createChannel: options.createChannel,
+      showErrorDetails: options.showErrorDetails,
     });
   }
 

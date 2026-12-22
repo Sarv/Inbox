@@ -129,7 +129,8 @@ describe('fresh install reaches the current production schema', () => {
     // v105 preserves bounded human sender behavior after permanent deletion.
     // v106 adds emails.ai_actions, what the AI did to each email.
     // v107 records each queued IMAP operation's UID space (pending_operations.uid_validity).
-    expect(CURRENT_VERSION).toBe(107);
+    // v108 rewords the server text older builds kept on failed Outbox rows.
+    expect(CURRENT_VERSION).toBe(108);
     expect(createMigrationManager(db).getCurrentVersion()).toBe(CURRENT_VERSION);
     // v24 is stamped by schema.sql itself; the chain stamps 25..101 contiguously.
     expect(appliedVersions(db)).toEqual(CHAIN.map((m) => m.version).sort((a, b) => a - b));

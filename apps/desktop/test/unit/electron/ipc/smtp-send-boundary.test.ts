@@ -51,11 +51,13 @@ vi.mock('../../../../electron/shared', () => ({
 }));
 // The strict account resolution, as account-target.ts answers it: exactly that
 // account, or "not available" — never the active one in its place.
-vi.mock('../../../../electron/services/account-target', () => {
+vi.mock('../../../../electron/services/account-target', async () => {
   // As production refuses (1.5.3): typed, coded, fixed words — never the id.
-  class AccountUnavailableError extends Error {
-    readonly code = 'ACCOUNT_UNAVAILABLE';
-    constructor(message = 'This account is not available right now.') { super(message); this.name = 'AccountUnavailableError'; }
+  // A UserFacingError, as production's is: the handlers answer its sentence
+  // only because of that (CASA 6.2.1).
+  const { UserFacingError } = await import('@sarvinbox/core');
+  class AccountUnavailableError extends UserFacingError {
+    constructor(message = 'This account is not available right now.') { super(message, { code: 'ACCOUNT_UNAVAILABLE' }); this.name = 'AccountUnavailableError'; }
   }
   return {
     AccountUnavailableError,
@@ -80,7 +82,7 @@ vi.mock('../../../../electron/ipc/follow-up-handlers', () => ({ recordFollowUpFo
 
 import * as sample from '../../../../../../packages/core/src/test-support/file-signatures';
 import { captureLogs, type CapturedLogs } from '../../../../../../packages/core/src/test-support/log-capture';
-import { registerSmtpHandlers, SEND_ACCOUNT_UNAVAILABLE_MESSAGE, SEND_NOT_IN_OUTBOX_MESSAGE } from '../../../../electron/ipc/smtp-handlers';
+import { registerSmtpHandlers, SEND_ACCOUNT_UNAVAILABLE_MESSAGE, SEND_FAILED_MESSAGE, SEND_NOT_IN_OUTBOX_MESSAGE } from '../../../../electron/ipc/smtp-handlers';
 import { NO_SENDING_ACCOUNT_MESSAGE, OUTBOX_ACCOUNT_REQUIRED_MESSAGE } from '../../../../electron/services/outbox-target';
 
 const DIR = mkdtempSync(join(tmpdir(), 'smtp-send-boundary-'));
@@ -101,9 +103,12 @@ function recordingQueue() {
   };
 }
 
-/** The three ways the window sends mail, each with the message as its first argument. */
+/**
+ * The ways the window sends mail, each with the message as its first argument.
+ * (`smtp:send` is gone: nothing in the window called it; every send goes
+ * through these two.)
+ */
 const SEND_CHANNELS: Array<[string, unknown[]]> = [
-  ['smtp:send', []],
   ['smtp:sendWithUndo', [5000]],
   ['smtp:scheduleSend', [1_800_000_000]],
 ];
@@ -176,7 +181,7 @@ describe('send channels refuse a part that names a file or a URL', () => {
     const result = await call(channel, legit, ...rest);
 
     expect(result.success).toBe(true);
-    if (channel !== 'smtp:send') expect(result.accountId).toBe('acct-2');
+    expect(result.accountId).toBe('acct-2');
     const other = h.queues.get('acct-2') as ReturnType<typeof recordingQueue>;
     const queued = [...other.enqueueAndSend.mock.calls, ...other.enqueueHeld.mock.calls, ...other.scheduleSend.mock.calls] as unknown[][];
     expect(queued).toHaveLength(1);
@@ -232,7 +237,9 @@ describe('smtp:commitSend says what became of the send', () => {
     const { queue } = realQueue(async () => ({ success: false, error: '550 rejected', transient: false }));
     const { id } = await queue.enqueueHeld(PAYLOAD as any, 60_000);
     h.queues.set('acct-1', queue);
-    expect(await call('smtp:commitSend', id, 'acct-1')).toEqual({ success: false, outcome: 'failed', failed: 1, error: '550 rejected' });
+    // Changed deliberately (CASA 6.2.1): this used to return the error's message
+    // (the server's reply, which can quote the refused recipient).
+    expect(await call('smtp:commitSend', id, 'acct-1')).toEqual({ success: false, outcome: 'failed', failed: 1, error: SEND_FAILED_MESSAGE });
   });
 
   // A failure with no stored reason still reads as a failure, with a reason.
@@ -240,7 +247,9 @@ describe('smtp:commitSend says what became of the send', () => {
     const { queue } = realQueue(async () => ({ success: true }));
     vi.spyOn(queue, 'commitHeld').mockResolvedValueOnce({ outcome: 'failed', sent: 0, queued: 0, failed: 1 });
     h.queues.set('acct-1', queue);
-    expect(await call('smtp:commitSend', 3, 'acct-1')).toEqual({ success: false, outcome: 'failed', failed: 1, error: 'The message could not be sent.' });
+    // Changed deliberately (CASA 6.2.1): one fixed sentence for every failed
+    // send, stored reason or not (it used to fall back to this only without one).
+    expect(await call('smtp:commitSend', 3, 'acct-1')).toEqual({ success: false, outcome: 'failed', failed: 1, error: SEND_FAILED_MESSAGE });
   });
 
   // Breaks: THE regression — an id that names no send was answered
@@ -287,7 +296,7 @@ describe('smtp:commitSend says what became of the send', () => {
 describe('a held or scheduled send is named by its account, end to end', () => {
   // Breaks: the window cannot name the outbox its row is in — it is told only
   // the row id, a number that exists in every account's outbox.
-  it.each(SEND_CHANNELS.filter(([channel]) => channel !== 'smtp:send'))('%s says whose outbox holds the row', async (channel, rest) => {
+  it.each(SEND_CHANNELS)('%s says whose outbox holds the row', async (channel, rest) => {
     expect(await call(channel, mail({}), ...rest)).toMatchObject({ success: true, accountId: 'acct-1' });
     expect(await call(channel, mail({ accountId: 'acct-2' }), ...rest)).toMatchObject({ success: true, accountId: 'acct-2' });
     // Naming the active account is the same outbox as naming none.
@@ -313,7 +322,8 @@ describe('a held or scheduled send is named by its account, end to end', () => {
   // the id spells its owner's address (see the log-privacy block below).
   it.each(SEND_CHANNELS)('%s refuses a send-as account that is not configured', async (channel, rest) => {
     const result = await call(channel, mail({ accountId: 'acct-ghost' }), ...rest);
-    expect(result).toEqual({ success: false, error: SEND_ACCOUNT_UNAVAILABLE_MESSAGE });
+    // Changed deliberately (CASA 6.2.1): the refusal now carries its stable code too.
+    expect(result).toEqual({ success: false, error: SEND_ACCOUNT_UNAVAILABLE_MESSAGE, code: 'ACCOUNT_UNAVAILABLE' });
   });
 
   /** acct-1 holds send 1 (the undo window); acct-2 has its OWN send 1, scheduled for tomorrow. */
@@ -388,8 +398,9 @@ describe('a held or scheduled send is named by its account, end to end', () => {
   // Breaks: an unknown account is resolved to some outbox anyway.
   it('refuses cancel and reschedule for an account that is not configured', async () => {
     await twoOutboxesWithRowOne();
-    expect(await call('smtp:cancelSend', 1, 'acct-ghost')).toEqual({ success: false, cancelled: false, error: SEND_ACCOUNT_UNAVAILABLE_MESSAGE });
-    expect(await call('smtp:rescheduleSend', 1, 1_900_000_000, 'acct-ghost')).toEqual({ success: false, moved: false, error: SEND_ACCOUNT_UNAVAILABLE_MESSAGE });
+    // Changed deliberately (CASA 6.2.1): the refusal now carries its stable code too.
+    expect(await call('smtp:cancelSend', 1, 'acct-ghost')).toEqual({ success: false, cancelled: false, error: SEND_ACCOUNT_UNAVAILABLE_MESSAGE, code: 'ACCOUNT_UNAVAILABLE' });
+    expect(await call('smtp:rescheduleSend', 1, 1_900_000_000, 'acct-ghost')).toEqual({ success: false, moved: false, error: SEND_ACCOUNT_UNAVAILABLE_MESSAGE, code: 'ACCOUNT_UNAVAILABLE' });
   });
 });
 
@@ -402,7 +413,6 @@ describe('an account that cannot be opened is never named by its id', () => {
   const OWNER = 'acct-sentinelowner-example-org--imap-example-org';
 
   it.each([
-    ['smtp:send', () => call('smtp:send', mail({ accountId: OWNER }))],
     ['smtp:sendWithUndo', () => call('smtp:sendWithUndo', mail({ accountId: OWNER }), 5000)],
     ['smtp:scheduleSend', () => call('smtp:scheduleSend', mail({ accountId: OWNER }), 1_800_000_000)],
     ['smtp:commitSend', () => call('smtp:commitSend', 1, OWNER)],
@@ -416,5 +426,46 @@ describe('an account that cannot be opened is never named by its id', () => {
     expect(logs.containing('sentinelowner')).toEqual([]);
     // Still attributable: the account's label is in the log.
     expect(logs.lines.some((line) => line.includes('acct#'))).toBe(true);
+  });
+});
+
+// CASA 6.2.1. Changed deliberately: these handlers used to answer
+// `(error as Error).message`. A failed outbox write names the database (and so
+// the OS user) or quotes SQL. What breaks if this fails: that text reaches the
+// composer or the Outbox again, a channel loses its sentence, or the failure
+// leaves no (or two) lines in app.log.
+describe('the send channels answer a failure with a fixed sentence', () => {
+  const SENTINEL = 'SQLITE_ERROR: disk I/O error in /Users/sentinel-user/Library/sarvinbox-1.db';
+  const broken = async () => { throw Object.assign(new Error(SENTINEL), { code: 'SQLITE_IOERR' }); };
+  const queueOf = (id: string) => h.queues.get(id) as ReturnType<typeof recordingQueue> & Record<string, unknown>;
+
+  it.each([
+    ['smtp:sendWithUndo', () => { queueOf('acct-1').enqueueHeld.mockImplementationOnce(broken); }, () => call('smtp:sendWithUndo', mail({}), 5000), { error: 'Could not send the message.' }],
+    ['smtp:scheduleSend', () => { queueOf('acct-1').scheduleSend.mockImplementationOnce(broken); }, () => call('smtp:scheduleSend', mail({}), 1_800_000_000), { error: 'Could not schedule the message.' }],
+    ['smtp:rescheduleSend', () => { queueOf('acct-1').rescheduleSend = broken; }, () => call('smtp:rescheduleSend', 1, 1_900_000_000, 'acct-1'), { error: 'Could not change when the message is sent.', moved: false }],
+    ['smtp:cancelSend', () => { queueOf('acct-1').cancelHeld = broken; }, () => call('smtp:cancelSend', 1, 'acct-1'), { error: 'Could not cancel sending the message.', cancelled: false }],
+  ] as const)('%s answers its own sentence and logs one line without the message', async (channel, arrange, run, expected) => {
+    arrange();
+
+    const result = await run();
+
+    expect(result).toEqual({ success: false, ...expected });
+    expect(JSON.stringify(result)).not.toContain('sentinel');
+    expect(logs.containing('sentinel')).toEqual([]);
+    const failed = logs.containing(`[IPC] ${channel} failed`);
+    expect(failed).toHaveLength(1);
+    expect(failed[0]).toContain("code: 'SQLITE_IOERR'");
+  });
+
+  // A row action that names no account is refused with the Outbox's sentence.
+  it('refuses a cancel that names no account with the Outbox sentence', async () => {
+    const { OUTBOX_ACCOUNT_REQUIRED_MESSAGE } = await import('../../../../electron/services/outbox-target');
+    expect(await call('smtp:cancelSend', 1)).toEqual({ success: false, cancelled: false, error: OUTBOX_ACCOUNT_REQUIRED_MESSAGE });
+  });
+
+  // smtp:send and smtp:isConnected had no caller and are gone.
+  it('no longer registers smtp:send or smtp:isConnected', () => {
+    expect(h.handlers.has('smtp:send')).toBe(false);
+    expect(h.handlers.has('smtp:isConnected')).toBe(false);
   });
 });

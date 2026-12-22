@@ -79,39 +79,60 @@ ever disagree.
 
 ## One-time setup
 
-### 1. Release secrets (the `release` environment)
+### 1. Release secrets (repository secrets, the `release` environment)
 
-Every secret the release reads lives in a GitHub **Environment** named
-`release` that only `v*` tags may use (CASA 6.7.1). `release.yml` puts the two
-jobs that read secrets — `build` (signing, notarization, the inlined app
+Every secret the release reads is a **repository-level** Actions secret
+(Settings → Secrets and variables → Actions → *Repository secrets*). That is
+the owner's decision, and they stay there (CASA 6.7.1). `release.yml` puts the
+two jobs that read secrets — `build` (signing, notarization, the inlined app
 values, the Sentry upload; also the Windows KMS token) and `publish` (the
-update-manifest and GPG signatures) — under `environment: release`. Once the
-secrets are environment secrets (steps 2 and 3 below), a branch, a pull
-request, `ci.yml` or any other workflow cannot read them: none of those
-reference the environment, and the environment refuses every ref but a `v*`
-tag. Until then they are repository secrets, which the jobs inside the
-environment still read (a job falls back to a repository secret of the same
-name) and which any workflow could read too: the tag rule then limits only
-which refs may run the build and publish jobs. The test-suite jobs read no
-secret and stay outside it.
-`apps/desktop/test/unit/scripts/release-environment.test.ts` fails if a job that
-reads a secret is outside the environment, if any other workflow reads one, or
-if this page stops listing one the workflow reads.
+update-manifest and GPG signatures) — under `environment: release`, a GitHub
+**Environment** whose one deployment rule admits only `v*` tags. The
+environment holds **no secrets of its own**: a job in an environment falls
+back to the repository secret of the same name, which is how both jobs get
+theirs.
 
-**One-time setup** (a repository admin; nothing here can be done from the
-workflow). Environments with their own secrets and a tag rule need a public
-repository, or GitHub Pro / Team / Enterprise for a private one (required
-reviewers on a private repository need Enterprise); check the plan first, since
-`environment: release` on a repository that cannot have one leaves the jobs
-with no secrets at all.
+What that gives, and what it does not:
+
+- **Which refs can run the jobs that read secrets.** A run from a branch, a
+  manual run started from a branch, or a pull request is refused by the
+  environment before `build` or `publish` starts (step 5). Repository
+  administrators can bypass the rule.
+- **Not who can read the secrets.** A repository secret is readable by any
+  workflow run in this repository, so a workflow pushed to any branch by an
+  account with write access could read every one of them (section 1c, "What
+  the secrets are protected by"). Pull requests from forks get none: no
+  workflow runs on `pull_request_target`.
+- **Which committed workflows use them.** Only `release.yml`'s `build` and
+  `publish` jobs reference a secret; the test-suite jobs read none and stay
+  outside the environment.
+  `apps/desktop/test/unit/scripts/release-environment.test.ts` fails if a job
+  that reads a secret is outside the environment, if any other workflow reads
+  one, or if this page stops listing one the workflow reads. It checks the
+  committed files; it is not an access control.
+
+Moving the secrets into the environment (each re-entered as an environment
+secret, then the repository copy deleted) would put reading them behind the
+tag rule too. That is not done: the release secrets are repository secrets by
+decision. **Do not delete a repository secret.** The jobs read them, a release
+built without one ships without what it provides (no Gmail sign-in, an
+unsigned app, a failed publish), and a lost `UPDATE_SIGNING_KEY` means no
+installed copy accepts an update again.
+
+**Setup** (a repository admin; nothing here can be done from the workflow).
+Done for Sarv/Inbox; kept for rebuilding it. An environment with a tag rule
+needs a public repository, or GitHub Pro / Team / Enterprise for a private
+one (required reviewers on a private repository need Enterprise); check the
+plan first.
 
 1. **Create the environment, tags `v*` only.** Settings → Environments → New
    environment → `release`. Under *Deployment branches and tags* choose
    *Selected branches and tags* → *Add deployment branch or tag rule* →
-   *Ref type: Tag*, pattern `v*`. Add no branch rule. Optionally add
-   *Required reviewers* for a human gate before any secret is handed out
-   (a reviewer then approves the build legs and, later, the publish job). Or
-   from a terminal:
+   *Ref type: Tag*, pattern `v*`. Add no branch rule and no environment
+   secret. Optionally add *Required reviewers* for a human gate before the
+   build and publish jobs run (a reviewer then approves the build legs and,
+   later, the publish job); it does not stop another workflow from reading a
+   repository secret. Or from a terminal:
 
    ```bash
    gh api -X PUT repos/Sarv/Inbox/environments/release \
@@ -120,31 +141,24 @@ with no secrets at all.
      -f name='v*' -f type=tag
    ```
 
-2. **Re-enter every secret in the environment.** A secret's value cannot be
-   read back, so each one is pasted again (the sources are in the tables
-   below), which needs every original value to hand. Releases do not wait on
-   it: without it they read the repository copies as before. These are exactly
-   the names `release.yml` reads — do not rename any:
+2. **Set every secret at repository level.** These are exactly the names
+   `release.yml` reads — do not rename any (where each value comes from is in
+   the tables below):
 
    | Job | Secrets |
    | --- | --- |
    | `build` | `APPLE_CERTIFICATE_P12`, `APPLE_CERTIFICATE_PASSWORD`, `APPLE_ID`, `APPLE_APP_SPECIFIC_PASSWORD`, `APPLE_TEAM_ID`, `SARVINBOX_GOOGLE_CLIENT_ID`, `SARVINBOX_GOOGLE_CLIENT_SECRET`, `SARVINBOX_MICROSOFT_CLIENT_ID`, `SARVINBOX_SENTRY_DSN`, `SENTRY_ORG`, `SENTRY_PROJECT`, `SENTRY_AUTH_TOKEN` |
    | `publish` | `UPDATE_SIGNING_KEY`, `GPG_SIGNING_KEY`, `GPG_PASSPHRASE` |
 
-   Settings → Environments → `release` → *Environment secrets* → *Add
-   environment secret*, or `gh secret set <NAME> --env release --repo Sarv/Inbox`
-   (it prompts, so the value stays out of your shell history).
+   Settings → Secrets and variables → Actions → *Repository secrets* → *New
+   repository secret*, or `gh secret set <NAME> --repo Sarv/Inbox` (it
+   prompts, so the value stays out of your shell history). The organization's
+   audit log records who created, updated or removed each one, and when.
 
-3. **Delete the repository-level copies**, only once all fifteen are in the
-   environment (`gh secret list --env release` shows them) and
-   `UPDATE_SIGNING_KEY` is in the offline backup: deleting a copy first leaves
-   the release without that secret, and a lost update key means no installed
-   copy accepts an update again. Settings → Secrets and variables → Actions → *Repository
-   secrets*, or `gh secret delete <NAME> --repo Sarv/Inbox` for each name above.
-   Until they are gone, any workflow on any branch can still read them —
-   which is the whole point of the move. `gh secret list --repo Sarv/Inbox`
-   should then print nothing, and `gh secret list --env release --repo Sarv/Inbox`
-   all fifteen.
+3. **Keep the environment empty.** `gh secret list --env release --repo Sarv/Inbox`
+   prints nothing. An environment secret of the same name would win over the
+   repository one in `build` and `publish`, so a copy left there silently
+   decides what a release is signed or built with.
 
 4. **Google Cloud: nothing to change.** With an environment, GitHub's OIDC
    token carries `sub` = `repo:Sarv/Inbox:environment:release` instead of
@@ -276,8 +290,8 @@ file (`-----BEGIN PRIVATE KEY-----` … `-----END PRIVATE KEY-----`).
 ### 1b. Your local `.env` vs. release secrets
 
 Your `.env` is **not** what CI builds from — it is gitignored and never leaves
-your machine. Only these of its keys have to be re-entered as `release`
-environment secrets; the rest are deliberately not needed:
+your machine. Only these of its keys have to be entered as repository
+secrets (section 1); the rest are deliberately not needed:
 
 | Local `.env` key | Add as a secret? | Why |
 | --- | --- | --- |
@@ -319,11 +333,12 @@ released app at a development endpoint.
   require review on `.github/workflows/**`; see
   [GITHUB-SETUP.md](./GITHUB-SETUP.md).
 - The release runs on a `v*` tag push, so restrict who can create those tags
-  (the tag ruleset in GITHUB-SETUP.md). Every secret sits in the `release`
-  **Environment**, which hands them only to a job running from a `v*` tag
-  (section 1); push access to a branch alone no longer reaches them. For a
-  second gate, give the environment required reviewers: the jobs then wait for
-  an approval before they can even see the secrets.
+  (the tag ruleset in GITHUB-SETUP.md). The `release` **Environment** lets
+  only a run from a `v*` tag start the `build` and `publish` jobs (section 1),
+  but the secrets are repository secrets, which it does not guard: push
+  access to any branch still reaches them (the point above). Required
+  reviewers on the environment add a human approval before those two jobs
+  run; they do not stop another workflow from reading a repository secret.
 - Turn on **Settings → Code security**: secret scanning and push protection are
   free on public repos and block a credential from being committed in the first
   place.

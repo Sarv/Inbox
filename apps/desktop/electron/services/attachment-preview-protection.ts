@@ -15,7 +15,9 @@ import {
   type AttachmentRef,
 } from '@sarvinbox/core';
 
-import { AttachmentError, MAX_ATTACHMENT_BYTES } from './attachment-cache';
+import { ATTACHMENT_TYPE_NOT_OPENABLE_MESSAGE } from '../../src/utils/attachment-open-failures';
+
+import { AttachmentError, MAX_ATTACHMENT_BYTES, NO_APP_TO_OPEN_MESSAGE } from './attachment-cache';
 import { requireMatchingAttachmentContent } from './attachment-content-gate';
 import {
   AttachmentOperationProtection,
@@ -287,7 +289,7 @@ export class AttachmentPreviewProtection {
   ): Promise<void> {
     this.requireAvailable();
     if (!isPreviewableAttachment(filename))
-      throw new AttachmentError('This file type cannot be opened from Sarv Inbox', 403);
+      throw new AttachmentError(ATTACHMENT_TYPE_NOT_OPENABLE_MESSAGE, 403);
     await this.deps.operations.run(
       messageId,
       accountId,
@@ -302,7 +304,8 @@ export class AttachmentPreviewProtection {
           if (!operation.content)
             local = await this.readCached({ emailId: messageId, accountId, filename }, operation);
           const error = await this.openReserved(filename, (operation.content ?? local!).content, operation);
-          if (error) throw new Error(error);
+          // openPath answers OS text, which can quote the path: it stays here.
+          if (error) throw new AttachmentError(NO_APP_TO_OPEN_MESSAGE, 415);
         } finally {
           local?.dispose();
           this.pendingOpened--;
@@ -360,7 +363,7 @@ export class AttachmentPreviewProtection {
     if (attachmentExtension(diskName) !== attachmentExtension(filename)) {
       // Never the names: they come from the mail.
       logger.warn('[attachment-preview] open refused: the file name could not keep its extension');
-      throw new AttachmentError('This file type cannot be opened from Sarv Inbox', 403);
+      throw new AttachmentError(ATTACHMENT_TYPE_NOT_OPENABLE_MESSAGE, 403);
     }
     await requireMatchingAttachmentContent(diskName, content, 'open');
     let directory: string | undefined;

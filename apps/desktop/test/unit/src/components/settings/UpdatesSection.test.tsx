@@ -113,9 +113,11 @@ describe('UpdatesSection', () => {
     await settle();
     expect(view.container.textContent).toContain('Downloading Sarv Inbox 1.3.0 — 40%');
 
-    view.push(state({ phase: 'error', error: 'ENOTFOUND' }));
+    // Changed deliberately (CASA 6.2.1 follow-up): main's reason is a fixed
+    // whole sentence and follows as one, not after a colon.
+    view.push(state({ phase: 'error', error: 'The update check could not be completed.' }));
     await settle();
-    expect(view.container.textContent).toContain('The last check failed: ENOTFOUND');
+    expect(view.container.textContent).toContain('The last check failed. The update check could not be completed.');
     view.unmount();
   });
 

@@ -10,6 +10,7 @@ import { app, ipcMain } from 'electron';
 
 import { readFocusStatus, systemFocusStatusDeps } from '../services/focus-status';
 import { setNotificationConfig, showTestNotification } from '../services/notification-service';
+import { ipcFailure } from '../utils/ipc-failure';
 
 const logger = createLogger('notifications');
 
@@ -19,7 +20,7 @@ export function registerNotificationHandlers(): void {
       setNotificationConfig(config || {});
       return { success: true };
     } catch (error) {
-      return { success: false, error: (error as Error).message };
+      return ipcFailure('notifications:setConfig', error, 'Could not apply your notification settings.');
     }
   });
 
@@ -34,7 +35,7 @@ export function registerNotificationHandlers(): void {
       logger.info(`[notifications] TEST notification focus=${focus}`);
       return { success: true, supported, focus };
     } catch (error) {
-      return { success: false, error: (error as Error).message };
+      return ipcFailure('notifications:test', error, 'Could not show a test notification.');
     }
   });
 }

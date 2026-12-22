@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 /**
- * The three generic extension channels.
+ * The extension channels.
  *
  * What breaks if this file goes red: the app starts naming extensions again.
  * These handlers exist so a surface asks for a JOB ('thread.summarize') or
@@ -10,13 +10,22 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
  *   - no extension host, or no provider, is the ORDINARY state and must look
  *     like "nothing served it", never like a failure,
  *   - a provider that exists and throws DOES surface, because that is a bug,
- *   - the renderer never names an extension, on either channel.
+ *   - the renderer never names an extension, on either channel,
+ *   - a failure answers a fixed sentence, never the caught error's text
+ *     (CASA 6.2.1), with one log line that does not quote it either.
  */
 
 const h = vi.hoisted(() => ({
   handlers: new Map<string, (...args: any[]) => unknown>(),
   manager: null as any,
   errors: [] as string[],
+  /** Every log line any logger wrote, with its arguments serialised. */
+  lines: [] as string[],
+  marketplace: {
+    fetchCatalog: vi.fn(),
+    getRegistryEntry: vi.fn(),
+    installFromRegistry: vi.fn(),
+  },
   parsePanelRequest: vi.fn(),
   setMessageContext: vi.fn(),
   crashGuard: null as { release: () => void } | null,
@@ -32,22 +41,31 @@ vi.mock('electron', () => ({
   dialog: { showOpenDialog: vi.fn() },
 }));
 
-vi.mock('@sarvinbox/core', () => ({
-  createLogger: () => ({
-    info: () => {},
-    warn: () => {},
-    error: (...args: unknown[]) => h.errors.push(args.join(' ')),
-    debug: () => {},
-  }),
-  parsePanelRequest: (payload: unknown) => h.parsePanelRequest(payload),
-  toPanelMessage: (value: unknown) => value,
-}));
+vi.mock('@sarvinbox/core', async () => {
+  const line = (args: unknown[]) => args.map((a) => (typeof a === 'string' ? a : JSON.stringify(a))).join(' ');
+  return {
+    // The real classifiers and UserFacingError: ipcFailure is built from them.
+    ...(await import('../../../helpers/core-log-helpers')),
+    createLogger: () => ({
+      info: (...args: unknown[]) => h.lines.push(line(args)),
+      warn: (...args: unknown[]) => h.lines.push(line(args)),
+      error: (...args: unknown[]) => { h.errors.push(args.join(' ')); h.lines.push(line(args)); },
+      debug: (...args: unknown[]) => h.lines.push(line(args)),
+    }),
+    parsePanelRequest: (payload: unknown) => h.parsePanelRequest(payload),
+    toPanelMessage: (value: unknown) => value,
+  };
+});
 
 vi.mock('../../../../electron/services/extension-marketplace', () => ({
-  fetchCatalog: vi.fn(),
-  getExtensionsConfig: vi.fn(),
-  getRegistryEntry: vi.fn(),
-  installFromRegistry: vi.fn(),
+  fetchCatalog: (...args: unknown[]) => h.marketplace.fetchCatalog(...args),
+  getRegistryEntry: (...args: unknown[]) => h.marketplace.getRegistryEntry(...args),
+  installFromRegistry: (...args: unknown[]) => h.marketplace.installFromRegistry(...args),
+  INSTALL_REFUSAL: {
+    PERMISSIONS_CHANGED: 'EXTENSION_PERMISSIONS_CHANGED',
+    ARCHIVE_MISMATCH: 'EXTENSION_ARCHIVE_MISMATCH',
+    CHECKSUM_MISMATCH: 'EXTENSION_CHECKSUM_MISMATCH',
+  },
 }));
 
 vi.mock('../../../../electron/services/extension-crash-guard', () => ({
@@ -70,6 +88,9 @@ vi.mock('../../../../electron/shared', () => ({
 
 import { registerExtensionHandlers } from '../../../../electron/ipc/extension-handlers';
 
+/** Planted in every thrown error: a path and a server's reply. None of it may reach an answer or a log line. */
+const SENTINEL = 'sentinel: 550 /Users/sentinel/Library/extensions/x/index.js';
+
 /** Invoke a registered handler the way `ipcRenderer.invoke` would. */
 function call(channel: string, ...args: unknown[]): Promise<any> {
   const handler = h.handlers.get(channel);
@@ -81,6 +102,8 @@ beforeEach(() => {
   h.handlers.clear();
   h.manager = null;
   h.errors.length = 0;
+  h.lines.length = 0;
+  for (const fn of Object.values(h.marketplace)) fn.mockReset();
   h.parsePanelRequest.mockReset().mockReturnValue(null);
   h.setMessageContext.mockReset();
   registerExtensionHandlers();
@@ -121,10 +144,13 @@ describe('extensions:panelRequest scanner context', () => {
   it('returns a panel error if the scanner context is unavailable', async () => {
     h.parsePanelRequest.mockReturnValue({ requestId: 'r', method: 'security.getTargets' });
     h.manager = { servePanelRequest: vi.fn() };
-    h.setMessageContext.mockImplementationOnce(() => { throw new Error('Scanner is unavailable'); });
+    h.setMessageContext.mockImplementationOnce(() => { throw new Error(`Scanner is unavailable ${SENTINEL}`); });
+    // Changed deliberately (CASA 6.2.1): this used to return the error's message.
     expect(await call('extensions:panelRequest', 'scanner', {}))
-      .toEqual({ requestId: 'r', ok: false, error: 'Scanner is unavailable' });
+      .toEqual({ requestId: 'r', ok: false, error: 'Antivirus scanning is unavailable.' });
     expect(h.manager.servePanelRequest).not.toHaveBeenCalled();
+    expect(h.lines).toHaveLength(1);
+    expect(h.lines.join('\n')).not.toContain('sentinel');
   });
 });
 
@@ -170,15 +196,25 @@ describe('extensions:invoke', () => {
   it('surfaces a provider that throws', async () => {
     h.manager = {
       invokeCapability: async () => {
-        throw new Error('model refused the request');
+        throw new Error(`model refused the request ${SENTINEL}`);
       },
     };
 
+    // Changed deliberately (CASA 6.2.1): this used to return the error's message.
     expect(await call('extensions:invoke', 'thread.summarize', [])).toEqual({
       success: false,
-      error: 'model refused the request',
+      error: 'The extension could not complete this request.',
     });
     expect(h.errors.join('\n')).toContain('thread.summarize');
+    expect(h.lines.join('\n')).not.toContain('sentinel');
+  });
+
+  // The capability id goes into the log line only when it looks like the
+  // app's own job names, so a renderer cannot write prose into app.log.
+  it('logs an odd capability id as (invalid)', async () => {
+    h.manager = { invokeCapability: async () => { throw new Error('boom'); } };
+    await call('extensions:invoke', 'two words\nand a newline', []);
+    expect(h.errors.join('\n')).toContain('extensions:invoke (invalid) failed');
   });
 
   it('rejects a missing or non-string capability id', async () => {
@@ -241,9 +277,12 @@ describe('the way back from a crash loop', () => {
 
   // Reported, or the button would look like it did something.
   it('says so when starting them fails', async () => {
-    h.manager = { startHeldBack: async () => { throw new Error('no sandbox'); } };
+    h.manager = { startHeldBack: async () => { throw new Error(`no sandbox ${SENTINEL}`); } };
 
-    await expect(call('extensions:startHeldBack')).resolves.toEqual({ success: false, error: 'no sandbox' });
+    // Changed deliberately (CASA 6.2.1): this used to return the error's message.
+    await expect(call('extensions:startHeldBack')).resolves.toEqual({
+      success: false, error: 'Could not start the extensions that were held back.',
+    });
   });
 
   // Each card is handed over once, by what can now show it.
@@ -254,21 +293,16 @@ describe('the way back from a crash loop', () => {
   });
 });
 
-describe('extensions:capabilities', () => {
-  it('lists what is currently served', async () => {
-    h.manager = {
-      listCapabilities: () => [{ id: 'thread.summarize', extensionId: 'summarizer', priority: 10 }],
-    };
-
-    expect(await call('extensions:capabilities')).toEqual({
-      success: true,
-      data: [{ id: 'thread.summarize', extensionId: 'summarizer', priority: 10 }],
-    });
-  });
-
-  it('is an empty list, not an error, with no extension host', async () => {
-    expect(await call('extensions:capabilities')).toEqual({ success: true, data: [] });
-  });
+// CASA 3.1.4 (less IPC surface): nothing in the app called these, so they
+// were removed in 1.5.4 (extensions:capabilities had tests here, which went
+// with it). Breaks if one is registered again without a caller.
+describe('channels with no caller stay removed', () => {
+  it.each(['extension:isAvailable', 'extensions:capabilities', 'extensions:getRegistries', 'extensions:getWorkflows'])(
+    '%s is not registered',
+    (channel) => {
+      expect(h.handlers.has(channel)).toBe(false);
+    }
+  );
 });
 
 describe('extensions:cardAction', () => {
@@ -323,13 +357,91 @@ describe('extensions:cardAction', () => {
   it('surfaces a handler that throws inside the extension', async () => {
     h.manager = {
       dispatchNotificationAction: async () => {
-        throw new Error('sandbox is gone');
+        throw new Error(`sandbox is gone ${SENTINEL}`);
       },
     };
 
+    // Changed deliberately (CASA 6.2.1): this used to return the error's message.
     expect(await call('extensions:cardAction', 'otp-code:c1', { action: 'copy' })).toEqual({
       success: false,
-      error: 'sandbox is gone',
+      error: 'The extension could not handle that action.',
     });
+  });
+});
+
+describe('a failure answers a fixed sentence, never the error text (CASA 6.2.1)', () => {
+  const broken = () => { throw Object.assign(new Error(SENTINEL), { code: 'EXT_BROKEN' }); };
+  const brokenManager = new Proxy({}, { get: () => broken });
+
+  it.each([
+    ['extensions:list', [], 'Could not load your extensions.'],
+    ['extensions:getInfo', ['ext'], "Could not load this extension's details."],
+    ['extensions:enable', ['ext'], 'Could not turn on the extension.'],
+    ['extensions:disable', ['ext'], 'Could not turn off the extension.'],
+    ['extensions:uninstall', ['ext'], 'Could not uninstall the extension.'],
+    ['extensions:listPanels', [], 'Could not load the extension panels.'],
+  ] as const)('%s answers its own sentence and logs one line without the message', async (channel, args, sentence) => {
+    h.manager = brokenManager;
+    const answer = await call(channel, ...args);
+    expect(answer).toEqual({ success: false, error: sentence });
+    expect(JSON.stringify(answer)).not.toContain('sentinel');
+    expect(h.lines).toHaveLength(1);
+    expect(h.lines[0]).toContain(`${channel} failed`);
+    expect(h.lines[0]).toContain('"code":"EXT_BROKEN"');
+    expect(h.lines.join('\n')).not.toContain('sentinel');
+  });
+
+  it.each([
+    ['extensions:browse', 'fetchCatalog', [{}], 'Could not read the extension registry.'],
+    ['extensions:registryDetail', 'getRegistryEntry', ['ext'], 'Could not load the details of this extension.'],
+    ['extensions:installFromRegistry', 'installFromRegistry', ['ext', ['email:read']], 'Could not install the extension.'],
+  ] as const)('%s answers its own sentence for an unexpected failure', async (channel, method, args, sentence) => {
+    h.marketplace[method].mockImplementation(broken);
+    const answer = await call(channel, ...args);
+    expect(answer).toEqual({ success: false, error: sentence });
+    expect(h.lines).toHaveLength(1);
+    expect(h.lines.join('\n')).not.toContain('sentinel');
+  });
+
+  // A registry that cannot be reached is worded as the network failure it
+  // is, still without the host name the resolver's message carries.
+  it('words an unreachable registry as a network failure', async () => {
+    h.marketplace.fetchCatalog.mockRejectedValue(
+      Object.assign(new Error(`getaddrinfo ENOTFOUND ${SENTINEL}`), { code: 'ENOTFOUND' })
+    );
+    const answer = await call('extensions:browse', {});
+    expect(answer).toMatchObject({ success: false, code: 'NETWORK_UNREACHABLE' });
+    expect(answer.error).toMatch(/could not reach the server/);
+    expect(JSON.stringify(answer)).not.toContain('sentinel');
+  });
+
+  // The refusals the user must act on keep a sentence of their own (and the
+  // code), while their messages, which quote registry data, never reach the
+  // window. Breaks if a changed-permissions refusal reads as a generic failure.
+  it.each([
+    ['EXTENSION_PERMISSIONS_CHANGED', /different permissions than the ones shown\. Review them again/],
+    ['EXTENSION_ARCHIVE_MISMATCH', /not the one the registry listed/],
+    ['EXTENSION_CHECKSUM_MISMATCH', /did not match its published checksum/],
+  ])('answers the %s refusal in its own words', async (code, sentence) => {
+    h.marketplace.installFromRegistry.mockRejectedValue(
+      Object.assign(new Error(`ext: expected ${SENTINEL}`), { code })
+    );
+    const answer = await call('extensions:installFromRegistry', 'ext', ['email:read']);
+    expect(answer).toMatchObject({ success: false, code });
+    expect(answer.error).toMatch(sentence);
+    expect(JSON.stringify(answer)).not.toContain('sentinel');
+    expect(h.lines).toHaveLength(1);
+    expect(h.lines.join('\n')).not.toContain('sentinel');
+  });
+
+  // The fixed answers written here stay as they were and are not failures to log.
+  it('keeps its own validation answers', async () => {
+    expect(await call('extensions:registryDetail', 42)).toEqual({ success: false, error: 'An extension id is required' });
+    expect(await call('extensions:installFromRegistry', 'ext', 'not-a-list')).toEqual({
+      success: false, error: 'An extension id and the approved permissions are required',
+    });
+    h.manager = { getExtensionInfo: () => undefined, getRegistry: () => ({ getLoaded: () => undefined }) };
+    expect(await call('extensions:getInfo', 'missing')).toEqual({ success: false, error: 'This extension is not installed.' });
+    expect(h.lines).toEqual([]);
   });
 });

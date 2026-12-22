@@ -4,7 +4,7 @@ import {
   ExtensionContextImpl,
   type ExtensionSecurityBackend,
 } from '../../../src/extensions/extension-api';
-import { ExtensionHost } from '../../../src/extensions/extension-host';
+import { ExtensionHost, PANEL_REQUEST_FAILED } from '../../../src/extensions/extension-host';
 import { validateManifest } from '../../../src/extensions/extension-loader';
 import { ExtensionManager } from '../../../src/extensions/extension-manager';
 import type { ExtensionRegistry } from '../../../src/extensions/extension-registry';
@@ -182,6 +182,64 @@ describe('antivirus panel bridge', () => {
     } });
     expect(reply).toMatchObject({ ok: true, value: job });
     expect(backend.submit).toHaveBeenCalledWith('scanner', ['opaque-attachment'], { includeBodyConsent: false });
+  });
+
+  // The scanner API's refusals are the host's own fixed words, and the panel
+  // answer path shows only a UserFacingError's sentence (CASA 6.2.1). Breaks:
+  // a scanner panel whose targets went stale, whose account cannot select
+  // exact parts, or that forgot body consent is told only "Sarv Inbox could
+  // not complete this request." — nothing it can act on.
+  it.each([
+    ['a stale target', { targetIds: ['forged'] }, 'A scan target is unavailable or stale'],
+    ['repeated target ids', { targetIds: ['opaque-attachment', 'opaque-attachment'] }, 'Select distinct scan target ids'],
+    ['malformed options', { targetIds: ['opaque-attachment'], options: { includeBodyConsent: 'yes' } }, 'Invalid scan submission options'],
+    ['a body scan without this submission\'s consent', { targetIds: ['opaque-body'] }, 'Email body scanning requires explicit consent for this submission'],
+  ])('tells a panel the host\'s sentence for %s', async (_label, params, sentence) => {
+    const backend = scannerBackend();
+    const { host } = createHost(backend);
+    await host.activate({ manifest, path: '/tmp/scanner', entryPoint: undefined }, manifest.permissions);
+    expect(await host.servePanelRequest('scanner', { requestId: 'r', method: 'security.submit', params }))
+      .toEqual({ requestId: 'r', ok: false, error: sentence });
+    expect(backend.submit).not.toHaveBeenCalled();
+  });
+
+  // The host's own reason a target cannot be scanned. Breaks: the panel
+  // cannot say "Connect this account to select exact attachment parts."
+  it('tells a panel the host\'s own reason a target cannot be scanned', async () => {
+    const backend = scannerBackend();
+    const reason = 'Connect this account to select exact attachment parts.';
+    backend.getTargets.mockResolvedValue([{ ...targets[0], unavailableReason: reason }]);
+    const { host } = createHost(backend);
+    await host.activate({ manifest, path: '/tmp/scanner', entryPoint: undefined }, manifest.permissions);
+    expect(await host.servePanelRequest('scanner', { requestId: 'r', method: 'security.submit', params: { targetIds: ['opaque-attachment'] } }))
+      .toEqual({ requestId: 'r', ok: false, error: reason });
+  });
+
+  it.each(['security.get', 'security.cancel'])('tells a panel that %s needs a job id', async (method) => {
+    const backend = scannerBackend();
+    const { host } = createHost(backend);
+    await host.activate({ manifest, path: '/tmp/scanner', entryPoint: undefined }, manifest.permissions);
+    expect(await host.servePanelRequest('scanner', { requestId: 'r', method, params: {} }))
+      .toEqual({ requestId: 'r', ok: false, error: 'A scan job id is required' });
+  });
+
+  // Breaks: a host with no scanner wired answers the panel generically.
+  it('tells a panel that scanning is unavailable on a host with no scanner', async () => {
+    const { host } = createHost(undefined as unknown as ExtensionSecurityBackend);
+    await host.activate({ manifest, path: '/tmp/scanner', entryPoint: undefined }, manifest.permissions);
+    expect(await host.servePanelRequest('scanner', { requestId: 'r', method: 'security.getTargets' }))
+      .toEqual({ requestId: 'r', ok: false, error: 'Antivirus scanning is unavailable' });
+  });
+
+  // The scanner's OWN failure (it may quote the scanning service's reply) is
+  // still not shown. Breaks: a backend's text reaches the panel again.
+  it('still hides a scanner backend\'s own failure text from the panel', async () => {
+    const backend = scannerBackend();
+    backend.submit.mockRejectedValue(new Error('502 from https://scanner.example: sentinel body'));
+    const { host } = createHost(backend);
+    await host.activate({ manifest, path: '/tmp/scanner', entryPoint: undefined }, manifest.permissions);
+    const reply = await host.servePanelRequest('scanner', { requestId: 'r', method: 'security.submit', params: { targetIds: ['opaque-attachment'] } });
+    expect(reply).toEqual({ requestId: 'r', ok: false, error: PANEL_REQUEST_FAILED });
   });
 
   it('refuses body submissions from a panel that lacks the body grant', async () => {

@@ -1,3 +1,4 @@
+import { getLogLevel, setLogLevel, setLogSink, UserFacingError } from '@sarvinbox/core';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const h = vi.hoisted(() => ({
@@ -12,7 +13,8 @@ vi.mock('../../../../electron/shared', () => ({ getMainWindow: h.getWindow }));
 vi.mock('../../../../electron/services/default-app-service', () => ({ getDefaultAppService: h.getService }));
 vi.mock('../../../../electron/services/external-open-service', () => ({ getExternalOpenService: h.getQueue }));
 
-import { registerDefaultAppHandlers } from '../../../../electron/ipc/default-app-handlers';
+import { captureLogs } from '../../../../../../packages/core/src/test-support/log-capture';
+import { DEFAULT_APP_REQUEST_FAILED_MESSAGE, registerDefaultAppHandlers } from '../../../../electron/ipc/default-app-handlers';
 
 const routes = [
   { channel: 'defaultApps:getStatus', owner: 'service', method: 'getStatus', input: undefined, output: { shouldPrompt: true } },
@@ -56,7 +58,31 @@ describe('default app main-frame IPC boundary', () => {
 
   it.each(routes)('reports rejected native/store/queue operations for $channel', async route => {
     operation(route).mockRejectedValueOnce(new Error('Synthetic operation failed'));
-    expect(await handler(route.channel)(request(), route.input)).toEqual({ success: false, error: 'Synthetic operation failed' });
+    // Changed deliberately (CASA 6.2.1): this used to return the error's message.
+    expect(await handler(route.channel)(request(), route.input)).toEqual({ success: false, error: DEFAULT_APP_REQUEST_FAILED_MESSAGE });
+  });
+
+  // Breaks: the services' own guidance ("Choose email or calendar…", "macOS
+  // did not accept…") stops reaching Settings, so the user is not told why.
+  it.each(routes)('keeps a service\'s own sentence for $channel', async route => {
+    operation(route).mockRejectedValueOnce(new UserFacingError('Choose email or calendar as the default application.'));
+    expect(await handler(route.channel)(request(), route.input)).toEqual({ success: false, error: 'Choose email or calendar as the default application.' });
+  });
+
+  // Breaks: a store or native error's text (a file path, a command's output)
+  // reaches the window or app.log (CASA 6.2.1).
+  it('never answers or logs a caught error\'s message', async () => {
+    const SENTINEL = 'SENTINEL Command failed: xdg-mime query default /home/sentinel/.config/mimeapps.list';
+    const logs = captureLogs({ setLogSink, setLogLevel, getLogLevel });
+    try {
+      h.service.requestDefault.mockRejectedValueOnce(Object.assign(new Error(SENTINEL), { code: 'ENOENT' }));
+      const answer = await handler('defaultApps:requestDefault')(request(), 'email');
+      expect(answer).toEqual({ success: false, error: DEFAULT_APP_REQUEST_FAILED_MESSAGE });
+      expect(logs.containing('SENTINEL')).toEqual([]);
+      expect(logs.lines.filter((line) => line.includes('[IPC] defaultApps:requestDefault failed'))).toHaveLength(1);
+    } finally {
+      logs.stop();
+    }
   });
 
   it('does not expose a renderer API for enqueueing arbitrary local files or native links', () => {

@@ -121,10 +121,13 @@ jobs:
     needs: [plan, verify, verify-extension-sandbox]
     runs-on: ${{ matrix.os }}
     # Every secret this job reads (Apple signing and notarization, the OAuth
-    # client values, the Sentry DSN and upload token) lives in the `release`
-    # Environment, which admits only `v*` tags (CASA 6.7.1): a branch, a pull
-    # request or another workflow cannot read them. The verify jobs read none
-    # and stay outside it. One-time setup, and the secret list, in
+    # client values, the Sentry DSN and upload token) is a repository-level
+    # Actions secret. The `release` Environment admits only `v*` tags (CASA
+    # 6.7.1) and holds no secrets, so this job reads the repository copies (a
+    # job in an environment falls back to a repository secret of the same
+    # name). The environment decides which refs may run this job; it does not
+    # stop another workflow from reading a repository secret. The verify jobs
+    # read none and stay outside it. Setup, and the secret list, in
     # docs/RELEASING.md "1. Release secrets". The environment changes the
     # OIDC `sub` claim to `repo:Sarv/Inbox:environment:release`; Windows
     # signing does not read `sub` (its Workload Identity condition checks
@@ -501,6 +504,27 @@ jobs:
             apps/desktop/release/mac-arm64=arm64 \
             apps/desktop/release/mac=x64
 
+      # Startup asks this helper, without any prompt, whether the keychain is
+      # already open before it ever asks macOS to unlock it: an open keychain
+      # whose password is out of sync with the login refuses every unlock
+      # (-25293), and 1.5.3 stopped every launch on that refusal. A helper
+      # whose --check answer the app cannot read sends every Mac back to
+      # unlock-first, silently. --check reads two numbers and prompts for
+      # nothing; never run the helper here without it. The x64 app cannot run
+      # on this arm64 runner; its slice is the same source, and the step above
+      # checks that it is there.
+      - name: Verify the Keychain helper answers its state check
+        if: matrix.platform == 'mac'
+        shell: bash
+        run: |
+          set -euo pipefail
+          ANSWER_SHAPE='^\{"status":-?[0-9]+,"flags":[0-9]+\}$'
+          for APP in apps/desktop/release/{mac-universal,mac-arm64}/"Sarv Inbox.app"; do
+            ANSWER=$("$APP/Contents/MacOS/Sarv Inbox Keychain" --check)
+            [[ "$ANSWER" =~ $ANSWER_SHAPE ]] || { echo "FAIL: $APP Keychain helper gave no state check answer"; exit 1; }
+            echo "OK:   $APP Keychain helper answers --check with $ANSWER"
+          done
+
       # The v1.2.0 tag built four green artifacts that were all EMPTY: a false
       # from build/beforeBuild.js told electron-builder 26 that node_modules
       # were handled externally, so it packed none, on every platform. Only the
@@ -587,8 +611,10 @@ jobs:
       # you it runs: v1.2.2 was signed, verified, uploaded and dead on launch.
       # This starts the packaged app for real -- SARV_SMOKE_TEST makes it boot,
       # prove better-sqlite3 loads, print a marker and exit 0 without touching a
-      # database. Then it starts it again with --remote-debugging-port, which a
-      # release must refuse (exit 78, release-debug-boot.ts; CASA 6.2.1).
+      # database. Then it starts it again with --remote-debugging-port (CASA
+      # 6.2.1), and once more with --ignore-certificate-errors (CASA 4.1.2),
+      # each of which a release must refuse (exit 78, release-debug-boot.ts;
+      # the list is REFUSED_LAUNCHES in scripts/lib/smoke-run.mjs).
       # Windows arm64 is not covered: an x64 runner cannot execute it,
       # which is what "Verify Windows native addon architecture" is for.
       - name: Smoke-launch the packaged app
@@ -622,8 +648,10 @@ jobs:
     name: Publish release
     needs: [plan, build]
     runs-on: ubuntu-latest
-    # The update-manifest and GPG signing keys live in the `release`
-    # Environment, tags `v*` only (CASA 6.7.1; docs/RELEASING.md).
+    # The update-manifest and GPG signing keys are repository-level secrets,
+    # read here through the `release` Environment's fallback: the environment
+    # holds none and lets only a `v*` tag run this job (CASA 6.7.1;
+    # docs/RELEASING.md).
     environment: release
     permissions:
       contents: write # the only job that can write to the repo

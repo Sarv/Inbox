@@ -1,3 +1,4 @@
+import { UserFacingError } from '@sarvinbox/core';
 import { parse } from 'chrono-node';
 
 import type { InboxAssistantChat } from '../../src/types/inbox-assistant';
@@ -22,7 +23,7 @@ interface DateWindow { first: string; after: string; kind: 'week' | 'specific' }
 interface ClockWindow { from: number; until?: number }
 interface ScheduleParts { date?: DateWindow; weekDays?: number[]; times?: ClockWindow[]; duration?: number }
 
-const ambiguous = (): never => { throw new Error(guidance); };
+const ambiguous = (): never => { throw new UserFacingError(guidance); };
 const wordDay = (text: string): number => DAY_NAMES.indexOf(text.toLowerCase().replace(/s$/, ''));
 const wallText = (date: string, minute: number): string => `${date}T${String(Math.floor(minute / 60)).padStart(2, '0')}:${String(minute % 60).padStart(2, '0')}`;
 
@@ -50,7 +51,7 @@ function durationParts(text: string): { text: string; duration?: number } {
   remaining = remaining.replace(/\b(\d{1,4}(?:\.\d+)?)\s*(?:-\s*)?(minutes?|mins?|hours?|hrs?)\b/gi, (_value, amount: string, unit: string) => { found.push(Number(amount) * (/^h/i.test(unit) ? 60 : 1)); return ' '; });
   if (new Set(found).size > 1) ambiguous();
   const duration = found[0];
-  if (duration !== undefined && (!Number.isInteger(duration) || duration < 5 || duration > 480)) throw new Error('Choose a meeting duration between 5 and 480 minutes.');
+  if (duration !== undefined && (!Number.isInteger(duration) || duration < 5 || duration > 480)) throw new UserFacingError('Choose a meeting duration between 5 and 480 minutes.');
   return { text: remaining, duration };
 }
 
@@ -193,7 +194,7 @@ export function meetingAvailabilityRequests(
 ): LocalCalendarAvailabilityRequest[] | undefined {
   if (explicit) {
     const duration = explicit.durationMinutes ?? preferences.durationMinutes;
-    if (!Number.isSafeInteger(explicit.startMs) || !Number.isSafeInteger(explicit.endMs) || explicit.endMs <= explicit.startMs || explicit.endMs - explicit.startMs > 400 * 86400000 || !Number.isInteger(duration) || duration < 5 || duration > 480) throw new Error(guidance);
+    if (!Number.isSafeInteger(explicit.startMs) || !Number.isSafeInteger(explicit.endMs) || explicit.endMs <= explicit.startMs || explicit.endMs - explicit.startMs > 400 * 86400000 || !Number.isInteger(duration) || duration < 5 || duration > 480) throw new UserFacingError(guidance);
     return [{ ...explicit, durationMinutes: duration, timeZone: validateTimeZone(explicit.timeZone ?? preferences.timeZone), limit: 3 }];
   }
   const latestQuestion = chat.exchanges.at(-1)?.question ?? '';
@@ -204,7 +205,7 @@ export function meetingAvailabilityRequests(
   const original = schedulingParts(question, zone, now);
   const change = schedulingParts(instructions, zone, now);
   const durationMinutes = change.duration ?? original.duration ?? preferences.durationMinutes;
-  if (!Number.isInteger(durationMinutes) || durationMinutes < 5 || durationMinutes > 480) throw new Error('Choose a meeting duration between 5 and 480 minutes.');
+  if (!Number.isInteger(durationMinutes) || durationMinutes < 5 || durationMinutes > 480) throw new UserFacingError('Choose a meeting duration between 5 and 480 minutes.');
   let date = change.date ?? original.date ?? { first: today, after: addLocalDays(today, 7), kind: 'week' as const };
   let weekDays = change.weekDays ?? original.weekDays;
   if (change.date?.kind === 'specific' && !change.weekDays) weekDays = undefined;
@@ -215,11 +216,11 @@ export function meetingAvailabilityRequests(
   }
   const times = change.times ?? original.times;
   const days = localDateDifference(date.first, date.after);
-  if (days <= 0 || days > 14) throw new Error(guidance);
+  if (days <= 0 || days > 14) throw new UserFacingError(guidance);
   const range = (first: string, after: string) => ({ startMs: startOfLocalDate(first, zone), endMs: startOfLocalDate(after, zone), durationMinutes, timeZone: zone, limit: 3 });
   if (!times && !weekDays) {
     const request = range(date.first, date.after);
-    if (request.endMs <= request.startMs) throw new Error('That local date does not exist. Choose another meeting date.');
+    if (request.endMs <= request.startMs) throw new UserFacingError('That local date does not exist. Choose another meeting date.');
     return [request];
   }
   const requests: LocalCalendarAvailabilityRequest[] = [];
@@ -229,19 +230,19 @@ export function meetingAvailabilityRequests(
     for (const time of times ?? [{ from: 0, until: 1440 }]) {
       const startMs = time.from === 0 ? startOfLocalDate(localDate, zone) : wallClockToInstant(wallText(localDate, time.from), zone);
       const endMs = time.until === undefined ? startMs + durationMinutes * minutes : time.until === 1440 ? startOfLocalDate(addLocalDays(localDate, 1), zone) : wallClockToInstant(wallText(localDate, time.until), zone);
-      if (endMs <= startMs || endMs - startMs < durationMinutes * minutes) throw new Error('The requested time window is shorter than the meeting duration.');
+      if (endMs <= startMs || endMs - startMs < durationMinutes * minutes) throw new UserFacingError('The requested time window is shorter than the meeting duration.');
       requests.push({ startMs, endMs, durationMinutes, timeZone: zone, limit: 3 });
-      if (requests.length > 14) throw new Error(guidance);
+      if (requests.length > 14) throw new UserFacingError(guidance);
     }
   }
-  if (!requests.length) throw new Error('Those date constraints contain no valid local meeting day. Choose another date range.');
+  if (!requests.length) throw new UserFacingError('Those date constraints contain no valid local meeting day. Choose another date range.');
   return requests;
 }
 
 /** Compatibility for callers that can only represent one contiguous date window. */
 export function meetingAvailabilityRequest(...args: Parameters<typeof meetingAvailabilityRequests>): LocalCalendarAvailabilityRequest | undefined {
   const requests = meetingAvailabilityRequests(...args);
-  if (requests && requests.length !== 1) throw new Error('This meeting needs several date windows. Choose an exact range in the meeting fields.');
+  if (requests && requests.length !== 1) throw new UserFacingError('This meeting needs several date windows. Choose an exact range in the meeting fields.');
   return requests?.[0];
 }
 
@@ -255,8 +256,8 @@ export function meetingDraftInstructions(availability: LocalCalendarAvailability
 }
 
 export function insertVerifiedMeetingTimes(body: string, availability: LocalCalendarAvailability): string {
-  if (availability.status !== 'ready') throw new Error('Select at least one calendar that blocks availability before drafting meeting times.');
-  if (body.split(MEETING_AVAILABILITY_MARKER).length !== 2) throw new Error('The meeting draft did not preserve the verified availability placeholder. Please try again.');
+  if (availability.status !== 'ready') throw new UserFacingError('Select at least one calendar that blocks availability before drafting meeting times.');
+  if (body.split(MEETING_AVAILABILITY_MARKER).length !== 2) throw new UserFacingError('The meeting draft did not preserve the verified availability placeholder. Please try again.');
   const surrounding = body.replace(MEETING_AVAILABILITY_MARKER, '');
   for (const paragraph of surrounding.split(/\n\s*\n/)) {
     const clock = /\b(?:\d{1,2}:\d{2}|\d{1,2}\s*[ap]\.?m\.?|noon|midnight)\b/i.test(paragraph);
@@ -264,7 +265,7 @@ export function insertVerifiedMeetingTimes(body: string, availability: LocalCale
     const scheduling = MEETING.test(paragraph) || /\b(?:available|free|works?|join|connect|talk|book|confirm|(?:can|could)\s+(?:do|make)|how\s+about)\b/i.test(paragraph);
     const committed = /\b(?:booked|reserved|confirmed|scheduled|accepted)\b/i.test(paragraph) && /\b(?:meeting|appointment|time|slot|call)\b/i.test(paragraph);
     if (clock || (date && scheduling) || committed) {
-      throw new Error('The AI included an unverified meeting time. Please prepare the draft again.');
+      throw new UserFacingError('The AI included an unverified meeting time. Please prepare the draft again.');
     }
   }
   const paragraph = availability.slots.length
@@ -278,11 +279,11 @@ export async function recheckMeetingAvailability(
   proposal: LocalCalendarAvailability,
   availability: (request: LocalCalendarAvailabilityRequest) => LocalCalendarAvailability | Promise<LocalCalendarAvailability>,
 ): Promise<void> {
-  if (proposal.status !== 'ready') throw new Error('Calendar availability could not be verified. Check your calendar before proposing meeting times.');
+  if (proposal.status !== 'ready') throw new UserFacingError('Calendar availability could not be verified. Check your calendar before proposing meeting times.');
   for (const slot of proposal.slots) {
     const fresh = await availability({ startMs: slot.startMs, endMs: slot.endMs, timeZone: proposal.timeZone, durationMinutes: proposal.durationMinutes, limit: 1 });
     if (fresh.status !== 'ready' || !fresh.slots.some(item => item.startMs === slot.startMs && item.endMs === slot.endMs)) {
-      throw new Error('Your calendar changed while this draft was being prepared. Check availability again before proposing these times.');
+      throw new UserFacingError('Your calendar changed while this draft was being prepared. Check availability again before proposing these times.');
     }
   }
 }

@@ -58,7 +58,7 @@ vi.mock('../../../../electron/services/oauth-token-store', () => {
 });
 
 import { getAccount } from '../../../../electron/services/oauth-token-store';
-import { fetchSarvCatalogForRenderer } from '../../../../electron/services/sarv-catalog-service';
+import { catalogFailureMessage, fetchSarvCatalogForRenderer } from '../../../../electron/services/sarv-catalog-service';
 
 const nowSec = () => Math.floor(Date.now() / 1000);
 const liveAccount = (email: string, accessToken: string): StoredAccount => ({
@@ -190,13 +190,15 @@ describe('token refresh and the 401 retry', () => {
 });
 
 describe('failures the pickers must tell apart', () => {
-  // Permanent: only signing in again helps. The message is the one the
-  // renderer always showed for this.
+  // Permanent: only signing in again helps.
+  // Changed deliberately (CASA 6.2.1): the message used to be the refresh
+  // error's own text ("Token refresh failed (400)…"); it is now fixed words
+  // for the code, which the pickers branch on.
   it('reports a revoked session as sign_in_required without a request', async () => {
     h.accounts.push(expiredAccount('me@sarv.com'));
     tokenReply = () => ({ status: 400, body: { error: 'invalid_grant' } });
     expect(await fetchSarvCatalogForRenderer({ kind: 'providers', email: 'me@sarv.com' })).toEqual({
-      ok: false, status: 0, code: 'sign_in_required', message: expect.stringContaining('Token refresh failed (400)'),
+      ok: false, status: 0, code: 'sign_in_required', message: 'Your Sarv sign-in has ended. Sign in to Sarv again.',
     });
     expect(h.api).not.toHaveBeenCalled();
   });
@@ -212,8 +214,9 @@ describe('failures the pickers must tell apart', () => {
   it('reports an unreachable token endpoint as token_unavailable and recovers next time', async () => {
     h.accounts.push(expiredAccount('me@sarv.com'));
     tokenReply = () => new TypeError('fetch failed');
+    // Changed deliberately (CASA 6.2.1): this used to return the error's message ("Cannot reach OAuth server…").
     expect(await fetchSarvCatalogForRenderer({ kind: 'zones', email: 'me@sarv.com' })).toEqual({
-      ok: false, status: 0, code: 'token_unavailable', message: expect.stringContaining('Cannot reach OAuth server'),
+      ok: false, status: 0, code: 'token_unavailable', message: catalogFailureMessage('token_unavailable'),
     });
     tokenReply = minted;
     expect(await fetchSarvCatalogForRenderer({ kind: 'zones', email: 'me@sarv.com' })).toEqual({ ok: true, body: [] });
@@ -223,20 +226,26 @@ describe('failures the pickers must tell apart', () => {
   it('reports a network failure as network', async () => {
     h.accounts.push(liveAccount('me@sarv.com', 'sarv-live-token'));
     h.api.mockRejectedValue(new TypeError('net::ERR_NAME_NOT_RESOLVED'));
+    // Changed deliberately (CASA 6.2.1): this used to return the error's message (net::ERR_NAME_NOT_RESOLVED).
     expect(await fetchSarvCatalogForRenderer({ kind: 'zones', email: 'me@sarv.com' })).toEqual({
-      ok: false, status: 0, code: 'network', message: 'net::ERR_NAME_NOT_RESOLVED',
+      ok: false, status: 0, code: 'network', message: 'Sarv Inbox could not reach Sarv. Check your internet connection, then try again.',
     });
   });
 
   // A 403 here is three problems with three fixes; the log must carry the
   // code and message, not just the status — and never the account address.
-  it('surfaces and logs the error code and message alongside the status', async () => {
+  // Changed deliberately (CASA 6.2.1): the answer used to carry the server's
+  // error_description; it now carries fixed words for the code, and only the
+  // log line keeps the server's reason.
+  it('surfaces the code and status, and logs the server\'s message too', async () => {
     h.accounts.push(liveAccount('me@sarv.com', 'sarv-live-token'));
     h.api.mockImplementation(async () => json({ detail: { error: 'insufficient_scope', error_description: 'llm:view required' } }, 403));
 
-    expect(await fetchSarvCatalogForRenderer({ kind: 'providers', email: 'me@sarv.com' })).toEqual({
-      ok: false, status: 403, code: 'insufficient_scope', message: 'llm:view required',
+    const answer = await fetchSarvCatalogForRenderer({ kind: 'providers', email: 'me@sarv.com' });
+    expect(answer).toEqual({
+      ok: false, status: 403, code: 'insufficient_scope', message: 'Your Sarv sign-in does not allow reading the AI catalog. Sign in to Sarv again.',
     });
+    expect(JSON.stringify(answer)).not.toContain('llm:view required');
     const line = logs.find((l) => l.level === 'warn')!.message;
     expect(line).toContain('status=403');
     expect(line).toContain('code=insufficient_scope');
@@ -251,13 +260,43 @@ describe('failures the pickers must tell apart', () => {
     h.api.mockImplementation(async () => json({ detail: 'down\n[2026-01-01] [INFO] [main] forged' }, 503));
     await fetchSarvCatalogForRenderer({ kind: 'providers', email: 'me@sarv.com' });
     h.api.mockImplementation(async () => new Response('<html>bad gateway</html>', { status: 502 }));
-    expect(await fetchSarvCatalogForRenderer({ kind: 'providers', email: 'me@sarv.com' })).toMatchObject({ status: 502, code: '502', message: 'Sarv API 502' });
+    // Changed deliberately (CASA 6.2.1): an unknown code reads as fixed words, not "Sarv API 502".
+    expect(await fetchSarvCatalogForRenderer({ kind: 'providers', email: 'me@sarv.com' })).toMatchObject({ status: 502, code: '502', message: catalogFailureMessage('502') });
 
     const warnings = logs.filter((l) => l.level === 'warn').map((l) => l.message);
     expect(warnings).toHaveLength(2);
     for (const line of warnings) expect(line).not.toContain('\n');
     expect(warnings[0]).toContain('down\\n[2026-01-01]');
     expect(warnings[1]).toContain('code=502');
+  });
+});
+
+describe('what the window is told', () => {
+  // Breaks: a server's or a socket's own words reach the window again, or one
+  // of the codes the pickers tell apart loses its sentence (CASA 6.2.1).
+  it.each([
+    ['sign_in_required', 'Sign in to Sarv again'],
+    ['insufficient_scope', 'Sign in to Sarv again'],
+    ['cai_account_required', 'does not have AI access'],
+    ['token_unavailable', 'sign-in server'],
+    ['network', 'could not reach Sarv'],
+    ['timeout', 'did not answer in time'],
+    ['some_new_code', 'could not list the AI options'],
+  ])('%s has fixed words', (code, words) => {
+    expect(catalogFailureMessage(code)).toContain(words);
+  });
+
+  // Breaks: a hostile proxy's page or a server's prose is shown in the picker.
+  it('never forwards a server body or an error message, whatever the failure', async () => {
+    const SENTINEL = 'SENTINEL-/Users/someone/secret reply from imap.evil.example';
+    h.accounts.push(liveAccount('me@sarv.com', 'sarv-live-token'));
+    h.api.mockImplementationOnce(async () => json({ detail: { error: 'cai_account_required', error_description: SENTINEL } }, 403));
+    const refused = await fetchSarvCatalogForRenderer({ kind: 'providers', email: 'me@sarv.com' });
+    expect(refused).toEqual({ ok: false, status: 403, code: 'cai_account_required', message: catalogFailureMessage('cai_account_required') });
+    h.api.mockRejectedValueOnce(new TypeError(SENTINEL));
+    const dropped = await fetchSarvCatalogForRenderer({ kind: 'providers', email: 'me@sarv.com' });
+    expect(dropped).toMatchObject({ ok: false, code: 'network' });
+    expect(JSON.stringify([refused, dropped])).not.toContain('SENTINEL');
   });
 });
 

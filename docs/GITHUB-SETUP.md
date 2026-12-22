@@ -273,20 +273,29 @@ Never add `pull_request_target` to a workflow to work around this. It runs
 *with* secrets against the fork's code, which is the standard way repositories
 get their secrets stolen.
 
-Secrets themselves live in **Settings -> Secrets and variables -> Actions**; the
-full list is in [RELEASING.md](./RELEASING.md).
+Secrets themselves are repository secrets, in **Settings -> Secrets and
+variables -> Actions**; the full list is in [RELEASING.md](./RELEASING.md).
 
-### Optional: gate publishing behind a human
+### The `release` environment, and an optional human gate
 
-For a second lock on the publish step, create an environment
-(**Settings -> Environments -> New environment**, name it `release`), add
-**Required reviewers**, and add `environment: release` to the `publish` job in
-`.github/workflows/release.yml`. The build then runs unattended and the publish
-job waits for a named person to approve it.
+The `release` environment already exists (**Settings -> Environments ->
+`release`**), with one deployment rule: tags `v*` only.
+`.github/workflows/release.yml` runs its `build` and `publish` jobs in it, so
+only a run from a version tag can start them; a run from a branch is refused.
+It holds **no secrets**: the release secrets are repository secrets, which those
+two jobs read through the environment (a job falls back to a repository secret
+of the same name), and which the tag rule does not guard — a workflow pushed to
+any branch by someone with write access can read them. Setup and details:
+[RELEASING.md](./RELEASING.md), "1. Release secrets".
 
-The workflow already publishes as a **draft**, so a human click is required
-before anything reaches users either way. The environment adds a second gate for
-the artifacts themselves.
+There is **no draft step**. A release is published, and marked Latest, as soon
+as the test suite and every per-platform check pass, and every installed copy
+picks it up within the hour (RELEASING.md, "Auto-update: what publishing
+actually does"). For a human gate before that, add **Required reviewers** to
+the `release` environment: the build legs and the publish job then wait for a
+named person to approve them. Required reviewers on a private repository need
+GitHub Enterprise. A reviewer gates those two jobs only; it does not stop
+another workflow from reading a repository secret.
 
 ## 8. Security features
 

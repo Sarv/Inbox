@@ -59,7 +59,7 @@
  * Log lines name the account (`accountLogLabel`) and which part of the config
  * differed — never the user name or server it named.
  */
-import { accountIdFor, accountLogLabel, createLogger, failureCause, isOAuthMailHostAllowed, oauthMailHostsFor } from '@sarvinbox/core';
+import { accountIdFor, accountLogLabel, createLogger, failureCause, isOAuthMailHostAllowed, oauthMailHostsFor, UserFacingError } from '@sarvinbox/core';
 
 import { getCurrentAccountId } from '../shared';
 
@@ -116,7 +116,9 @@ export function connectOwner(id: string | null | undefined): ConnectOwner | null
     accounts = readRegistryAccounts();
   } catch (error) {
     logger.warn(`[Connect] account registry unreadable while resolving ${accountLogLabel(id)} (${failureCause(error)}); not connecting`);
-    throw new Error(ACCOUNT_LIST_UNREADABLE);
+    // A UserFacingError: the connect handlers answer its sentence, not their
+    // generic fallback, now that they never pass an error's text (CASA 6.2.1).
+    throw new UserFacingError(ACCOUNT_LIST_UNREADABLE);
   }
   return { id, account: accounts.find((account) => account.id === id) ?? null };
 }

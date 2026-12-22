@@ -78,7 +78,9 @@ export {
 // needs the same "is this a transient network failure?" decision.
 export {
   isConnectionError,
+  isConnectionRefusedError,
   isConnectTimeoutError,
+  isNetworkTimeoutError,
   isUpstreamError,
   isAuthError,
   isQuotaError,

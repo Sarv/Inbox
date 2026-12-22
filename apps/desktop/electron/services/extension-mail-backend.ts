@@ -25,7 +25,9 @@
 import {
   labelLogLabel,
   createLogger,
+  errorDiagnostic,
   planWorkflowEffects,
+  UserFacingError,
   type EmailRecord,
   type ExtensionMailBackend,
   type ExtensionMailFolder,
@@ -95,10 +97,18 @@ function toExtensionFolder(folder: any, accountId?: string): ExtensionMailFolder
  * handle would write to a mailbox the reader has since left.
  */
 export function createExtensionMailBackend(): ExtensionMailBackend {
-  /** The row plus the database it lives in, or a thrown error naming neither. */
+  /**
+   * The row plus the database it lives in, or a thrown error naming neither.
+   *
+   * A refusal in our own fixed words is a `UserFacingError`, so a panel the
+   * host answers (`servePanelRequest`) is still told what was wrong; one that
+   * quotes the extension's input or another layer's text (the id it sent, a
+   * move's error) stays a plain Error and reaches a panel as the host's fixed
+   * sentence (CASA 6.2.1).
+   */
   const locate = async (emailId: string): Promise<{ storage: any; email: EmailRecord }> => {
     if (typeof emailId !== 'string' || !emailId) {
-      throw new Error('mail: an email id is required');
+      throw new UserFacingError('mail: an email id is required');
     }
     const storage = findStorageForEmail(emailId);
     // Deliberately the same message whether the id is unknown or belongs to a
@@ -191,7 +201,7 @@ export function createExtensionMailBackend(): ExtensionMailBackend {
     async move(extensionId: string, emailId: string, folderId: string): Promise<void> {
       const { storage, email } = await locate(emailId);
       if (typeof folderId !== 'string' || !folderId) {
-        throw new Error('mail.move: a destination folder id is required');
+        throw new UserFacingError('mail.move: a destination folder id is required');
       }
 
       const result = await moveOrCopyOne(
@@ -209,7 +219,7 @@ export function createExtensionMailBackend(): ExtensionMailBackend {
       } catch (error) {
         // A recount hiccup must never fail the move — the counts self-correct
         // on the next sync, and the message has already arrived.
-        logger.warn('Folder recount after an extension move failed:', error);
+        logger.warn('Folder recount after an extension move failed:', errorDiagnostic(error));
       }
     },
 
@@ -226,7 +236,7 @@ export function createExtensionMailBackend(): ExtensionMailBackend {
 
       const folders = await storage.getFolders();
       const trash = (folders ?? []).find((folder: any) => folder?.type === 'trash');
-      if (!trash) throw new Error('mail.trash: this account has no trash folder');
+      if (!trash) throw new UserFacingError('mail.trash: this account has no trash folder');
       if (email.folderId === trash.id) return;
 
       const result = await moveOrCopyOne(
@@ -242,7 +252,7 @@ export function createExtensionMailBackend(): ExtensionMailBackend {
       try {
         await storage.recalculateFolderCounts();
       } catch (error) {
-        logger.warn('Folder recount after an extension trash failed:', error);
+        logger.warn('Folder recount after an extension trash failed:', errorDiagnostic(error));
       }
     },
   };

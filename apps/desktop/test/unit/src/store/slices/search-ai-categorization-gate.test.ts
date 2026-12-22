@@ -17,7 +17,7 @@ vi.mock('../../../../../src/components/email-list/CategoryBadges', () => ({
 
 const store = new Map<string, string>();
 const api = {
-  aiCategorization: { start: vi.fn(async () => ({ success: true })) },
+  aiCategorization: { start: vi.fn(async (..._args: unknown[]): Promise<{ success: boolean; error?: string; code?: string }> => ({ success: true })) },
   agent: {
     setAIConfig: vi.fn(async () => ({ success: true })),
     setConfig: vi.fn(async () => ({ success: true })),
@@ -32,7 +32,7 @@ const loadSlice = async () => {
   const state: Record<string, unknown> = { aiProcessing: false };
   const set = vi.fn((patch: Record<string, unknown>) => { Object.assign(state, patch); });
   const mod = await import('../../../../../src/store/slices/search-ai-slice');
-  return { slice: mod.createSearchAISlice(set as any, (() => state) as any, {} as any), set };
+  return { slice: mod.createSearchAISlice(set as any, (() => state) as any, {} as any), set, state };
 };
 
 /** AI Assist as the Email Agent tab saves it. */
@@ -90,6 +90,57 @@ describe('processEmailsForAICategorization (the manual "Start Processing" run)',
       expect.objectContaining({ type: 'openai', model: 'm' }),
       'bulk',
     ]));
+  });
+
+  // A start main refused or could not make sends no complete or error event,
+  // so the answer must end "processing". Breaks: the progress panel waits
+  // forever, "Start Processing" never comes back, and the user is not told why.
+  it('ends processing and keeps main\'s sentence on a failure main answered', async () => {
+    aiAssist(true);
+    api.aiCategorization.start.mockImplementationOnce(async () => ({ success: false, error: 'Could not start categorizing your emails.' }));
+    const { slice, state } = await loadSlice();
+    await slice.processEmailsForAICategorization();
+    expect(state).toMatchObject({ aiProcessing: false, aiProcessingProgress: null, aiProcessingError: 'Could not start categorizing your emails.' });
+  });
+
+  // Behaviour changed (R1 review): a run already going in main used to end
+  // "processing" here with a red "Already running". After a window reload
+  // (which forgets the run and offers Start again) that hid the live run: its
+  // progress panel is gated on aiProcessing, and the red text stayed after the
+  // run finished. Breaks: the dashboard says nothing is running while main runs.
+  it('keeps showing the live run, with no error, when main says one is already going', async () => {
+    aiAssist(true);
+    api.aiCategorization.start.mockImplementationOnce(async () => ({
+      success: false, error: 'Your emails are already being categorized.', code: 'ALREADY_IN_PROGRESS',
+    }));
+    const { slice, state } = await loadSlice();
+    state.aiProcessingError = 'Could not start categorizing your emails.';
+    await slice.processEmailsForAICategorization();
+    expect(state).toMatchObject({ aiProcessing: true, aiProcessingError: null });
+  });
+
+  // An IPC that rejects (main restarting under the window) is a failed start
+  // too. Breaks: the rejection escapes the click handler and the panel spins.
+  it('ends processing with a fixed sentence when the call itself fails', async () => {
+    aiAssist(true);
+    api.aiCategorization.start.mockImplementationOnce(async () => { throw new Error('sentinel: no handler registered'); });
+    const { slice, state } = await loadSlice();
+    await expect(slice.processEmailsForAICategorization()).resolves.toBeUndefined();
+    expect(state).toMatchObject({ aiProcessing: false, aiProcessingError: 'Could not start categorizing your emails.' });
+    // One line for it, without the error's text (the renderer forwards warn to app.log).
+    const written = vi.mocked(console.warn).mock.calls.map((args) => args.map((a) => (typeof a === 'string' ? a : JSON.stringify(a))).join(' '));
+    expect(written.filter((l) => l.includes('could not be started'))).toHaveLength(1);
+    expect(written.filter((l) => l.includes('sentinel'))).toEqual([]);
+  });
+
+  // Breaks: a run that did start is ended by the renderer (main's complete
+  // event ends it), or the previous failure's sentence stays on screen.
+  it('keeps processing on, and clears the old sentence, when the run starts', async () => {
+    aiAssist(true);
+    const { slice, state } = await loadSlice();
+    state.aiProcessingError = 'Could not start categorizing your emails.';
+    await slice.processEmailsForAICategorization();
+    expect(state).toMatchObject({ aiProcessing: true, aiProcessingError: null });
   });
 
   // Breaks: the removed switch's leftover "off" still blocks the button.

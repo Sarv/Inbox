@@ -9,12 +9,19 @@
  *                                   new persistent writes require OS storage.
  *
  * The single implementation of what the credential vault, AI key store, DB key
- * store, OAuth token store, last-good IMAP config and pipeline AI config each
- * used to hand-roll. The bytes are unchanged, so every existing store reads as
- * before. Callers keep their own failure semantics (some throw on an
- * unreadable blob, some degrade) and their own error wording, passed in here.
+ * store, OAuth token store, last-good IMAP config, pipeline AI config and the
+ * antivirus scanner credential each used to hand-roll (OpenPGP private keys use
+ * the same ENC1 form inside their own envelope, pgp-secret-seal.ts). The bytes
+ * are unchanged, so every existing store reads as before. Callers keep their
+ * own failure semantics (some throw on an unreadable blob, some degrade) and
+ * their own error wording, passed in here.
  */
 import { errorClassName, type Logger } from '@sarvinbox/core';
+// From its own entry point, not the barrel: every secret store reaches these
+// refusals, and a test that mocks the barrel for its logger must not turn a
+// refusal into "no such export". The brand is a registered symbol, so the
+// barrel's isUserFacingError (ipcFailure) still recognises it.
+import { FAILURE_CODES, UserFacingError } from '@sarvinbox/core/user-facing-error';
 import { safeStorage } from 'electron';
 
 import { isOsBackedEncryption, storedEncryptionProtection } from './os-encryption';
@@ -33,24 +40,36 @@ export interface EnvelopeErrors {
 const startsWith = (buf: Buffer, magic: string): boolean =>
   buf.subarray(0, magic.length).toString('utf8') === magic;
 
+/**
+ * A refusal to save a secret, in fixed words that say what to do. A
+ * `UserFacingError`, so every IPC answer that meets it (a sign-in, a saved
+ * password, an AI key) shows this sentence instead of its channel's "try
+ * again": retrying can never fix a missing keyring, and the user is told the
+ * reduced-security state (CLAUDE.md, Cross-platform). Nothing in it comes from
+ * the secret, the OS or a library (CASA 6.2.1). Its code is
+ * `FAILURE_CODES.SECURE_STORAGE_UNAVAILABLE`.
+ */
+const secureStorageRefusal = (message: string): UserFacingError =>
+  new UserFacingError(message, { code: FAILURE_CODES.SECURE_STORAGE_UNAVAILABLE });
+
 /** Raw ciphertext for stores with their own envelope; all persisted secrets use this policy. */
 export function encryptProtectedString(payload: string): Buffer {
   if (isOsBackedEncryption()) {
     const ciphertext = safeStorage.encryptString(payload);
     if (process.platform === 'linux' && storedEncryptionProtection(ciphertext.subarray(0, 3).toString('ascii')) !== 'encrypted') {
-      throw new Error('Linux secure storage did not protect this secret. Unlock a Secret Service keyring or KWallet, then restart Sarv Inbox.');
+      throw secureStorageRefusal('Linux secure storage did not protect this secret. Unlock a Secret Service keyring or KWallet, then restart Sarv Inbox.');
     }
     return ciphertext;
   }
   // A temporary Keychain/DPAPI failure must never silently downgrade a saved
   // secret. Existing PLAIN1 envelopes remain readable for recovery below.
   if (process.platform === 'darwin') {
-    throw new Error('macOS Keychain is unavailable. Choose Allow Keychain access under Security → Overview and approve the macOS prompt. Sarv Inbox may restart to retry secure storage before saving secrets.');
+    throw secureStorageRefusal('macOS Keychain is unavailable. Choose Allow Keychain access under Security → Overview and approve the macOS prompt. Sarv Inbox may restart to retry secure storage before saving secrets.');
   }
   if (process.platform === 'win32') {
-    throw new Error('Windows secure storage is unavailable. Sign in to your Windows account again, then restart Sarv Inbox before saving secrets.');
+    throw secureStorageRefusal('Windows secure storage is unavailable. Sign in to your Windows account again, then restart Sarv Inbox before saving secrets.');
   }
-  throw new Error('A system keyring is required to save secrets securely. Install and unlock a Secret Service keyring (such as GNOME Keyring) or KWallet, then restart Sarv Inbox.');
+  throw secureStorageRefusal('A system keyring is required to save secrets securely. Install and unlock a Secret Service keyring (such as GNOME Keyring) or KWallet, then restart Sarv Inbox.');
 }
 
 /** New secrets always require real OS storage; legacy fallbacks remain readable. */
@@ -134,13 +153,24 @@ export function envelopeProtection(buf: Buffer): EnvelopeProtection {
   return verdict === 'unprotected' ? 'os-key-store-basic-text' : 'os-key-store-unverified';
 }
 
-/** The secret stores whose first opening in a run is logged. */
-export type AuditedSecretStore =
-  | 'credential vault'
-  | 'database key'
-  | 'OAuth token store'
-  | 'AI key store'
-  | 'saved IMAP sign-in';
+/**
+ * Every secret store sealed by the OS key store, whose first opening in a run
+ * is logged. `secret-store-first-unseal.test.ts` finds every main-process file
+ * that opens a sealed envelope and fails unless each records itself under one
+ * of these names, and each name has a test that opens its store.
+ */
+export const AUDITED_SECRET_STORES = [
+  'credential vault',
+  'database key',
+  'OAuth token store',
+  'AI key store',
+  'saved IMAP sign-in',
+  'OpenPGP private key store',
+  'antivirus scanner credential store',
+  'background AI provider config',
+] as const;
+
+export type AuditedSecretStore = (typeof AUDITED_SECRET_STORES)[number];
 
 const openedThisRun = new Set<AuditedSecretStore>();
 

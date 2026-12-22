@@ -1182,23 +1182,58 @@ function buildAuthUrl(
   return `${provider.authEndpoint}?${params.toString()}`;
 }
 
+/**
+ * The ONE line each identity lookup writes (CASA 6.5.1), as the token request
+ * writes one: the provider, the endpoint's origin (no path or query), the HTTP
+ * status (`none` when no answer came), the outcome and how long it took. Never
+ * the address the provider answered, the token the request carried, or any
+ * of the body. At info, like the token line: one per sign-in.
+ */
+function logUserInfoAnswer(provider: OAuthProviderConfig, status: number | 'none', outcome: string, startedAt: number): void {
+  logger.info(
+    `[OAuth] Identity lookup provider=${provider.id} endpoint=${describeEndpointOrigin(provider.userInfoEndpoint)} `
+    + `answered status=${status} ${outcome} in ${Date.now() - startedAt} ms`,
+  );
+}
+
+/** Exported for tests only: the user-info request of a sign-in. */
+export async function fetchUserInfoForTest(provider: OAuthProviderConfig, accessToken: string): Promise<OAuthUserInfo> {
+  return fetchUserInfo(provider, accessToken);
+}
+
 async function fetchUserInfo(
   provider: OAuthProviderConfig,
   accessToken: string,
 ): Promise<OAuthUserInfo> {
-  const res = await fetch(provider.userInfoEndpoint, {
-    headers: { Authorization: `Bearer ${accessToken}` },
-    // Never followed: the access token rides on the request, and a redirect
-    // is not where the provider said its user-info endpoint is.
-    redirect: 'error',
-  });
+  const startedAt = Date.now();
+  let res: Response;
+  try {
+    res = await fetch(provider.userInfoEndpoint, {
+      headers: { Authorization: `Bearer ${accessToken}` },
+      // Never followed: the access token rides on the request, and a redirect
+      // is not where the provider said its user-info endpoint is.
+      redirect: 'error',
+    });
+  } catch (error) {
+    logUserInfoAnswer(provider, 'none', `failed (${failureCause(error)})`, startedAt);
+    throw error;
+  }
   if (!res.ok) {
+    logUserInfoAnswer(provider, res.status, 'refused', startedAt);
     throw new OAuthError(`userinfo failed (${res.status})`, 'USERINFO_FAILED');
   }
-  const body = (await res.json()) as Record<string, string>;
-  if (!body.email) {
+  let body: Record<string, string>;
+  try {
+    body = (await res.json()) as Record<string, string>;
+  } catch (error) {
+    logUserInfoAnswer(provider, res.status, `unreadable (${failureCause(error)})`, startedAt);
+    throw error;
+  }
+  if (!body?.email) {
+    logUserInfoAnswer(provider, res.status, 'no address', startedAt);
     throw new OAuthError('userinfo response missing email', 'USERINFO_NO_EMAIL');
   }
+  logUserInfoAnswer(provider, res.status, 'ok', startedAt);
   return { email: body.email, name: body.name, picture: body.picture };
 }
 

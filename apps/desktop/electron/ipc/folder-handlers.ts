@@ -8,6 +8,8 @@ import { createLogger, describeDuplicateRoles, withFiledCounts } from '@sarvinbo
 import { ipcMain } from 'electron';
 
 import { requireStorage, getSyncEngine } from '../shared';
+import { ipcFailure } from '../utils/ipc-failure';
+
 const logger = createLogger('folder-handlers');
 
 /**
@@ -47,11 +49,7 @@ export function registerFolderHandlers(): void {
       reportDuplicateRoles(folders);
       return { success: true, data: folders };
     } catch (error) {
-      logger.error('List folders error:', error);
-      return {
-        success: false,
-        error: (error as Error).message,
-      };
+      return ipcFailure('folders:list', error, 'Could not load your folders.');
     }
   });
 
@@ -82,8 +80,7 @@ export function registerFolderHandlers(): void {
       }
       return { success: true };
     } catch (error) {
-      logger.error('Set folder sync policy error:', error);
-      return { success: false, error: (error as Error).message };
+      return ipcFailure('folders:setSyncPolicy', error, 'Could not save the sync setting for this folder.');
     }
   });
 }

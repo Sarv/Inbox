@@ -35,6 +35,8 @@ import {
   isCompactionWorthwhile,
   resolveUnpacked,
   createLogger,
+  FAILURE_CODES,
+  UserFacingError,
   type CompactionEstimate,
 } from '@sarvinbox/core';
 import { app } from 'electron';
@@ -173,38 +175,42 @@ function runCompactWorker(dbPath: string, key: string): Promise<CompactWorkerRes
 /**
  * Rebuild one account's database, reclaiming its freelist.
  *
- * Throws with a user-readable message on every refusal (busy, mid-sync, no
- * headroom, nothing to reclaim) — the caller surfaces it verbatim.
+ * Throws a `UserFacingError` on every refusal (busy, mid-sync, no headroom,
+ * nothing to reclaim): fixed words the caller shows as they are. Any other
+ * failure (the worker's SQLite error, a dead worker) is a plain Error the
+ * caller answers with a fixed sentence.
  */
 export async function compactAccountDatabase(accountId: string): Promise<CompactionOutcome> {
-  if (!accountId) throw new Error('No account selected.');
+  if (!accountId) throw new UserFacingError('No account selected.');
   if (inFlightAccountId) {
-    throw new Error(
+    throw new UserFacingError(
       inFlightAccountId === accountId
         ? 'This database is already being compressed.'
         : 'Another database is being compressed. Wait for it to finish.',
+      { code: FAILURE_CODES.ALREADY_IN_PROGRESS },
     );
   }
 
   const runtime = getAccountRuntime(accountId);
-  if (!runtime?.storage) throw new Error('This account is not open.');
+  if (!runtime?.storage) throw new UserFacingError('This account is not open.', { code: FAILURE_CODES.ACCOUNT_UNAVAILABLE });
 
   // Guard 1 — a rebuild holds an exclusive lock for minutes. A sync caught
   // behind it stalls and its IMAP connections time out.
   if (runtime.syncEngine?.isSyncing?.()) {
-    throw new Error('Mail is syncing right now. Wait for the sync to finish, then try again.');
+    throw new UserFacingError('Mail is syncing right now. Wait for the sync to finish, then try again.');
   }
 
   const estimate = compactionEstimate(runtime.storage.getPageStats());
   if (estimate.freeBytes <= 0) {
-    throw new Error('This database has no wasted space to reclaim.');
+    throw new UserFacingError('This database has no wasted space to reclaim.');
   }
 
   // Guard 2 — VACUUM writes a COMPLETE second copy before swapping it in, so
   // the peak requirement is the current file size, not the compacted one.
   const freeDisk = await freeDiskBytes();
   if (!hasCompactionHeadroom(estimate.fileBytes, freeDisk)) {
-    throw new Error(
+    // Built only from our own byte counts (the file's size, the disk's free space).
+    throw new UserFacingError(
       `Not enough free disk space. Compressing needs about ${formatBytes(estimate.fileBytes * 1.2)} free ` +
         `while it rebuilds; there is ${formatBytes(freeDisk)} available.`,
     );

@@ -371,7 +371,9 @@ describe('a saved IMAP account (imap:connect, the pool, background sync)', () =>
   it('refuses a migrated "allow self-signed" account automatically, and asks once from the settings', async () => {
     dbState.blobs.set('secure-credentials', Buffer.from(`PLAIN1:${JSON.stringify({ 'acct-a': { imap: { password: PASSWORD, host: HOST, allowInsecureTLS: true, allowPlaintext: false } } })}`));
     const automatic = await h.handlers.get('imap:connect')!({}, saved(imapServer, { allowInsecureTLS: true }), 'acct-a');
-    expect(automatic).toMatchObject({ success: false, retryable: false, code: 'CERTIFICATE_UNTRUSTED', error: expect.stringContaining('reconnect the account') });
+    // Changed deliberately (CASA 6.2.1): this used to return the error's own
+    // message; the code's fixed sentence now, which points to the same place.
+    expect(automatic).toMatchObject({ success: false, retryable: false, code: 'CERTIFICATE_UNTRUSTED', error: expect.stringContaining('open Settings → Accounts and reconnect it') });
     expect(showMessageBox).not.toHaveBeenCalled();
 
     await arm('acct-a', 'imap');

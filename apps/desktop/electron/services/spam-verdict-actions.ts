@@ -16,6 +16,7 @@ import {
   classifyFolder,
   computeFilterActionResult,
   createLogger,
+  errorDiagnostic,
   failureCause,
   findFolderByType,
   hasTag,
@@ -144,7 +145,7 @@ export async function applyUserSpamVerdict(deps: VerdictDeps, emailId: string, v
   try {
     await storage.setSpamUserVerdict(emailId, verdict);
   } catch (e) {
-    logger.warn(`[SpamVerdict] could not store the verdict for ${emailId}: ${(e as Error).message}`);
+    logger.warn(`[SpamVerdict] could not store the verdict for ${emailId}:`, errorDiagnostic(e));
   }
   // Awaited, so a follow-up folder reload reads fresh counts; a recount hiccup
   // never fails the action itself.
@@ -171,7 +172,8 @@ export async function applyUserSpamVerdict(deps: VerdictDeps, emailId: string, v
     const op = verdict === 'spam'
       ? deps.queue.moveToSpam(source.path, email.uid, emailId)
       : deps.queue.move(source.path, email.uid, destPath ?? 'INBOX', emailId);
-    op.catch((err: unknown) => logger.error(`[SpamVerdict] IMAP move (${verdict}) failed:`, err));
+    // The failure's class and code: a server's refusal can quote the message.
+    op.catch((err: unknown) => logger.error(`[SpamVerdict] IMAP move (${verdict}) failed:`, errorDiagnostic(err)));
   }
 
   deps.report?.({ domain: senderDomainOf(email.fromAddress), ip: email.originIp ?? null, verdict });

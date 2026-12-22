@@ -97,6 +97,9 @@ vi.mock('@sarvinbox/core', async () => {
     typeof import('../../../../../../packages/core/src/utils/timeout')
   >('../../../../../../packages/core/src/utils/timeout');
   return {
+    // The real error helpers (errorDiagnostic, the classifiers): a failure's
+    // answer and log line are built from them.
+    ...(await import('../../../helpers/core-log-helpers')),
     createLogger: (name: string) => {
       const record = (level: string) => (message: unknown) => void h.logs.push([name, level, message]);
       return {
@@ -434,7 +437,35 @@ describe('checkForUpdates timeout', () => {
     const state = await service.checkForUpdates('manual');
 
     expect(state).toMatchObject({ phase: 'error' });
-    expect(state.error).toMatch(/ENOTFOUND/);
+    // Changed deliberately (CASA 6.2.1): this used to return the error's message ("getaddrinfo ENOTFOUND github.com").
+    expect(state.error).toBe(service.UPDATE_FAILURE_MESSAGES.unreachable);
+    service.stopUpdateService();
+  });
+
+  // Breaks: electron-updater's message (the feed URL, the server's reply, the
+  // cache path) reaches the update dialog again (CASA 6.2.1).
+  it.each([
+    ['a check that failed for a reason not recognised', () => new Error('SENTINEL HttpError: 404 https://github.com/x/releases/latest-mac.yml in /Users/sentinel/Library/Caches'), false, 'check'],
+    ['a check that timed out on the socket', () => Object.assign(new Error('SENTINEL request timed out'), { code: 'ETIMEDOUT' }), false, 'timeout'],
+    ['a download that failed', () => new Error('SENTINEL sha512 checksum mismatch at /Users/sentinel/Library/Caches/pending'), true, 'download'],
+  ] as const)('answers %s with fixed words, never the updater\'s message', async (_what, error, downloading, key) => {
+    const { updateFailureMessage, UPDATE_FAILURE_MESSAGES } = await load();
+    expect(updateFailureMessage(error(), downloading)).toBe(UPDATE_FAILURE_MESSAGES[key]);
+    expect(UPDATE_FAILURE_MESSAGES[key]).not.toContain('SENTINEL');
+  });
+
+  // Breaks: the error event's state or our own log line carries the
+  // updater's message — only electron-updater's own logger may record it.
+  it('sets fixed words on the error event and logs only the class and code', async () => {
+    const service = await load();
+    service.startUpdateService();
+    h.logs.length = 0;
+    h.updater.emit('error', Object.assign(new Error('SENTINEL 403 rate limit for 10.0.0.1 /Users/sentinel'), { code: 'ERR_UPDATER_LATEST_VERSION_NOT_FOUND' }));
+
+    expect(service.getUpdateState()).toMatchObject({ phase: 'error', error: service.UPDATE_FAILURE_MESSAGES.check });
+    expect(JSON.stringify(service.getUpdateState())).not.toContain('SENTINEL');
+    const ours = h.logs.filter(([name]) => name !== 'electron-updater');
+    expect(JSON.stringify(ours)).not.toContain('SENTINEL');
     service.stopUpdateService();
   });
 

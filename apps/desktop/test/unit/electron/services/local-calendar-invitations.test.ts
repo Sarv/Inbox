@@ -2,12 +2,14 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
+import { isUserFacingError } from '@sarvinbox/core';
 import Database from 'better-sqlite3';
 import ICAL from 'ical.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('../../../../electron/services/core-db', () => ({ getCoreDb: () => { throw new Error('Use an isolated invitation database.'); } }));
 
+import { parseIncomingCalendarInvitation } from '../../../../electron/services/local-calendar-invitation-parser';
 import { CalendarInvitationValidationError, LocalCalendarInvitationService } from '../../../../electron/services/local-calendar-invitations';
 import { LocalCalendarService } from '../../../../electron/services/local-calendar-service';
 
@@ -28,6 +30,9 @@ beforeEach(() => {
   calendar.savePreferences({ ...calendar.getPreferences(), timeZone: 'UTC', workingDays: [1, 2, 3, 4, 5], workingStart: '09:00', workingEnd: '17:00', minimumNoticeMinutes: 0, bufferBeforeMinutes: 0, bufferAfterMinutes: 0 });
 });
 afterEach(() => db.close());
+
+/** The error `run` throws; fails the test when it throws nothing. */
+const thrown = (run: () => unknown): unknown => { try { run(); } catch (error) { return error; } throw new Error('Expected a throw'); };
 
 describe('validated incoming iTIP invitations', () => {
   it('adds a tentative busy meeting once and links duplicate delivery emails without duplicates', () => {
@@ -55,6 +60,27 @@ describe('validated incoming iTIP invitations', () => {
   ])('rejects $name before any calendar mutation', ({ text }) => {
     expect(() => ingest('bad', text)).toThrow(CalendarInvitationValidationError);
     expect(calendar.snapshot(range).occurrences).toEqual([]); expect(lookup('bad')).toBeNull();
+  });
+
+  // CASA 6.2.1: a refused invitation is shown to the user with the reason our
+  // code wrote, but a parser's own message (it quotes the invitation's text)
+  // becomes the fixed sentence. Breaks if ical.js's text reaches the window.
+  it('words a refused invitation in our sentences, never the parser\'s', () => {
+    const ours = thrown(() => ingest('dup', ics({ extra: ['UID:different-uid'] })));
+    expect(isUserFacingError(ours)).toBe(true);
+    expect((ours as Error).message).toBe('The invitation requires exactly one UID.');
+
+    const garbled = 'BEGIN:VCALENDAR\r\nMETHOD:REQUEST\r\nBEGIN:VEVENT\r\nSUMMARY;Sentinel-board-meeting\r\nEND:VCALENDAR';
+    const parser = thrown(() => ingest('garbled', garbled));
+    expect(parser).toBeInstanceOf(CalendarInvitationValidationError);
+    expect((parser as Error).message).toBe('This is not a valid meeting invitation.');
+    expect(JSON.stringify(parser) + (parser as Error).message).not.toContain('Sentinel');
+
+    // Anything else that fails inside the parser (here a plain Error) is not ours to show.
+    const input = { accountEmail: 'me@example.com', emailId: 'e', ics: ics(), get fromAddress(): string { throw new Error('Sentinel: parser internals'); } };
+    const other = thrown(() => parseIncomingCalendarInvitation(input as never));
+    expect(other).toBeInstanceOf(CalendarInvitationValidationError);
+    expect((other as Error).message).toBe('This meeting invitation is invalid.');
   });
 
   it('does not accept a forwarded organizer invitation as a direct request', () => {

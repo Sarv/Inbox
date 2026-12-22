@@ -3,14 +3,14 @@
  *
  * Two channels: a cheap per-account estimate the settings tab reads on open, and
  * the rebuild itself. Both follow the house `{ success, data?, error }` envelope
- * so the renderer never sees a thrown main-process error, and both surface the
- * refusal messages from `db-compact` verbatim — those explain WHY (syncing, no
- * disk headroom, nothing to reclaim) and the user needs the reason, not a
- * generic failure.
+ * so the renderer never sees a thrown main-process error. The refusals from
+ * `db-compact` explain WHY (syncing, no disk headroom, nothing to reclaim) and
+ * the user needs the reason, so they are `UserFacingError`s and reach the
+ * window as written; any other failure (a SQLite or worker error, whose text
+ * can name a file) reads as a fixed sentence (CASA 6.2.1).
  */
-import { createLogger } from '@sarvinbox/core';
+import { accountLogLabel, createLogger } from '@sarvinbox/core';
 import { ipcMain } from 'electron';
-
 
 import { listRegistryAccounts } from '../services/accounts-registry';
 import {
@@ -20,6 +20,7 @@ import {
   type CompactionReport,
 } from '../services/db-compact';
 import { getAllAccountIds, getCurrentAccountId } from '../shared';
+import { ipcFailure } from '../utils/ipc-failure';
 
 const logger = createLogger('storage-handlers');
 
@@ -63,8 +64,7 @@ export function registerStorageHandlers(): void {
     try {
       return { success: true, data: collectUsage() };
     } catch (error) {
-      logger.error('Storage usage error:', error);
-      return { success: false, error: (error as Error).message };
+      return ipcFailure('storage:usage', error, 'Could not measure the mail databases.');
     }
   });
 
@@ -81,9 +81,9 @@ export function registerStorageHandlers(): void {
       return { success: true, data: outcome };
     } catch (error) {
       // Refusals (mid-sync, no headroom, nothing to reclaim) land here too and
-      // are expected, not faults — log at warn so they don't read as crashes.
-      logger.warn(`Compact failed for ${target}:`, error);
-      return { success: false, error: (error as Error).message };
+      // are expected, not faults: as UserFacingErrors they log at warn, so they
+      // don't read as crashes. The account by its label only.
+      return ipcFailure(`storage:compact ${accountLogLabel(target)}`, error, 'The database could not be compressed. Try again.');
     }
   });
 

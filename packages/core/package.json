@@ -32,6 +32,11 @@
       "types": "./dist/extension-sandbox-guest.d.ts",
       "import": "./dist/extension-sandbox-guest.mjs",
       "require": "./dist/extension-sandbox-guest.js"
+    },
+    "./user-facing-error": {
+      "types": "./dist/user-facing-error.d.ts",
+      "import": "./dist/user-facing-error.mjs",
+      "require": "./dist/user-facing-error.js"
     }
   },
   "scripts": {

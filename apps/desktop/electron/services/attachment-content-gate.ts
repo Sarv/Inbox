@@ -5,6 +5,7 @@ import {
   checkAttachmentContent,
   checkAttachmentFileContent,
   createLogger,
+  FAILURE_CODES,
   type AttachmentContentCheck,
   type CheckedFileIdentity,
 } from '@sarvinbox/core';
@@ -29,7 +30,9 @@ function refuse(surface: AttachmentContentSurface, result: AttachmentContentChec
   logger.warn(
     `[attachment-content] ${surface} refused: content is ${result.detected}, the name says ${result.expected}${why}`
   );
-  throw new AttachmentError(ATTACHMENT_CONTENT_MISMATCH_MESSAGE, 415);
+  // Coded, so the window tells a mismatch (save only) from other refusals by
+  // the code, never by these words.
+  throw new AttachmentError(ATTACHMENT_CONTENT_MISMATCH_MESSAGE, 415, FAILURE_CODES.ATTACHMENT_CONTENT_MISMATCH);
 }
 
 /**

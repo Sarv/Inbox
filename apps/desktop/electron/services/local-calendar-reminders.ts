@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 
-import { createLogger } from '@sarvinbox/core';
+import { createLogger, errorDiagnostic } from '@sarvinbox/core';
 import { Notification } from 'electron';
 
 import { getMainWindow } from '../shared';
@@ -43,7 +43,7 @@ export function checkLocalCalendarReminders(): void {
     }
   } catch (error) {
     // An unreadable calendar is a failure, never an empty calendar.
-    logger.warn('Could not check local calendar reminders', error instanceof Error ? error.message : 'Calendar unavailable');
+    logger.warn('Could not check local calendar reminders', errorDiagnostic(error));
   }
 }
 

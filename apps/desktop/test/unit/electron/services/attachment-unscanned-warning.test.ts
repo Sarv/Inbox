@@ -1,5 +1,6 @@
 import { EventEmitter } from 'node:events';
 
+import { isUserFacingError } from '@sarvinbox/core';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const h = vi.hoisted(() => ({
@@ -82,6 +83,10 @@ describe('trusted custom unscanned warning broker', () => {
     expect(f.send.mock.calls.filter(call => call[0] === 'antivirus:unscannedWarning')).toHaveLength(1);
     await expect(f.start().promise).rejects.toThrow('Too many attachment warnings');
     await expect(f.broker.respond({ id: 'unknown-target', choice: 'continue', dontShowAgain: true })).rejects.toThrow('no longer available');
+    // CASA 6.2.1: a UserFacingError, so the window is told this sentence rather
+    // than the generic one. Breaks: the refusal goes back to a plain Error.
+    await expect(f.broker.respond({ id: 'unknown-target', choice: 'continue', dontShowAgain: true }))
+      .rejects.toSatisfy((error: unknown) => isUserFacingError(error));
     for (const item of pending) { await f.answer('cancel'); expect(await item.promise).toBe('cancel'); }
     expect(f.send.mock.calls.filter(call => call[0] === 'antivirus:unscannedWarning')).toHaveLength(4);
     expect(f.preferences.remember).not.toHaveBeenCalled();
@@ -165,6 +170,29 @@ describe('trusted custom unscanned warning broker', () => {
       await expect(pending.promise).rejects.toThrow('window is unavailable');
     }
     expect(f.preferences.remember).not.toHaveBeenCalled();
+  });
+
+  // CASA 6.2.1: the broker's own refusals reach the window as written (each a
+  // UserFacingError), and a cancel keeps its CANCELLED code. Breaks: a lost
+  // window, an expired warning or a reason-less abort reads as the generic
+  // failure sentence (or the cancel as a failure).
+  it('rejects with user-facing sentences and a coded cancel', async () => {
+    vi.useFakeTimers();
+    const f = fixture({ timeoutMs: 50 });
+    const expiring = f.start();
+    await vi.advanceTimersByTimeAsync(50);
+    await expect(expiring.promise).rejects.toSatisfy((error: unknown) =>
+      isUserFacingError(error) && error.message === 'The antivirus warning expired. Try again.');
+    const closing = f.start(); f.window.emit('closed');
+    await expect(closing.promise).rejects.toSatisfy((error: unknown) =>
+      isUserFacingError(error) && error.message === 'The attachment window is unavailable.');
+    // An abort without a reason (AbortController.abort() with none is a DOMException
+    // reason, so the signal is faked here) is the user's cancel.
+    const signal = { aborted: false, reason: undefined, throwIfAborted() {}, addEventListener(_: string, listener: () => void) { this.listener = listener; },
+      removeEventListener() {}, listener: undefined as undefined | (() => void) };
+    const cancelled = f.broker.confirm(target, signal as unknown as AbortSignal, current);
+    signal.listener!();
+    await expect(cancelled).rejects.toMatchObject({ name: 'UserFacingError', message: 'Download cancelled.', code: 'CANCELLED' });
   });
 
   it('does not open a warning for an unavailable window or already aborted operation', async () => {

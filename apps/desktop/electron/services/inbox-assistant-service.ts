@@ -1,6 +1,13 @@
 import { randomUUID } from 'node:crypto';
 
-import { createLogger, errorDiagnostic, waitForAbortableOperation, type AIChatRequest, type AIChatResult } from '@sarvinbox/core';
+import {
+  createLogger,
+  errorDiagnostic,
+  UserFacingError,
+  waitForAbortableOperation,
+  type AIChatRequest,
+  type AIChatResult,
+} from '@sarvinbox/core';
 
 import type { InboxAssistantAccount, InboxAssistantActionMode, InboxAssistantActivity, InboxAssistantAIUsage, InboxAssistantAIWorkload, InboxAssistantCancellation, InboxAssistantChat, InboxAssistantChatList, InboxAssistantChatSummary, InboxAssistantDraft, InboxAssistantDraftRequest, InboxAssistantExchange, InboxAssistantProgress, InboxAssistantRequest, InboxAssistantRewind, InboxAssistantRunRecord, InboxAssistantAIPurpose, InboxAssistantRunDiagnostics } from '../../src/types/inbox-assistant';
 import type { InboxAgentChangeSetRequest, InboxAgentUndoRequest } from '../../src/types/inbox-assistant-changes';
@@ -16,6 +23,7 @@ import { applyChangeSet, cancelChangeSet, changeCounts, INBOX_AGENT_CHANGE_LIMIT
 import { buildInboxAgentChatHistory, buildInboxAssistantContext } from './inbox-assistant-context';
 import { inboxAssistantDegradedStages, inboxAssistantRunSummary } from './inbox-assistant-diagnostics';
 import { generateInboxAssistantDraft } from './inbox-assistant-draft';
+import { inboxAgentFailureMessage } from './inbox-assistant-failure';
 import type { InboxAssistantHistoryStore } from './inbox-assistant-history';
 import { researchInboxAssistant, type AssistantResearchDeps } from './inbox-assistant-retrieval';
 import { applySettingChange, cancelSettingChange, openSettingApprovalWindow, undoSettingChange, type HeldSettingChange, type InboxAgentSettingActions } from './inbox-assistant-setting-changes';
@@ -81,7 +89,7 @@ function researchTimeZone(deps: InboxAssistantServiceDeps): string {
 }
 
 function validateRequest(value: unknown): InboxAssistantRequest {
-  if (!value || typeof value !== 'object') throw new Error('Invalid Inbox Agent question.');
+  if (!value || typeof value !== 'object') throw new UserFacingError('Invalid Inbox Agent question.');
   const request = value as InboxAssistantRequest;
   if (typeof request.requestId !== 'string' || !/^[a-zA-Z0-9_-]{1,100}$/.test(request.requestId)
     || typeof request.chatId !== 'string' || !/^[a-zA-Z0-9_-]{1,100}$/.test(request.chatId)
@@ -89,14 +97,14 @@ function validateRequest(value: unknown): InboxAssistantRequest {
     || !Array.isArray(request.accountIds) || !request.accountIds.length
     || !request.accountIds.every(id => typeof id === 'string' && id.length > 0 && id.length <= 500)
     || (request.previousExchangeId !== undefined && typeof request.previousExchangeId !== 'string')) {
-    throw new Error('Enter a question and select at least one account. Questions can contain up to 4,000 characters.');
+    throw new UserFacingError('Enter a question and select at least one account. Questions can contain up to 4,000 characters.');
   }
   return { requestId: request.requestId, chatId: request.chatId, question: request.question.trim(), accountIds: [...new Set(request.accountIds)],
     ...(request.previousExchangeId !== undefined ? { previousExchangeId: request.previousExchangeId } : {}) };
 }
 
 function validateDraftRequest(value: unknown): InboxAssistantDraftRequest {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid email draft request.');
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new UserFacingError('Invalid email draft request.');
   const request = value as InboxAssistantDraftRequest;
   if (!Object.keys(request).every(key => ['requestId', 'chatId', 'accountId', 'instructions', 'meeting'].includes(key))
     || typeof request.requestId !== 'string' || !/^[a-zA-Z0-9_-]{1,100}$/.test(request.requestId)
@@ -104,7 +112,7 @@ function validateDraftRequest(value: unknown): InboxAssistantDraftRequest {
     || typeof request.accountId !== 'string' || !request.accountId || request.accountId.length > 500
     || (request.instructions !== undefined && (typeof request.instructions !== 'string' || request.instructions.length > 4_000))
     || (request.meeting !== undefined && (!request.meeting || typeof request.meeting !== 'object' || Array.isArray(request.meeting)))) {
-    throw new Error('Choose a conversation and sending account. Draft instructions can contain up to 4,000 characters.');
+    throw new UserFacingError('Choose a conversation and sending account. Draft instructions can contain up to 4,000 characters.');
   }
   return { requestId: request.requestId, chatId: request.chatId, accountId: request.accountId,
     ...(request.meeting ? { meeting: request.meeting } : {}),
@@ -159,8 +167,8 @@ export class InboxAssistantService {
   }
 
   private assertIdle(chatId: string, requestId: string): void {
-    if (this.running.has(chatId)) throw new Error('Another Inbox Agent request is still running in this conversation. Stop it before starting another.');
-    if ([...this.running.values()].some(run => run.id === requestId)) throw new Error('This Inbox Agent request is already running.');
+    if (this.running.has(chatId)) throw new UserFacingError('Another Inbox Agent request is still running in this conversation. Stop it before starting another.');
+    if ([...this.running.values()].some(run => run.id === requestId)) throw new UserFacingError('This Inbox Agent request is already running.');
   }
 
   private beginRequest(id: string, chatId: string, controller: AbortController, kind: InboxAssistantRunRecord['kind'], question: string, accountIds: string[], exchangeId?: string): ActiveRun {
@@ -229,7 +237,8 @@ export class InboxAssistantService {
 
   private settleRun(run: ActiveRun, error?: unknown, exchange?: InboxAssistantExchange): InboxAssistantExchange | undefined {
     run.record.status = run.cancelled ? 'stopped' : error !== undefined ? 'failed' : 'completed';
-    if (error !== undefined) run.record.error = error instanceof Error ? error.message : 'Inbox Agent could not finish this request.';
+    // Saved in the chat and shown again later: never the caught error's text.
+    if (error !== undefined) run.record.error = inboxAgentFailureMessage(error);
     else delete run.record.error;
     run.record.updatedAt = run.record.kind === 'action' && exchange
       ? Math.max(Date.now(), (exchange.updatedAt ?? exchange.createdAt) + 1) : Date.now();
@@ -254,7 +263,7 @@ export class InboxAssistantService {
     this.mailActionTail = before.then(() => gate);
     try {
       await waitForAbortableOperation(before, run.controller.signal);
-      if (delegated && run.changes && run.changes.mode !== 'approve_for_me') { run.cancelled = true; run.controller.abort(new Error('Delegated approval stopped.')); }
+      if (delegated && run.changes && run.changes.mode !== 'approve_for_me') { run.cancelled = true; run.controller.abort(new UserFacingError('Delegated approval stopped.')); }
       run.controller.signal.throwIfAborted();
       this.markRequestMutating(run.controller);
       return await action();
@@ -286,7 +295,7 @@ export class InboxAssistantService {
 
   private callRunChat(run: ActiveRun, request: AIChatRequest, signal: AbortSignal, purpose: InboxAssistantAIPurpose = 'agent'): Promise<AIChatResult> {
     signal.throwIfAborted();
-    if (!this.deps.callAIChat) throw new Error('The Inbox Agent is unavailable. Restart the app after updating.');
+    if (!this.deps.callAIChat) throw new UserFacingError('The Inbox Agent is unavailable. Restart the app after updating.');
     return waitForAbortableOperation(this.deps.callAIChat(request, signal, this.usageRecorder(run, undefined, purpose)), signal);
   }
 
@@ -352,7 +361,7 @@ export class InboxAssistantService {
   }
 
   chat(id: unknown): InboxAssistantChat {
-    if (typeof id !== 'string' || !/^[a-zA-Z0-9_-]{1,100}$/.test(id)) throw new Error('Invalid Inbox Agent chat.');
+    if (typeof id !== 'string' || !/^[a-zA-Z0-9_-]{1,100}$/.test(id)) throw new UserFacingError('Invalid Inbox Agent chat.');
     const chat = this.recoverChat(this.deps.history.load(id));
     const live = this.running.get(id);
     return { ...chat, exchanges: this.visibleExchanges(chat.exchanges), ...(live ? { activeRun: structuredClone(live.record) } : {}) };
@@ -363,7 +372,7 @@ export class InboxAssistantService {
   renameChat(value: unknown): InboxAssistantChatSummary {
     const request = value as { chatId?: unknown; title?: unknown } | null;
     if (!request || typeof request.chatId !== 'string' || !/^[a-zA-Z0-9_-]{1,100}$/.test(request.chatId)
-      || typeof request.title !== 'string' || !request.title.trim() || request.title.trim().length > 120) throw new Error('Enter a chat name containing 1 to 120 characters.');
+      || typeof request.title !== 'string' || !request.title.trim() || request.title.trim().length > 120) throw new UserFacingError('Enter a chat name containing 1 to 120 characters.');
     return this.deps.history.rename(request.chatId, request.title);
   }
 
@@ -374,7 +383,7 @@ export class InboxAssistantService {
       || (request.pinned === undefined && request.actionMode === undefined)
       || (request.pinned !== undefined && typeof request.pinned !== 'boolean')
       || (request.actionMode !== undefined && !['review', 'approve_for_me'].includes(request.actionMode as string))) {
-      throw new Error('Choose a valid conversation setting.');
+      throw new UserFacingError('Choose a valid conversation setting.');
     }
     const result = this.deps.history.update(request.chatId, {
       ...(typeof request.pinned === 'boolean' ? { pinned: request.pinned } : {}),
@@ -383,17 +392,17 @@ export class InboxAssistantService {
     const run = this.running.get(request.chatId);
     if (request.actionMode === 'review' && run) {
       if (run.changes) run.changes.mode = 'review';
-      if (run.mutating) { run.cancelled = true; run.controller.abort(new Error('Delegated approval stopped.')); }
+      if (run.mutating) { run.cancelled = true; run.controller.abort(new UserFacingError('Delegated approval stopped.')); }
     }
     return result;
   }
 
   deleteChat(value: unknown): InboxAssistantChatList {
-    if (typeof value === 'string' && this.running.get(value)?.mutating) throw new Error('Wait for the current mail action to finish before deleting this conversation.');
-    if (typeof value !== 'string' || !/^[a-zA-Z0-9_-]{1,100}$/.test(value)) throw new Error('Invalid Inbox Agent chat.');
+    if (typeof value === 'string' && this.running.get(value)?.mutating) throw new UserFacingError('Wait for the current mail action to finish before deleting this conversation.');
+    if (typeof value !== 'string' || !/^[a-zA-Z0-9_-]{1,100}$/.test(value)) throw new UserFacingError('Invalid Inbox Agent chat.');
     const result = this.deps.history.delete(value);
     this.generations.set(value, (this.generations.get(value) ?? 0) + 1);
-    this.running.get(value)?.controller.abort(new Error('This conversation was deleted.'));
+    this.running.get(value)?.controller.abort(new UserFacingError('This conversation was deleted.'));
     this.forgetChangeSets(value);
     return result;
   }
@@ -402,11 +411,11 @@ export class InboxAssistantService {
     const request = value as { chatId?: unknown; exchangeId?: unknown } | null;
     if (!request || Array.isArray(request) || !Object.keys(request).every(key => ['chatId', 'exchangeId'].includes(key))
       || typeof request.chatId !== 'string' || !/^[a-zA-Z0-9_-]{1,100}$/.test(request.chatId)
-      || typeof request.exchangeId !== 'string' || !/^[a-zA-Z0-9_-]{1,100}$/.test(request.exchangeId)) throw new Error('Choose a message to edit.');
+      || typeof request.exchangeId !== 'string' || !/^[a-zA-Z0-9_-]{1,100}$/.test(request.exchangeId)) throw new UserFacingError('Choose a message to edit.');
     const current = this.deps.history.load(request.chatId, { select: false });
-    if (!current.exchanges.some(exchange => exchange.id === request.exchangeId)) throw new Error('This message is no longer available.');
+    if (!current.exchanges.some(exchange => exchange.id === request.exchangeId)) throw new UserFacingError('This message is no longer available.');
     await this.stopForHistoryChange(request.chatId);
-    if (this.running.has(request.chatId)) throw new Error('A new request started in this conversation. Stop it before rewinding.');
+    if (this.running.has(request.chatId)) throw new UserFacingError('A new request started in this conversation. Stop it before rewinding.');
     const result = this.deps.history.rewind(request.chatId, request.exchangeId);
     this.invalidateCards(request.chatId);
     return { ...result, chat: { ...result.chat, exchanges: this.visibleExchanges(result.chat.exchanges) } };
@@ -415,9 +424,9 @@ export class InboxAssistantService {
   async restoreRewindChat(value: unknown): Promise<InboxAssistantChat> {
     const request = value as { chatId?: unknown } | null;
     if (!request || Array.isArray(request) || !Object.keys(request).every(key => key === 'chatId')
-      || typeof request.chatId !== 'string' || !/^[a-zA-Z0-9_-]{1,100}$/.test(request.chatId)) throw new Error('Choose a conversation to restore.');
+      || typeof request.chatId !== 'string' || !/^[a-zA-Z0-9_-]{1,100}$/.test(request.chatId)) throw new UserFacingError('Choose a conversation to restore.');
     await this.stopForHistoryChange(request.chatId);
-    if (this.running.has(request.chatId)) throw new Error('A new request started in this conversation. Stop it before restoring.');
+    if (this.running.has(request.chatId)) throw new UserFacingError('A new request started in this conversation. Stop it before restoring.');
     const chat = this.deps.history.restoreRewind(request.chatId);
     this.invalidateCards(request.chatId);
     return { ...chat, exchanges: this.visibleExchanges(chat.exchanges) };
@@ -426,7 +435,7 @@ export class InboxAssistantService {
   private async stopForHistoryChange(chatId: string): Promise<void> {
     const run = this.running.get(chatId);
     if (!run) return;
-    if (run.mutating) throw new Error('Stop the current mail action and wait for its receipt before rewinding this conversation.');
+    if (run.mutating) throw new UserFacingError('Stop the current mail action and wait for its receipt before rewinding this conversation.');
     await this.cancel(run.id);
   }
 
@@ -515,11 +524,11 @@ export class InboxAssistantService {
   /** The host's settings, refused once an account is no longer the one the change was prepared for. */
   private agentSettings(signal: AbortSignal, expected: InboxAssistantAccount[]): InboxAgentSettingActions {
     const settings = this.deps.settingActions;
-    if (!settings) throw new Error('Settings are unavailable. Restart the app after updating.');
+    if (!settings) throw new UserFacingError('Settings are unavailable. Restart the app after updating.');
     const checked = <A extends unknown[], R>(call: (accountId: string, ...args: A) => Promise<R>) => (accountId: string, ...args: A): Promise<R> => {
       signal.throwIfAborted();
       const account = this.accounts().find(item => item.id === accountId);
-      if (!account || !expected.some(item => item.id === account.id && item.email === account.email)) return Promise.reject(new Error('The account changed or is no longer connected.'));
+      if (!account || !expected.some(item => item.id === account.id && item.email === account.email)) return Promise.reject(new UserFacingError('The account changed or is no longer connected.'));
       return call(accountId, ...args);
     };
     return {
@@ -532,11 +541,11 @@ export class InboxAssistantService {
   /** The agent's mail actions, refused once an account is no longer the one the change was prepared for. */
   private agentMail(signal: AbortSignal, expected: InboxAssistantAccount[]): { actions: InboxAgentMailActions; readEmail: InboxAgentEmailReader } {
     const mail = this.deps.mailActions;
-    if (!mail) throw new Error('Mail actions are unavailable. Restart the app after updating.');
+    if (!mail) throw new UserFacingError('Mail actions are unavailable. Restart the app after updating.');
     const assertAccount = (accountId: string) => {
       signal.throwIfAborted();
       const account = this.accounts().find(item => item.id === accountId);
-      if (!account || !expected.some(item => item.id === account.id && item.email === account.email)) throw new Error('The account changed or is no longer connected.');
+      if (!account || !expected.some(item => item.id === account.id && item.email === account.email)) throw new UserFacingError('The account changed or is no longer connected.');
     };
     return {
       actions: {
@@ -565,11 +574,11 @@ export class InboxAssistantService {
   }
 
   async cancel(value: unknown): Promise<InboxAssistantCancellation> {
-    if (typeof value !== 'string' || !/^[a-zA-Z0-9_-]{1,100}$/.test(value)) throw new Error('Invalid Inbox Agent request to stop.');
+    if (typeof value !== 'string' || !/^[a-zA-Z0-9_-]{1,100}$/.test(value)) throw new UserFacingError('Invalid Inbox Agent request to stop.');
     const run = [...this.running.values()].find(item => item.id === value);
     if (!run) return { requestId: value, cancelled: false };
     run.cancelled = true;
-    run.controller.abort(new Error('Request cancelled.'));
+    run.controller.abort(new UserFacingError('Request cancelled.'));
     // A mail write already acknowledged by the durable queue must finish its
     // receipt. New work can begin once this exact run has released ownership.
     await run.settled;
@@ -579,7 +588,7 @@ export class InboxAssistantService {
   clearHistory(): void {
     const active = this.deps.history.list().activeChatId;
     if (!active) return;
-    if (this.running.get(active)?.mutating) throw new Error('Wait for the current mail action to finish before clearing this conversation.');
+    if (this.running.get(active)?.mutating) throw new UserFacingError('Wait for the current mail action to finish before clearing this conversation.');
     this.generations.set(active, (this.generations.get(active) ?? 0) + 1);
     this.running.get(active)?.controller.abort();
     this.deps.history.clear(active);
@@ -596,23 +605,23 @@ export class InboxAssistantService {
       || ![request.requestId, request.chatId, request.exchangeId, request.changeSetId].every(value => typeof value === 'string' && id.test(value))
       || !['approve', 'cancel', 'undo'].includes(request.decision)
       || (request.itemIds !== undefined && (request.decision === 'cancel' || !Array.isArray(request.itemIds) || request.itemIds.length > INBOX_AGENT_CHANGE_LIMITS.perSet
-        || request.itemIds.some(item => typeof item !== 'string' || !/^c\d{1,2}-\d{1,5}$/.test(item))))) throw new Error('Choose valid changes.');
+        || request.itemIds.some(item => typeof item !== 'string' || !/^c\d{1,2}-\d{1,5}$/.test(item))))) throw new UserFacingError('Choose valid changes.');
     this.assertIdle(request.chatId, request.requestId);
     if (this.settingChanges.has(request.changeSetId)) {
-      if (request.itemIds) throw new Error('Choose valid changes.');
+      if (request.itemIds) throw new UserFacingError('Choose valid changes.');
       return this.decideSettingChange(request, onActivity);
     }
-    if (request.includeExisting !== undefined) throw new Error('Choose valid changes.');
+    if (request.includeExisting !== undefined) throw new UserFacingError('Choose valid changes.');
     const entry = this.changeSets.get(request.changeSetId);
     const chat = this.deps.history.load(request.chatId, { select: false });
     const exchange = chat.exchanges.find(item => item.id === request.exchangeId && item.changeSets?.some(set => set.id === request.changeSetId));
     if (!entry || entry.chatId !== request.chatId || entry.exchangeId !== request.exchangeId || !exchange) {
-      throw new Error('These changes are no longer available. Ask again to prepare them fresh.');
+      throw new UserFacingError('These changes are no longer available. Ask again to prepare them fresh.');
     }
-    if (exchange.accountIds.some(accountId => !this.accounts().some(account => account.id === accountId))) throw new Error('An account in this change is no longer connected.');
+    if (exchange.accountIds.some(accountId => !this.accounts().some(account => account.id === accountId))) throw new UserFacingError('An account in this change is no longer connected.');
     const { held } = entry;
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(new Error('Mail action took too long.')), 300_000);
+    const timeout = setTimeout(() => controller.abort(new UserFacingError('Mail action took too long.')), 300_000);
     timeout.unref?.();
     const label = request.decision === 'approve' ? held.set.summary : request.decision === 'undo' ? `Undo: ${held.set.summary}` : `Cancel: ${held.set.summary}`;
     const run = this.beginRequest(request.requestId, request.chatId, controller, 'action', label, [...exchange.accountIds], exchange.id);
@@ -649,12 +658,12 @@ export class InboxAssistantService {
     const chat = this.deps.history.load(request.chatId, { select: false });
     const exchange = chat.exchanges.find(item => item.id === request.exchangeId && item.settingChanges?.some(change => change.id === request.changeSetId));
     if (entry.chatId !== request.chatId || entry.exchangeId !== request.exchangeId || !exchange) {
-      throw new Error('These changes are no longer available. Ask again to prepare them fresh.');
+      throw new UserFacingError('These changes are no longer available. Ask again to prepare them fresh.');
     }
-    if (exchange.accountIds.some(accountId => !this.accounts().some(account => account.id === accountId))) throw new Error('An account in this change is no longer connected.');
+    if (exchange.accountIds.some(accountId => !this.accounts().some(account => account.id === accountId))) throw new UserFacingError('An account in this change is no longer connected.');
     const { held } = entry;
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(new Error('Mail action took too long.')), 300_000);
+    const timeout = setTimeout(() => controller.abort(new UserFacingError('Mail action took too long.')), 300_000);
     timeout.unref?.();
     const label = request.decision === 'approve' ? held.change.summary : request.decision === 'undo' ? `Undo: ${held.change.summary}` : `Cancel: ${held.change.summary}`;
     const run = this.beginRequest(request.requestId, request.chatId, controller, 'action', label, [...exchange.accountIds], exchange.id);
@@ -690,28 +699,28 @@ export class InboxAssistantService {
     const request = validateDraftRequest(value);
     this.assertIdle(request.chatId, request.requestId);
     const account = this.accounts().find(item => item.id === request.accountId);
-    if (!account) throw new Error('The sending account is no longer connected. Choose another account.');
+    if (!account) throw new UserFacingError('The sending account is no longer connected. Choose another account.');
     const origin = this.recoverChat(this.deps.history.load(request.chatId, { select: false }));
     const chat = { ...origin, exchanges: origin.exchanges.filter(exchange => !exchange.status || exchange.status === 'completed') };
-    if (!chat.exchanges.length) throw new Error('Ask Inbox Agent a question before drafting an email from this conversation.');
+    if (!chat.exchanges.length) throw new UserFacingError('Ask Inbox Agent a question before drafting an email from this conversation.');
     const requiredAccounts = new Set([request.accountId, ...chat.exchanges.flatMap(exchange => [
       ...exchange.accountIds, ...exchange.answer.sources.map(source => source.accountId),
     ])]);
     const assertAccounts = () => {
       const current = new Set(this.accounts().map(item => item.id));
       if ([...requiredAccounts].some(id => !current.has(id))) {
-        throw new Error('This conversation includes an account that is no longer connected. Reconnect it before drafting the whole conversation.');
+        throw new UserFacingError('This conversation includes an account that is no longer connected. Reconnect it before drafting the whole conversation.');
       }
     };
     assertAccounts();
     const exchangeIds = origin.exchanges.map(exchange => exchange.id);
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(new Error('Draft preparation took too long. Try again with shorter instructions.')), 300_000);
+    const timeout = setTimeout(() => controller.abort(new UserFacingError('Draft preparation took too long. Try again with shorter instructions.')), 300_000);
     timeout.unref?.();
     const generation = this.generations.get(request.chatId) ?? 0;
     const assertCurrent = () => {
       if (controller.signal.aborted || generation !== (this.generations.get(request.chatId) ?? 0)) {
-        throw controller.signal.reason instanceof Error ? controller.signal.reason : new Error('Draft preparation cancelled.');
+        throw controller.signal.reason instanceof Error ? controller.signal.reason : new UserFacingError('Draft preparation cancelled.');
       }
       assertAccounts();
     };
@@ -720,15 +729,15 @@ export class InboxAssistantService {
     try {
       report({ stage: 'context', status: 'done', message: 'Loaded this conversation for drafting', detail: `${chat.exchanges.length} conversation ${chat.exchanges.length === 1 ? 'message' : 'messages'} included.` });
       let availability: LocalCalendarAvailability | undefined;
-      if (request.meeting && !this.deps.calendar) throw new Error('The local calendar is unavailable. Open Calendar and try again.');
+      if (request.meeting && !this.deps.calendar) throw new UserFacingError('The local calendar is unavailable. Open Calendar and try again.');
       if (this.deps.calendar && (request.meeting || isMeetingDraft(chat, request.instructions ?? ''))) {
         const windows = meetingAvailabilityRequests(chat, request.instructions ?? '', this.deps.calendar.preferences(), request.meeting);
         if (windows?.length) {
           report({ stage: 'context', status: 'running', message: 'Checking your local calendar', detail: 'Checking busy events, working hours, buffers and timezone. Other calendar services and recipient availability are not connected yet.' });
           for (const window of windows) {
             const result = await waitForAbortableOperation(Promise.resolve(this.deps.calendar.availability(window)), controller.signal);
-            if (result.status !== 'ready') throw new Error('Choose at least one calendar that blocks availability in Calendar before preparing meeting times.');
-            if (availability && [...availability.calendarIds].sort().join('\n') !== [...result.calendarIds].sort().join('\n')) throw new Error('Your calendar selection changed. Please prepare the meeting draft again.');
+            if (result.status !== 'ready') throw new UserFacingError('Choose at least one calendar that blocks availability in Calendar before preparing meeting times.');
+            if (availability && [...availability.calendarIds].sort().join('\n') !== [...result.calendarIds].sort().join('\n')) throw new UserFacingError('Your calendar selection changed. Please prepare the meeting draft again.');
             availability = availability ? { ...availability, slots: [...availability.slots, ...result.slots] } : result;
             if (availability.slots.length >= 3) break;
           }
@@ -753,9 +762,9 @@ export class InboxAssistantService {
       }
       const current = this.deps.history.load(request.chatId, { select: false });
       if (current.exchanges.length !== exchangeIds.length || current.exchanges.some((exchange, index) => exchange.id !== exchangeIds[index])) {
-        throw new Error('This conversation changed while preparing the draft. Prepare a new draft from the updated conversation.');
+        throw new UserFacingError('This conversation changed while preparing the draft. Prepare a new draft from the updated conversation.');
       }
-      if (draft.chatId !== request.chatId || draft.accountId !== request.accountId) throw new Error('The email draft did not match the requested conversation and account.');
+      if (draft.chatId !== request.chatId || draft.accountId !== request.accountId) throw new UserFacingError('The email draft did not match the requested conversation and account.');
       assertCurrent();
       report({ stage: 'complete', status: 'done', message: 'Email draft ready', detail: 'Review recipients and content in the composer.' });
       run.record.draft = draft;
@@ -763,7 +772,7 @@ export class InboxAssistantService {
       return draft;
     } catch (error) {
       if (!controller.signal.aborted && generation === (this.generations.get(request.chatId) ?? 0)) {
-        report({ stage: 'complete', status: 'warning', message: 'Could not prepare this draft', detail: error instanceof Error ? error.message : 'Please try again.' });
+        report({ stage: 'complete', status: 'warning', message: 'Could not prepare this draft', detail: inboxAgentFailureMessage(error) });
       }
       this.settleRun(run, error);
       throw error;
@@ -779,13 +788,13 @@ export class InboxAssistantService {
     const known = this.accounts();
     const selected = request.accountIds.map(id => {
       const account = known.find(item => item.id === id);
-      if (!account) throw new Error('A selected account is no longer connected. Update the account selection and try again.');
+      if (!account) throw new UserFacingError('A selected account is no longer connected. Update the account selection and try again.');
       return account;
     });
     const origin = this.recoverChat(this.deps.history.load(request.chatId, { select: false }));
     const history = this.visibleExchanges(origin.exchanges).filter(exchange => !exchange.status || exchange.status === 'completed');
     if (request.previousExchangeId && !history.some(exchange => exchange.id === request.previousExchangeId)) {
-      throw new Error('The previous message does not belong to this chat or is no longer available.');
+      throw new UserFacingError('The previous message does not belong to this chat or is no longer available.');
     }
     // Search pinning (the planner keeps an earlier topic, people and sources)
     // only for what reads as a follow-up; the conversation itself goes to the
@@ -794,13 +803,13 @@ export class InboxAssistantService {
     const { historyContext } = context;
     const chatHistory = buildInboxAgentChatHistory(history, request);
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(Object.assign(new Error('Search took too long. Narrow the question or date range and try again.'), { code: 'ASSISTANT_TIMEOUT' })), 300_000);
+    const timeout = setTimeout(() => controller.abort(new UserFacingError('Search took too long. Narrow the question or date range and try again.', { code: 'ASSISTANT_TIMEOUT' })), 300_000);
     timeout.unref?.();
     const generation = this.generations.get(request.chatId) ?? 0;
     const assertCurrent = () => {
-      if (controller.signal.aborted || generation !== (this.generations.get(request.chatId) ?? 0)) throw controller.signal.reason instanceof Error ? controller.signal.reason : new Error('Search cancelled.');
+      if (controller.signal.aborted || generation !== (this.generations.get(request.chatId) ?? 0)) throw controller.signal.reason instanceof Error ? controller.signal.reason : new UserFacingError('Search cancelled.');
       const current = new Set(this.accounts().map(account => account.id));
-      if (request.accountIds.some(id => !current.has(id))) throw new Error('A selected account was disconnected during the search.');
+      if (request.accountIds.some(id => !current.has(id))) throw new UserFacingError('A selected account was disconnected during the search.');
     };
     const run = this.beginRequest(request.requestId, request.chatId, controller, 'question', request.question, request.accountIds, randomUUID());
     const report = (progress: InboxAssistantProgress) => this.reportRun(run, progress, onActivity);
@@ -908,7 +917,7 @@ export class InboxAssistantService {
       return this.settleRun(run, undefined, exchange)!;
     } catch (error) {
       if (!controller.signal.aborted && generation === (this.generations.get(request.chatId) ?? 0)) {
-        report({ stage: 'complete', status: 'warning', message: 'Could not finish this question', detail: error instanceof Error ? error.message : 'Please try again.' });
+        report({ stage: 'complete', status: 'warning', message: 'Could not finish this question', detail: inboxAgentFailureMessage(error) });
       }
       // Stopping is the user's choice. A run that broke records a failure, and
       // only its class.

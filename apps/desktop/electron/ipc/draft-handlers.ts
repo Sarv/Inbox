@@ -6,7 +6,7 @@
 
 import { basename } from 'path';
 
-import { folderLogLabel, emailContentHash, errorDiagnostic, resolveStandardFolder, createLogger, messageIdKey, withFolderSelected, expungeExactly, composeMime, outgoingPartProblem, usableUidValidity, UNSAVABLE_DRAFT_PART_MESSAGE } from '@sarvinbox/core';
+import { folderLogLabel, emailContentHash, errorDiagnostic, resolveStandardFolder, createLogger, messageIdKey, withFolderSelected, expungeExactly, composeMime, outgoingPartProblem, usableUidValidity, UNSAVABLE_DRAFT_PART_MESSAGE, UserFacingError } from '@sarvinbox/core';
 import { PGP_ENCRYPTED_PLACEHOLDER, PGP_FAILURE_MESSAGE } from '@sarvinbox/core/pgp';
 import { UPSERT_BODY_SQL, accountDraftRowSql, bodyLengthFromParam, cleanBodyExpression, rawBodyExpression, rawBodyForStorage, relocateBodyForInsert, writeImageLinks, writeThreadKey } from '@sarvinbox/storage-node';
 import { ipcMain, type IpcMainInvokeEvent } from 'electron';
@@ -20,20 +20,38 @@ import { logPgpFailure } from '../services/pgp-failure';
 import { encryptDraftMime } from '../services/pgp-outgoing';
 import { getPgpKeyring } from '../services/pgp-service';
 import { pokeReadModel } from '../services/read-model-poke';
-import { requireStorage, getCurrentAccountId, getAllAccountIds, getMainWindow, sendToWindow } from '../shared';
+import { requireStorage, getCurrentAccountId, getMainWindow, sendToWindow } from '../shared';
+import { ipcFailure } from '../utils/ipc-failure';
 
 import { decodeDraftAttachments, draftAttachmentColumns, draftMimeAttachments, type DecodedDraftAttachment, type DraftAttachment } from './draft-attachments';
 const logger = createLogger('draft-handlers');
 
+/** What a draft save / meeting-data read from anything but the main window's own frame is told. */
+export const CALENDAR_METADATA_WINDOW_ONLY_MESSAGE = 'Meeting draft data is available only to the main Sarv Inbox window.';
+
 function authorizeCalendarMetadata(event: IpcMainInvokeEvent): void {
   const window = getMainWindow();
-  if (!window || event.sender !== window.webContents || event.senderFrame !== window.webContents.mainFrame) throw new Error('Meeting draft data is available only to the main Sarv Inbox window.');
+  if (!window || event.sender !== window.webContents || event.senderFrame !== window.webContents.mainFrame) throw new UserFacingError(CALENDAR_METADATA_WINDOW_ONLY_MESSAGE);
 }
 
 function removeCalendarMetadata(db: any, owner: string | null, messageIds: string[]): void {
   try { deleteDraftCalendarAvailability(db, owner, messageIds); }
-  catch (error) { logger.warn('[Drafts] Could not remove local meeting draft metadata:', error instanceof Error ? error.message : 'Local metadata unavailable'); }
+  catch (error) { logger.warn('[Drafts] Could not remove local meeting draft metadata:', errorDiagnostic(error)); }
 }
+
+/**
+ * What a draft save answers (still `success: true`: the local copy is kept)
+ * when the server refused the APPEND. Fixed words, never the error's text: an
+ * ImapFlow command error carries the command it ran and the server's reply.
+ */
+export const DRAFT_SERVER_SAVE_FAILED_MESSAGE = 'The draft was saved on this computer, but not on the server yet.';
+
+/**
+ * What a draft discard answers (still `success: true`: the local rows are
+ * gone) when the server copy could not be deleted now; it is queued for retry
+ * when it can be.
+ */
+export const DRAFT_SERVER_DELETE_FAILED_MESSAGE = 'The draft was deleted on this computer, but its server copy could not be deleted yet.';
 
 /** A value a draft diagnostic line may carry: never text the user typed or mail held. */
 type DraftLogValue = string | number | boolean | null | undefined;
@@ -514,7 +532,7 @@ export async function saveDraftToIMAP(draft: {
       try {
         await seedAttachmentCache(owner, localRowId, attachments);
       } catch (err) {
-        logger.warn('[Drafts] Could not cache draft attachments locally:', err);
+        logger.warn('[Drafts] Could not cache draft attachments locally:', errorDiagnostic(err));
       }
     }
     // Tell the renderer NOW, not when the IMAP append resolves (~seconds) or the
@@ -522,7 +540,7 @@ export async function saveDraftToIMAP(draft: {
     // from the Drafts list until a later sync happened to reload it.
     try { sendToWindow('drafts:saved', { messageId, threadId: draft.threadId }); } catch { /* no window */ }
   } catch (err) {
-    logger.error('[Drafts] Local mirror write failed:', err);
+    logger.error('[Drafts] Local mirror write failed:', errorDiagnostic(err));
     // Non-fatal — IMAP save is still attempted below.
   }
 
@@ -559,7 +577,7 @@ export async function saveDraftToIMAP(draft: {
     // the server copy is missing. Logged as what it was, not its message: an
     // ImapFlow command error can carry the command it ran.
     logger.error('[Drafts] IMAP append failed (local copy kept):', errorDiagnostic(err));
-    return { success: true, folderPath, messageId, error: `IMAP append failed: ${err?.message || err}` };
+    return { success: true, folderPath, messageId, error: DRAFT_SERVER_SAVE_FAILED_MESSAGE };
   }
 
   return { success: true, folderPath, messageId };
@@ -685,7 +703,7 @@ export async function writeLocalDraftRow(storage: ReturnType<typeof requireStora
         (?, ?, ?, ?, ?, 1, '[]', 0, 0, '[]')
     `).run(threadId, row.subject || '', row.messageId, row.messageId, now);
   } catch (err) {
-    logger.warn('[Drafts] Thread upsert failed, insert may still succeed if row exists:', err);
+    logger.warn('[Drafts] Thread upsert failed, insert may still succeed if row exists:', errorDiagnostic(err));
   }
 
   const insertDraftRow = db.prepare(`
@@ -840,7 +858,7 @@ export async function deleteDraftsForThread(accountId: string | null | undefined
     deleteLocalDraftRows(db, draftSql, messageIds);
     removeCalendarMetadata(db, owner, messageIds);
   } catch (err) {
-    logger.error('[Drafts] send-cleanup local delete failed:', err);
+    logger.error('[Drafts] send-cleanup local delete failed:', errorDiagnostic(err));
   }
   pokeReadModel(storage);
   // 2. Tell the renderer to drop the row from any open view (Drafts list / thread).
@@ -863,8 +881,8 @@ export async function deleteDraftsForThread(accountId: string | null | undefined
     try {
       if (pool?.withConnection) await pool.withConnection(runDelete);
       else await runDelete(syncEngine.getClient());
-    } catch (error: any) {
-      logger.error('[Drafts] send-cleanup IMAP delete failed:', error?.message || error);
+    } catch (error) {
+      logger.error('[Drafts] send-cleanup IMAP delete failed:', errorDiagnostic(error));
     }
   });
 }
@@ -877,18 +895,9 @@ export function registerDraftHandlers(): void {
       const storage = await requireAccountStorage(owner);
       return { success: true, data: readDraftCalendarAvailability((storage as any).db, owner, messageId) };
     } catch (error) {
-      return { success: false, error: error instanceof Error ? error.message : 'The saved meeting draft could not be read.' };
-    }
-  });
-  // Get the drafts folder name
-  ipcMain.handle('drafts:get-folder', async (_event, accountId?: string) => {
-    try {
-      // Strict: another mailbox's Drafts path is not this account's answer.
-      const { storage } = await resolveNamedOrActiveAccountTarget(accountId);
-      const folderPath = await findDraftsFolderPath(storage);
-      return { success: true, data: folderPath };
-    } catch (error: any) {
-      return { success: false, error: error.message };
+      // The window-only and unavailable-account refusals keep their own
+      // sentences; anything else reads the fixed one (CASA 6.2.1).
+      return ipcFailure('drafts:get-calendar-availability', error, 'The saved meeting draft could not be read.');
     }
   });
 
@@ -919,9 +928,8 @@ export function registerDraftHandlers(): void {
       }
       if (draft.calendarAvailability !== undefined) authorizeCalendarMetadata(_event);
       return await saveDraftToIMAP(draft);
-    } catch (error: any) {
-      logger.error('[Drafts] Failed to save draft:', error);
-      return { success: false, error: error.message };
+    } catch (error) {
+      return ipcFailure('drafts:save', error, 'Could not save the draft.');
     }
   });
 
@@ -962,9 +970,8 @@ export function registerDraftHandlers(): void {
          LIMIT 1
       `).get(...messageIds);
       return { success: true, data: row || null };
-    } catch (error: any) {
-      logger.error('[Drafts] find-for-thread failed:', error);
-      return { success: false, error: error.message };
+    } catch (error) {
+      return ipcFailure('drafts:find-for-thread', error, 'Could not open the saved draft.');
     }
   });
 
@@ -999,8 +1006,8 @@ export function registerDraftHandlers(): void {
     try {
       resolved = await resolveNamedOrActiveAccountTarget(options.accountId);
     } catch (error) {
-      draftLog('delete:refused', { error: errorDiagnostic(error) });
-      return { success: false, error: (error as Error).message };
+      // An unavailable account keeps its own sentence (and code).
+      return ipcFailure('drafts:delete', error, 'Could not discard the draft.');
     }
     const { storage, syncEngine, accountId: owner } = resolved;
     draftLog('delete:resolved', {
@@ -1069,7 +1076,7 @@ export function registerDraftHandlers(): void {
         }
       }
     } catch (err) {
-      logger.error('[Drafts] Local draft cleanup failed:', err);
+      logger.error('[Drafts] Local draft cleanup failed:', errorDiagnostic(err));
       draftLog('delete:local:error', { error: errorDiagnostic(err) });
     }
     // Discarding a draft is the case the user sees: without this the row went
@@ -1191,7 +1198,7 @@ export function registerDraftHandlers(): void {
         ? await pool.withConnection(runDelete)
         : await runDelete(syncEngine.getClient()); // fallback: no pool
       return result;
-    } catch (error: any) {
+    } catch (error) {
       // The error's class and code only: an ImapFlow command error carries the
       // command it ran, and the subject-only fallback's SEARCH names the
       // draft's subject.
@@ -1200,107 +1207,9 @@ export function registerDraftHandlers(): void {
       // a durable retry the server copy would re-sync as a brand-new draft.
       const queued = await queueServerDelete('imap delete failed');
       draftLog('delete:imap:error', { error: errorDiagnostic(error), queued });
-      return { success: true, imap: false, queued, error: error.message };
+      return { success: true, imap: false, queued, error: DRAFT_SERVER_DELETE_FAILED_MESSAGE };
     }
     });
-  });
-
-  // Bulk-remove drafts in a date window across ALL accounts (or one) — local rows
-  // AND server copies (pooled connection + Message-ID→UID scan), so they don't
-  // re-sync back. Used to clean out accumulated test-junk drafts.
-  ipcMain.handle('drafts:cleanup', async (_event, opts: { sinceMs?: number; beforeMs?: number; accountId?: string }) => {
-    const results: any[] = [];
-    const accountIds = opts.accountId ? [opts.accountId] : (getAllAccountIds() || []);
-    const targets = accountIds.length ? accountIds : [undefined as any];
-    for (const accountId of targets) {
-      try {
-        // Strict: a named account that cannot be resolved is reported as that
-        // account's error below — never a sweep of the ACTIVE account's drafts.
-        const { storage, syncEngine, accountId: owner } = await resolveNamedOrActiveAccountTarget(accountId);
-        const db = (storage as any).db;
-        if (!db?.prepare) continue;
-
-        // The ONE draft predicate — the sweep must never take a Sent copy
-        // that kept a stale `|draft|` tag. Throws on an unreadable folders
-        // table, which fails this account's sweep rather than guessing.
-        const draftTag = accountDraftRowSql(db, 'emails');
-        // Rows' UIDs only where they are UIDs in this folder (DRAFT_ROW_COLUMNS),
-        // and only in the UID space they were stored under (read just before them).
-        const draftsPath = await findDraftsFolderPath(storage);
-        const draftsUidValidity = storedDraftsUidValidity(db, draftsPath);
-        const clauses = [draftTag];
-        const params: any[] = [];
-        if (opts.sinceMs) { clauses.push('date >= ?'); params.push(Math.floor(opts.sinceMs / 1000)); }
-        if (opts.beforeMs) { clauses.push('date < ?'); params.push(Math.floor(opts.beforeMs / 1000)); }
-        // Also always sweep orphan rows already flagged \Deleted (|deleted|) —
-        // leftovers from a prior mark-then-expunge race; the server no longer has
-        // them, so they're safe to remove regardless of date.
-        const where = `(${clauses.join(' AND ')}) OR (${draftTag} AND instr(tags,'|deleted|')>0)`;
-        const rows = db.prepare(
-          `SELECT ${DRAFT_ROW_COLUMNS} FROM emails WHERE ${where}`,
-        ).all(draftsPath, ...params) as DraftDeleteRow[];
-
-        // Local delete — the drafts selected, and only while they are drafts.
-        if (rows.length > 0) {
-          deleteLocalDraftRows(db, draftTag, rows.map((r) => r.message_id));
-          removeCalendarMetadata(db, owner, rows.map(row => row.message_id));
-          pokeReadModel(storage);
-        }
-
-        // Server delete on a pooled connection. Runs even when no local rows
-        // matched, because the server Drafts folder holds copies that were never
-        // synced locally (the accumulated test junk). We find what to delete two
-        // ways: (a) the local rows' message-ids/uids, and (b) a server-side date
-        // SEARCH (SINCE/BEFORE) on the Drafts folder — INTERNALDATE search is
-        // reliable (unlike HEADER MESSAGE-ID), so it catches server-only drafts
-        // in the window while leaving older real drafts untouched.
-        let imapDeleted = 0;
-        if (syncEngine?.isConnected()) {
-          const folderPath = draftsPath;
-          const pool = (syncEngine as any).connectionPool;
-          if (folderPath && pool?.withConnection) {
-            await serializeDraftImap(() => pool.withConnection(async (conn: any) => {
-              // One section — the date SEARCH's UIDs are only valid in the
-              // mailbox that produced them, and the EXPUNGE follows them.
-              await withFolderSelected(conn, folderPath, async () => {
-                const uids = new Set<number>();
-
-                // (a) locally-known copies
-                if (rows.length > 0) {
-                  const resolved = await resolveDraftServerUids(conn, draftRowsForLiveSpace(conn, rows, draftsUidValidity).rows);
-                  resolved.uids.forEach((u) => uids.add(u));
-                }
-
-                // (b) server-only copies, by INTERNALDATE window
-                if (opts.sinceMs || opts.beforeMs) {
-                  const crit: any = {};
-                  if (opts.sinceMs) crit.since = new Date(opts.sinceMs);
-                  if (opts.beforeMs) crit.before = new Date(opts.beforeMs);
-                  try {
-                    const dateUids = await conn.search(crit);
-                    (dateUids || []).forEach((u: number) => uids.add(u));
-                  } catch (e) {
-                    draftLog('cleanup:datesearch:error', { error: errorDiagnostic(e) });
-                  }
-                }
-
-                if (uids.size > 0) {
-                  await deleteDraftUids(conn, [...uids], folderPath);
-                  imapDeleted = uids.size;
-                }
-              });
-            }));
-          }
-        }
-        const r = { accountId, dbFile: dbFileOf(storage), localDeleted: rows.length, imapDeleted };
-        draftLog('cleanup', { dbFile: r.dbFile, localDeleted: rows.length, imapDeleted });
-        results.push(r);
-      } catch (e: any) {
-        draftLog('cleanup:error', { error: errorDiagnostic(e) });
-        results.push({ accountId, error: e?.message || String(e) });
-      }
-    }
-    return { success: true, results };
   });
 
   // TEMP: let the renderer append to the same debug log so one file captures the

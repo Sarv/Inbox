@@ -211,6 +211,10 @@ function coreSubpathAliases(desktopDir: string): Record<string, string> {
     // and nothing it was working on, so a renderer catch can log a provider or
     // parse failure without the mail text its message quotes.
     '@sarvinbox/core/error-diagnostic': resolve(desktopDir, '../../packages/core/src/utils/error-diagnostic.ts'),
+    // Pure (zero imports) — the stable codes an IPC failure answer carries
+    // (CASA 6.2.1), so the window branches on the same code main sends
+    // instead of reading the words of an error.
+    '@sarvinbox/core/user-facing-error': resolve(desktopDir, '../../packages/core/src/utils/user-facing-error.ts'),
     // Pure (provider registry, IMAP presets, and the logger and error-class-name
     // the registry uses) — where a Sarv token may be sent, so the Blocklists tab
     // warns about the same reputation address main refuses.

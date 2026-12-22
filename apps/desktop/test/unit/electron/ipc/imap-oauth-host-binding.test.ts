@@ -152,6 +152,11 @@ describe('imap:probeCredentials', () => {
     expect(h.getToken).toHaveBeenCalledWith('gmail', 'me@gmail.com', 'imap', 'imap.evil.example');
     expect(res.success).toBe(false);
     expect(h.probeConnect).not.toHaveBeenCalled();
+    // CASA 6.2.1. Breaks: the form says "the server did not accept the sign-in"
+    // (and sends the user to sign in again) though nothing was contacted, or
+    // the refusal's own text, with the host the window sent, comes back.
+    expect(res).toMatchObject({ code: 'TOKEN_DESTINATION_REFUSED', error: expect.stringContaining('stopped before contacting the server') });
+    expect(JSON.stringify(res)).not.toContain('evil.example');
   });
 
   // Breaks (item 4): adding an account. accounts:setActive opens a database for
@@ -237,6 +242,31 @@ describe('imap:connect', () => {
     expect(res.success).toBe(false);
     expect(h.engine.connect).not.toHaveBeenCalled();
     expect(h.probeConnect).not.toHaveBeenCalled();
+  });
+});
+
+// The self-heal's probe on the account's OWN provider server. Changed
+// deliberately (CASA 6.2.1): the probe's answer no longer carries the server's
+// words, so the heal reads its AUTH_REFUSED code instead of matching the text.
+// Breaks: a token the server refuses no longer falls back to the account's
+// own vaulted password (the mailbox goes stale), or — worse — a network blip
+// during the probe downgrades a working OAuth account to its password.
+describe('imap:connect — the self-heal reads the probe\'s code', () => {
+  const OWN_PW = { password: 'app-pw', host: 'imap.gmail.com', allowInsecureTLS: false, allowPlaintext: false };
+
+  it('falls back to the vaulted password when the server refuses the token', async () => {
+    h.getAccountSecrets.mockResolvedValue({ imap: OWN_PW });
+    h.probeConnect.mockRejectedValueOnce(new Error('AUTHENTICATIONFAILED Invalid credentials'));
+    await h.handlers.get('imap:connect')!({}, GMAIL, GMAIL_ID);
+    expect(h.engine.connect).toHaveBeenCalledWith(expect.objectContaining({ authMethod: 'password', password: 'app-pw', accessToken: undefined }));
+  });
+
+  it('keeps OAuth when the probe fails for any other reason', async () => {
+    h.getAccountSecrets.mockResolvedValue({ imap: OWN_PW });
+    h.probeConnect.mockRejectedValueOnce(Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET' }));
+    await h.handlers.get('imap:connect')!({}, GMAIL, GMAIL_ID);
+    expect(h.engine.connect).toHaveBeenCalledWith(expect.objectContaining({ authMethod: 'oauth2', accessToken: 'gmail-token' }));
+    expect(h.engine.connect).not.toHaveBeenCalledWith(expect.objectContaining({ password: 'app-pw' }));
   });
 });
 

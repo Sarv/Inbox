@@ -61,6 +61,7 @@ import {
   normalizeAccount,
   pickAccountColor,
   removeAccount,
+  resetUnvaultedSecretsForTest,
   resolveFolderTotal,
   SECTION_RELOAD_MAX_ITEMS,
   sectionDataSignature,
@@ -69,9 +70,11 @@ import {
   saveActiveAccountId,
   saveCredentials,
   saveQuotaCache,
+  saveSecretToVault,
   saveSmtpConfigured,
   saveSmtpCredentials,
   saveViewMode,
+  isSignInRefused,
   setupAICategorizationListeners,
   stripSecrets,
   upsertAccount,
@@ -136,6 +139,7 @@ const consoleSpies = {} as Record<ConsoleLevel, ReturnType<typeof spyOnConsole>>
 beforeEach(() => {
   installLocalStorage();
   installElectronAPI();
+  resetUnvaultedSecretsForTest();
   vi.clearAllMocks();
   vi.mocked(getDefaultProvider).mockReturnValue(null as unknown as never);
   // helpers.ts logs through raw console.* — silence it so the reporter stays
@@ -152,6 +156,46 @@ afterEach(() => {
 });
 
 // ───────────────────────────── page sizing ─────────────────────────────────
+
+// What breaks if this fails: a refused password or a revoked sign-in at
+// startup no longer raises the re-authentication prompt (the user just sees
+// mail stop arriving), or a network blip raises it and the user is asked to
+// sign in again for nothing. Main answers fixed sentences since CASA 6.2.1, so
+// the old match on the error's words ("invalid credentials", "invalid_grant")
+// would never fire again; App.tsx asks this instead, by main's code.
+describe('isSignInRefused', () => {
+  it('is true for the AUTH_REFUSED code a failed connect carries', () => {
+    const error = Object.assign(new Error('The server did not accept the sign-in. Check the password, or sign in to the account again.'), { code: 'AUTH_REFUSED' });
+    expect(isSignInRefused(error)).toBe(true);
+  });
+
+  it('is false for a network failure, a security refusal or no code at all', () => {
+    expect(isSignInRefused(Object.assign(new Error('x'), { code: 'NETWORK_UNREACHABLE' }))).toBe(false);
+    expect(isSignInRefused(Object.assign(new Error('x'), { code: 'CERTIFICATE_UNTRUSTED' }))).toBe(false);
+    expect(isSignInRefused(new Error('x'))).toBe(false);
+  });
+
+  // A sign-in kept from a server that is not its provider's: terminal, but a
+  // host problem. Breaks: App.tsx flags re-authentication for it, and its
+  // recovery connect deletes main's saved last-good config on a server-name
+  // problem that signing in again cannot fix.
+  it('is false for a sign-in refused for the server it was going to (TOKEN_DESTINATION_REFUSED)', () => {
+    expect(isSignInRefused(Object.assign(new Error('x'), { code: 'TOKEN_DESTINATION_REFUSED' }))).toBe(false);
+  });
+
+  // The words alone are not the signal any more: an uncoded error that SAYS
+  // "invalid credentials" (a stale main, a test double) is not a refusal.
+  it('does not take the words for the code', () => {
+    expect(isSignInRefused(new Error('AUTHENTICATIONFAILED Invalid credentials (Failure)'))).toBe(false);
+    expect(isSignInRefused(new Error('invalid_grant'))).toBe(false);
+  });
+
+  it('is false for things that are not errors', () => {
+    expect(isSignInRefused(undefined)).toBe(false);
+    expect(isSignInRefused(null)).toBe(false);
+    expect(isSignInRefused('AUTH_REFUSED')).toBe(false);
+  });
+});
 
 describe('page size selection', () => {
   // A mismatch between the initial load, the Paginator label and prev/next is
@@ -793,11 +837,285 @@ describe('migrateCredentialsToVault', () => {
     await expect(migrateCredentialsToVault(null as unknown as StoredAccount[])).resolves.toBeUndefined();
   });
 
+  // CASA 3.1.4: main vaults a secret only for a configured account. Breaks: a
+  // gone account's plaintext stays in localStorage and the migration retries
+  // (and is refused) at every launch; or a refusal that is not settled (an
+  // unreadable registry) discards the only copy of a live account's password.
+  describe('an account main does not have configured', () => {
+    const notConfigured = { success: false, error: 'The password could not be saved for this account.', code: 'ACCOUNT_UNAVAILABLE' };
+
+    it('discards a legacy secret once main refused every id it may be registered as', async () => {
+      const set = vi.fn().mockResolvedValue(notConfigured);
+      installElectronAPI({ secureCreds: { set } });
+      localStorage.setItem('sarvinbox-credentials', JSON.stringify({ host: 'imap.gone.com', username: 'g@gone.com', password: 'gone-pw' }));
+      localStorage.setItem('sarvinbox-smtp-credentials', JSON.stringify({ host: 'smtp.gone.com', username: 'g@gone.com', password: 'gone-smtp' }));
+
+      await migrateCredentialsToVault([]);
+
+      expect(set.mock.calls.map(([id]) => id)).toEqual([accountIdFor('g@gone.com', 'imap.gone.com'), accountIdFor('g@gone.com')]);
+      expect(localStorage.getItem('sarvinbox-credentials')).not.toContain('gone-pw');
+      expect(localStorage.getItem('sarvinbox-smtp-credentials')).not.toContain('gone-smtp');
+    });
+
+    it('files a secret under the next id main has configured (a legacy id mapped to its current one)', async () => {
+      const set = vi.fn().mockResolvedValueOnce(notConfigured).mockResolvedValueOnce({ success: true });
+      installElectronAPI({ secureCreds: { set } });
+      const legacyRow = account({ id: 'acct-a-x-com', imapConfig: { host: 'imap.x.com', username: 'a@x.com', password: 'row-pw' } });
+
+      await migrateCredentialsToVault([legacyRow]);
+
+      expect(set.mock.calls.map(([id]) => id)).toEqual(['acct-a-x-com', accountIdFor('a@x.com', 'imap.x.com')]);
+      expect(localStorage.getItem('sarvinbox-accounts')).not.toContain('row-pw');
+    });
+
+    // R4 review, finding 1. Breaks: a legacy password whose login is not the
+    // address (`jdoe` for jdoe@corp.example) is offered only under ids main
+    // does not list, every one is refused as "not configured", and the only
+    // copy of a live account's password is discarded at startup.
+    it.each([
+      ['an address-and-server id', accountIdFor('jdoe@corp.example', 'imap.corp.example')],
+      ['a host-less legacy id', accountIdFor('jdoe@corp.example')],
+    ])('files a legacy secret whose login is not the address under its owner\'s %s', async (_kind, ownerId) => {
+      const set = vi.fn(async (id: string) => (id === ownerId ? { success: true } : notConfigured));
+      installElectronAPI({ secureCreds: { set } });
+      localStorage.setItem('sarvinbox-credentials', JSON.stringify({ host: 'imap.corp.example', username: 'jdoe', password: 'only-copy' }));
+      const owner = account({ id: ownerId, email: 'jdoe@corp.example', imapConfig: { host: 'imap.corp.example', username: 'jdoe' } });
+
+      await migrateCredentialsToVault([owner]);
+
+      // The owner's own id is offered first, and accepted.
+      expect(set).toHaveBeenCalledTimes(1);
+      expect(set).toHaveBeenCalledWith(ownerId, { imap: { password: 'only-copy', host: 'imap.corp.example', ...STRICT }, smtp: undefined });
+      // Stripped only because the vault now holds it.
+      expect(localStorage.getItem('sarvinbox-credentials')).not.toContain('only-copy');
+    });
+
+    // The same lookup must not hand the legacy entry to an account on another
+    // server. Breaks: one account's password is filed under another's id.
+    it('does not file a legacy secret under an account with the same login on another server', async () => {
+      const set = vi.fn().mockResolvedValue(notConfigured);
+      installElectronAPI({ secureCreds: { set } });
+      localStorage.setItem('sarvinbox-credentials', JSON.stringify({ host: 'imap.corp.example', username: 'jdoe', password: 'pw' }));
+      const elsewhere = account({ id: 'acct-other', email: 'jdoe@other.example', imapConfig: { host: 'imap.other.example', username: 'jdoe' } });
+
+      await migrateCredentialsToVault([elsewhere]);
+
+      expect(set.mock.calls.map(([id]) => id)).not.toContain('acct-other');
+    });
+
+    it('keeps ALL plaintext when a refusal is not settled (the registry could not be read)', async () => {
+      // An unreadable registry answers with no code: the account may well exist.
+      const set = vi.fn().mockResolvedValueOnce(notConfigured).mockResolvedValueOnce({ success: false, error: 'The password could not be saved.' });
+      installElectronAPI({ secureCreds: { set } });
+      localStorage.setItem('sarvinbox-credentials', JSON.stringify({ host: 'imap.x.com', username: 'a@x.com', password: 'keep-pw' }));
+
+      await migrateCredentialsToVault([]);
+
+      expect(localStorage.getItem('sarvinbox-credentials')).toContain('keep-pw');
+    });
+
+    it('keeps a gone account\'s plaintext too while another account\'s write failed', async () => {
+      const set = vi.fn(async (id: string) => (id.startsWith('acct-gone') ? notConfigured : { success: false }));
+      installElectronAPI({ secureCreds: { set } });
+      const rows = [
+        account({ id: 'acct-gone', imapConfig: { host: 'imap.gone.com', username: 'gone@x.com', password: 'gone-pw' } }),
+        account({ id: 'acct-live', imapConfig: { host: 'imap.live.com', username: 'live@x.com', password: 'live-pw' } }),
+      ];
+      localStorage.setItem('sarvinbox-accounts', JSON.stringify(rows));
+
+      await migrateCredentialsToVault(rows);
+
+      expect(localStorage.getItem('sarvinbox-accounts')).toContain('live-pw');
+      expect(localStorage.getItem('sarvinbox-accounts')).toContain('gone-pw');
+    });
+  });
+
   it('treats a THROWING vault write the same as a failure', async () => {
     installElectronAPI({ secureCreds: { set: vi.fn().mockRejectedValue(new Error('keychain locked')) } });
     localStorage.setItem('sarvinbox-accounts', JSON.stringify([{ id: 'x', imapConfig: { password: 'still-here' } }]));
     await migrateCredentialsToVault([account({ imapConfig: { host: 'h', username: 'u', password: 'pw' } })]);
     expect(localStorage.getItem('sarvinbox-accounts')).toContain('still-here');
+  });
+});
+
+// R4 review, finding 2. A vault write main answers `{ success: false }` must
+// read as refused, never as saved, and a plaintext copy an older build left on
+// disk must survive until a write of it is accepted. Breaks: the caller strips
+// the only copy after a refusal, so the password is saved nowhere and the next
+// launch asks for it with nothing said.
+describe('saveSecretToVault', () => {
+  const imapConfig = { host: 'imap.x.com', username: 'a@x.com', password: 'typed-pw' };
+
+  it('sends the secret with its host and answers saved', async () => {
+    const set = vi.fn().mockResolvedValue({ success: true });
+    installElectronAPI({ secureCreds: { set } });
+    await expect(saveSecretToVault('acct-1', 'imap', imapConfig)).resolves.toEqual({ status: 'saved' });
+    expect(set).toHaveBeenCalledExactlyOnceWith('acct-1', { imap: { password: 'typed-pw', host: 'imap.x.com', ...STRICT } });
+  });
+
+  it.each([
+    ['not configured (settled)', { success: false, error: 'The password could not be saved for this account.', code: 'ACCOUNT_UNAVAILABLE' }],
+    ['an unreadable registry (no code)', { success: false, error: 'The password could not be saved.' }],
+    ['no answer at all', undefined],
+  ])('reads %s as refused, carrying main\'s answer', async (_case, answer) => {
+    installElectronAPI({ secureCreds: { set: vi.fn().mockResolvedValue(answer) } });
+    await expect(saveSecretToVault('acct-1', 'smtp', imapConfig)).resolves.toEqual({
+      status: 'refused', error: (answer as { error?: string } | undefined)?.error, code: (answer as { code?: string } | undefined)?.code,
+    });
+  });
+
+  it('reads a throwing call as refused', async () => {
+    installElectronAPI({ secureCreds: { set: vi.fn().mockRejectedValue(new Error('IPC down')) } });
+    await expect(saveSecretToVault('acct-1', 'imap', imapConfig)).resolves.toEqual({ status: 'refused' });
+  });
+
+  it('sends nothing for a config without a secret (a saved, stripped account)', async () => {
+    const set = vi.fn();
+    installElectronAPI({ secureCreds: { set } });
+    await expect(saveSecretToVault('acct-1', 'imap', { host: 'imap.x.com', username: 'a@x.com' })).resolves.toEqual({ status: 'nothing' });
+    expect(set).not.toHaveBeenCalled();
+  });
+
+  describe('a plaintext copy whose vault write was refused', () => {
+    const row = account({ imapConfig: { host: 'imap.x.com', username: 'a@x.com', password: 'old-build-pw' } });
+
+    it('stays on disk through later account-list writes, and goes once the vault takes it', async () => {
+      const set = vi.fn().mockResolvedValueOnce({ success: false }).mockResolvedValue({ success: true });
+      installElectronAPI({ secureCreds: { set } });
+      localStorage.setItem('sarvinbox-accounts', JSON.stringify([row]));
+      await migrateCredentialsToVault([row]);
+      // A connect, a colour change … rewrites the list (stripped in memory).
+      saveAccounts([{ ...row, color: '#000000', imapConfig: { host: 'imap.x.com', username: 'a@x.com' } }]);
+      const kept = JSON.parse(localStorage.getItem('sarvinbox-accounts')!);
+      expect(kept[0].imapConfig.password).toBe('old-build-pw');
+      expect(kept[0].color).toBe('#000000');
+
+      // Re-run: the next save of this account is accepted, so the copy may go.
+      await expect(saveSecretToVault(row.id, 'imap', { host: 'imap.x.com', username: 'a@x.com', password: 'typed-pw' })).resolves.toEqual({ status: 'saved' });
+      saveAccounts([row]);
+      expect(localStorage.getItem('sarvinbox-accounts')).not.toContain('old-build-pw');
+    });
+
+    // The plaintext copy is kept only from DISK: a password typed now is never written.
+    it('never writes a password typed this session, even while its save is refused', async () => {
+      installElectronAPI({ secureCreds: { set: vi.fn().mockResolvedValue({ success: false }) } });
+      const fresh = account({ id: 'acct-new', imapConfig: { host: 'imap.x.com', username: 'a@x.com' } });
+      localStorage.setItem('sarvinbox-accounts', JSON.stringify([fresh]));
+      await saveSecretToVault('acct-new', 'imap', { host: 'imap.x.com', username: 'a@x.com', password: 'typed-pw' });
+      saveAccounts([{ ...fresh, imapConfig: { host: 'imap.x.com', username: 'a@x.com', password: 'typed-pw' } }]);
+      expect(localStorage.getItem('sarvinbox-accounts')).not.toContain('typed-pw');
+    });
+
+    // Multi-account: only the refused account's copy is kept.
+    it('keeps only the refused account\'s copy, and never sends it to main\'s registry', async () => {
+      const other = account({ id: 'acct-other', imapConfig: { host: 'imap.y.com', username: 'b@y.com', password: 'other-pw' } });
+      const set = vi.fn(async (id: string) => (id === row.id ? { success: false } : { success: true }));
+      const save = vi.fn().mockResolvedValue({ success: true });
+      installElectronAPI({ secureCreds: { set }, accounts: { save } });
+      localStorage.setItem('sarvinbox-accounts', JSON.stringify([row, other]));
+      await migrateCredentialsToVault([row, other]);
+      saveAccounts([row, other]);
+      const stored = localStorage.getItem('sarvinbox-accounts')!;
+      expect(stored).toContain('old-build-pw');
+      expect(stored).not.toContain('other-pw');
+      expect(JSON.stringify(save.mock.calls)).not.toMatch(/old-build-pw|other-pw/);
+    });
+
+    it('keeps the legacy single-account key until the vault takes that same login', async () => {
+      installElectronAPI({ secureCreds: { set: vi.fn().mockResolvedValue({ success: false }) } });
+      localStorage.setItem('sarvinbox-credentials', JSON.stringify({ host: 'imap.x.com', username: 'a@x.com', password: 'legacy-pw' }));
+      await migrateCredentialsToVault([]);
+
+      // Another login, or this one unsaved: the legacy entry stays as it was.
+      saveCredentials({ host: 'imap.y.com', username: 'b@y.com' });
+      saveCredentials({ host: 'imap.x.com', username: 'a@x.com', password: 'typed-pw' });
+      expect(localStorage.getItem('sarvinbox-credentials')).toContain('legacy-pw');
+      expect(localStorage.getItem('sarvinbox-credentials')).not.toContain('typed-pw');
+
+      // Saved under the account: the legacy copy is released and stripped.
+      saveCredentials({ host: 'IMAP.x.com', username: 'A@x.com', password: 'typed-pw' }, { vaulted: true });
+      expect(localStorage.getItem('sarvinbox-credentials')).not.toMatch(/legacy-pw|typed-pw/);
+      saveCredentials({ host: 'imap.y.com', username: 'b@y.com' });
+      expect(loadSavedCredentials()).toEqual({ host: 'imap.y.com', username: 'b@y.com' });
+    });
+
+    it('keeps the legacy sending key the same way', async () => {
+      // A throw (a locked keychain) is refused like an answer; the legacy SMTP
+      // secret is vaulted together with the legacy IMAP one.
+      installElectronAPI({ secureCreds: { set: vi.fn().mockRejectedValue(new Error('keychain locked')) } });
+      localStorage.setItem('sarvinbox-credentials', JSON.stringify({ host: 'imap.x.com', username: 'a@x.com', password: 'legacy-pw' }));
+      localStorage.setItem('sarvinbox-smtp-credentials', JSON.stringify({ host: 'smtp.x.com', port: 465, secure: true, username: 'a@x.com', password: 'legacy-smtp' }));
+      await migrateCredentialsToVault([]);
+      saveSmtpCredentials({ host: 'smtp.x.com', port: 465, secure: true, username: 'a@x.com', password: 'typed' });
+      expect(localStorage.getItem('sarvinbox-smtp-credentials')).toContain('legacy-smtp');
+      saveSmtpCredentials({ host: 'smtp.x.com', port: 465, secure: true, username: 'a@x.com', password: 'typed' }, { vaulted: true });
+      expect(localStorage.getItem('sarvinbox-smtp-credentials')).not.toMatch(/legacy-smtp|typed/);
+    });
+
+    // R4 follow-up (4d): the clear an add, a switch, a disconnect or a rolled-
+    // back add runs follows the same rule. Breaks: switching to an account with
+    // no sending set up (or adding one) deletes the only copy of an older
+    // build's password whose vault write was refused this session.
+    describe('the legacy keys are not cleared from under it', () => {
+      const legacyImap = { host: 'imap.x.com', username: 'a@x.com', password: 'legacy-pw' };
+      const legacySmtp = { host: 'smtp.x.com', port: 465, secure: true, username: 'a@x.com', password: 'legacy-smtp' };
+      const refuse = async (answer: Promise<unknown> = Promise.resolve({ success: false })) => {
+        installElectronAPI({ secureCreds: { set: vi.fn(() => answer) } });
+        localStorage.setItem('sarvinbox-credentials', JSON.stringify(legacyImap));
+        localStorage.setItem('sarvinbox-smtp-credentials', JSON.stringify(legacySmtp));
+        await migrateCredentialsToVault([]);
+      };
+
+      // Permanent refusal (no code) and transient (a throw: keychain locked).
+      it.each([
+        ['an uncoded refusal', () => Promise.resolve({ success: false })],
+        ['a throwing write', () => Promise.reject(new Error('keychain locked'))],
+      ])('keeps both keys after %s', async (_case, answer) => {
+        await refuse(answer());
+        clearCredentials();
+        clearSmtpCredentials();
+        expect(localStorage.getItem('sarvinbox-credentials')).toContain('legacy-pw');
+        expect(localStorage.getItem('sarvinbox-smtp-credentials')).toContain('legacy-smtp');
+      });
+
+      // Deleting THAT login (its account, its sending) still removes it, and
+      // only it: another login named is not this one.
+      it('removes a key only when its own login is the one being deleted', async () => {
+        await refuse();
+        clearSmtpCredentials({ forget: { host: 'smtp.y.com', username: 'b@y.com' } });
+        expect(localStorage.getItem('sarvinbox-smtp-credentials')).toContain('legacy-smtp');
+        clearSmtpCredentials({ forget: { host: 'SMTP.x.com', username: 'A@x.com' } });
+        expect(localStorage.getItem('sarvinbox-smtp-credentials')).toBeNull();
+        clearCredentials({ forget: 'any' });
+        expect(localStorage.getItem('sarvinbox-credentials')).toBeNull();
+      });
+
+      // Idempotent re-run: once deleted on purpose, nothing is held for it, so
+      // a later login written there and cleared is cleared normally.
+      it('holds nothing more once the copy was deleted on purpose', async () => {
+        await refuse();
+        clearCredentials({ forget: 'any' });
+        saveCredentials({ host: 'imap.y.com', username: 'b@y.com', password: 'typed-pw' });
+        clearCredentials();
+        expect(localStorage.getItem('sarvinbox-credentials')).toBeNull();
+      });
+
+      // Account removal is a deletion: with no account left, both go.
+      it('goes with the last account removed', async () => {
+        await refuse();
+        forgetLegacySecretsFor(account({ imapConfig: { host: 'imap.x.com', username: 'a@x.com' } }), []);
+        expect(localStorage.getItem('sarvinbox-credentials')).toBeNull();
+        expect(localStorage.getItem('sarvinbox-smtp-credentials')).toBeNull();
+      });
+
+      // Nothing refused: the clear is the plain clear it always was.
+      it('clears as before when no vault write was refused', async () => {
+        await refuse(Promise.resolve({ success: true }));
+        localStorage.setItem('sarvinbox-credentials', JSON.stringify(legacyImap));
+        clearCredentials();
+        expect(localStorage.getItem('sarvinbox-credentials')).toBeNull();
+      });
+    });
   });
 });
 

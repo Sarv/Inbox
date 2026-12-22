@@ -1,6 +1,7 @@
+import { isUserFacingError } from '@sarvinbox/core';
 import { describe, expect, it, vi } from 'vitest';
 
-import { ScannerError, ScannerTransport, consentFingerprint, scanFailureReason, scannerOrigin, validateCapabilities, validateEngine } from '../../../../electron/services/antivirus-transport';
+import { ScannerError, ScannerTransport, consentFingerprint, scanFailureReason, scannerOrigin, underlyingCause, validateCapabilities, validateEngine } from '../../../../electron/services/antivirus-transport';
 
 const now = Date.now();
 const capabilities = () => ({
@@ -106,8 +107,24 @@ describe('scanner failure reasons', () => {
   it('keeps a connection failure’s cause for the log, never in the message', async () => {
     const cause = Object.assign(new TypeError('fetch failed for synthetic-test-key'), { code: 'ECONNREFUSED' });
     const error = await caught(failing(() => { throw cause; }).request('/v1/scanner-capabilities'));
-    expect(error).toMatchObject({ reason: 'unreachable', message: 'The scanner connection failed or timed out.', cause });
+    // Changed deliberately (CASA 6.2.1): a ScannerError is now a UserFacingError,
+    // which carries no `cause` object (its message could name the host); the
+    // cause is kept as the one log token the scan log used it for.
+    expect(error).toMatchObject({ reason: 'unreachable', message: 'The scanner connection failed or timed out.', underlying: 'ECONNREFUSED' });
+    expect((error as { cause?: unknown }).cause).toBeUndefined();
+    expect(isUserFacingError(error)).toBe(true);
+    expect(JSON.stringify(error)).not.toContain('synthetic-test-key');
     expect((error as ScannerError).status).toBeUndefined();
+  });
+
+  // The log token of a nested cause (fetch failed → ECONNREFUSED), of a
+  // ScannerError wrapping another, and of a cause with no code (its class).
+  it('reduces a cause to one log token, never its message', () => {
+    const nested = Object.assign(new TypeError('fetch failed'), { cause: Object.assign(new Error('connect sentinel'), { code: 'ECONNREFUSED' }) });
+    expect(underlyingCause(nested)).toBe('ECONNREFUSED');
+    expect(underlyingCause(new ScannerError('x', 'unreachable', { cause: nested }))).toBe('ECONNREFUSED');
+    expect(underlyingCause(new RangeError('sentinel'))).toBe('RangeError');
+    expect(new ScannerError('x', 'scanner-error').underlying).toBeUndefined();
   });
 
   // Breaks: a certificate that fails verification, or a scanner that redirects the credential-bearing

@@ -1,9 +1,10 @@
 import { randomUUID } from 'node:crypto';
 
+import { UserFacingError } from '@sarvinbox/core';
 import type Database from 'better-sqlite3';
 
 import type { LocalCalendar, LocalCalendarAvailability, LocalCalendarAvailabilityRequest, LocalCalendarEvent, LocalCalendarEventInput, LocalCalendarOccurrence, LocalCalendarPreferences, LocalCalendarRange, LocalCalendarSnapshot } from '../../src/types/local-calendar';
-import { addLocalDays, dateInTimeZone, instantToWallClock, localWeekDay, validateTimeZone, wallClockToInstant } from '../../src/utils/local-calendar';
+import { addLocalDays, dateInTimeZone, instantToWallClock, localWeekDay, validateTimeZone, wallClockToInstant, isNonexistentLocalTimeError } from '../../src/utils/local-calendar';
 
 import { getCoreDb } from './core-db';
 import { exportLocalCalendarIcs, parseLocalCalendarIcs } from './local-calendar-ics';
@@ -48,7 +49,7 @@ export class LocalCalendarService {
   private calendars(): LocalCalendar[] {
     return (this.database().prepare('SELECT id, data FROM local_calendars ORDER BY id').all() as Array<{ id: string; data: string }>).map(row => {
       const calendar = JSON.parse(row.data) as LocalCalendar;
-      if (!calendar || calendar.id !== row.id || calendar.provider !== 'local' || typeof calendar.visible !== 'boolean' || typeof calendar.blocksAvailability !== 'boolean' || typeof calendar.isDefault !== 'boolean' || typeof calendar.color !== 'string' || !/^#[0-9a-f]{6}$/i.test(calendar.color)) throw new Error('A saved calendar is invalid. Availability could not be checked.');
+      if (!calendar || calendar.id !== row.id || calendar.provider !== 'local' || typeof calendar.visible !== 'boolean' || typeof calendar.blocksAvailability !== 'boolean' || typeof calendar.isDefault !== 'boolean' || typeof calendar.color !== 'string' || !/^#[0-9a-f]{6}$/i.test(calendar.color)) throw new UserFacingError('A saved calendar is invalid. Availability could not be checked.');
       textValue(calendar.id, 'saved calendar identifier', 200, true);
       textValue(calendar.name, 'saved calendar name', 100, true);
       return calendar;
@@ -76,12 +77,12 @@ export class LocalCalendarService {
     const id = request.eventId ?? randomUUID();
     textValue(id, 'event identifier', 200, true);
     const previous = this.events().find(event => event.id === id);
-    if (previous?.parentEventId) throw new Error('An invitation cannot replace a detached occurrence.');
+    if (previous?.parentEventId) throw new UserFacingError('An invitation cannot replace a detached occurrence.');
     const event = validateEvent(request.event, id, this.clock());
     const excludedStarts = [...new Set(request.excludedStarts ?? [])];
-    if (excludedStarts.length > 2000 || excludedStarts.some(start => !Number.isSafeInteger(start))) throw new Error('Too many or invalid invitation occurrence cancellations.');
+    if (excludedStarts.length > 2000 || excludedStarts.some(start => !Number.isSafeInteger(start))) throw new UserFacingError('Too many or invalid invitation occurrence cancellations.');
     const budget = { remaining: 100_000 };
-    for (const start of excludedStarts) if (!event.recurrence || !expandLocalEvent(event, { startMs: start, endMs: start + 1 }, true, budget).some(value => value.startMs === start)) throw new Error('A cancelled occurrence does not belong to this invitation.');
+    for (const start of excludedStarts) if (!event.recurrence || !expandLocalEvent(event, { startMs: start, endMs: start + 1 }, true, budget).some(value => value.startMs === start)) throw new UserFacingError('A cancelled occurrence does not belong to this invitation.');
     if (excludedStarts.length) event.excludedStarts = excludedStarts;
     const db = this.database();
     db.transaction(() => {
@@ -94,23 +95,23 @@ export class LocalCalendarService {
 
   private events(): LocalCalendarEvent[] {
     const rows = this.database().prepare('SELECT id, calendar_id, parent_id, original_start, data FROM local_calendar_events LIMIT 10001').all() as Array<{ id: string; calendar_id: string; parent_id: string | null; original_start: number | null; data: string }>;
-    if (rows.length > 10_000) throw new Error('Too many saved calendar events to check safely.');
+    if (rows.length > 10_000) throw new UserFacingError('Too many saved calendar events to check safely.');
     return rows.map(row => {
       const stored = JSON.parse(row.data) as LocalCalendarEvent;
-      if (!stored || stored.id !== row.id || stored.calendarId !== row.calendar_id || (stored.parentEventId ?? null) !== row.parent_id || (stored.originalStartMs ?? null) !== row.original_start || !Number.isSafeInteger(stored.updatedAt)) throw new Error('A saved calendar event is invalid. Availability could not be checked.');
+      if (!stored || stored.id !== row.id || stored.calendarId !== row.calendar_id || (stored.parentEventId ?? null) !== row.parent_id || (stored.originalStartMs ?? null) !== row.original_start || !Number.isSafeInteger(stored.updatedAt)) throw new UserFacingError('A saved calendar event is invalid. Availability could not be checked.');
       textValue(stored.id, 'saved event identifier', 200, true);
       // Corruption must fail availability rather than silently discard busy events.
       const event = validateEvent(stored, stored.id, stored.updatedAt);
-      if (event.startMs !== stored.startMs || event.endMs !== stored.endMs) throw new Error('A saved all-day event is invalid. Availability could not be checked.');
-      if (stored.excludedStarts !== undefined && (!Array.isArray(stored.excludedStarts) || stored.excludedStarts.some(start => !Number.isSafeInteger(start)))) throw new Error('A saved calendar exception is invalid.');
-      if (stored.parentEventId && (!Number.isSafeInteger(stored.originalStartMs) || stored.recurrence)) throw new Error('A saved calendar exception is invalid.');
+      if (event.startMs !== stored.startMs || event.endMs !== stored.endMs) throw new UserFacingError('A saved all-day event is invalid. Availability could not be checked.');
+      if (stored.excludedStarts !== undefined && (!Array.isArray(stored.excludedStarts) || stored.excludedStarts.some(start => !Number.isSafeInteger(start)))) throw new UserFacingError('A saved calendar exception is invalid.');
+      if (stored.parentEventId && (!Number.isSafeInteger(stored.originalStartMs) || stored.recurrence)) throw new UserFacingError('A saved calendar exception is invalid.');
       return { ...event, ...(stored.excludedStarts ? { excludedStarts: stored.excludedStarts } : {}), ...(stored.parentEventId ? { parentEventId: stored.parentEventId, originalStartMs: stored.originalStartMs } : {}) };
     });
   }
 
   private requireCalendar(id: string): LocalCalendar {
     const calendar = this.calendars().find(value => value.id === id);
-    if (!calendar) throw new Error('Calendar not found.');
+    if (!calendar) throw new UserFacingError('Calendar not found.');
     return calendar;
   }
 
@@ -126,7 +127,7 @@ export class LocalCalendarService {
     validateRange(range);
     const budget = { remaining: 100_000 };
     const result = this.events().filter(event => !calendarIds || calendarIds.has(event.calendarId)).flatMap(event => expandLocalEvent(event, range, false, budget));
-    if (result.length > MAX_OCCURRENCES) throw new Error('Too many calendar occurrences to check safely. Narrow the date range.');
+    if (result.length > MAX_OCCURRENCES) throw new UserFacingError('Too many calendar occurrences to check safely. Narrow the date range.');
     return result.sort((a, b) => a.startMs - b.startMs || a.endMs - b.endMs || a.occurrenceId.localeCompare(b.occurrenceId));
   }
 
@@ -137,8 +138,8 @@ export class LocalCalendarService {
 
   saveCalendar(input: Omit<LocalCalendar, 'id' | 'provider'> & { id?: string }): LocalCalendar {
     const calendars = this.calendars();
-    if (input.id && !calendars.some(value => value.id === input.id)) throw new Error('Calendar not found.');
-    if (!/^#[0-9a-f]{6}$/i.test(input.color) || typeof input.visible !== 'boolean' || typeof input.blocksAvailability !== 'boolean' || typeof input.isDefault !== 'boolean') throw new Error('Invalid calendar settings.');
+    if (input.id && !calendars.some(value => value.id === input.id)) throw new UserFacingError('Calendar not found.');
+    if (!/^#[0-9a-f]{6}$/i.test(input.color) || typeof input.visible !== 'boolean' || typeof input.blocksAvailability !== 'boolean' || typeof input.isDefault !== 'boolean') throw new UserFacingError('Invalid calendar settings.');
     const calendar: LocalCalendar = { id: input.id ?? randomUUID(), name: textValue(input.name, 'calendar name', 100, true), color: input.color, provider: 'local', visible: input.visible, blocksAvailability: input.blocksAvailability, isDefault: input.isDefault || calendars.length === 0 };
     const updated = [...calendars.filter(value => value.id !== calendar.id), calendar];
     if (calendar.isDefault) updated.forEach(value => { value.isDefault = value.id === calendar.id; });
@@ -171,13 +172,13 @@ export class LocalCalendarService {
     this.requireCalendar(input?.calendarId);
     const events = this.events();
     const selected = input.id ? events.find(event => event.id === input.id) : undefined;
-    if (input.id && !selected) throw new Error('Event not found.');
+    if (input.id && !selected) throw new UserFacingError('Event not found.');
     const master = selected?.parentEventId ? events.find(event => event.id === selected.parentEventId) : selected;
-    if (selected?.parentEventId && !master) throw new Error('Recurring event not found.');
+    if (selected?.parentEventId && !master) throw new UserFacingError('Recurring event not found.');
     const occurrenceStart = input.occurrenceStartMs ?? selected?.originalStartMs;
     if (input.scope === 'occurrence' && master?.recurrence) {
-      if (input.calendarId !== master.calendarId) throw new Error('Move the whole series to change its calendar.');
-      if (!Number.isSafeInteger(occurrenceStart) || !expandLocalEvent(master, { startMs: occurrenceStart!, endMs: occurrenceStart! + 1 }, true).some(value => value.startMs === occurrenceStart)) throw new Error('This occurrence does not belong to the series.');
+      if (input.calendarId !== master.calendarId) throw new UserFacingError('Move the whole series to change its calendar.');
+      if (!Number.isSafeInteger(occurrenceStart) || !expandLocalEvent(master, { startMs: occurrenceStart!, endMs: occurrenceStart! + 1 }, true).some(value => value.startMs === occurrenceStart)) throw new UserFacingError('This occurrence does not belong to the series.');
       const existing = events.find(event => event.parentEventId === master.id && event.originalStartMs === occurrenceStart);
       const replacement: LocalCalendarEvent = { ...validateEvent({ ...input, recurrence: undefined }, existing?.id ?? randomUUID(), this.clock()), parentEventId: master.id, originalStartMs: occurrenceStart };
       const updated = { ...master, excludedStarts: [...new Set([...(master.excludedStarts ?? []), occurrenceStart!])], updatedAt: this.clock() };
@@ -188,7 +189,7 @@ export class LocalCalendarService {
     const value = validateEvent(input, master?.id ?? input.id ?? randomUUID(), this.clock());
     if (master && (master.excludedStarts?.length || events.some(event => event.parentEventId === master.id))) {
       const ruleIdentity = (event: LocalCalendarEvent) => event.recurrence ? { ...event.recurrence, ...(event.recurrence.frequency === 'weekly' ? { weekDays: event.recurrence.weekDays ?? [localWeekDay(dateInTimeZone(event.startMs, event.timeZone))] } : {}) } : undefined;
-      if (master.startMs !== value.startMs || master.timeZone !== value.timeZone || master.allDay !== value.allDay || JSON.stringify(ruleIdentity(master)) !== JSON.stringify(ruleIdentity(value))) throw new Error('This series has edited or deleted occurrences. Its start, timezone, all-day setting and recurrence cannot be changed together with those exceptions. Edit an individual occurrence or create a new series.');
+      if (master.startMs !== value.startMs || master.timeZone !== value.timeZone || master.allDay !== value.allDay || JSON.stringify(ruleIdentity(master)) !== JSON.stringify(ruleIdentity(value))) throw new UserFacingError('This series has edited or deleted occurrences. Its start, timezone, all-day setting and recurrence cannot be changed together with those exceptions. Edit an individual occurrence or create a new series.');
     }
     if (master?.excludedStarts && value.recurrence) value.excludedStarts = master.excludedStarts;
     const db = this.database();
@@ -203,13 +204,13 @@ export class LocalCalendarService {
   deleteEvent(request: { id: string; scope?: 'series' | 'occurrence'; occurrenceStartMs?: number }): null {
     const events = this.events();
     const selected = events.find(event => event.id === request?.id);
-    if (!selected) throw new Error('Event not found.');
+    if (!selected) throw new UserFacingError('Event not found.');
     const master = selected.parentEventId ? events.find(event => event.id === selected.parentEventId) : selected;
-    if (!master) throw new Error('Recurring event not found.');
+    if (!master) throw new UserFacingError('Recurring event not found.');
     const db = this.database();
     if (request.scope === 'occurrence' && master.recurrence) {
       const start = request.occurrenceStartMs ?? selected.originalStartMs;
-      if (!Number.isSafeInteger(start) || !expandLocalEvent(master, { startMs: start!, endMs: start! + 1 }, true).some(value => value.startMs === start)) throw new Error('This occurrence does not belong to the series.');
+      if (!Number.isSafeInteger(start) || !expandLocalEvent(master, { startMs: start!, endMs: start! + 1 }, true).some(value => value.startMs === start)) throw new UserFacingError('This occurrence does not belong to the series.');
       db.transaction(() => {
         this.writeEvent({ ...master, excludedStarts: [...new Set([...(master.excludedStarts ?? []), start!])], updatedAt: this.clock() });
         db.prepare('DELETE FROM local_calendar_events WHERE parent_id = ? AND original_start = ?').run(master.id, start!);
@@ -231,7 +232,7 @@ export class LocalCalendarService {
     const after = preferences.bufferAfterMinutes * 60_000;
     // Events just outside the requested window can overlap it through their buffers.
     const busyRange = { startMs: request.startMs - before, endMs: request.endMs + after };
-    if (busyRange.endMs - busyRange.startMs > 400 * DAY_MS) throw new Error('Choose a shorter availability range to include meeting buffers.');
+    if (busyRange.endMs - busyRange.startMs > 400 * DAY_MS) throw new UserFacingError('Choose a shorter availability range to include meeting buffers.');
     const busy = this.occurrences(busyRange, new Set(calendars.map(calendar => calendar.id))).filter(value => value.event.busy && value.event.status !== 'cancelled');
     const earliest = Math.max(request.startMs, result.checkedAt + preferences.minimumNoticeMinutes * 60_000);
     const firstDate = dateInTimeZone(earliest, preferences.timeZone);
@@ -271,11 +272,11 @@ export class LocalCalendarService {
       if (!preferences.workingDays.includes(localWeekDay(date))) continue;
       const workEnd = wallClockToInstant(`${date}T${preferences.workingEnd}`, preferences.timeZone);
       for (let minute = clockMinutes(preferences.workingStart); minute < clockMinutes(preferences.workingEnd); minute += preferences.slotIntervalMinutes) {
-        if (++candidateCount > 30_000) throw new Error('Too many possible meeting slots to check safely. Narrow the availability range or increase the slot interval.');
+        if (++candidateCount > 30_000) throw new UserFacingError('Too many possible meeting slots to check safely. Narrow the availability range or increase the slot interval.');
         const wall = `${date}T${String(Math.floor(minute / 60)).padStart(2, '0')}:${String(minute % 60).padStart(2, '0')}`;
         let startMs: number;
         try { startMs = wallClockToInstant(wall, preferences.timeZone); }
-        catch (error) { if ((error as Error).message.includes('does not exist')) continue; throw error; }
+        catch (error) { if (isNonexistentLocalTimeError(error)) continue; throw error; }
         const endMs = startMs + durationMinutes * 60_000;
         if (startMs < earliest || endMs > request.endMs || endMs > workEnd || busy.some(value => value.startMs < endMs + after && value.endMs > startMs - before) || !inWorkingInterval(startMs, endMs, date)) continue;
         result.slots.push({ startMs, endMs, label: `${label.format(startMs)} – ${endLabel.format(endMs)}` });
@@ -305,12 +306,12 @@ export class LocalCalendarService {
   exportIcs(request: { calendarId: string }): { text: string } {
     const calendar = this.requireCalendar(request?.calendarId);
     const rows = this.database().prepare('SELECT id, uid, data FROM local_calendar_events WHERE calendar_id = ?').all(calendar.id) as EventRow[];
-    if (rows.length > 2000) throw new Error('This calendar is too large to export in one file.');
+    if (rows.length > 2000) throw new UserFacingError('This calendar is too large to export in one file.');
     return { text: exportLocalCalendarIcs(calendar, rows.map(row => ({ event: JSON.parse(row.data) as LocalCalendarEvent, uid: row.uid })), this.clock()) };
   }
 
   dueReminders(now = this.clock()): LocalCalendarReminder[] {
-    if (!Number.isSafeInteger(now)) throw new Error('Invalid reminder time.');
+    if (!Number.isSafeInteger(now)) throw new UserFacingError('Invalid reminder time.');
     const range = { startMs: now - 30 * 60_000, endMs: now + 10080 * 60_000 + 1 };
     const db = this.database();
     const reminders: LocalCalendarReminder[] = [];

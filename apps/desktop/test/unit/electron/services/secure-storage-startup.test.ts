@@ -4,7 +4,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const native = vi.hoisted(() => ({
   available: vi.fn(), encrypt: vi.fn(), decrypt: vi.fn(), ready: vi.fn(),
-  relaunch: vi.fn(), quit: vi.fn(), show: vi.fn(), showError: vi.fn(), focus: vi.fn(), authorize: vi.fn(),
+  relaunch: vi.fn(), quit: vi.fn(), show: vi.fn(), showError: vi.fn(), focus: vi.fn(), authorize: vi.fn(), check: vi.fn(),
 }));
 vi.mock('electron', () => ({
   app: { whenReady: native.ready, relaunch: native.relaunch, quit: native.quit, focus: native.focus },
@@ -12,7 +12,7 @@ vi.mock('electron', () => ({
   safeStorage: { encryptString: native.encrypt, decryptString: native.decrypt },
 }));
 vi.mock('../../../../electron/services/os-encryption', () => ({ isOsBackedEncryption: native.available }));
-vi.mock('../../../../electron/services/macos-keychain-access', () => ({ requestMacKeychainAccess: native.authorize }));
+vi.mock('../../../../electron/services/macos-keychain-access', () => ({ requestMacKeychainAccess: native.authorize, checkMacKeychainState: native.check }));
 
 import { ensureSecureStorageForStartup, probeSecureStorage, reportStartupInitializationFailure, startupRecoveryOptions, type SecureStorageStartupDeps } from '../../../../electron/services/secure-storage-startup';
 
@@ -22,14 +22,21 @@ beforeEach(() => {
   native.decrypt.mockImplementation(value => value.toString().slice('v11:'.length));
   native.ready.mockResolvedValue(undefined); native.show.mockResolvedValue({ response: 1 });
   native.authorize.mockResolvedValue({ outcome: 'authorized', status: 0 });
+  native.check.mockResolvedValue(LOCKED);
 });
+
+// A locked keychain keeps the authorize-first path, which most tests below are about.
+const LOCKED = { state: 'locked', status: 0, flags: 0 } as const;
+const OPEN = { state: 'open', status: 0, flags: 7 } as const;
+const CHECK_UNAVAILABLE = { state: 'unavailable', status: -4, flags: 0 } as const;
 
 function harness(extra: SecureStorageStartupDeps = {}) {
   const checkStorage = vi.fn().mockReturnValue(false); const restart = vi.fn(); const quit = vi.fn();
   const showRecovery = vi.fn().mockResolvedValue({ response: 1 }); const showErrorBox = vi.fn(); const log = vi.fn();
   const foregroundMac = vi.fn().mockResolvedValue(undefined); const authorizeMac = vi.fn().mockResolvedValue({ outcome: 'authorized', status: 0 });
-  const deps: SecureStorageStartupDeps = { platform: 'darwin', whenReady: async () => undefined, checkStorage, foregroundMac, authorizeMac, restart, quit, showRecovery, showErrorBox, log, ...extra };
-  return { deps, checkStorage, foregroundMac, authorizeMac, restart, quit, showRecovery, showErrorBox, log };
+  const checkMac = vi.fn().mockResolvedValue(LOCKED);
+  const deps: SecureStorageStartupDeps = { platform: 'darwin', whenReady: async () => undefined, checkStorage, checkMac, foregroundMac, authorizeMac, restart, quit, showRecovery, showErrorBox, log, ...extra };
+  return { deps, checkStorage, checkMac, foregroundMac, authorizeMac, restart, quit, showRecovery, showErrorBox, log };
 }
 
 describe('secure storage startup probe', () => {
@@ -142,6 +149,182 @@ describe('secure storage startup recovery', () => {
     expect(await ensureSecureStorageForStartup({ platform: 'darwin', log: vi.fn() })).toBe(false);
     expect(native.ready).toHaveBeenCalledOnce(); expect(native.show).toHaveBeenCalledOnce(); expect(native.quit).toHaveBeenCalledOnce(); expect(native.relaunch).not.toHaveBeenCalled();
     expect(native.focus).toHaveBeenCalledExactlyOnceWith({ steal: true }); expect(native.authorize).toHaveBeenCalledOnce();
+    expect(native.check).toHaveBeenCalledOnce();
+  });
+
+  // The shipped default must be the non-interactive check: without it every
+  // launch falls back to the unlock request an out-of-sync keychain refuses.
+  it('skips the default native unlock request when the default check reports an open keychain', async () => {
+    native.check.mockResolvedValue(OPEN);
+    expect(await ensureSecureStorageForStartup({ platform: 'darwin', log: vi.fn() })).toBe(true);
+    expect(native.check).toHaveBeenCalledOnce(); expect(native.authorize).not.toHaveBeenCalled(); expect(native.focus).not.toHaveBeenCalled();
+    expect(native.encrypt).toHaveBeenCalledOnce(); expect(native.show).not.toHaveBeenCalled();
+  });
+});
+
+// 1.5.3 stopped every launch on a Mac whose login keychain was open (unlocked,
+// readable) but refused SecKeychainUnlock with -25293 errSecAuthFailed, because
+// startup always asked for the unlock first and stopped on any refusal.
+describe('non-interactive keychain check before any unlock prompt', () => {
+  const AUTH_FAILED = { outcome: 'unavailable', status: -25293 } as const;
+
+  it('goes straight from an open keychain to the probe, with no foreground or unlock request', async () => {
+    const order: string[] = [];
+    const h = harness({
+      whenReady: async () => { order.push('ready'); },
+      checkMac: async () => { order.push('check'); return OPEN; },
+      foregroundMac: async () => { order.push('foreground'); },
+      authorizeMac: async () => { order.push('authorize'); return AUTH_FAILED; },
+      checkStorage: () => { order.push('probe'); return true; },
+    });
+    expect(await ensureSecureStorageForStartup(h.deps)).toBe(true);
+    expect(order).toEqual(['ready', 'check', 'probe']);
+    expect(h.showRecovery).not.toHaveBeenCalled(); expect(h.quit).not.toHaveBeenCalled(); expect(h.restart).not.toHaveBeenCalled();
+    expect(h.log).toHaveBeenCalledWith('[Security] Native Keychain state: open; OSStatus 0; flags 7.');
+    expect(h.log).not.toHaveBeenCalledWith(expect.stringContaining('Startup stopped'));
+  });
+
+  // "Open" only skips the unlock: the round trip is still the proof. The
+  // dialog then must not ask for a password Try again will never request.
+  it('lets the probe decide after an open check, then explains an open keychain it could not use', async () => {
+    const h = harness({ checkMac: vi.fn().mockResolvedValue(OPEN) });
+    expect(await ensureSecureStorageForStartup(h.deps)).toBe(false);
+    expect(h.authorizeMac).not.toHaveBeenCalled(); expect(h.checkStorage).toHaveBeenCalledOnce();
+    expect(h.showRecovery).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ message: 'Sarv Inbox could not use your Mac’s keychain.', buttons: ['Try again', 'Quit'], defaultId: 1, cancelId: 1 }));
+    const detail = h.showRecovery.mock.calls[0]![0].detail as string;
+    expect(detail).toContain('keychain is open'); expect(detail).not.toContain('macOS Keychain status');
+    expect(detail).not.toMatch(/unlock its keychain|password/i);
+    expect(h.log).toHaveBeenCalledWith(expect.stringContaining('Startup stopped: keychain-open-unusable.'));
+    expect(h.quit).toHaveBeenCalledOnce(); expect(h.restart).not.toHaveBeenCalled();
+  });
+
+  // The keychain was open only on the second look (after a refused unlock):
+  // the same plain wording, since Try again will not ask for a password either.
+  it('uses the open-keychain wording when the re-check found it open and the probe failed', async () => {
+    const h = harness({ checkMac: vi.fn().mockResolvedValueOnce(LOCKED).mockResolvedValueOnce(OPEN) }); h.authorizeMac.mockResolvedValue(AUTH_FAILED);
+    expect(await ensureSecureStorageForStartup(h.deps)).toBe(false);
+    expect(h.showRecovery).toHaveBeenCalledWith(expect.objectContaining({ message: 'Sarv Inbox could not use your Mac’s keychain.' }));
+  });
+
+  // A keychain that had to be unlocked keeps the unlock guidance: Try again
+  // asks macOS again there, and a password may be needed.
+  it.each([
+    ['locked, then unlocked on request', LOCKED],
+    ['not answering the check', CHECK_UNAVAILABLE],
+  ] as const)('keeps the unlock wording when the keychain was %s and the probe failed', async (_label, state) => {
+    const h = harness({ checkMac: vi.fn().mockResolvedValue(state) });
+    expect(await ensureSecureStorageForStartup(h.deps)).toBe(false);
+    expect(h.authorizeMac).toHaveBeenCalledOnce();
+    expect(h.showRecovery).toHaveBeenCalledWith(expect.objectContaining({ message: 'Your operating system’s secure storage is unavailable.', detail: expect.stringContaining('ask macOS to unlock its keychain') }));
+    expect(h.log).toHaveBeenCalledWith(expect.stringContaining('Startup stopped: unavailable.'));
+  });
+
+  // The failed probe is cached in this process: Try again must hand over to a
+  // clean one, not re-probe here, and must not present the unlock refusal an
+  // open keychain gives as "rejected".
+  it('relaunches on Try again for an open keychain without an unlock request or a second probe', async () => {
+    const checkMac = vi.fn().mockResolvedValue(OPEN);
+    const h = harness({ checkMac }); h.authorizeMac.mockResolvedValue(AUTH_FAILED);
+    h.showRecovery.mockResolvedValue({ response: 0 });
+    expect(await ensureSecureStorageForStartup(h.deps)).toBe(false);
+    expect(checkMac).toHaveBeenCalledTimes(2); expect(h.authorizeMac).not.toHaveBeenCalled(); expect(h.checkStorage).toHaveBeenCalledOnce();
+    expect(h.showErrorBox).not.toHaveBeenCalled(); expect(h.restart).toHaveBeenCalledOnce(); expect(h.quit).toHaveBeenCalledOnce();
+    expect(h.restart.mock.invocationCallOrder[0]).toBeLessThan(h.quit.mock.invocationCallOrder[0]!);
+  });
+
+  // Loop-free: every relaunched process probes once and then waits for a
+  // person. Enter/Escape (Quit) never restarts, and nothing restarts by itself.
+  it('never relaunches an open-keychain failure without an explicit Try again, launch after launch', async () => {
+    for (let launch = 0; launch < 3; launch += 1) {
+      const h = harness({ checkMac: vi.fn().mockResolvedValue(OPEN) });
+      expect(await ensureSecureStorageForStartup(h.deps)).toBe(false);
+      expect(h.checkStorage).toHaveBeenCalledOnce(); expect(h.showRecovery).toHaveBeenCalledOnce();
+      expect(h.restart).not.toHaveBeenCalled(); expect(h.authorizeMac).not.toHaveBeenCalled(); expect(h.quit).toHaveBeenCalledOnce();
+    }
+  });
+
+  it('keeps authorize-first for a locked keychain, exactly as before', async () => {
+    const order: string[] = [];
+    const h = harness({
+      checkMac: async () => { order.push('check'); return LOCKED; },
+      foregroundMac: async () => { order.push('foreground'); },
+      authorizeMac: async () => { order.push('authorize'); return { outcome: 'authorized', status: 0 }; },
+      checkStorage: () => { order.push('probe'); return true; },
+    });
+    expect(await ensureSecureStorageForStartup(h.deps)).toBe(true);
+    expect(order).toEqual(['check', 'foreground', 'authorize', 'probe']);
+  });
+
+  // An unreadable check must never be read as "open": it keeps today's flow.
+  it.each([
+    ['an unavailable answer', () => Promise.resolve(CHECK_UNAVAILABLE)],
+    ['a rejected check', () => Promise.reject(new Error('secret-in-check-exception'))],
+    ['a non-numeric status', () => Promise.resolve({ state: 'open', status: Number.NaN, flags: 7 })],
+    ['non-numeric flags', () => Promise.resolve({ state: 'open', status: 0, flags: Number.POSITIVE_INFINITY })],
+    ['an unknown state', () => Promise.resolve({ state: 'secret-in-check-exception', status: 0, flags: 7 })],
+  ] as const)('authorizes first when the check gives %s', async (_label, checkMac) => {
+    const checkStorage = vi.fn().mockReturnValue(true);
+    const h = harness({ checkMac: checkMac as SecureStorageStartupDeps['checkMac'], checkStorage });
+    expect(await ensureSecureStorageForStartup(h.deps)).toBe(true);
+    expect(h.foregroundMac).toHaveBeenCalledOnce(); expect(h.authorizeMac).toHaveBeenCalledOnce();
+    expect(h.authorizeMac.mock.invocationCallOrder[0]).toBeLessThan(checkStorage.mock.invocationCallOrder[0]!);
+    expect(JSON.stringify(h.log.mock.calls)).not.toContain('secret-in-check-exception');
+    expect(JSON.stringify(h.log.mock.calls)).not.toContain('NaN');
+  });
+
+  it('blocks as before when the check is unavailable and the unlock is refused', async () => {
+    const checkMac = vi.fn().mockResolvedValue(CHECK_UNAVAILABLE);
+    const h = harness({ checkMac }); h.authorizeMac.mockResolvedValue(AUTH_FAILED);
+    expect(await ensureSecureStorageForStartup(h.deps)).toBe(false);
+    expect(h.checkStorage).not.toHaveBeenCalled(); expect(checkMac).toHaveBeenCalledTimes(2);
+    expect(h.showRecovery).toHaveBeenCalledWith(expect.objectContaining({ detail: expect.stringContaining('macOS Keychain status: -25293.') }));
+  });
+
+  // A refused unlock while macOS reports the keychain open (it changed during
+  // the request, or never needed one) is not a reason to stop: probe it.
+  it('probes when an unlock refusal leaves the keychain reported open', async () => {
+    const checkMac = vi.fn().mockResolvedValueOnce(LOCKED).mockResolvedValueOnce(OPEN); const checkStorage = vi.fn().mockReturnValue(true);
+    const h = harness({ checkMac, checkStorage });
+    h.authorizeMac.mockResolvedValue(AUTH_FAILED);
+    expect(await ensureSecureStorageForStartup(h.deps)).toBe(true);
+    expect(checkMac).toHaveBeenCalledTimes(2); expect(checkStorage).toHaveBeenCalledOnce(); expect(h.showRecovery).not.toHaveBeenCalled();
+    expect(h.log).toHaveBeenCalledWith(expect.stringContaining('the secure-storage check decides'));
+  });
+
+  // Cancel is the person's answer: no second look that could overrule it.
+  it('honours a cancelled unlock without checking again', async () => {
+    const h = harness(); h.authorizeMac.mockResolvedValue({ outcome: 'cancelled', status: -128 });
+    expect(await ensureSecureStorageForStartup(h.deps)).toBe(false);
+    expect(h.checkMac).toHaveBeenCalledOnce(); expect(h.checkStorage).not.toHaveBeenCalled();
+    expect(h.showRecovery).toHaveBeenCalledWith(expect.objectContaining({ message: 'Keychain authorization was cancelled.' }));
+  });
+
+  it('relaunches on Try again when the refused unlock leaves the keychain open', async () => {
+    // Startup: check (locked), refused unlock, check again (locked). Try again: check (locked), refused unlock, check (open).
+    const checkMac = vi.fn().mockResolvedValueOnce(LOCKED).mockResolvedValueOnce(LOCKED).mockResolvedValueOnce(LOCKED).mockResolvedValueOnce(OPEN);
+    const h = harness({ checkMac });
+    h.authorizeMac.mockResolvedValue(AUTH_FAILED); h.showRecovery.mockResolvedValue({ response: 0 });
+    expect(await ensureSecureStorageForStartup(h.deps)).toBe(false);
+    expect(h.authorizeMac).toHaveBeenCalledTimes(2); expect(checkMac).toHaveBeenCalledTimes(4); expect(h.checkStorage).not.toHaveBeenCalled();
+    expect(h.showErrorBox).not.toHaveBeenCalled(); expect(h.restart).toHaveBeenCalledOnce(); expect(h.quit).toHaveBeenCalledOnce();
+  });
+
+  it('still reports a refused Try again and quits when the keychain stays locked', async () => {
+    const h = harness(); h.authorizeMac.mockResolvedValue(AUTH_FAILED); h.showRecovery.mockResolvedValue({ response: 0 });
+    expect(await ensureSecureStorageForStartup(h.deps)).toBe(false);
+    expect(h.showErrorBox).toHaveBeenCalledExactlyOnceWith('Sarv Inbox needs secure storage', expect.stringContaining('macOS Keychain status: -25293.'));
+    expect(h.restart).not.toHaveBeenCalled(); expect(h.quit).toHaveBeenCalledOnce();
+  });
+
+  it('relaunches saved-data recovery for an open keychain without an unlock request', async () => {
+    const h = harness({ checkMac: vi.fn().mockResolvedValue(OPEN) }); h.showRecovery.mockResolvedValue({ response: 0 });
+    expect(await reportStartupInitializationFailure(new Error('Cannot decrypt database key'), h.deps)).toBe(false);
+    expect(h.authorizeMac).not.toHaveBeenCalled(); expect(h.checkStorage).not.toHaveBeenCalled(); expect(h.restart).toHaveBeenCalledOnce(); expect(h.quit).toHaveBeenCalledOnce();
+  });
+
+  it.each(['win32', 'linux'] as const)('never checks the Mac keychain on %s', async platform => {
+    const h = harness({ platform, checkStorage: () => true });
+    expect(await ensureSecureStorageForStartup(h.deps)).toBe(true); expect(h.checkMac).not.toHaveBeenCalled(); expect(h.authorizeMac).not.toHaveBeenCalled();
   });
 });
 
@@ -159,16 +342,24 @@ describe('automatic macOS authorization before persistent startup', () => {
     expect(h.showRecovery).not.toHaveBeenCalled(); expect(h.quit).not.toHaveBeenCalled(); expect(h.restart).not.toHaveBeenCalled();
   });
 
-  it('awaits foreground and native authorization before even probing secure storage', async () => {
-    let foreground!: () => void; let authorization!: (value: { outcome: 'authorized'; status: number }) => void;
+  // Each native step is awaited, never raced: the state check, then (locked)
+  // foreground and authorization, and only then the process-cached probe.
+  // Settled with a macrotask turn: the check added awaits, so counting
+  // microtask ticks would pin the implementation instead of the order.
+  it('awaits the state check, foreground and native authorization before even probing secure storage', async () => {
+    let check!: (value: typeof LOCKED) => void; let foreground!: () => void; let authorization!: (value: { outcome: 'authorized'; status: number }) => void;
+    const settle = () => new Promise<void>(resolve => setImmediate(resolve));
     const h = harness({
-      foregroundMac: () => new Promise<void>(resolve => { foreground = resolve; }),
+      checkMac: vi.fn(() => new Promise<typeof LOCKED>(resolve => { check = resolve; })),
+      foregroundMac: vi.fn(() => new Promise<void>(resolve => { foreground = resolve; })),
       authorizeMac: vi.fn(() => new Promise<{ outcome: 'authorized'; status: number }>(resolve => { authorization = resolve; })),
     });
     const pending = ensureSecureStorageForStartup(h.deps);
-    await Promise.resolve();
-    expect(h.deps.authorizeMac).not.toHaveBeenCalled(); expect(h.checkStorage).not.toHaveBeenCalled();
-    foreground(); await Promise.resolve(); await Promise.resolve();
+    await settle();
+    expect(h.deps.checkMac).toHaveBeenCalledOnce(); expect(h.deps.foregroundMac).not.toHaveBeenCalled(); expect(h.checkStorage).not.toHaveBeenCalled();
+    check(LOCKED); await settle();
+    expect(h.deps.foregroundMac).toHaveBeenCalledOnce(); expect(h.deps.authorizeMac).not.toHaveBeenCalled(); expect(h.checkStorage).not.toHaveBeenCalled();
+    foreground(); await settle();
     expect(h.deps.authorizeMac).toHaveBeenCalledOnce(); expect(h.checkStorage).not.toHaveBeenCalled();
     authorization({ outcome: 'authorized', status: 0 });
     expect(await pending).toBe(false); expect(h.checkStorage).toHaveBeenCalledOnce();
@@ -255,6 +446,28 @@ describe('startup recovery wording and outer startup errors', () => {
     const options = startupRecoveryOptions('unavailable', platform);
     expect(options.detail).toContain(advice); expect(options.detail).toContain('not been deleted or replaced');
     expect(options.detail).not.toMatch(/stored (?:in |as )?plain|not encrypted/i);
+  });
+
+  // Try again after an open keychain only restarts: the copy must say that,
+  // keep the sign-out advice and the data promise, and ask for no password.
+  it('explains an open keychain that could not be used without asking for a password', () => {
+    const options = startupRecoveryOptions('keychain-open-unusable', 'darwin');
+    expect(options.title).toBe('Sarv Inbox needs secure storage');
+    expect(options.message).toBe('Sarv Inbox could not use your Mac’s keychain.');
+    expect(options.detail).toContain('macOS reports that your keychain is open, but Sarv Inbox could not use it');
+    expect(options.detail).toContain('Choose Try again to restart Sarv Inbox and check once more.');
+    expect(options.detail).toContain('sign out of your Mac and sign in again, or restart your Mac');
+    expect(options.detail).toContain('not been deleted or replaced');
+    expect(options.detail).toContain('Restart only when you are ready to try again, or choose Quit.');
+    expect(options.detail).not.toMatch(/unlock its keychain|password|macOS prompt|Authorization may help|macOS Keychain status/i);
+    expect(options).toMatchObject({ buttons: ['Try again', 'Quit'], defaultId: 1, cancelId: 1 });
+  });
+
+  // Only macOS reports this reason; elsewhere it must still read as that platform's advice.
+  it('falls back to the platform advice for an open-keychain reason off macOS', () => {
+    const options = startupRecoveryOptions('keychain-open-unusable', 'linux');
+    expect(options.message).toBe('Your operating system’s secure storage is unavailable.');
+    expect(options.detail).toContain('GNOME Keyring / Secret Service'); expect(options.buttons).toEqual(['Restart Sarv Inbox', 'Quit']);
   });
 
   it('explains native authorization and a clean process without promising to repair macOS errors', () => {

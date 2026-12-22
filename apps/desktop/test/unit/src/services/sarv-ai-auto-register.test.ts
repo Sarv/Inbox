@@ -1,5 +1,7 @@
+import { getLogLevel, setLogLevel, setLogSink } from '@sarvinbox/core/logger';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { captureLogs } from '../../../../../../packages/core/src/test-support/log-capture';
 import { addProvider, loadAISettings } from '../../../../src/services/ai-service';
 import {
   ensureSarvAiProvider,
@@ -117,10 +119,6 @@ const ensureDeps = (overrides: Partial<EnsureSarvAiDeps> = {}): EnsureSarvAiDeps
 });
 
 describe('runEnsureSarvAiProvider', () => {
-  beforeEach(() => {
-    vi.spyOn(console, 'warn').mockImplementation(() => {});
-    vi.spyOn(console, 'info').mockImplementation(() => {});
-  });
   afterEach(() => vi.restoreAllMocks());
 
   it('registers the recommended model for a signed-in account with no provider', async () => {
@@ -129,6 +127,23 @@ describe('runEnsureSarvAiProvider', () => {
     expect(await runEnsureSarvAiProvider(deps)).toBe('registered');
     expect(deps.register).toHaveBeenCalledTimes(1);
     expect(deps.register).toHaveBeenCalledWith(draft);
+  });
+
+  // Breaks: the boot-time registration writes the signed-in address (or a
+  // failure's own words) to app.log again, on every launch until it succeeds.
+  it('logs what happened, never the address or the error text', async () => {
+    const logs = captureLogs({ setLogSink, setLogLevel, getLogLevel });
+    try {
+      await runEnsureSarvAiProvider(ensureDeps());
+      await runEnsureSarvAiProvider(ensureDeps({ resolveDraft: vi.fn().mockResolvedValue({ ok: false, reason: 'incomplete' }) }));
+      await runEnsureSarvAiProvider(ensureDeps({ resolveDraft: vi.fn().mockRejectedValue(new Error(`refused for ${account.email}`)) }));
+      expect(logs.containing(account.email)).toEqual([]);
+      expect(logs.containing('Registered Sarv')).toHaveLength(1);
+      expect(logs.containing('Nothing to register for the signed-in Sarv account: incomplete')).toHaveLength(1);
+      expect(logs.containing('Failed (will retry on next boot/sign-in)')).toHaveLength(1);
+    } finally {
+      logs.stop();
+    }
   });
 
   it('leaves an existing default provider alone and does no network work', async () => {
@@ -237,7 +252,6 @@ describe('ensureSarvAiProvider (wired to main + stored settings)', () => {
         agent: { setAIConfig: vi.fn().mockResolvedValue({ success: true }) },
       },
     };
-    vi.spyOn(console, 'warn').mockImplementation(() => {});
   });
   afterEach(() => {
     delete (globalThis as any).localStorage;
@@ -281,7 +295,6 @@ describe('ensureSarvAiProvider (wired to main + stored settings)', () => {
     catalogMocks.loadZoneSelection.mockResolvedValue({ zones: [zone], zoneCode: 'jpr1' });
     catalogMocks.listCaiProviders.mockResolvedValue([{ code: 'sarv_partners', name: 'Sarv LLM' }]);
     catalogMocks.listCaiModels.mockResolvedValue([{ code: 'gpt-oss-120b', display_name: 'Sarv Mati' }]);
-    vi.spyOn(console, 'info').mockImplementation(() => {});
     // The user agreed to Sarv AI earlier (the consent prompt).
     store.set('sarvinbox-ai-consent', 'granted');
 

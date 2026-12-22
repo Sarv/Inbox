@@ -6,17 +6,18 @@
 
 import path from 'path';
 
-import { folderLogLabel, createDeferredFetchError, errorDiagnostic, fetchBodyQueued, withFolderSelected, sanitizeIcsText, createLogger, setEmailReadFlag, applyReadFlagCountDelta, hasCidRefs, isTrashFolder, isStarredFolder, findFolderByType, resolveStandardFolder, withFiledCounts, buildImapSearchCriteria, hasServerSearchableCriteria, addTag, removeTag, hasTag, isLocalSentMirror, needsAttachmentMetadata, messageIdSearchValue, safeAttachmentFilename, type ParsedSearchQuery, type UserActionType } from '@sarvinbox/core';
+import { FAILURE_CODES, UserFacingError, folderLogLabel, errorDiagnostic, failureCause, isConnectionError, isNetworkTimeoutError, fetchBodyQueued, withFolderSelected, sanitizeIcsText, createLogger, setEmailReadFlag, applyReadFlagCountDelta, hasCidRefs, isTrashFolder, isStarredFolder, findFolderByType, resolveStandardFolder, withFiledCounts, buildImapSearchCriteria, hasServerSearchableCriteria, addTag, removeTag, hasTag, isLocalSentMirror, needsAttachmentMetadata, messageIdSearchValue, safeAttachmentFilename, type ParsedSearchQuery, type UserActionType } from '@sarvinbox/core';
 import { app, ipcMain, dialog, shell, type IpcMainInvokeEvent } from 'electron';
 import ICAL from 'ical.js';
 
 import { resolveNamedOrActiveAccountTarget, requireTargetAccountId } from '../services/account-target';
 import { getAntivirusScanService } from '../services/antivirus-scan-service';
-import { attachmentErrorMessage, MAX_ATTACHMENT_BYTES, readCachedAttachment, resolveAttachmentFile } from '../services/attachment-cache';
+import { MAX_ATTACHMENT_BYTES, readCachedAttachment, resolveAttachmentFile } from '../services/attachment-cache';
 import { AttachmentDownloadProtection, downloadScanners, setAttachmentOperationProtection, writeProtectedAttachment } from '../services/attachment-download-protection';
 import { AttachmentPreviewProtection, setAttachmentPreviewProtection } from '../services/attachment-preview-protection';
 import { AttachmentSavedFiles } from '../services/attachment-saved-files';
 import { confirmUnscannedAttachment } from '../services/attachment-unscanned-warning';
+import { bodyFetchFailureFlags } from '../services/body-fetch-answer';
 import {
   deferBodyPrefetch,
   startManualBodyDownload,
@@ -28,11 +29,67 @@ import { getHeaderBackfillState, kickHeaderBackfill } from '../services/header-b
 import { reportSenderVerdict } from '../services/reputation-service';
 import { applyUserSpamVerdict } from '../services/spam-verdict-actions';
 import { getSyncEngine, getMainWindow, getExtensionManager, getAccountIdForStorage, requireStorage, requireSyncEngine } from '../shared';
+import { ipcFailure, ipcFailureAnswer } from '../utils/ipc-failure';
 
 import { logUserAction } from './agent-handlers';
 
 const logger = createLogger('email-handlers');
 
+/** emails:fetchBody's answer for a body fetch that threw (the error's words stay in main). */
+export const BODY_FETCH_FAILED_MESSAGE = "Could not load this message's content.";
+
+/** emails:searchServer's answer for a named folder this account does not have. */
+export const SEARCH_FOLDER_UNAVAILABLE_MESSAGE = 'This folder is not available for a server search.';
+
+/**
+ * The attachment handlers' answer for a failure nothing more specific
+ * explains. A sentence our code wrote (an AttachmentError, a scan refusal, a
+ * cancel) is shown as written; anything else gets this, never its text.
+ */
+export const ATTACHMENT_FAILURE_MESSAGE = 'Attachment could not be read';
+
+/** emails:openCalendarInvite's answer (with `noHandler`) when no app opens a calendar file. */
+export const NO_CALENDAR_APP_MESSAGE = 'No app on this computer can open calendar files.';
+
+/** emails:delete's refusal when the renderer did not say the user confirmed deleting forever. */
+export const PERMANENT_DELETE_UNCONFIRMED_MESSAGE = 'Deleting an email forever needs your confirmation. Try again.';
+
+/**
+ * emails:delete's and emails:moveToTrash's answer for an id this mailbox no
+ * longer holds (sync removed it meanwhile): `gone` tells the window there is
+ * no row to put back on screen — the email is already gone.
+ */
+export const EMAIL_GONE_ANSWER = Object.freeze({ success: false as const, error: 'Email not found', gone: true as const });
+
+/**
+ * emails:delete's refusal for a row whose folder this account no longer lists:
+ * nothing is deleted or moved, because the server mailbox it sits in is
+ * unknown. A refresh of the folder list (or of the folder) files it again.
+ */
+export const DELETE_FOLDER_UNKNOWN_MESSAGE = "This email's folder is not known yet. Refresh the folder and try again.";
+
+/**
+ * Whether a permanent delete may expunge an email filed in `folder`: the folder
+ * IS Trash (`isTrashFolder`, exact classification). The one rule emails:delete
+ * and emails:bulkAction share, so a row one of them deletes forever the other
+ * would too. Only the email's own folder counts: a Trash label on a Gmail
+ * message filed elsewhere does not, in either path — both move such a row to
+ * Trash instead (emails:delete answers `movedToTrash: true`).
+ */
+export function isPermanentDeleteSource(folder: Parameters<typeof isTrashFolder>[0] | null | undefined): boolean {
+  return folder != null && isTrashFolder(folder);
+}
+
+/** The actions emails:bulkAction carries out; anything else does nothing. */
+const BULK_ACTIONS: ReadonlySet<string> = new Set(['delete', 'archive', 'spam', 'notspam', 'markRead', 'markUnread', 'star', 'unstar']);
+
+/** A bulk action for a log line: one of {@link BULK_ACTIONS}, or a fixed word for whatever else the window sent. */
+export function bulkActionForLog(action: unknown): string {
+  return typeof action === 'string' && BULK_ACTIONS.has(action) ? action : 'unknown-action';
+}
+
+/** emails:fetchBody's answer for a row whose server UID a move has not stamped yet (`retryable`). */
+export const BODY_AWAITING_UID_MESSAGE = 'This message is still being moved. Try again in a moment.';
 
 /**
  * Emails whose body was re-fetched this session to repair a `cid:` image.
@@ -369,7 +426,7 @@ async function placeEmailInFolder(
         else await opQueue?.copy(sourceFolder.path, uid, destFolder.path, email.id);
       }
     } catch (err) {
-      logger.error(`[Main] IMAP ${mode} failed:`, err);
+      logger.error(`[Main] IMAP ${mode} failed:`, errorDiagnostic(err));
     }
   })();
 }
@@ -488,20 +545,20 @@ export async function restoreEmailsFromTrash(
             folderId: email.folderId, tags: email.tags, uid: email.uid ?? null,
           } as any);
         } catch (rollbackError) {
-          logger.error(`[Main] Restore rollback failed for ${id}:`, rollbackError);
+          logger.error(`[Main] Restore rollback failed for ${id}:`, errorDiagnostic(rollbackError));
         }
         throw error;
       }
       restoredIds.push(id);
     } catch (error) {
-      logger.error(`[Main] Restore from Trash failed for ${id}:`, error);
+      logger.error(`[Main] Restore from Trash failed for ${id}:`, errorDiagnostic(error));
       failedIds.push(id);
     }
   }
 
   if (restoredIds.length > 0) {
     try { await storage.recalculateFolderCounts(); }
-    catch (error) { logger.error('[Main] Restore folder recount failed:', error); }
+    catch (error) { logger.error('[Main] Restore folder recount failed:', errorDiagnostic(error)); }
   }
   return { restoredIds, failedIds };
 }
@@ -523,6 +580,74 @@ function reportVerdictsOnce(emails: Array<{ fromAddress?: string | null; originI
   }
 }
 
+/**
+ * Move one stored email to Trash: re-file the row (folder and tags), recount,
+ * queue the server move, and record the action for learning once the queue
+ * accepted it. emails:moveToTrash runs it, and so does emails:delete for a
+ * confirmed "delete forever" of a row whose own folder is not Trash (a thread
+ * sibling shown in the Trash view, a Gmail row tagged Trash before its folder
+ * was re-pointed) — the same outcome the bulk path gives that row.
+ */
+async function moveEmailToTrash(
+  storage: ReturnType<typeof requireStorage>,
+  syncEngine: ReturnType<typeof getSyncEngine>,
+  email: NonNullable<Awaited<ReturnType<ReturnType<typeof requireStorage>['getEmail']>>>,
+): Promise<{ success: true } | { success: false; error: string }> {
+  // Find trash folder (exact classification, not a path substring) — through
+  // the shared resolver, so a server publishing two names for one Trash
+  // files the message under the one the app actually shows.
+  const trashFolder = await resolveStandardFolder(storage as any, 'trash') as any;
+
+  if (!trashFolder) {
+    return { success: false, error: 'Trash folder not found' };
+  }
+  if (email.folderId === trashFolder.id) return { success: true };
+
+  // 1. Update local DB immediately (instant UI feedback)
+  const sourceFolder = await storage.getFolder(email.folderId);
+  let tags = email.tags || '';
+  if (sourceFolder?.path && tags.includes('|' + sourceFolder.path + '|')) {
+    tags = tags.replace('|' + sourceFolder.path + '|', '|');
+  }
+  if (!tags.includes('|' + trashFolder.path + '|')) {
+    const list = tags.split('|').filter(Boolean);
+    list.push(trashFolder.path);
+    tags = '|' + list.join('|') + '|';
+  }
+
+  await storage.updateEmail(email.id, { folderId: trashFolder.id, tags });
+
+  // Recount folder unread (thread-based)
+  // Await so the renderer's follow-up loadFolders() reads the fresh counts
+  // instead of racing this recompute (fire-and-forget could be read stale,
+  // stranding the sidebar badge). Errors are swallowed — a recount hiccup
+  // must never fail the operation itself.
+  try {
+    await storage.recalculateFolderCounts();
+  } catch (err) {
+    logger.error('[email-handlers] recalculateFolderCounts failed:', errorDiagnostic(err));
+  }
+
+  // 2. Queue IMAP operation in background (fire-and-forget). Enqueue
+  // REGARDLESS of connection state — the operationQueue persists the op and
+  // replays it on reconnect (gating on isConnected() dropped offline
+  // actions). Source folder + source uid are captured above, before the
+  // updateEmail() that changed folderId.
+  let accepted = true;
+  if (email.uid && sourceFolder) {
+    const opQueue = (syncEngine as any)?.operationQueue;
+    try { accepted = await opQueue?.moveToTrash(sourceFolder.path, email.uid, email.id) !== 'failed'; }
+    catch (error) { accepted = false; logger.error('[Main] IMAP trash move failed:', errorDiagnostic(error)); }
+  }
+
+  if (accepted) await logUserAction(email.id, 'delete', {
+    threadId: email.threadId, senderAddress: email.fromAddress,
+    actionValue: JSON.stringify({ destination: trashFolder.path }),
+  }, storage);
+
+  return { success: true };
+}
+
 /** A sealed cache entry's plaintext, for a read that can be cancelled. */
 async function readCachedAttachmentFor(source: string, signal: AbortSignal, maxBytes?: number): Promise<Buffer> {
   signal.throwIfAborted();
@@ -538,7 +663,7 @@ export function registerEmailHandlers(): void {
   const requireDownloadCaller = (event: IpcMainInvokeEvent) => {
     const window = getMainWindow();
     if (!window || event.sender !== window.webContents || event.senderFrame !== window.webContents.mainFrame) {
-      throw new Error('Attachment downloads must be requested from Sarv Inbox.');
+      throw new UserFacingError('Attachment downloads must be requested from Sarv Inbox.');
     }
   };
   const savedFiles = new AttachmentSavedFiles({
@@ -608,27 +733,27 @@ export function registerEmailHandlers(): void {
   // the phishing banner consult these; the Security page lists and revokes them.
   ipcMain.handle('security:listLinkRules', async () => {
     try { return { success: true, data: await requireStorage().listLinkDomainRules() }; }
-    catch (error) { return { success: false, error: (error as Error).message }; }
+    catch (error) { return ipcFailure('security:listLinkRules', error, 'Could not load your link rules.'); }
   });
   ipcMain.handle('security:addLinkRule', async (_event, rule: { senderDomain: string; shownDomain: string; actualDomain: string; verdict: 'trust' | 'block' }) => {
     try {
       if (rule?.verdict !== 'trust' && rule?.verdict !== 'block') return { success: false, error: 'verdict must be trust or block' };
       await requireStorage().addLinkDomainRule(rule);
       return { success: true };
-    } catch (error) { return { success: false, error: (error as Error).message }; }
+    } catch (error) { return ipcFailure('security:addLinkRule', error, 'Could not save the link rule.'); }
   });
   // Auth-header backfill: progress for the Security page, and a manual kick.
   ipcMain.handle('security:getHeaderBackfillState', async () => {
     try { return { success: true, data: getHeaderBackfillState() }; }
-    catch (error) { return { success: false, error: (error as Error).message }; }
+    catch (error) { return ipcFailure('security:getHeaderBackfillState', error, 'Could not read the progress of the sender checks.'); }
   });
   ipcMain.handle('security:kickHeaderBackfill', async () => {
     try { kickHeaderBackfill(); return { success: true, data: getHeaderBackfillState() }; }
-    catch (error) { return { success: false, error: (error as Error).message }; }
+    catch (error) { return ipcFailure('security:kickHeaderBackfill', error, 'Could not start the sender checks.'); }
   });
   ipcMain.handle('security:removeLinkRule', async (_event, id: number) => {
     try { await requireStorage().removeLinkDomainRule(Number(id)); return { success: true }; }
-    catch (error) { return { success: false, error: (error as Error).message }; }
+    catch (error) { return ipcFailure('security:removeLinkRule', error, 'Could not remove the link rule.'); }
   });
 
   /**
@@ -670,8 +795,7 @@ export function registerEmailHandlers(): void {
       const emails = await storage.getEmailsByFolder(folderId, { limit, offset });
       return { success: true, data: emails };
     } catch (error) {
-      logger.error('List emails error:', error);
-      return { success: false, error: (error as Error).message };
+      return ipcFailure('emails:list', error, 'Could not load the emails in this folder.');
     }
   });
 
@@ -694,14 +818,13 @@ export function registerEmailHandlers(): void {
             email = await storage.getEmail(emailId);
           }
         } catch (fetchError) {
-          logger.error('[Main] Failed to fetch body from IMAP:', fetchError);
+          logger.error('[Main] Failed to fetch body from IMAP:', errorDiagnostic(fetchError));
         }
       }
 
       return { success: true, data: email };
     } catch (error) {
-      logger.error('Get email error:', error);
-      return { success: false, error: (error as Error).message };
+      return ipcFailure('emails:get', error, 'Could not load this email.');
     }
   });
 
@@ -728,8 +851,7 @@ export function registerEmailHandlers(): void {
       logger.info(`[Bodies] manual download started: target ${state.target}`);
       return { success: true, data: state };
     } catch (error) {
-      logger.error('Start body download error:', error);
-      return { success: false, error: (error as Error).message };
+      return ipcFailure('emails:startBodyDownload', error, 'Could not start downloading message bodies.');
     }
   });
 
@@ -738,7 +860,7 @@ export function registerEmailHandlers(): void {
     try {
       return { success: true, data: stopManualBodyDownload() };
     } catch (error) {
-      return { success: false, error: (error as Error).message };
+      return ipcFailure('emails:stopBodyDownload', error, 'Could not stop downloading message bodies.');
     }
   });
 
@@ -747,7 +869,7 @@ export function registerEmailHandlers(): void {
     try {
       return { success: true, data: getManualBodyDownloadState() };
     } catch (error) {
-      return { success: false, error: (error as Error).message };
+      return ipcFailure('emails:getBodyDownloadState', error, 'Could not read the download progress.');
     }
   });
 
@@ -755,6 +877,9 @@ export function registerEmailHandlers(): void {
    * Fetch email body on-demand
    */
   ipcMain.handle('emails:fetchBody', async (_event, emailId: string, accountId?: string) => {
+    // Every failure answer is a fixed sentence plus the flags the window decides
+    // from (`retryable`, `maybeGone`; body-fetch-answer.ts), never the error's
+    // words — the server's reply used to reach the window this way.
     try {
       // User is actively opening/reading this email — pause background body
       // prefetch briefly so its download gets IMAP connection priority.
@@ -765,7 +890,7 @@ export function registerEmailHandlers(): void {
 
       const email = await storage.getEmail(emailId);
       if (!email) {
-        return { success: false, error: 'Email not found' };
+        return { success: false, error: 'Email not found', maybeGone: true };
       }
 
       // Reparse incomplete attachment metadata and legacy local Sent mirrors
@@ -788,16 +913,16 @@ export function registerEmailHandlers(): void {
       // When the re-fetch exists ONLY to repair an image, its failure must never
       // take away a body the user already has: fall back to the stored one, with
       // one broken image, rather than an error where the mail used to be.
-      const failed = (error: string) =>
-        repairingCid ? { success: true, data: email } : { success: false, error };
+      const failed = <T extends object>(answer: T) =>
+        repairingCid ? { success: true, data: email } : answer;
 
       if (!syncEngine || !syncEngine.isConnected()) {
-        return failed('Not connected to IMAP');
+        return failed({ success: false, error: 'Not connected to IMAP' });
       }
 
       const folder = await storage.getFolder(email.folderId);
       if (!folder) {
-        return failed('Cannot determine folder/UID');
+        return failed({ success: false, error: 'Cannot determine folder/UID' });
       }
       // No UID yet: a local-first move (the spam filter or a rule at ingest, or a
       // user move) repointed the row and cleared its UID, and the destination
@@ -808,22 +933,26 @@ export function registerEmailHandlers(): void {
       // A local Sent mirror can resolve its own exact Message-ID in Sent via
       // the core fetcher, so it need not wait for a sync to discover its UID.
       if (!email.uid && !isLocalSentMirror(email)) {
-        return failed(createDeferredFetchError('awaiting the server UID after a move').message);
+        return failed({ success: false, error: BODY_AWAITING_UID_MESSAGE, retryable: true });
       }
 
       const fetchResult = await syncEngine.fetchBody(emailId, folder.path, email.uid || 0);
       if (fetchResult === null) {
-        // Don't use "not found" / "deleted" / "moved" in error — the store interprets
-        // those keywords as "deleted on server" and removes the email locally.
-        // A null result could be a transient fetch issue, not necessarily deletion.
-        return failed('Body fetch returned empty result');
+        // Not `maybeGone`: a null result could be a transient fetch issue, not
+        // necessarily a deletion, and a gone hint asks the folder sync to
+        // reconcile the row.
+        return failed({ success: false, error: 'Body fetch returned empty result' });
       }
 
       const updatedEmail = await storage.getEmail(emailId);
       return { success: true, data: updatedEmail };
     } catch (error) {
-      logger.error('[Main] Fetch email body error:', error);
-      return { success: false, error: (error as Error).message };
+      const flags = bodyFetchFailureFlags(error);
+      // A deferral is "ask again", not a failure: no line here. It repeats for
+      // every opened email while a folder cools down, and the engine logs its
+      // own deferrals where they start.
+      if (flags.retryable) return ipcFailureAnswer(error, BODY_FETCH_FAILED_MESSAGE, flags);
+      return ipcFailure('emails:fetchBody', error, BODY_FETCH_FAILED_MESSAGE, flags);
     }
   });
 
@@ -856,8 +985,7 @@ export function registerEmailHandlers(): void {
       const source = await syncEngine.getRawSource(emailId, folder.path, email.uid);
       return { success: true, data: source };
     } catch (error) {
-      logger.error('[Main] Get raw source error:', error);
-      return { success: false, error: (error as Error).message };
+      return ipcFailure('emails:getRawSource', error, 'Could not load the original message.');
     }
   });
 
@@ -881,10 +1009,13 @@ export function registerEmailHandlers(): void {
       // Once we see a connection-level failure, short-circuit the rest of the
       // batch (they'd all fail too) and surface ONE aggregated reason. The
       // skipped bodies stay header-only and are re-fetched lazily on open.
+      // The connection test is core's, minus a timeout: one slow body's
+      // deadline says nothing about the socket, and must not skip the rest.
+      // Each failure is kept as its cause (a code or class), never its message,
+      // which can quote the server's reply.
       let connectionLost = false;
       const failures: string[] = [];
-      const isConnectionError = (msg: string): boolean =>
-        /not connected|connection (not available|closed|lost)|econnreset|socket|ended|closed unexpectedly/i.test(msg);
+      const isDeadConnection = (err: unknown): boolean => isConnectionError(err) && !isNetworkTimeoutError(err);
 
       // Prepare all fetch promises concurrently
       const fetchPromises = emailIds.map(async (emailId) => {
@@ -921,9 +1052,8 @@ export function registerEmailHandlers(): void {
 
           return updatedEmail;
         } catch (err) {
-          const msg = (err as Error)?.message ?? String(err);
-          if (isConnectionError(msg)) connectionLost = true;
-          failures.push(msg);
+          if (isDeadConnection(err)) connectionLost = true;
+          failures.push(failureCause(err));
           return null;
         }
       });
@@ -949,8 +1079,7 @@ export function registerEmailHandlers(): void {
 
       return { success: true, data: fetchedIds };
     } catch (error) {
-      logger.error('[Main] Batch fetch bodies error:', error);
-      return { success: false, error: (error as Error).message };
+      return ipcFailure('emails:fetchBodiesBatch', error, 'Could not download these messages.');
     }
   });
 
@@ -1021,8 +1150,7 @@ export function registerEmailHandlers(): void {
       logger.info(`[Main] Background body download complete: ${downloaded}/${ids.length}`);
       return { success: true, data: { downloaded } };
     } catch (error) {
-      logger.error('[Main] Background body download error:', error);
-      return { success: false, error: (error as Error).message };
+      return ipcFailure('emails:downloadBodies', error, 'Could not download message bodies.');
     }
   });
 
@@ -1044,26 +1172,11 @@ export function registerEmailHandlers(): void {
       }
       if (accountId !== undefined) {
         requireTargetAccountId(accountId);
-        if ((await resolveNamedOrActiveAccountTarget(accountId)).storage !== storage) throw new Error('The thread account changed while loading.');
+        if ((await resolveNamedOrActiveAccountTarget(accountId)).storage !== storage) throw new UserFacingError('The thread account changed while loading.');
       }
       return { success: true, data: emails };
     } catch (error) {
-      logger.error('Get thread error:', error);
-      return { success: false, error: (error as Error).message };
-    }
-  });
-
-  /**
-   * Rebuild threads
-   */
-  ipcMain.handle('threads:rebuild', async () => {
-    try {
-      const storage = requireStorage();
-      const result = await storage.rebuildThreads();
-      return { success: true, data: result };
-    } catch (error) {
-      logger.error('Rebuild threads error:', error);
-      return { success: false, error: (error as Error).message };
+      return ipcFailure('emails:thread', error, 'Could not load this conversation.');
     }
   });
 
@@ -1079,8 +1192,7 @@ export function registerEmailHandlers(): void {
       const result = await storage.repairThreading({ dryRun: options.dryRun !== false });
       return { success: true, data: result };
     } catch (error) {
-      logger.error('Repair threads error:', error);
-      return { success: false, error: (error as Error).message };
+      return ipcFailure('threads:repair', error, 'Could not repair conversation threading.');
     }
   });
 
@@ -1093,8 +1205,7 @@ export function registerEmailHandlers(): void {
       const emails = await storage.getAllEmails({ limit, offset });
       return { success: true, data: emails };
     } catch (error) {
-      logger.error('Get all emails error:', error);
-      return { success: false, error: (error as Error).message };
+      return ipcFailure('emails:getAll', error, 'Could not load your emails.');
     }
   });
 
@@ -1107,8 +1218,7 @@ export function registerEmailHandlers(): void {
       const emails = await storage.getImportantEmails({ limit, offset });
       return { success: true, data: emails };
     } catch (error) {
-      logger.error('Get important emails error:', error);
-      return { success: false, error: (error as Error).message };
+      return ipcFailure('emails:getImportant', error, 'Could not load your important emails.');
     }
   });
 
@@ -1121,8 +1231,7 @@ export function registerEmailHandlers(): void {
       const emails = await storage.getStarredEmails({ limit, offset });
       return { success: true, data: emails };
     } catch (error) {
-      logger.error('Get starred emails error:', error);
-      return { success: false, error: (error as Error).message };
+      return ipcFailure('emails:getStarred', error, 'Could not load your starred emails.');
     }
   });
 
@@ -1149,8 +1258,7 @@ export function registerEmailHandlers(): void {
         data: Object.fromEntries(counted) as Partial<Record<VirtualFolderCountKey, number>>,
       };
     } catch (error) {
-      logger.error('Get virtual folder counts error:', error);
-      return { success: false, error: (error as Error).message };
+      return ipcFailure('emails:getVirtualFolderCounts', error, 'Could not count the emails in this view.');
     }
   });
 
@@ -1163,8 +1271,7 @@ export function registerEmailHandlers(): void {
       const emails = await storage.getEmailsBySection(filter, { limit, offset, folderPath, viewFilter });
       return { success: true, data: emails };
     } catch (error) {
-      logger.error('List by section error:', error);
-      return { success: false, error: (error as Error).message };
+      return ipcFailure('emails:listBySection', error, 'Could not load this part of your inbox.');
     }
   });
 
@@ -1177,8 +1284,7 @@ export function registerEmailHandlers(): void {
       const counts = await storage.getSectionCounts(filters, folderPath, viewFilter);
       return { success: true, data: counts };
     } catch (error) {
-      logger.error('Section counts error:', error);
-      return { success: false, error: (error as Error).message };
+      return ipcFailure('emails:sectionCounts', error, 'Could not count the emails in your inbox sections.');
     }
   });
 
@@ -1192,8 +1298,7 @@ export function registerEmailHandlers(): void {
       const count = await storage.getFolderThreadCount(folderPath, viewFilter);
       return { success: true, data: count };
     } catch (error) {
-      logger.error('Folder thread count error:', error);
-      return { success: false, error: (error as Error).message };
+      return ipcFailure('emails:folderThreadCount', error, 'Could not count the conversations in this folder.');
     }
   });
 
@@ -1232,7 +1337,7 @@ export function registerEmailHandlers(): void {
       // which can name the query's words (the renderer retries this same query
       // here right after a failed AI search).
       logger.error('Search emails error:', errorDiagnostic(error));
-      return { success: false, error: (error as Error).message };
+      return ipcFailureAnswer(error, 'Could not search your emails.');
     }
   });
 
@@ -1243,9 +1348,13 @@ export function registerEmailHandlers(): void {
    * DB — after which the renderer just re-runs its normal local search and the
    * new rows appear. Returns a summary so the UI can report what turned up.
    *
-   * Scoped to one folder (defaults to INBOX): imapflow's SEARCH acts on the
-   * selected mailbox. `skipped:true` means the query had nothing the server can
-   * act on (e.g. a pure has:attachment / category filter) — no round-trip made.
+   * Scoped to one folder (INBOX when none is named): imapflow's SEARCH acts on
+   * the selected mailbox. A named folder this account does not have is refused,
+   * never searched as INBOX: the renderer's folder id can be stale (a folder
+   * deleted or renamed elsewhere) or another account's, and the user would get
+   * INBOX matches pulled into the local DB as if they were that folder's.
+   * `skipped:true` means the query had nothing the server can act on (e.g. a
+   * pure has:attachment / category filter) — no round-trip made.
    */
   ipcMain.handle(
     'emails:searchServer',
@@ -1261,9 +1370,10 @@ export function registerEmailHandlers(): void {
         }
 
         let folderPath = 'INBOX';
-        if (params.folderId) {
-          const folder = await storage.getFolder(params.folderId);
-          if (folder?.path) folderPath = folder.path;
+        if (params.folderId !== undefined) {
+          const folder = params.folderId ? await storage.getFolder(params.folderId) : null;
+          if (!folder?.path) return { success: false, error: SEARCH_FOLDER_UNAVAILABLE_MESSAGE };
+          folderPath = folder.path;
         }
 
         const criteria = buildImapSearchCriteria(params.query ?? {});
@@ -1277,8 +1387,7 @@ export function registerEmailHandlers(): void {
         }
         return { success: true, data: { skipped: false, ...result, folderPath } };
       } catch (error) {
-        logger.error('Server search error:', error);
-        return { success: false, error: (error as Error).message };
+        return ipcFailure('emails:searchServer', error, 'Could not search the mail server.');
       }
     },
   );
@@ -1323,7 +1432,7 @@ export function registerEmailHandlers(): void {
           }
         } catch (syncError) {
           accepted = false;
-          logger.error('[Main] Failed to queue read state:', syncError);
+          logger.error('[Main] Failed to queue read state:', errorDiagnostic(syncError));
         }
       }
 
@@ -1333,8 +1442,7 @@ export function registerEmailHandlers(): void {
 
       return { success: true };
     } catch (error) {
-      logger.error('Mark read error:', error);
-      return { success: false, error: (error as Error).message };
+      return ipcFailure('emails:markRead', error, 'Could not change the read state of this email.');
     }
   });
 
@@ -1376,7 +1484,7 @@ export function registerEmailHandlers(): void {
           }
         } catch (syncError) {
           accepted = false;
-          logger.error('[Main] Failed to queue starred state:', syncError);
+          logger.error('[Main] Failed to queue starred state:', errorDiagnostic(syncError));
         }
       }
 
@@ -1386,8 +1494,7 @@ export function registerEmailHandlers(): void {
 
       return { success: true };
     } catch (error) {
-      logger.error('Mark starred error:', error);
-      return { success: false, error: (error as Error).message };
+      return ipcFailure('emails:markStarred', error, 'Could not change the star on this email.');
     }
   });
 
@@ -1406,8 +1513,7 @@ export function registerEmailHandlers(): void {
       if (email) getMainWindow()?.webContents.send('emails:tags-updated', { emailId, tags: email.tags, accountId: getAccountIdForStorage(storage) });
       return { success: true, data: result.categories, syncStatus: result.syncStatus };
     } catch (error) {
-      logger.error('Mark important error:', error);
-      return { success: false, error: (error as Error).message };
+      return ipcFailure('emails:markImportant', error, 'Could not change whether this email is important.');
     }
   });
 
@@ -1424,8 +1530,7 @@ export function registerEmailHandlers(): void {
       if (email) getMainWindow()?.webContents.send('emails:tags-updated', { emailId, tags: email.tags, accountId: getAccountIdForStorage(storage) });
       return { success: true, data: result.categories, syncStatus: result.syncStatus };
     } catch (error) {
-      logger.error('Change category error:', error);
-      return { success: false, error: (error as Error).message };
+      return ipcFailure('emails:setCategory', error, 'Could not change the category of this email.');
     }
   });
 
@@ -1441,11 +1546,10 @@ export function registerEmailHandlers(): void {
       // Recount once. Await so the renderer's follow-up loadFolders() reads fresh
       // counts instead of racing this recompute; errors swallowed (a recount
       // hiccup must never fail the operation).
-      try { await storage.recalculateFolderCounts(); } catch (err) { logger.error('[email-handlers] recalculateFolderCounts failed:', err); }
+      try { await storage.recalculateFolderCounts(); } catch (err) { logger.error('[email-handlers] recalculateFolderCounts failed:', errorDiagnostic(err)); }
       return { success: true };
     } catch (error) {
-      logger.error('Move to folder error:', error);
-      return { success: false, error: (error as Error).message };
+      return ipcFailure('emails:moveToFolder', error, 'Could not move the email.');
     }
   });
 
@@ -1456,8 +1560,7 @@ export function registerEmailHandlers(): void {
       const data = await restoreEmailsFromTrash(storage, syncEngine, emailIds);
       return { success: data.failedIds.length === 0, data };
     } catch (error) {
-      logger.error('Restore from Trash error:', error);
-      return { success: false, error: (error as Error).message };
+      return ipcFailure('emails:restoreFromTrash', error, 'Could not restore the email from Trash.');
     }
   });
 
@@ -1470,11 +1573,10 @@ export function registerEmailHandlers(): void {
       const { storage, syncEngine } = await resolveNamedOrActiveAccountTarget(accountId);
       const res = await moveOrCopyOne(storage, syncEngine, emailId, destinationFolderId, 'copy');
       if (!res.ok) return { success: false, error: res.error };
-      try { await storage.recalculateFolderCounts(); } catch (err) { logger.error('[email-handlers] recalculateFolderCounts failed:', err); }
+      try { await storage.recalculateFolderCounts(); } catch (err) { logger.error('[email-handlers] recalculateFolderCounts failed:', errorDiagnostic(err)); }
       return { success: true };
     } catch (error) {
-      logger.error('Copy to folder error:', error);
-      return { success: false, error: (error as Error).message };
+      return ipcFailure('emails:copyToFolder', error, 'Could not copy the email.');
     }
   });
 
@@ -1487,11 +1589,10 @@ export function registerEmailHandlers(): void {
         const res = await moveOrCopyOne(storage, syncEngine, id, destinationFolderId, 'move');
         if (res.ok) moved++;
       }
-      try { await storage.recalculateFolderCounts(); } catch (err) { logger.error('[email-handlers] recalculateFolderCounts failed:', err); }
+      try { await storage.recalculateFolderCounts(); } catch (err) { logger.error('[email-handlers] recalculateFolderCounts failed:', errorDiagnostic(err)); }
       return { success: true, data: { moved } };
     } catch (error) {
-      logger.error('Bulk move to folder error:', error);
-      return { success: false, error: (error as Error).message };
+      return ipcFailure('emails:bulkMoveToFolder', error, 'Could not move the emails.');
     }
   });
 
@@ -1503,11 +1604,10 @@ export function registerEmailHandlers(): void {
         const res = await moveOrCopyOne(storage, syncEngine, id, destinationFolderId, 'copy');
         if (res.ok) copied++;
       }
-      try { await storage.recalculateFolderCounts(); } catch (err) { logger.error('[email-handlers] recalculateFolderCounts failed:', err); }
+      try { await storage.recalculateFolderCounts(); } catch (err) { logger.error('[email-handlers] recalculateFolderCounts failed:', errorDiagnostic(err)); }
       return { success: true, data: { copied } };
     } catch (error) {
-      logger.error('Bulk copy to folder error:', error);
-      return { success: false, error: (error as Error).message };
+      return ipcFailure('emails:bulkCopyToFolder', error, 'Could not copy the emails.');
     }
   });
 
@@ -1518,8 +1618,7 @@ export function registerEmailHandlers(): void {
       const quota = syncEngine ? await syncEngine.getQuota() : null;
       return { success: true, data: quota };
     } catch (error) {
-      logger.error('getQuota error:', error);
-      return { success: false, error: (error as Error).message };
+      return ipcFailure('account:getQuota', error, 'Could not read how much mailbox storage is used.');
     }
   });
 
@@ -1532,65 +1631,11 @@ export function registerEmailHandlers(): void {
 
       const email = await storage.getEmail(emailId);
       if (!email) {
-        return { success: false, error: 'Email not found' };
+        return { ...EMAIL_GONE_ANSWER };
       }
-
-      // Find trash folder (exact classification, not a path substring) — through
-      // the shared resolver, so a server publishing two names for one Trash
-      // files the message under the one the app actually shows.
-      const trashFolder = await resolveStandardFolder(storage as any, 'trash') as any;
-
-      if (!trashFolder) {
-        return { success: false, error: 'Trash folder not found' };
-      }
-      if (email.folderId === trashFolder.id) return { success: true };
-
-      // 1. Update local DB immediately (instant UI feedback)
-      const sourceFolder = await storage.getFolder(email.folderId);
-      let tags = email.tags || '';
-      if (sourceFolder?.path && tags.includes('|' + sourceFolder.path + '|')) {
-        tags = tags.replace('|' + sourceFolder.path + '|', '|');
-      }
-      if (!tags.includes('|' + trashFolder.path + '|')) {
-        const list = tags.split('|').filter(Boolean);
-        list.push(trashFolder.path);
-        tags = '|' + list.join('|') + '|';
-      }
-
-      await storage.updateEmail(emailId, { folderId: trashFolder.id, tags });
-
-      // Recount folder unread (thread-based)
-      // Await so the renderer's follow-up loadFolders() reads the fresh counts
-      // instead of racing this recompute (fire-and-forget could be read stale,
-      // stranding the sidebar badge). Errors are swallowed — a recount hiccup
-      // must never fail the operation itself.
-      try {
-        await storage.recalculateFolderCounts();
-      } catch (err) {
-        logger.error('[email-handlers] recalculateFolderCounts failed:', err);
-      }
-
-      // 2. Queue IMAP operation in background (fire-and-forget). Enqueue
-      // REGARDLESS of connection state — the operationQueue persists the op and
-      // replays it on reconnect (gating on isConnected() dropped offline
-      // actions). Source folder + source uid are captured above, before the
-      // updateEmail() that changed folderId.
-      let accepted = true;
-      if (email.uid && sourceFolder) {
-        const opQueue = (syncEngine as any)?.operationQueue;
-        try { accepted = await opQueue?.moveToTrash(sourceFolder.path, email.uid, emailId) !== 'failed'; }
-        catch (error) { accepted = false; logger.error('[Main] IMAP trash move failed:', error); }
-      }
-
-      if (accepted) await logUserAction(emailId, 'delete', {
-        threadId: email.threadId, senderAddress: email.fromAddress,
-        actionValue: JSON.stringify({ destination: trashFolder.path }),
-      }, storage);
-
-      return { success: true };
+      return await moveEmailToTrash(storage, syncEngine, email);
     } catch (error) {
-      logger.error('Move to trash error:', error);
-      return { success: false, error: (error as Error).message };
+      return ipcFailure('emails:moveToTrash', error, 'Could not move the email to Trash.');
     }
   });
 
@@ -1616,8 +1661,7 @@ export function registerEmailHandlers(): void {
       }, storage);
       return { success: true };
     } catch (error) {
-      logger.error('Move to spam error:', error);
-      return { success: false, error: (error as Error).message };
+      return ipcFailure('emails:moveToSpam', error, 'Could not mark the email as spam.');
     }
   });
 
@@ -1635,8 +1679,7 @@ export function registerEmailHandlers(): void {
       }, emailId, 'ham');
       return outcome.success ? { success: true } : { success: false, error: outcome.error ?? 'Email not found' };
     } catch (error) {
-      logger.error('Move from spam error:', error);
-      return { success: false, error: (error as Error).message };
+      return ipcFailure('emails:moveFromSpam', error, 'Could not move the email out of Spam.');
     }
   });
 
@@ -1681,7 +1724,7 @@ export function registerEmailHandlers(): void {
       try {
         await storage.recalculateFolderCounts();
       } catch (err) {
-        logger.error('[email-handlers] recalculateFolderCounts failed:', err);
+        logger.error('[email-handlers] recalculateFolderCounts failed:', errorDiagnostic(err));
       }
 
       // 2. Queue IMAP operation in background (fire-and-forget). Enqueue
@@ -1693,7 +1736,7 @@ export function registerEmailHandlers(): void {
       if (email.uid && srcFolder) {
         const opQueue = (syncEngine as any)?.operationQueue;
         try { accepted = await opQueue?.archive(srcFolder.path, email.uid, emailId) !== 'failed'; }
-        catch (error) { accepted = false; logger.error('[Main] IMAP archive move failed:', error); }
+        catch (error) { accepted = false; logger.error('[Main] IMAP archive move failed:', errorDiagnostic(error)); }
       }
 
       if (accepted) await logUserAction(emailId, 'archive', {
@@ -1702,30 +1745,57 @@ export function registerEmailHandlers(): void {
 
       return { success: true };
     } catch (error) {
-      logger.error('Archive email error:', error);
-      return { success: false, error: (error as Error).message };
+      return ipcFailure('emails:archive', error, 'Could not archive the email.');
     }
   });
 
   /**
-   * Permanently delete email
+   * Permanently delete one email — only a row whose own folder IS Trash (exact
+   * classification, as the bulk path), and only when the renderer says the
+   * user confirmed a permanent delete (`allowPermanent`, after its "delete
+   * forever" prompt). Without the confirmation, or for a row whose folder is
+   * unknown, nothing happens: this channel used to expunge any row it was
+   * named, in any folder, with no confirmation at all.
+   *
+   * A confirmed row whose own folder is NOT Trash is moved to Trash instead,
+   * exactly as emails:bulkAction does, and the answer says so
+   * (`movedToTrash: true`) for the window to tell the user. The renderer asks
+   * "delete forever" for any row it SHOWS in Trash, which includes a Trash
+   * conversation's siblings still filed in Inbox or Sent and a Gmail row tagged
+   * Trash before sync re-points its folder; a bare refusal there made the row
+   * vanish from the screen and come back on the next reload.
    */
-  ipcMain.handle('emails:delete', async (_event, emailId: string, accountId?: string) => {
+  ipcMain.handle('emails:delete', async (_event, emailId: string, accountId?: string, allowPermanent?: boolean) => {
     try {
       const { storage, syncEngine } = await resolveNamedOrActiveAccountTarget(accountId);
 
+      if (allowPermanent !== true) {
+        logger.warn('[email-handlers] emails:delete refused: permanent delete not confirmed by the renderer');
+        return { success: false, error: PERMANENT_DELETE_UNCONFIRMED_MESSAGE };
+      }
+
       const email = await storage.getEmail(emailId);
       if (!email) {
-        return { success: false, error: 'Email not found' };
+        return { ...EMAIL_GONE_ANSWER };
+      }
+
+      const folder = await storage.getFolder(email.folderId);
+      if (!folder) {
+        logger.warn('[email-handlers] emails:delete refused: the row\'s folder is unknown');
+        return { success: false, error: DELETE_FOLDER_UNKNOWN_MESSAGE };
+      }
+      if (!isPermanentDeleteSource(folder)) {
+        logger.info(`[email-handlers] emails:delete: row is filed in ${folderLogLabel(folder.path)}, not Trash — moving it to Trash instead`);
+        const moved = await moveEmailToTrash(storage, syncEngine, email);
+        return moved.success ? { success: true, movedToTrash: true } : moved;
       }
 
       // Preserve the source identity for learning, but do not teach from an
       // expunge the server/durable queue rejected. Capture the named storage
       // before either asynchronous operation can change the active mailbox.
       if (email.uid) {
-        const folder = await storage.getFolder(email.folderId);
         const opQueue = (syncEngine as any)?.operationQueue;
-        if (!folder || !opQueue) return { success: false, error: 'This account is not ready to queue deletion. Try again.' };
+        if (!opQueue) return { success: false, error: 'This account is not ready to queue deletion. Try again.' };
         if (await opQueue.delete(folder.path, email.uid) === 'failed') return { success: false, error: 'The email could not be deleted.' };
       }
       await logUserAction(emailId, 'delete', {
@@ -1744,13 +1814,12 @@ export function registerEmailHandlers(): void {
       try {
         await storage.recalculateFolderCounts();
       } catch (err) {
-        logger.error('[email-handlers] recalculateFolderCounts failed:', err);
+        logger.error('[email-handlers] recalculateFolderCounts failed:', errorDiagnostic(err));
       }
 
       return { success: true };
     } catch (error) {
-      logger.error('Delete email error:', error);
-      return { success: false, error: (error as Error).message };
+      return ipcFailure('emails:delete', error, 'Could not delete the email.');
     }
   });
 
@@ -1767,8 +1836,7 @@ export function registerEmailHandlers(): void {
       const emails = await storage.getRecentEmails({ sinceTimestamp, limit });
       return { success: true, data: emails };
     } catch (error) {
-      logger.error('Get recent emails error:', error);
-      return { success: false, error: (error as Error).message };
+      return ipcFailure('emails:getRecent', error, 'Could not load your recent emails.');
     }
   });
 
@@ -1782,10 +1850,12 @@ export function registerEmailHandlers(): void {
         const targetAccountId = requireTargetAccountId(accountId);
         let notScanned = false;
         const filePath = await (automatic ? automaticDownloads : downloads).download(emailId, targetAccountId, filename, requestId, () => { notScanned = true; });
-        return filePath ? { success: true, filePath, ...await savedFiles.remember(filePath, filename), ...(notScanned ? { notScanned: true } : {}) } : { success: false, error: 'Save cancelled' };
+        return filePath
+          ? { success: true, filePath, ...await savedFiles.remember(filePath, filename), ...(notScanned ? { notScanned: true } : {}) }
+          : { success: false, error: 'Save cancelled', code: FAILURE_CODES.CANCELLED };
       } catch (error) {
         logger.error('[Main] Download attachment error:', errorDiagnostic(error));
-        return { success: false, error: attachmentErrorMessage(error) };
+        return ipcFailureAnswer(error, ATTACHMENT_FAILURE_MESSAGE);
       }
     };
   ipcMain.handle('emails:downloadAttachment', handleAttachmentDownload(false));
@@ -1800,7 +1870,7 @@ export function registerEmailHandlers(): void {
         requireDownloadCaller(event);
         await action(savedFileId);
         return { success: true };
-      } catch (error) { return { success: false, error: attachmentErrorMessage(error) }; }
+      } catch (error) { return ipcFailure(channel, error, ATTACHMENT_FAILURE_MESSAGE); }
     });
   }
 
@@ -1809,7 +1879,7 @@ export function registerEmailHandlers(): void {
       requireDownloadCaller(event);
       return { success: true, data: { cancelled: downloads.cancel(requestId) } };
     } catch (error) {
-      return { success: false, error: attachmentErrorMessage(error) };
+      return ipcFailure('emails:cancelAttachmentDownload', error, ATTACHMENT_FAILURE_MESSAGE);
     }
   });
 
@@ -1829,7 +1899,7 @@ export function registerEmailHandlers(): void {
         }
       } catch (error) {
         logger.error('Get attachment base64 error:', errorDiagnostic(error));
-        return { success: false, error: attachmentErrorMessage(error) };
+        return ipcFailureAnswer(error, ATTACHMENT_FAILURE_MESSAGE);
       }
     },
   );
@@ -1880,12 +1950,11 @@ export function registerEmailHandlers(): void {
       try {
         await storage.updateEmail(emailId, { calendarIcs: ics ?? CALENDAR_CHECKED_NONE });
       } catch (err) {
-        logger.warn('[Main] getCalendarInvite: backfill failed (non-fatal):', err);
+        logger.warn('[Main] getCalendarInvite: backfill failed (non-fatal):', errorDiagnostic(err));
       }
       return { success: true, ics: ics ?? null };
     } catch (error) {
-      logger.error('[Main] getCalendarInvite error:', error);
-      return { success: false, error: (error as Error).message };
+      return ipcFailure('emails:getCalendarInvite', error, 'Could not read the calendar invitation.');
     }
   });
 
@@ -1950,9 +2019,10 @@ export function registerEmailHandlers(): void {
 
         // A short-lived private copy for the calendar app, like any attachment
         // opened elsewhere — never a file left in the attachment cache (CASA M-7).
-        const errMsg = await previews.openTemporaryCopy('calendar-event.ics', Buffer.from(body, 'utf8'), operation);
-        if (errMsg) {
-          return { success: false, error: errMsg, noHandler: true };
+        // openPath's answer is OS text that can quote the path: only whether it
+        // failed leaves main.
+        if (await previews.openTemporaryCopy('calendar-event.ics', Buffer.from(body, 'utf8'), operation)) {
+          return { success: false, error: NO_CALENDAR_APP_MESSAGE, noHandler: true };
         }
         return { success: true, ...(operation.notScanned ? { notScanned: true } : {}) };
       }, undefined, 'Calendar import blocked: save or open the calendar attachment after scanning it.', 'calendar');
@@ -1961,7 +2031,7 @@ export function registerEmailHandlers(): void {
       // Windows while an app holds a copy) quotes a path ending in an
       // attachment's own name.
       logger.error('[Main] openCalendarInvite error:', errorDiagnostic(error));
-      return { success: false, error: (error as Error).message };
+      return ipcFailureAnswer(error, 'Could not open the calendar invitation.');
     }
   });
 
@@ -1981,8 +2051,7 @@ export function registerEmailHandlers(): void {
       await storage.updateEmail(emailId, { calendarAdded: Boolean(added) });
       return { success: true };
     } catch (error) {
-      logger.error('[Main] setCalendarAdded error:', error);
-      return { success: false, error: (error as Error).message };
+      return ipcFailure('emails:setCalendarAdded', error, 'Could not save that this event was added to your calendar.');
     }
   });
 
@@ -2040,7 +2109,7 @@ export function registerEmailHandlers(): void {
         if (!ids.length) return;
         let accepted = true;
         try { if (enqueue) accepted = await enqueue() !== 'failed'; }
-        catch (error) { accepted = false; logger.error(`[Main] Bulk IMAP ${action} failed:`, error); }
+        catch (error) { accepted = false; logger.error(`[Main] Bulk IMAP ${bulkActionForLog(action)} failed:`, errorDiagnostic(error)); }
         // UID-less rows were changed locally and have no server operation to
         // reject. A rejected enqueue must not become human preference evidence.
         await learn(accepted ? ids : ids.filter(id => !emailById.get(id)?.uid), actionType, details);
@@ -2051,7 +2120,7 @@ export function registerEmailHandlers(): void {
       const missingIds = emailIds.filter((id) => !emailById.has(id));
       failedIds.push(...missingIds);
       if (missingIds.length > 0) {
-        logger.warn(`[bulkAction] ${action}: ${missingIds.length} of ${emailIds.length} selected rows unavailable in the owning account`);
+        logger.warn(`[bulkAction] ${bulkActionForLog(action)}: ${missingIds.length} of ${emailIds.length} selected rows unavailable in the owning account`);
       }
 
       for (const emailId of emailIds) {
@@ -2115,8 +2184,11 @@ export function registerEmailHandlers(): void {
             // mis-classifies a "Trash Pandas" label) AND the renderer explicitly
             // confirmed a permanent delete. Without that confirmed flag we move to
             // Trash instead — so a mis-detected row can never be silently expunged.
-            const sourceFolder = allFolders.find((f: any) => f.path === folderPath);
-            const isTrash = sourceFolder ? isTrashFolder(sourceFolder) : (folderPath === 'Deleted Items');
+            // The group's folder is a row of allFolders (grouping skips a row
+            // whose folder is unknown), so this is the same rule emails:delete
+            // uses. The old "no folder row, path 'Deleted Items'" fallback could
+            // not be reached and is gone.
+            const isTrash = isPermanentDeleteSource(allFolders.find((f: any) => f.path === folderPath));
             if (deletable.length === 0) break;
             if (!syncEngine) {
               failedIds.push(...deletable.map((i) => i.id));
@@ -2131,14 +2203,14 @@ export function registerEmailHandlers(): void {
                 if (outcome === 'failed') throw new Error('IMAP delete failed');
               } catch (error) {
                 failedIds.push(...deletable.map((i) => i.id));
-                logger.error('[Main] Bulk IMAP delete failed:', error);
+                logger.error('[Main] Bulk IMAP delete failed:', errorDiagnostic(error));
                 break;
               }
               processedIds.push(...deletable.map((i) => i.id));
               if (outcome === 'queued') queuedIds.push(...deletable.map((i) => i.id));
               await learn(deletable.map(item => item.id), 'delete', { permanent: true, destination: folderPath });
               try { await storage.deleteEmails(deletable.map((i) => i.id)); }
-              catch (error) { logger.error('[Main] Accepted bulk delete local cleanup failed:', error); }
+              catch (error) { logger.error('[Main] Accepted bulk delete local cleanup failed:', errorDiagnostic(error)); }
             } else {
               if (isTrash && allowPermanent !== true) {
                 logger.warn(`[bulkAction] delete in ${folderLogLabel(folderPath)}: permanent expunge NOT confirmed by renderer — moving to Trash instead (no silent data loss)`);
@@ -2171,7 +2243,7 @@ export function registerEmailHandlers(): void {
                   } catch (error) {
                     // Closing the renderer must not turn a successful local
                     // placement into a failed mail operation.
-                    logger.warn('[Main] Bulk action progress delivery failed:', error);
+                    logger.warn('[Main] Bulk action progress delivery failed:', errorDiagnostic(error));
                   }
                 }
                 outcome = await syncEngine.bulkMoveToTrash(folderPath, uids, deletable.map((i) => i.id));
@@ -2184,10 +2256,10 @@ export function registerEmailHandlers(): void {
                       folderId: item.email.folderId, tags: item.email.tags, uid: item.uid ?? null,
                     } as any);
                   } catch (rollbackError) {
-                    logger.error('[Main] Bulk trash rollback failed:', rollbackError);
+                    logger.error('[Main] Bulk trash rollback failed:', errorDiagnostic(rollbackError));
                   }
                 }
-                logger.error('[Main] Bulk IMAP trash move failed:', error);
+                logger.error('[Main] Bulk IMAP trash move failed:', errorDiagnostic(error));
                 break;
               }
               processedIds.push(...deletable.map((i) => i.id));
@@ -2300,7 +2372,7 @@ export function registerEmailHandlers(): void {
               if (syncEngine) {
                 const target = serverTargets(items);
                 syncEngine.bulkMove(folderPath, target.uids, inboxFolder.path, target.ids).catch((err: any) => {
-                  logger.error('[Main] Bulk IMAP move-from-spam failed:', err);
+                  logger.error('[Main] Bulk IMAP move-from-spam failed:', errorDiagnostic(err));
                 });
               }
             }
@@ -2386,7 +2458,7 @@ export function registerEmailHandlers(): void {
       // them unread forever and the folder badge never dropped.
       const uidlessCount = [...emailsByFolder.values()].reduce((n, items) => n + items.filter((i) => !i.uid).length, 0);
       if (uidlessCount > 0 && action !== 'delete') {
-        logger.info(`[bulkAction] ${action}: ${uidlessCount} row(s) had no server UID — updated locally only`);
+        logger.info(`[bulkAction] ${bulkActionForLog(action)}: ${uidlessCount} row(s) had no server UID — updated locally only`);
       }
 
       // Fix folder unread counts.
@@ -2419,7 +2491,7 @@ export function registerEmailHandlers(): void {
           await storage.recalculateFolderCounts(affectedPaths);
         }
       } catch (err) {
-        logger.error('[email-handlers] folder unread recount failed:', err);
+        logger.error('[email-handlers] folder unread recount failed:', errorDiagnostic(err));
       }
 
       if (action === 'delete') {
@@ -2432,13 +2504,11 @@ export function registerEmailHandlers(): void {
       }
       return { success: true };
     } catch (error) {
-      logger.error('Bulk action error:', error);
-      return {
-        success: false, error: (error as Error).message,
+      return ipcFailure('emails:bulkAction', error, 'Could not apply that action to the selected emails.', {
         ...(action === 'delete' ? { data: {
           processedIds, queuedIds, failedIds: emailIds.filter((id) => !processedIds.includes(id)),
         } } : {}),
-      };
+      });
     }
   });
 
@@ -2451,7 +2521,7 @@ export function registerEmailHandlers(): void {
       return { success: true, url, ...(notScanned ? { notScanned: true } : {}) };
     } catch (error) {
       logger.error('[Main] Prepare attachment preview error:', errorDiagnostic(error));
-      return { success: false, error: attachmentErrorMessage(error) };
+      return ipcFailureAnswer(error, ATTACHMENT_FAILURE_MESSAGE);
     }
   });
 
@@ -2460,7 +2530,7 @@ export function registerEmailHandlers(): void {
       requireDownloadCaller(event);
       previews.releasePreview(url);
       return { success: true };
-    } catch (error) { return { success: false, error: attachmentErrorMessage(error) }; }
+    } catch (error) { return ipcFailure('emails:releaseAttachmentPreview', error, ATTACHMENT_FAILURE_MESSAGE); }
   });
 
   /** System viewers receive only the same clean bytes that passed the scanner. */
@@ -2472,7 +2542,7 @@ export function registerEmailHandlers(): void {
       return { success: true, ...(notScanned ? { notScanned: true } : {}) };
     } catch (error) {
       logger.error('[Main] Preview attachment error:', errorDiagnostic(error));
-      return { success: false, error: attachmentErrorMessage(error) };
+      return ipcFailureAnswer(error, ATTACHMENT_FAILURE_MESSAGE);
     }
   });
 

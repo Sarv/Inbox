@@ -3130,6 +3130,15 @@ export class SQLiteStorage implements IEmailStorage {
     return info.changes;
   }
 
+  async deleteFailedOperation(id: number): Promise<boolean> {
+    this.ensureInitialized();
+    // One statement: the state is checked where the row is deleted, so a
+    // retry that re-armed it a moment ago keeps it (a pending operation is
+    // the user's change still on its way to the server).
+    const info = this.db!.prepare("DELETE FROM pending_operations WHERE id = ? AND status = 'failed'").run(id);
+    return info.changes > 0;
+  }
+
   async clearPendingOperations(): Promise<void> {
     this.ensureInitialized();
     this.db!.exec('DELETE FROM pending_operations');

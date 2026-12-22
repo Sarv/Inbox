@@ -112,6 +112,50 @@ describe('confirmed local data erasure', () => {
   });
 });
 
+describe('what an erase failure tells the window (CASA 6.2.1)', () => {
+  const resetError = (code: string, message: string) => Object.assign(new Error(message), { name: 'ProfileResetError', code });
+
+  // Breaks: profile-reset's own text (it names the profile folder, and so the
+  // user) reaches the Erase section instead of fixed words for its code.
+  it.each([
+    ['PROFILE_RUNNING', /^Quit Sarv Inbox Dev before erasing its local data\.$/],
+    ['DELETE_FAILED', /could not be fully removed.*incomplete/],
+    ['UNSAFE_PATH', /could not be checked safely/],
+    ['PROCESS_CHECK_FAILED', /could not be checked safely/],
+    // Breaks: a code that names an inherited property of the sentence table
+    // (`constructor`) throws instead of answering the fixed refusal.
+    ['constructor', /could not be checked safely/],
+  ])('answers a %s refusal from profile-reset with fixed words', async (code, words) => {
+    h.erase.mockImplementation(() => { throw resetError(code, `SENTINEL ${join(base, 'Sarv Inbox Dev')}`); });
+    const failure = await service.eraseLocalData(request('development'), parent()).catch((error: Error) => error);
+    expect(failure).toMatchObject({ name: 'UserFacingError' });
+    expect((failure as Error).message).toMatch(words);
+    expect((failure as Error).message).not.toContain('SENTINEL');
+  });
+
+  // Breaks: a reset racing another one loses the code the window can act on.
+  it('codes a reset already running as ALREADY_IN_PROGRESS', () => {
+    const refusal = service.profileResetRefusal(resetError('RESET_IN_PROGRESS', 'SENTINEL'), 'Sarv Inbox Dev');
+    expect(refusal).toMatchObject({ name: 'UserFacingError', code: 'ALREADY_IN_PROGRESS', message: 'A local data reset is already in progress.' });
+  });
+
+  // Breaks: an unrelated failure is dressed up as a refusal and its words
+  // (or a made-up reason) reach the window; it must reach the handler as it
+  // is, for the handler's fixed fallback.
+  it('passes any other error through untouched', () => {
+    const other = new Error('SENTINEL');
+    expect(service.profileResetRefusal(other, 'Sarv Inbox Dev')).toBe(other);
+    expect(service.profileResetRefusal(null, 'Sarv Inbox Dev')).toBeNull();
+  });
+
+  // Breaks: the cancelled answer loses its code (the window treats a cancel
+  // as nothing went wrong).
+  it('codes a cancelled confirmation as CANCELLED', async () => {
+    h.confirm.mockResolvedValue({ response: 0 });
+    await expect(service.eraseLocalData(request(), parent())).rejects.toMatchObject({ name: 'UserFacingError', code: 'CANCELLED' });
+  });
+});
+
 describe('pre-storage startup reset boundary', () => {
   it('a normal reinstall/launch only checks the lock and keeps data and login', () => {
     expect(service.initializeLocalDataReset()).toEqual({ erased: false });
@@ -141,5 +185,41 @@ describe('pre-storage startup reset boundary', () => {
     h.assertUnlocked.mockImplementation(() => { throw new Error('Reset in progress'); });
     expect(() => service.initializeLocalDataReset()).toThrow(/in progress/);
     expect(h.erase).not.toHaveBeenCalled();
+  });
+});
+
+// CASA 6.2.1: the box a launch shows when the reset it was started for
+// failed. What breaks if this block fails: a release shows the error's own
+// text (an erase error names a folder in the user's profile, and so the user)
+// — or the box stops saying that nothing was opened and the erase may be
+// partial, or a developer loses the real reason in a dev build.
+describe('the failed-reset box', () => {
+  const eraseError = Object.assign(new Error("EBUSY: resource busy or locked, rmdir 'C:\\Users\\alice-sentinel\\AppData\\Roaming\\Sarv Inbox'"), { code: 'EBUSY' });
+
+  // THE finding: main.ts put the error's text in the box in a release.
+  it('shows fixed plain text in a release, whatever was thrown', () => {
+    for (const error of [eraseError, new Error('Invalid ticket'), 'thrown string', undefined]) {
+      expect(service.localDataResetErrorBox(error, true)).toEqual({ title: service.LOCAL_DATA_RESET_ERROR_TITLE, message: service.LOCAL_DATA_RESET_ERROR_MESSAGE });
+    }
+    expect(service.LOCAL_DATA_RESET_ERROR_MESSAGE).not.toContain('alice-sentinel');
+  });
+
+  // Breaks: the release text drops what the user must know: no data was
+  // opened, retry after closing other copies, the erase may be partial.
+  it('still tells a release user what happened and what to do', () => {
+    const message = service.LOCAL_DATA_RESET_ERROR_MESSAGE;
+    expect(message).toContain('stopped before opening any of it');
+    expect(message).toContain('Close any other Sarv Inbox windows, then try the reset again');
+    expect(message).toContain('do not assume all of it was');
+    expect(service.LOCAL_DATA_RESET_ERROR_TITLE).toBe('Local data reset could not be completed');
+  });
+
+  // Breaks: a dev build no longer shows why the reset failed, or its advice
+  // changed (it is the text dev builds always showed).
+  it("shows the error's text, then the advice, in a dev build", () => {
+    expect(service.localDataResetErrorBox(eraseError, false).message).toBe(
+      `${eraseError.message}\n\nInbox has stopped before opening your data. Close other Inbox instances and retry the reset. A failed deletion may be incomplete; do not assume the profile has been erased.`,
+    );
+    expect(service.localDataResetErrorBox('thrown string', false).message.startsWith('Local data reset could not be completed.\n\n')).toBe(true);
   });
 });

@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 
-import { isBareOrigin, isCertificateUntrustedError, isLoopbackHost } from '@sarvinbox/core';
+import { failureCause, FAILURE_CODES, isBareOrigin, isCertificateUntrustedError, isLoopbackHost, UserFacingError } from '@sarvinbox/core';
 
 import type { ScanFailureReason } from '../../src/utils/attachment-scan-failures';
 
@@ -18,21 +18,42 @@ export interface ScannerCapabilities {
 }
 
 /**
- * A scanner failure that knows why it happened. The message stays what the
- * setup dialog and the extension panel already show; `reason` is what the
+ * The innermost cause of a failure (a fetch error inside a scanner error), as
+ * one log token: its code, Chromium's `net::ERR_*` name, its HTTP status or its
+ * class (`failureCause`), never its message.
+ */
+export function underlyingCause(error: unknown): string {
+  let current = error;
+  for (let depth = 0; depth < 4; depth++) {
+    if (current instanceof ScannerError && current.underlying) return current.underlying;
+    const next = current instanceof Error ? (current as { cause?: unknown }).cause : undefined;
+    if (next === undefined || next === null) break;
+    current = next;
+  }
+  return failureCause(current);
+}
+
+/**
+ * A scanner failure that knows why it happened. The message is a fixed
+ * sentence written here for the user, which the setup dialog and the
+ * extension panel show (a `UserFacingError`, CASA 6.2.1); `reason` is what the
  * download path turns into its own message, and `status` the HTTP status the
  * scanner answered (read by `errorDiagnostic` for the log line). Anything else
  * thrown on the way to a verdict is classified as `scanner-error`.
+ *
+ * Like every UserFacingError it keeps no `cause`: what failed underneath (a
+ * fetch error, whose message can name the host) is reduced to one log token,
+ * `underlying`, when it is built.
  */
-export class ScannerError extends Error {
+export class ScannerError extends UserFacingError {
   readonly status?: number;
-  /** What failed underneath (a fetch error), for the log's one-word diagnosis only. */
-  readonly cause?: unknown;
+  /** What failed underneath, as one log token (`underlyingCause`), for the log line only. */
+  readonly underlying?: string;
   constructor(message: string, readonly reason: ScanFailureReason, options: { status?: number; cause?: unknown } = {}) {
     super(message);
     this.name = 'ScannerError';
     if (options.status !== undefined) this.status = options.status;
-    if (options.cause !== undefined) this.cause = options.cause;
+    if (options.cause !== undefined) this.underlying = underlyingCause(options.cause);
   }
 }
 
@@ -62,20 +83,20 @@ const STATUS_FAILURES: Record<number, [string, ScanFailureReason]> = {
 
 export function scannerOrigin(value: string, allowDevelopmentLoopback = false): string {
   let url: URL;
-  try { url = new URL(value); } catch { throw new Error('Enter a valid scanner HTTPS URL.'); }
+  try { url = new URL(value); } catch { throw new UserFacingError('Enter a valid scanner HTTPS URL.'); }
   if (url.protocol !== 'https:' && !(allowDevelopmentLoopback && isLoopbackHost(url.hostname) && url.protocol === 'http:')) {
-    throw new Error('Scanner connections require HTTPS. HTTP loopback is available only in the development app.');
+    throw new UserFacingError('Scanner connections require HTTPS. HTTP loopback is available only in the development app.');
   }
   // The scanner is reached by origin, which would drop credentials, a path, a
   // query or a fragment silently: refused instead (core `isBareOrigin`).
   if (!isBareOrigin(url)) {
-    throw new Error('Use the scanner origin without credentials, a path, query, or fragment.');
+    throw new UserFacingError('Use the scanner origin without credentials, a path, query, or fragment.');
   }
   return url.origin;
 }
 
 export function object(value: unknown): Record<string, any> {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('The scanner returned an invalid response.');
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new UserFacingError('The scanner returned an invalid response.');
   return value as Record<string, any>;
 }
 
@@ -85,28 +106,28 @@ export function hasControlCharacters(value: string): boolean {
 
 function text(value: unknown, max = 128): string {
   if (typeof value !== 'string' || !value.trim() || value.length > max || hasControlCharacters(value)) {
-    throw new Error('The scanner returned invalid metadata.');
+    throw new UserFacingError('The scanner returned invalid metadata.');
   }
   return value;
 }
 
 function positive(value: unknown, max: number): number {
   if (!Number.isSafeInteger(value) || (value as number) < 1 || (value as number) > max) {
-    throw new Error('The scanner declared unsupported limits.');
+    throw new UserFacingError('The scanner declared unsupported limits.');
   }
   return value as number;
 }
 
 export function timestamp(value: unknown): number {
   if (typeof value !== 'string' || value.length > 40 || !Number.isFinite(Date.parse(value))) {
-    throw new Error('The scanner returned an invalid deadline.');
+    throw new UserFacingError('The scanner returned an invalid deadline.');
   }
   return Date.parse(value);
 }
 
 export function validateEngine(value: unknown, policy?: string, now = Date.now()): ScannerCapabilities['engine'] {
   const engine = object(value);
-  if (engine.name !== 'ClamAV') throw new Error('This extension requires a ClamAV scanner.');
+  if (engine.name !== 'ClamAV') throw new UserFacingError('This extension requires a ClamAV scanner.');
   const result = { name: 'ClamAV' as const, version: text(engine.version, 64), signatureVersion: text(engine.signatureVersion, 64),
     signaturesUpdatedAt: text(engine.signaturesUpdatedAt, 40), scanPolicyVersion: text(engine.scanPolicyVersion) };
   const updated = timestamp(result.signaturesUpdatedAt);
@@ -119,14 +140,14 @@ export function validateEngine(value: unknown, policy?: string, now = Date.now()
 
 export function validateCapabilities(value: unknown, now = Date.now()): ScannerCapabilities {
   const input = object(value);
-  if (input.protocolVersion !== 1) throw new Error('The scanner ticket protocol is not supported.');
+  if (input.protocolVersion !== 1) throw new UserFacingError('The scanner ticket protocol is not supported.');
   const operator = object(input.operator);
   const privacyPolicyUrl = text(operator.privacyPolicyUrl, 2048);
   const privacy = new URL(privacyPolicyUrl);
-  if (privacy.protocol !== 'https:' || privacy.username || privacy.password) throw new Error('The scanner must disclose an HTTPS privacy policy.');
+  if (privacy.protocol !== 'https:' || privacy.username || privacy.password) throw new UserFacingError('The scanner must disclose an HTTPS privacy policy.');
   const storage = object(input.contentStorage);
   if (storage.mode !== 'ephemeral' || storage.noPersistentRetention !== true) {
-    throw new Error('The scanner does not declare memory based temporary content storage.');
+    throw new UserFacingError('The scanner does not declare memory based temporary content storage.');
   }
   return {
     protocolVersion: 1, engine: validateEngine(input.engine, undefined, now),
@@ -148,7 +169,7 @@ export function consentFingerprint(cap: ScannerCapabilities): string {
 }
 
 export function opaqueId(value: unknown): string {
-  if (typeof value !== 'string' || !/^[A-Za-z0-9_-]{32,128}$/.test(value)) throw new Error('The scanner returned an invalid ticket identifier.');
+  if (typeof value !== 'string' || !/^[A-Za-z0-9_-]{32,128}$/.test(value)) throw new UserFacingError('The scanner returned an invalid ticket identifier.');
   return value;
 }
 
@@ -160,13 +181,13 @@ export function opaqueId(value: unknown): string {
  */
 export class ScannerTransport {
   constructor(readonly origin: string, private credential: string, private requestFetch: typeof fetch = fetch) {
-    if (!credential || credential.length > 8192 || /\s/.test(credential) || hasControlCharacters(credential)) throw new Error('Enter a valid scanner API credential.');
+    if (!credential || credential.length > 8192 || /\s/.test(credential) || hasControlCharacters(credential)) throw new UserFacingError('Enter a valid scanner API credential.');
   }
 
   async request(path: string, method = 'GET', body?: string | Uint8Array, signal?: AbortSignal,
     accepted: number[] = [200], timeoutMs = 15_000, idempotencyKey?: string): Promise<any> {
     if (!/^\/v1\/(scanner-capabilities|scan-tickets(?:\/[A-Za-z0-9_-]{32,128}(?:\/(?:submit|items\/[A-Za-z0-9_-]{32,128}))?)?)$/.test(path)) {
-      throw new Error('The scanner returned an unsafe request path.');
+      throw new UserFacingError('The scanner returned an unsafe request path.');
     }
     const timeout = AbortSignal.timeout(Math.max(1, Math.min(timeoutMs, 90_000)));
     const combined = signal ? AbortSignal.any([signal, timeout]) : timeout;
@@ -178,13 +199,13 @@ export class ScannerTransport {
           ...(body === undefined ? {} : { 'Content-Type': typeof body === 'string' ? 'application/json' : 'application/octet-stream' }) },
         redirect: 'manual', signal: combined, cache: 'no-store' });
     } catch (error) {
-      if (signal?.aborted) throw new Error('Scan cancelled.');
+      if (signal?.aborted) throw new UserFacingError('Scan cancelled.', { code: FAILURE_CODES.CANCELLED });
       // A certificate that fails verification is settled and security-relevant,
       // not a blip: told apart by its code (Node's, in the cause chain).
       if (isCertificateUntrustedError(error)) {
         throw new ScannerError('The scanner certificate could not be verified.', 'untrusted-connection', { cause: error });
       }
-      // The cause is kept for the log's one-word diagnosis (ECONNREFUSED, a
+      // The cause is reduced to the log's one-word diagnosis (ECONNREFUSED, a
       // timeout); its message never reaches the user.
       throw new ScannerError('The scanner connection failed or timed out.', 'unreachable', { cause: error });
     }
@@ -200,23 +221,23 @@ export class ScannerTransport {
     }
     if (response.status === 204) return null;
     const reader = response.body?.getReader();
-    if (!reader) throw new Error('The scanner returned no result.');
+    if (!reader) throw new UserFacingError('The scanner returned no result.');
     const chunks: Uint8Array[] = []; let size = 0;
     try {
       for (;;) {
         const part = await reader.read(); if (part.done) break;
         size += part.value.length;
-        if (size > 256 * 1024) { await reader.cancel(); throw new Error('The scanner response exceeded the limit.'); }
+        if (size > 256 * 1024) { await reader.cancel(); throw new UserFacingError('The scanner response exceeded the limit.'); }
         chunks.push(part.value);
       }
     } catch (error) {
-      if (signal?.aborted) throw new Error('Scan cancelled.');
+      if (signal?.aborted) throw new UserFacingError('Scan cancelled.', { code: FAILURE_CODES.CANCELLED });
       // A body that stopped arriving before the deadline is the connection's
       // fault; one that was too large or broken is the scanner's.
       throw new ScannerError('The scanner response was incomplete or exceeded the limit.', timeout.aborted ? 'unreachable' : 'scanner-error', { cause: error });
     }
     try { return JSON.parse(Buffer.concat(chunks).toString('utf8')); }
-    catch { throw new Error('The scanner returned no usable result.'); }
+    catch { throw new UserFacingError('The scanner returned no usable result.'); }
   }
 
   async capabilities(signal?: AbortSignal): Promise<ScannerCapabilities> {

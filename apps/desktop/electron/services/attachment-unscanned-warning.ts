@@ -1,7 +1,10 @@
 import { randomUUID } from 'node:crypto';
 
+import { UserFacingError } from '@sarvinbox/core';
+
 import { getMainWindow } from '../shared';
 
+import { downloadCancelled } from './attachment-download-protection';
 import { unscannedWarningPreferences } from './attachment-warning-preferences';
 
 export type UnscannedWarningAction = 'view' | 'open' | 'download' | 'calendar';
@@ -53,6 +56,8 @@ interface PendingWarning {
   reject(error: unknown): void;
 }
 
+// Every refusal here is a fixed sentence the window may show as written (a
+// UserFacingError, CASA 6.2.1).
 const WINDOW_UNAVAILABLE = 'The attachment window is unavailable.';
 const WARNING_INVALID = 'This antivirus warning is no longer available.';
 
@@ -78,28 +83,28 @@ export class AttachmentUnscannedWarningBroker {
   async confirm(target: WarningTarget, signal: AbortSignal, assertCurrent: () => Promise<void>): Promise<UnscannedWarningChoice> {
     signal.throwIfAborted();
     const window = this.deps.window();
-    if (!window || window.isDestroyed() || window.webContents.isDestroyed()) throw new Error(WINDOW_UNAVAILABLE);
+    if (!window || window.isDestroyed() || window.webContents.isDestroyed()) throw new UserFacingError(WINDOW_UNAVAILABLE);
     if (typeof target.filename !== 'string' || typeof target.accountId !== 'string' || !target.accountId ||
       typeof target.messageId !== 'string' || !target.messageId || typeof assertCurrent !== 'function' ||
-      !['view', 'open', 'download', 'calendar'].includes(target.action)) throw new Error(WARNING_INVALID);
+      !['view', 'open', 'download', 'calendar'].includes(target.action)) throw new UserFacingError(WARNING_INVALID);
     const preferenceRevision = this.deps.preferences.revision(target.accountId);
     if (this.deps.preferences.read(target.accountId)) {
       await assertCurrent();
       signal.throwIfAborted();
-      if (this.deps.window() !== window || window.isDestroyed() || window.webContents.isDestroyed()) throw new Error(WINDOW_UNAVAILABLE);
-      if (this.deps.preferences.revision(target.accountId) !== preferenceRevision) throw new Error('Antivirus warning preferences changed. Try again.');
+      if (this.deps.window() !== window || window.isDestroyed() || window.webContents.isDestroyed()) throw new UserFacingError(WINDOW_UNAVAILABLE);
+      if (this.deps.preferences.revision(target.accountId) !== preferenceRevision) throw new UserFacingError('Antivirus warning preferences changed. Try again.');
       return 'continue';
     }
-    if (this.pending.size >= 4) throw new Error('Too many attachment warnings are open. Close one and try again.');
+    if (this.pending.size >= 4) throw new UserFacingError('Too many attachment warnings are open. Close one and try again.');
     const id = (this.deps.id ?? randomUUID)();
-    if (this.pending.has(id)) throw new Error(WARNING_INVALID);
+    if (this.pending.has(id)) throw new UserFacingError(WARNING_INVALID);
     return new Promise<UnscannedWarningChoice>((resolve, reject) => {
-      const onAbort = () => this.finish(id, undefined, signal.reason ?? new Error('Download cancelled.'));
-      const onClosed = () => this.finish(id, undefined, new Error(WINDOW_UNAVAILABLE));
+      const onAbort = () => this.finish(id, undefined, signal.reason ?? downloadCancelled());
+      const onClosed = () => this.finish(id, undefined, new UserFacingError(WINDOW_UNAVAILABLE));
       const onNavigation = (_event: unknown, _url: unknown, _isInPlace: unknown, isMainFrame: unknown) => {
         if (isMainFrame === true) onClosed();
       };
-      const timeout = setTimeout(() => this.finish(id, undefined, new Error('The antivirus warning expired. Try again.')), this.deps.timeoutMs ?? 5 * 60_000);
+      const timeout = setTimeout(() => this.finish(id, undefined, new UserFacingError('The antivirus warning expired. Try again.')), this.deps.timeoutMs ?? 5 * 60_000);
       timeout.unref?.();
       const pending: PendingWarning = {
         // MIME filenames may contain slashes. Display metadata exactly; never treat it as a filesystem path.
@@ -125,13 +130,17 @@ export class AttachmentUnscannedWarningBroker {
     });
   }
 
+  /**
+   * The window's answer to the open warning. What it throws is a fixed
+   * sentence for the user (a `UserFacingError`, shown as it is, CASA 6.2.1).
+   */
   async respond(input: unknown): Promise<void> {
-    if (!input || typeof input !== 'object') throw new Error(WARNING_INVALID);
+    if (!input || typeof input !== 'object') throw new UserFacingError(WARNING_INVALID);
     const response = input as UnscannedWarningResponse;
     if (typeof response.id !== 'string' || !['continue', 'setup', 'cancel'].includes(response.choice) ||
-      typeof response.dontShowAgain !== 'boolean') throw new Error(WARNING_INVALID);
+      typeof response.dontShowAgain !== 'boolean') throw new UserFacingError(WARNING_INVALID);
     const pending = this.pending.get(response.id);
-    if (!pending || this.activeId !== response.id || pending.answering) throw new Error(WARNING_INVALID);
+    if (!pending || this.activeId !== response.id || pending.answering) throw new UserFacingError(WARNING_INVALID);
     this.assertWindow(pending);
     pending.signal.throwIfAborted();
     pending.answering = true;
@@ -139,10 +148,10 @@ export class AttachmentUnscannedWarningBroker {
       if (response.choice === 'continue') {
         // Revalidate setup/account/scanner snapshots before storing or granting any remembered bypass.
         await pending.assertCurrent();
-        if (this.pending.get(response.id) !== pending) throw new Error(WARNING_INVALID);
+        if (this.pending.get(response.id) !== pending) throw new UserFacingError(WARNING_INVALID);
         this.assertWindow(pending);
         pending.signal.throwIfAborted();
-        if (this.deps.preferences.revision(pending.payload.accountId) !== pending.preferenceRevision) throw new Error('Antivirus warning preferences changed. Try again.');
+        if (this.deps.preferences.revision(pending.payload.accountId) !== pending.preferenceRevision) throw new UserFacingError('Antivirus warning preferences changed. Try again.');
         if (response.dontShowAgain) this.deps.preferences.remember(pending.payload.accountId, pending.preferenceRevision);
       }
       this.finish(response.id, response.choice);
@@ -154,8 +163,8 @@ export class AttachmentUnscannedWarningBroker {
 
   private assertWindow(pending: PendingWarning): void {
     if (this.deps.window() !== pending.window || pending.window.isDestroyed() || pending.window.webContents.isDestroyed()) {
-      this.finish(pending.payload.id, undefined, new Error(WINDOW_UNAVAILABLE));
-      throw new Error(WINDOW_UNAVAILABLE);
+      this.finish(pending.payload.id, undefined, new UserFacingError(WINDOW_UNAVAILABLE));
+      throw new UserFacingError(WINDOW_UNAVAILABLE);
     }
   }
 

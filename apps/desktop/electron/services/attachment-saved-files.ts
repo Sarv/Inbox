@@ -2,8 +2,9 @@ import { randomUUID } from 'node:crypto';
 import * as fs from 'node:fs/promises';
 import path from 'node:path';
 
-import { checkAttachmentFileContent, isPreviewableAttachment, safeAttachmentFilename } from '@sarvinbox/core';
+import { checkAttachmentFileContent, isPreviewableAttachment, safeAttachmentFilename, UserFacingError } from '@sarvinbox/core';
 
+import { NO_APP_TO_OPEN_MESSAGE } from './attachment-cache';
 import { requireMatchingAttachmentFile } from './attachment-content-gate';
 
 interface SavedFile {
@@ -45,14 +46,14 @@ export class AttachmentSavedFiles {
         return destination;
       }
     }
-    throw new Error('Too many files with this name in Downloads. Choose Save as instead.');
+    throw new UserFacingError('Too many files with this name in Downloads. Choose Save as instead.');
   }
 
   releaseDownloadPath(filePath: string): void { this.reserved.delete(filePath); }
 
   async remember(filePath: string, originalFilename: string): Promise<{ savedFileId: string; canOpenSavedFile: boolean }> {
     const stat = await fs.lstat(filePath);
-    if (!stat.isFile() || stat.isSymbolicLink()) throw new Error('The saved attachment is no longer available.');
+    if (!stat.isFile() || stat.isSymbolicLink()) throw new UserFacingError('The saved attachment is no longer available.');
     for (const [id, receipt] of this.receipts) if (receipt.expiresAt <= this.now()) this.receipts.delete(id);
     while (this.receipts.size >= 100) this.receipts.delete(this.receipts.keys().next().value!);
     const savedFileId = randomUUID();
@@ -76,17 +77,17 @@ export class AttachmentSavedFiles {
   }
 
   private async resolve(id: string): Promise<SavedFile> {
-    if (typeof id !== 'string' || !/^[a-f0-9-]{36}$/.test(id)) throw new Error('This saved attachment is no longer available.');
+    if (typeof id !== 'string' || !/^[a-f0-9-]{36}$/.test(id)) throw new UserFacingError('This saved attachment is no longer available.');
     const receipt = this.receipts.get(id);
     if (!receipt || receipt.expiresAt <= this.now()) {
       this.receipts.delete(id);
-      throw new Error('This saved attachment is no longer available. Download it again.');
+      throw new UserFacingError('This saved attachment is no longer available. Download it again.');
     }
     const stat = await fs.lstat(receipt.filePath).catch(() => undefined);
     if (!stat || !stat.isFile() || stat.isSymbolicLink() || stat.dev !== receipt.device || stat.ino !== receipt.inode ||
       stat.size !== receipt.size || stat.mtimeMs !== receipt.modified) {
       this.receipts.delete(id);
-      throw new Error('The saved attachment was moved or changed. Download it again.');
+      throw new UserFacingError('The saved attachment was moved or changed. Download it again.');
     }
     return receipt;
   }
@@ -94,16 +95,16 @@ export class AttachmentSavedFiles {
   async open(id: string): Promise<void> {
     const receipt = await this.resolve(id);
     if (!isPreviewableAttachment(receipt.originalFilename) || !isPreviewableAttachment(receipt.filePath))
-      throw new Error('This file type cannot be opened from Sarv Inbox. Use Show in folder instead.');
+      throw new UserFacingError('This file type cannot be opened from Sarv Inbox. Use Show in folder instead.');
     // The bytes, too (CASA 5.2.1), read through a handle that refuses a link,
     // and only if that handle is still the very file the receipt describes.
     const file = await requireMatchingAttachmentFile(path.basename(receipt.filePath), receipt.filePath, 'saved-open');
     if (file.dev !== receipt.device || file.ino !== receipt.inode || file.size !== receipt.size || file.mtimeMs !== receipt.modified) {
       this.receipts.delete(id);
-      throw new Error('The saved attachment was moved or changed. Download it again.');
+      throw new UserFacingError('The saved attachment was moved or changed. Download it again.');
     }
-    const error = await this.deps.openPath(receipt.filePath);
-    if (error) throw new Error(error);
+    // openPath answers OS text, which can quote the path: it stays here.
+    if (await this.deps.openPath(receipt.filePath)) throw new UserFacingError(NO_APP_TO_OPEN_MESSAGE);
   }
 
   async reveal(id: string): Promise<void> { this.deps.revealPath((await this.resolve(id)).filePath); }

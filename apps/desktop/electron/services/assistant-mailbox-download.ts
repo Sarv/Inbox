@@ -1,5 +1,6 @@
 import {
   fetchBodyQueued,
+  UserFacingError,
   waitForAbortableOperation,
   type IMAPConfig,
 } from '@sarvinbox/core';
@@ -25,24 +26,24 @@ const CONNECT_TIMEOUT_MS = 45_000;
 
 async function assertOwner(accountId: string, mailbox: Mailbox): Promise<void> {
   requireTargetAccountId(accountId);
-  if (await requireAccountStorage(accountId) !== mailbox.storage) throw new Error('The source account changed during download.');
+  if (await requireAccountStorage(accountId) !== mailbox.storage) throw new UserFacingError('The source account changed during download.');
 }
 
 async function credentials(accountId: string, signal: AbortSignal): Promise<{ config: IMAPConfig; saved?: VaultPasswordFound }> {
   const raw = readRegistryAccounts().find(account => account.id === accountId)?.imapConfig;
   if (!raw || typeof raw.host !== 'string' || !raw.host || typeof raw.username !== 'string' || !raw.username ||
     typeof raw.port !== 'number' || !Number.isInteger(raw.port) || raw.port < 1 || raw.port > 65535)
-    throw new Error('This account needs its IMAP settings completed.');
+    throw new UserFacingError('This account needs its IMAP settings completed.');
   let config = { ...raw } as unknown as IMAPConfig;
   let saved: VaultPasswordFound | undefined;
   const provider = config.authMethod === 'oauth2' ? config.oauthProvider : undefined;
-  if (config.authMethod === 'oauth2' && !provider) throw new Error('This account needs its OAuth provider configured.');
+  if (config.authMethod === 'oauth2' && !provider) throw new UserFacingError('This account needs its OAuth provider configured.');
   // Only this account's own saved sign-in (CASA 3.1.4, connect-owner.ts). The
   // registry row is written by the window too (accounts:save), so the password
   // is looked up under the account's own ids only, never ids derived from the
   // row, and a token only for the address the account's id was made from.
   const own = resolveConnectOwner(accountId, 'imap', provider ? 'oauth' : 'password', config);
-  if ('refusal' in own) throw new Error(own.refusal);
+  if ('refusal' in own) throw new UserFacingError(own.refusal);
   if (provider) {
     config = { ...config, accessToken: await waitForAbortableOperation(
       getAccessTokenForMailHost(provider, config.username, 'imap', config.host), signal,
@@ -55,10 +56,10 @@ async function credentials(accountId: string, signal: AbortSignal): Promise<{ co
       ownerVaultIds(own.owner), 'imap', config.host,
     ), signal);
     if (vaulted.status !== 'found') {
-      throw new Error(vaultRefusalMessage('imap', config.host, vaulted) ?? 'This account needs its password or sign-in refreshed.');
+      throw new UserFacingError(vaultRefusalMessage('imap', config.host, vaulted) ?? 'This account needs its password or sign-in refreshed.');
     }
     const applied = withSavedPassword(config, 'imap', vaulted);
-    if ('refusal' in applied) throw new Error(applied.refusal);
+    if ('refusal' in applied) throw new UserFacingError(applied.refusal);
     config = applied.config;
     saved = vaulted;
   }
@@ -77,12 +78,12 @@ export async function ensureAssistantMailboxConnection(accountId: string, signal
   requireTargetAccountId(accountId);
   const storage = await requireAccountStorage(accountId);
   const mailbox = await resolveNamedOrActiveAccountTarget(accountId);
-  if (mailbox.storage !== storage || !mailbox.syncEngine) throw new Error('This account is unavailable for download.');
+  if (mailbox.storage !== storage || !mailbox.syncEngine) throw new UserFacingError('This account is unavailable for download.');
   await assertOwner(accountId, mailbox);
   const engine = mailbox.syncEngine;
   if (engine.isConnected()) return { ...mailbox, syncEngine: engine };
-  if (getIsQuitting() || getSystemSuspended()) throw new Error('Mail downloads are paused while the app is closing or asleep.');
-  if ((failedUntil.get(engine) ?? 0) > Date.now()) throw new Error('This account could not reconnect. Check its connection or sign-in, then try again shortly.');
+  if (getIsQuitting() || getSystemSuspended()) throw new UserFacingError('Mail downloads are paused while the app is closing or asleep.');
+  if ((failedUntil.get(engine) ?? 0) > Date.now()) throw new UserFacingError('This account could not reconnect. Check its connection or sign-in, then try again shortly.');
   let pending = connecting.get(engine);
   if (!pending) {
     pending = (async () => {
@@ -94,7 +95,7 @@ export async function ensureAssistantMailboxConnection(accountId: string, signal
           // False for an existing configuration includes auth failure/backoff.
           // Never clear that state by forcing another password login.
           if (!await waitForAbortableOperation(engine.ensureConnection(), deadline))
-            throw new Error('This account could not reconnect. Check its connection or sign-in.');
+            throw new UserFacingError('This account could not reconnect. Check its connection or sign-in.');
         } else {
           const resolved = await credentials(accountId, deadline);
           const { config } = resolved;
@@ -102,7 +103,7 @@ export async function ensureAssistantMailboxConnection(accountId: string, signal
           if (engine.isConnected()) return;
           if (engine.hasConnectionConfig() || engine.isConnecting()) {
             if (!await waitForAbortableOperation(engine.ensureConnection(), deadline))
-              throw new Error('This account could not reconnect. Check its connection or sign-in.');
+              throw new UserFacingError('This account could not reconnect. Check its connection or sign-in.');
           } else {
             freshConnect = true;
             await waitForAbortableOperation(engine.connect(config), deadline);
@@ -110,7 +111,7 @@ export async function ensureAssistantMailboxConnection(accountId: string, signal
           }
         }
         await assertOwner(accountId, mailbox);
-        if (!engine.isConnected()) throw new Error('This account did not establish a mail connection.');
+        if (!engine.isConnected()) throw new UserFacingError('This account did not establish a mail connection.');
         if (connectedCredentials?.saved && engine.isConnectedWith(connectedCredentials.config)) {
           await waitForAbortableOperation(narrowSavedTransport('imap', connectedCredentials.saved, connectedCredentials.config), deadline);
         }
@@ -142,11 +143,11 @@ export async function fetchAssistantMessageBody(accountId: string, emailId: stri
   if (!email) return null;
   if (!options.force && (email.cleanBody?.trim() || email.rawBody)) return email;
   const mailbox = await ensureAssistantMailboxConnection(accountId, signal);
-  if (mailbox.storage !== storage) throw new Error('The source account changed during download.');
+  if (mailbox.storage !== storage) throw new UserFacingError('The source account changed during download.');
   const current = await storage.getEmail(emailId);
   if (!current) return null;
   const folder = await storage.getFolder(current.folderId);
-  if (!folder) throw new Error('The source folder is unavailable.');
+  if (!folder) throw new UserFacingError('The source folder is unavailable.');
   const fetching = fetchBodyQueued(mailbox.syncEngine, emailId, folder.path, current.uid || 0);
   await (signal ? waitForAbortableOperation(fetching, signal) : fetching);
   signal?.throwIfAborted();

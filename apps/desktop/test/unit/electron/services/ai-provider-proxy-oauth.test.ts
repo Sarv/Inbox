@@ -48,7 +48,12 @@ vi.mock('../../../../electron/services/oauth-token-store', () => {
   };
 });
 
-import { abortAiProviderFetch, proxyAiProviderFetch } from '../../../../electron/services/ai-provider-proxy';
+import {
+  abortAiProviderFetch,
+  AI_PROXY_SIGN_IN_REQUIRED_MESSAGE,
+  AI_PROXY_TOKEN_UNAVAILABLE_MESSAGE,
+  proxyAiProviderFetch,
+} from '../../../../electron/services/ai-provider-proxy';
 import { getAccount } from '../../../../electron/services/oauth-token-store';
 
 const EDGE = 'https://jpr1-ai-edge.sarv.com/edge/v1/llm/chat/completions';
@@ -291,8 +296,9 @@ describe('proxyAiProviderFetch — the 401 retry', () => {
     edgeReplies({ status: 401 });
     tokenReply = () => ({ status: 400, body: { error: 'invalid_grant' } });
 
+    // Changed deliberately (CASA 6.2.1): this used to return the token layer's message.
     expect(await proxyAiProviderFetch(sarvRequest())).toEqual({
-      ok: false, reason: 'sign-in-required', error: expect.stringContaining('Token refresh failed (400)'),
+      ok: false, reason: 'sign-in-required', error: AI_PROXY_SIGN_IN_REQUIRED_MESSAGE,
     });
     expect(h.edge).toHaveBeenCalledTimes(1);
   });
@@ -307,8 +313,11 @@ describe('proxyAiProviderFetch — when the Sarv token cannot be had', () => {
 
     const res = await proxyAiProviderFetch(sarvRequest());
 
-    expect(res).toEqual({ ok: false, reason: 'sign-in-required', error: expect.stringContaining('Token refresh failed (400)') });
+    // Changed deliberately (CASA 6.2.1): this used to return the token layer's
+    // message, which quoted the OAuth server's reply.
+    expect(res).toEqual({ ok: false, reason: 'sign-in-required', error: AI_PROXY_SIGN_IN_REQUIRED_MESSAGE });
     expect(JSON.stringify(res)).not.toContain('stale-token');
+    expect(JSON.stringify(res)).not.toContain('reuse detected');
     expect(h.edge).not.toHaveBeenCalled();
     // The account address stays out of the log line.
     expect(logs.find((l) => l.message.includes('no Sarv token'))?.message).not.toContain('me@sarv.com');
@@ -333,8 +342,9 @@ describe('proxyAiProviderFetch — when the Sarv token cannot be had', () => {
     h.accounts.push(expiredAccount('sarv', 'me@sarv.com'));
     tokenReply = () => new TypeError('fetch failed');
 
+    // Changed deliberately (CASA 6.2.1): this used to return the token layer's message.
     expect(await proxyAiProviderFetch(sarvRequest())).toEqual({
-      ok: false, reason: 'token-unavailable', error: expect.stringContaining('Cannot reach OAuth server'),
+      ok: false, reason: 'token-unavailable', error: AI_PROXY_TOKEN_UNAVAILABLE_MESSAGE,
     });
     expect(h.edge).not.toHaveBeenCalled();
 

@@ -357,6 +357,8 @@ export class SMTPClient {
           : (error as Error).message,
         transient,
         failure,
+        // For the caller to word for the user (SendResult.cause): `error` is raw.
+        cause: error,
       };
     }
   }

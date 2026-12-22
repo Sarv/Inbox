@@ -21,8 +21,10 @@ import type { EmailRecord, SearchQuery, ViewFilter } from '@sarvinbox/core';
 import { accountLogLabel, createLogger, errorDiagnostic, failureCause, redactAccountIds } from '@sarvinbox/core';
 import { ipcMain } from 'electron';
 
+import { isManagedAppSettingKey } from '../../src/config/managed-app-settings';
 import { hasVerifiedAccount, settleVerifiedAccount, takeVerifiedAccount } from '../services/account-add-proof';
-import { settleRevocation, type AccountRevocation } from '../services/account-revocation';
+import type { AccountRevocation } from '../services/account-revocation';
+import { AccountUnavailableError } from '../services/account-target';
 import {
   clearAccountRemoved,
   isRegisteredAccountId,
@@ -45,11 +47,12 @@ import { peekAntivirusScanService } from '../services/antivirus-scan-service';
 import { cleanupOrphanedAttachmentStores, removeAllCachedAttachments } from '../services/attachment-cache';
 import { clearUnscannedWarningPreference } from '../services/attachment-warning-preferences';
 import { clearEmailContentData } from '../services/email-content-cookies';
-import { signOutOAuthAccount } from '../services/oauth-refresh-scheduler';
+import { signOutGrantUnlessInUse } from '../services/oauth-grant-sign-out';
 import { rebindOutboxStorage } from '../services/outbox-service';
 import { noteAppSettingChanged } from '../services/reputation-service';
 import { disablePipelineAIIfProviderRemoved } from '../services/unified-pipeline-service';
 import { setCurrentAccount, hasAccountRuntime, getCurrentAccountId } from '../shared';
+import { ipcFailure } from '../utils/ipc-failure';
 import { pageThreadMatches } from '../utils/thread-page';
 
 const logger = createLogger('accounts-handlers');
@@ -145,8 +148,7 @@ export function registerAccountsHandlers(): void {
     try {
       return { success: true, data: listRegistryAccounts() };
     } catch (error) {
-      logger.error('[Accounts] list failed:', errorDiagnostic(error));
-      return { success: false, error: (error as Error).message };
+      return ipcFailure('accounts:list', error, 'Could not load your accounts.');
     }
   });
 
@@ -184,7 +186,7 @@ export function registerAccountsHandlers(): void {
     try {
       return { success: true, data: getRegistryActiveAccountId() };
     } catch (error) {
-      return { success: false, error: (error as Error).message };
+      return ipcFailure('accounts:getActive', error, 'Could not read which account is active.');
     }
   });
 
@@ -219,7 +221,15 @@ export function registerAccountsHandlers(): void {
   // Async mirror of a localStorage write (fire-and-forget from the renderer).
   // `success: false` when the setting was not stored (the throwing writer):
   // the window's copy is then the only one until it is written again.
-  ipcMain.handle('appSettings:set', async (_event, key: string, value: string) => {
+  // Only the settings the window keeps here (MANAGED_APP_SETTING_KEYS, the
+  // list its bootstrap mirrors) and only a text value: any other key — one
+  // main writes itself, such as the default-app prompt choice — is refused
+  // before the store is touched (CASA 3.1.4).
+  ipcMain.handle('appSettings:set', async (_event, key: unknown, value: unknown) => {
+    if (!isManagedAppSettingKey(key) || typeof value !== 'string') {
+      logger.warn('[Settings] refused a setting the app does not keep (or a value that is not text)');
+      return { success: false, error: 'The setting could not be saved.' };
+    }
     try {
       writeAppSetting(key, value);
       // The blocklist stage is built from this blob; without this a zone the
@@ -233,8 +243,12 @@ export function registerAccountsHandlers(): void {
   });
 
   // Async mirror of a localStorage.removeItem. `success: false` when the stored
-  // copy could not be deleted.
-  ipcMain.handle('appSettings:delete', async (_event, key: string) => {
+  // copy could not be deleted. The same keys as appSettings:set, and no other.
+  ipcMain.handle('appSettings:delete', async (_event, key: unknown) => {
+    if (!isManagedAppSettingKey(key)) {
+      logger.warn('[Settings] refused to delete a setting the app does not keep');
+      return { success: false, error: 'The setting could not be deleted.' };
+    }
     try {
       writeAppSetting(key, null);
       noteAppSettingChanged(key);
@@ -260,8 +274,9 @@ export function registerAccountsHandlers(): void {
       await rekeyAccount(oldId, newId);
       return { success: true };
     } catch (error) {
-      logger.warn('[Accounts] rekey refused or failed:', accountLogLabel(oldId), errorDiagnostic(error));
-      return { success: false, error: (error as Error).message };
+      // A refusal (rekeySourceAccount / rekeyAccount) is a UserFacingError and
+      // keeps its sentence; anything else reads as the fallback.
+      return ipcFailure(`accounts:rekey ${accountLogLabel(oldId)}`, error, 'The account could not be updated.');
     }
   });
 
@@ -338,36 +353,22 @@ export function registerAccountsHandlers(): void {
       // it at the provider. Any removed account, not just the active one — the
       // renderer used to do this only for the active account, leaving a removed
       // background account's refresh token on disk and its grant live.
-      // Skipped when another mailbox still uses the same grant, or when the
-      // registry can't be read (unknown ≠ unused: never revoke on a guess).
+      // Skipped when another mailbox still uses the same grant ('skipped'), and
+      // kept when the registry can't be read ('unchecked': unknown ≠ unused,
+      // never revoke on a guess). The window says so for 'unchecked': the
+      // sign-in is still live on this device and the removed account was its
+      // only entry in Settings, so the notice is how the user can still end it.
       // The local token delete is awaited first (the AI revalidation below must
       // see the grant gone). The network revocation is then waited for, at most
       // REVOCATION_WAIT_MS, so the UI can say whether it worked (CASA I-6) —
-      // offline or slow, removal still succeeds and reports 'failed'.
+      // offline or slow, removal still succeeds and reports 'failed'. The same
+      // path ends a Sarv sign-in when its AI provider is removed (oauth:signOut).
       let revocation: AccountRevocation | undefined;
       let pendingRevocation: Promise<AccountRevocation> | undefined;
       if (removedOAuth) {
-        let stillUsed = true;
-        try {
-          stillUsed = readRegistryAccounts().some((a) => {
-            const o = oauthIdentityOf(a);
-            // Case-insensitively, as the token store keys them: one grant.
-            return o?.provider === removedOAuth.provider && o.email.toLowerCase() === removedOAuth.email.toLowerCase();
-          });
-        } catch (e) {
-          logger.warn('[Accounts] OAuth sign-out after removal SKIPPED (registry unreadable):', failureCause(e));
-        }
-        if (stillUsed) {
-          revocation = 'skipped';
-        } else {
-          try {
-            const signedOut = await signOutOAuthAccount(removedOAuth.provider, removedOAuth.email);
-            pendingRevocation = settleRevocation(removedOAuth.provider, signedOut.revocation);
-          } catch (e) {
-            logger.warn('[Accounts] OAuth sign-out after removal failed:', failureCause(e));
-            revocation = 'failed';
-          }
-        }
+        const ending = await signOutGrantUnlessInUse(removedOAuth, 'account removal');
+        if ('kept' in ending) revocation = ending.kept === 'unreadable' ? 'unchecked' : 'skipped';
+        else pendingRevocation = ending.revocation;
       }
 
       try { await disablePipelineAIIfProviderRemoved(); }
@@ -385,8 +386,7 @@ export function registerAccountsHandlers(): void {
       if (settled) revocation = settled;
       return revocation ? { success: true, revocation } : { success: true };
     } catch (error) {
-      logger.error('[Accounts] remove failed:', errorDiagnostic(error));
-      return { success: false, error: (error as Error).message };
+      return ipcFailure(`accounts:remove ${accountLogLabel(accountId)}`, error, 'The account could not be removed. Try again.');
     }
   });
 
@@ -458,7 +458,7 @@ export function registerAccountsHandlers(): void {
       // above, so the registry is not read again.
       if (!hasAccountRuntime(accountId)) {
         if (!(await ensureAccountRuntime(accountId, { registryChecked: true }))) {
-          throw new Error('That account could not be opened right now. Try again in a moment.');
+          throw new AccountUnavailableError('That account could not be opened right now. Try again in a moment.');
         }
         opened = true;
       }
@@ -476,9 +476,9 @@ export function registerAccountsHandlers(): void {
       // Being added again after a removal: its registry row may be written now.
       if (adding) clearAccountRemoved(accountId);
     } catch (error) {
-      logger.error('[Accounts] setActive failed — the previous account stays active:', errorDiagnostic(error));
+      // The one line: the previous account stays active.
       await undoActivation({ accountId, previousId, previousPersisted, adding, adopted, opened, pointed, persisted });
-      return { success: false, error: (error as Error).message };
+      return ipcFailure(`accounts:setActive ${accountLogLabel(accountId)}`, error, 'Could not switch to that account. Try again.');
     }
 
     // An add that was abandoned (rolled back, or replaced by another add) leaves
@@ -546,8 +546,7 @@ export function registerAccountsHandlers(): void {
         const page = pageThreadMatches(merged, limit, offset);
         return { success: true, data: { emails: page, total, hasMore: offset + limit < total } };
       } catch (error) {
-        logger.error('[Accounts] unifiedInbox failed:', errorDiagnostic(error));
-        return { success: false, error: (error as Error).message };
+        return ipcFailure('accounts:unifiedInbox', error, 'Could not load All Inboxes.');
       }
     },
   );
@@ -575,8 +574,7 @@ export function registerAccountsHandlers(): void {
       }
       return { success: true, data: merged };
     } catch (error) {
-      logger.error('[Accounts] unifiedCategoryCounts failed:', errorDiagnostic(error));
-      return { success: false, error: (error as Error).message };
+      return ipcFailure('accounts:unifiedCategoryCounts', error, 'Could not count the emails in each category.');
     }
   });
 
@@ -633,8 +631,7 @@ export function registerAccountsHandlers(): void {
       const total = perAccount.reduce((sum, account) => sum + account.total, 0);
       return { success: true, data: merged, total };
     } catch (error) {
-      logger.error('[Accounts] unifiedSearch failed:', errorDiagnostic(error));
-      return { success: false, error: (error as Error).message };
+      return ipcFailure('accounts:unifiedSearch', error, 'Could not search All Inboxes.');
     }
   });
 
@@ -659,8 +656,7 @@ export function registerAccountsHandlers(): void {
       );
       return { success: true, data: summary };
     } catch (error) {
-      logger.error('[Accounts] unreadSummary failed:', errorDiagnostic(error));
-      return { success: false, error: (error as Error).message };
+      return ipcFailure('accounts:unreadSummary', error, 'Could not count unread emails.');
     }
   });
 

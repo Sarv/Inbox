@@ -328,3 +328,102 @@ describe('ConnectionManager — the auth latch on a revoked grant', () => {
     expect(manager.isConnected()).toBe(true);
   });
 });
+
+// A sign-in the SERVER refused in words outside isAuthError's list. ImapFlow
+// marks a LOGIN / AUTHENTICATE it answered NO with `authenticationFailed` and
+// `serverResponseCode`; toImapError used to drop both, so only the words were
+// left. What breaks if this block fails: a Microsoft 365 mailbox answering
+// "NO AUTHENTICATE failed." (IMAP turned off for it, a token without the IMAP
+// scope) gets no forced refresh, no latch and no re-authentication prompt, and
+// the reconnect ladder redials it silently — or, the other way round, a server
+// only briefly unable to check the password latches a healthy account.
+describe('a sign-in the server answered NO, by ImapFlow\'s own markers', () => {
+  /** ImapFlow's rejection of a LOGIN / AUTHENTICATE: the server's NO, its text, the markers. */
+  const serverRefusal = (responseText: string, serverResponseCode?: string) => Object.assign(new Error('Command failed'), {
+    authenticationFailed: true,
+    responseStatus: 'NO',
+    responseText,
+    executedCommand: '2 AUTHENTICATE XOAUTH2 "(* value hidden *)"',
+    ...(serverResponseCode ? { serverResponseCode } : {}),
+  });
+  const passwordConfig = (username = 'alice@example.org') => ({
+    host: 'mail.example.org', port: 993, secure: true, username,
+    authMethod: 'password' as const, password: 'pw', connectionTimeout: 10_000,
+  }) as never;
+
+  // toImapError keeps the markers. Breaks: the code that classifies the
+  // connect error (here, and main's AUTH_REFUSED) sees only the words again.
+  it('keeps authenticationFailed and the response code on the connect error', async () => {
+    dialScript.push(async () => { throw serverRefusal('Sorry', 'authenticationfailed'); });
+    const error = await new ImapFlowClient().connect(passwordConfig()).then(
+      () => { throw new Error('connect() resolved, but it was expected to fail'); },
+      (e: unknown) => e as WrappedError & { authenticationFailed?: boolean; serverResponseCode?: string; responseStatus?: string },
+    );
+    expect(error.code).toBe('CONNECTION_ERROR');
+    expect(error.authenticationFailed).toBe(true);
+    expect(error.serverResponseCode).toBe('AUTHENTICATIONFAILED');
+    expect(error.responseStatus).toBe('NO');
+    expect(isAuthError(error)).toBe(true);
+  });
+
+  // The refresh-once retry: a refused token gets ONE forced refresh and one
+  // more dial, then the refusal stands. Breaks: the retry never runs for this
+  // wording (the cached token is refused for good), or it loops.
+  it('forces one refresh for Microsoft 365\'s "NO AUTHENTICATE failed.", then refuses — never a loop', async () => {
+    dialScript.push(async () => { throw serverRefusal('AUTHENTICATE failed.'); });
+    dialScript.push(async () => { throw serverRefusal('AUTHENTICATE failed.'); });
+    const resolveBearer = vi.fn(async () => 'access-token');
+    const error = await connectError(resolveBearer);
+    expect(resolveBearer.mock.calls).toEqual([[], [true]]);
+    expect(flows).toHaveLength(2);
+    expect(isAuthError(error)).toBe(true);
+    expect(isConnectionError(error)).toBe(false);
+  });
+
+  // The latch: one auth-error, no further dial from the automatic paths.
+  it('latches the connection manager once, and no automatic path dials again', async () => {
+    dialScript.push(async () => { throw serverRefusal('AUTHENTICATE failed.'); });
+    dialScript.push(async () => { throw serverRefusal('AUTHENTICATE failed.'); });
+    const resolveBearer = vi.fn(async () => 'access-token');
+    const { manager, events } = makeManager();
+
+    await expect(manager.connect(oauthConfig(resolveBearer))).rejects.toMatchObject({ code: 'CONNECTION_ERROR' });
+    expect(manager.authFailed).toBe(true);
+    expect(countOf(events, 'auth-error')).toBe(1);
+    expect(await manager.ensureConnection()).toBe(false);
+    expect(flows).toHaveLength(2);
+    expect(resolveBearer).toHaveBeenCalledTimes(2);
+  });
+
+  // Breaks: a password account refused in an unlisted wording keeps
+  // redialling a wrong password (and walks into the server's lockout).
+  it('latches a password account refused in an unlisted wording, with no refresh to try', async () => {
+    dialScript.push(async () => { throw serverRefusal('Invalid login or password'); });
+    const { manager, events } = makeManager();
+    await expect(manager.connect(passwordConfig())).rejects.toMatchObject({ code: 'CONNECTION_ERROR' });
+    expect(manager.authFailed).toBe(true);
+    expect(countOf(events, 'auth-error')).toBe(1);
+    expect(flows).toHaveLength(1);
+  });
+
+  // Transient: the server could not check the password just now. Breaks: a
+  // healthy account is latched into "sign in again" by a busy auth backend,
+  // or its token is force-refreshed for nothing.
+  it('does not refresh or latch a sign-in turned away for now ([UNAVAILABLE]), and reconnects on its own', async () => {
+    vi.useFakeTimers();
+    dialScript.push(async () => { throw serverRefusal('Temporary authentication failure', 'UNAVAILABLE'); });
+    const resolveBearer = vi.fn(async () => 'access-token');
+    const { manager, events } = makeManager();
+
+    await expect(manager.connect(oauthConfig(resolveBearer))).rejects.toMatchObject({ code: 'CONNECTION_ERROR' });
+    expect(resolveBearer.mock.calls).toEqual([[]]);
+    expect(manager.authFailed).toBe(false);
+    expect(countOf(events, 'auth-error')).toBe(0);
+
+    // The backend is back: the next automatic path connects.
+    const reconnected = manager.ensureConnection();
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(await reconnected).toBe(true);
+    expect(manager.isConnected()).toBe(true);
+  });
+});

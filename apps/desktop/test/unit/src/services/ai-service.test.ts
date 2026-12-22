@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import { classifyAIError } from '@sarvinbox/core/ai-error';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { addProvider, aiProvidersUsingSignIn, getDefaultProvider, loadAISettings, makeAICompletion, parseSearchQuery, pruneOrphanedOAuthProviders, removeOAuthProvidersForAccount, removeProvider, syncAIProviderToMain } from '../../../../src/services/ai-service';
+import { addProvider, aiProvidersUsingSignIn, endUncheckedSarvSignIn, endUncheckedSignIn, getDefaultProvider, loadAISettings, makeAICompletion, parseSearchQuery, pruneOrphanedOAuthProviders, pruneOrphanedOAuthProvidersAtStartup, removeOAuthProvidersForAccount, removeProvider, removeProviderAndEndSignIn, syncAIProviderToMain } from '../../../../src/services/ai-service';
 
 // removeOAuthProvidersForAccount is the fix for the "delete account → app
 // beachballs" bug: the Sarv account is BOTH mailbox AND LLM provider, so when the
@@ -274,6 +274,191 @@ describe('pruneOrphanedOAuthProviders (startup self-heal)', () => {
   });
 });
 
+
+// CASA 2.2.1: a Sarv sign-in used only for AI had no sign-out — removing its AI
+// provider left the tokens stored and the grant live. The Remove button now asks
+// main to end the sign-in once no AI provider uses it (main keeps a grant a Sarv
+// mailbox still signs in with). What breaks if this block fails: the sign-in is
+// left behind, it is ended while another AI provider still runs on it, an API-key
+// provider or a second click sends a sign-out, or a sign-out that could not be
+// asked reads as done.
+/** The OAuth bridge the two blocks below stub (installEnv installs `window` untyped). */
+type OAuthBridge = { signOut: ReturnType<typeof vi.fn>; listAccounts?: ReturnType<typeof vi.fn> } | undefined;
+const bridge = () => (globalThis as unknown as { window: { electronAPI: { oauth: OAuthBridge } } }).window.electronAPI;
+
+describe('removeProviderAndEndSignIn (Settings → AI providers → Remove)', () => {
+  const sarvAI = (email: string) => addProvider('sarv', '', 'sarv-model', { authMethod: 'oauth', oauthProvider: 'sarv', oauthEmail: email });
+  const oauthApi = () => bridge().oauth!;
+  beforeEach(() => {
+    bridge().oauth = { signOut: vi.fn(async () => ({ success: true, data: { revocation: 'revoked' } })) };
+  });
+
+  it('removes the provider at once, then ends the Sarv sign-in it ran on', async () => {
+    const provider = sarvAI('ai@sarv.com');
+    let answer!: (value: unknown) => void;
+    oauthApi().signOut.mockReturnValueOnce(new Promise((done) => { answer = done; }));
+    const ending = removeProviderAndEndSignIn(provider.id);
+    // Gone before main answers: the list and the main pipeline update at once.
+    expect(loadAISettings().providers).toEqual([]);
+    expect(oauthApi().signOut).toHaveBeenCalledExactlyOnceWith('sarv', 'ai@sarv.com');
+    answer({ success: true, data: { revocation: 'revoked' } });
+    await expect(ending).resolves.toEqual({ email: 'ai@sarv.com', revocation: 'revoked' });
+  });
+
+  it.each(['failed', 'skipped', 'unsupported', 'unchecked'] as const)('hands back what main said (%s)', async (revocation) => {
+    const provider = sarvAI('ai@sarv.com');
+    oauthApi().signOut.mockResolvedValueOnce({ success: true, data: { revocation } });
+    await expect(removeProviderAndEndSignIn(provider.id)).resolves.toEqual({ email: 'ai@sarv.com', revocation });
+  });
+
+  // The notice's "End sign-in" after an 'unchecked'
+  // answer. Breaks: the retry cannot reach main, ends a sign-in an AI provider
+  // was added back onto meanwhile, or reads a failed call as done.
+  describe('endUncheckedSarvSignIn', () => {
+    it('asks main again and hands back its answer', async () => {
+      oauthApi().signOut.mockResolvedValueOnce({ success: true, data: { revocation: 'revoked' } });
+      await expect(endUncheckedSarvSignIn(' ai@sarv.com ')).resolves.toBe('revoked');
+      expect(oauthApi().signOut).toHaveBeenCalledExactlyOnceWith('sarv', 'ai@sarv.com');
+    });
+
+    it('ends nothing once an AI provider runs on that sign-in again', async () => {
+      sarvAI('AI@sarv.com');
+      await expect(endUncheckedSarvSignIn('ai@sarv.com')).resolves.toBeNull();
+      expect(oauthApi().signOut).not.toHaveBeenCalled();
+    });
+
+    it('reads a call that fails as failed, never as done', async () => {
+      oauthApi().signOut.mockRejectedValueOnce(new Error('IPC down'));
+      await expect(endUncheckedSarvSignIn('ai@sarv.com')).resolves.toBe('failed');
+    });
+
+    it('asks nothing for an empty address', async () => {
+      await expect(endUncheckedSarvSignIn('  ')).resolves.toBeNull();
+      expect(oauthApi().signOut).not.toHaveBeenCalled();
+    });
+
+    // R4 follow-up (4a): a removed mailbox's "End sign-in" names its own
+    // provider. Breaks: a Google mailbox's retry ends a Sarv sign-in of the
+    // same address, or nothing at all.
+    it('ends the named provider\'s sign-in for a removed mailbox', async () => {
+      oauthApi().signOut.mockResolvedValueOnce({ success: true, data: { revocation: 'revoked' } });
+      await expect(endUncheckedSignIn('gmail', 'me@gmail.com')).resolves.toBe('revoked');
+      expect(oauthApi().signOut).toHaveBeenCalledExactlyOnceWith('gmail', 'me@gmail.com');
+    });
+
+    // An AI provider on the SAME address but another provider is not that sign-in.
+    it('is held back only by an AI provider on that same provider', async () => {
+      sarvAI('me@gmail.com');
+      oauthApi().signOut.mockResolvedValueOnce({ success: true, data: { revocation: 'revoked' } });
+      await expect(endUncheckedSignIn('gmail', 'me@gmail.com')).resolves.toBe('revoked');
+      await expect(endUncheckedSignIn('sarv', 'me@gmail.com')).resolves.toBeNull();
+      expect(oauthApi().signOut).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  // Multi-provider: the sign-in ends with the LAST provider on it, not the first.
+  it('keeps the sign-in while another AI provider runs on it (any case)', async () => {
+    const first = sarvAI('ai@sarv.com');
+    const second = sarvAI('AI@Sarv.com');
+    await expect(removeProviderAndEndSignIn(first.id)).resolves.toBeNull();
+    expect(oauthApi().signOut).not.toHaveBeenCalled();
+    await expect(removeProviderAndEndSignIn(second.id)).resolves.toEqual({ email: 'AI@Sarv.com', revocation: 'revoked' });
+    expect(oauthApi().signOut).toHaveBeenCalledExactlyOnceWith('sarv', 'AI@Sarv.com');
+  });
+
+  // Another sign-in's provider does not keep this one.
+  it('ends the sign-in when the other AI provider is on a different Sarv address', async () => {
+    const mine = sarvAI('ai@sarv.com');
+    sarvAI('someone.else@sarv.com');
+    await expect(removeProviderAndEndSignIn(mine.id)).resolves.toMatchObject({ email: 'ai@sarv.com' });
+    expect(loadAISettings().providers).toHaveLength(1);
+  });
+
+  it('asks nothing for an API-key provider', async () => {
+    const provider = addProvider('gemini', 'key-123', 'gemini-model');
+    await expect(removeProviderAndEndSignIn(provider.id)).resolves.toBeNull();
+    expect(loadAISettings().providers).toEqual([]);
+    expect(oauthApi().signOut).not.toHaveBeenCalled();
+  });
+
+  // Idempotent re-run: a second click finds nothing and sends nothing.
+  it('asks nothing for a provider that is already gone', async () => {
+    const provider = sarvAI('ai@sarv.com');
+    await removeProviderAndEndSignIn(provider.id);
+    await expect(removeProviderAndEndSignIn(provider.id)).resolves.toBeNull();
+    expect(oauthApi().signOut).toHaveBeenCalledOnce();
+  });
+
+  // Nothing confirms the sign-in ended, so the user must be told.
+  it.each([
+    ['main refuses', () => { oauthApi().signOut.mockResolvedValueOnce({ success: false, error: 'Unknown sign-in.' }); }],
+    ['the call fails', () => { oauthApi().signOut.mockRejectedValueOnce(new Error('IPC down')); }],
+    ['there is no bridge', () => { bridge().oauth = undefined; }],
+  ])('reads as failed when %s', async (_label, arrange) => {
+    const provider = sarvAI('ai@sarv.com');
+    arrange();
+    await expect(removeProviderAndEndSignIn(provider.id)).resolves.toEqual({ email: 'ai@sarv.com', revocation: 'failed' });
+    expect(loadAISettings().providers).toEqual([]);
+  });
+
+  // Account removal ends its grant in main itself: pruning its AI providers must not ask again.
+  it('is not what account removal uses', () => {
+    sarvAI('ai@sarv.com');
+    expect(removeOAuthProvidersForAccount('sarv', 'ai@sarv.com')).toBe(1);
+    expect(oauthApi().signOut).not.toHaveBeenCalled();
+  });
+});
+
+// CASA 2.2.1: the startup self-heal removed an AI provider whose sign-in had no
+// MAILBOX — every Sarv sign-in made only for AI, at every launch — leaving its
+// tokens behind with nothing in Settings to sign them out. What breaks if this
+// block fails: that provider vanishes again, a truly orphaned one survives, the
+// self-heal deletes on a list it could not read, or it revokes anything.
+describe('pruneOrphanedOAuthProviders with the sign-ins main holds', () => {
+  const sarvAI = (email: string) => addProvider('sarv', '', 'sarv-model', { authMethod: 'oauth', oauthProvider: 'sarv', oauthEmail: email });
+  const signOut = vi.fn();
+  const listAccounts = vi.fn();
+  beforeEach(() => {
+    signOut.mockReset();
+    listAccounts.mockReset();
+    bridge().oauth = { signOut, listAccounts };
+  });
+
+  it('keeps an AI-only Sarv provider whose sign-in main still holds (any case)', () => {
+    sarvAI('AI@Sarv.com');
+    expect(pruneOrphanedOAuthProviders([], [{ provider: 'sarv', email: 'ai@sarv.com' }])).toBe(0);
+    expect(loadAISettings().providers).toHaveLength(1);
+  });
+
+  it('still removes a provider with neither a mailbox nor a sign-in', () => {
+    sarvAI('gone@sarv.com');
+    sarvAI('ai@sarv.com');
+    expect(pruneOrphanedOAuthProviders([], [{ provider: 'sarv', email: 'ai@sarv.com' }, { provider: 'gmail', email: 'gone@sarv.com' }])).toBe(1);
+    expect(loadAISettings().providers.map((p) => p.oauthEmail)).toEqual(['ai@sarv.com']);
+  });
+
+  it('at startup: asks main, keeps the AI-only sign-in, and revokes nothing', async () => {
+    sarvAI('ai@sarv.com');
+    sarvAI('gone@sarv.com');
+    listAccounts.mockResolvedValue({ success: true, data: [{ provider: 'sarv', email: 'ai@sarv.com', scopes: [], createdAt: 1, updatedAt: 1 }] });
+    await expect(pruneOrphanedOAuthProvidersAtStartup([])).resolves.toBe(1);
+    expect(loadAISettings().providers.map((p) => p.oauthEmail)).toEqual(['ai@sarv.com']);
+    expect(signOut).not.toHaveBeenCalled();
+  });
+
+  // Unreadable ≠ empty: a list main could not give must not decide what to delete.
+  it.each([
+    ['answers an error', () => listAccounts.mockResolvedValue({ success: false, error: 'locked' })],
+    ['answers no list', () => listAccounts.mockResolvedValue({ success: true })],
+    ['fails', () => listAccounts.mockRejectedValue(new Error('IPC down'))],
+    ['is not there', () => { bridge().oauth = undefined; }],
+  ])('at startup: prunes nothing when main\'s list %s', async (_label, arrange) => {
+    sarvAI('gone@sarv.com');
+    arrange();
+    await expect(pruneOrphanedOAuthProvidersAtStartup([])).resolves.toBe(0);
+    expect(loadAISettings().providers).toHaveLength(1);
+  });
+});
 
 // `tag:` is the only search surface for a tag an extension applied — vip-scoring's
 // `vip`, the receipts tracker's `receipt`/`subscription`. Those are written into

@@ -19,8 +19,16 @@ export type AccountRevocation =
   | 'failed'
   /** The provider offers apps no way to revoke their own access (Microsoft, Yahoo). */
   | 'unsupported'
-  /** Not attempted: another account still uses the grant, or the account list could not be read. */
-  | 'skipped';
+  /** Not attempted: another account still uses the grant. */
+  | 'skipped'
+  /**
+   * Not attempted because the account list could not be read, so nothing could
+   * say whether a mailbox still uses the grant: the sign-in is still ACTIVE on
+   * this device, and the user is told so (accounts:remove and oauth:signOut,
+   * CASA 2.2.1). Asking
+   * again later can end it.
+   */
+  | 'unchecked';
 
 /** How long removal waits for the provider before reporting 'failed'. */
 export const REVOCATION_WAIT_MS = 10_000;

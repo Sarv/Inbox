@@ -164,10 +164,13 @@ export function stopContactEnrichmentScheduler(): void {
 }
 
 /**
- * Force a tick right now — used by the "Run enrichment" IPC. Returns
- * how many candidates were queued (0 if a batch is already running).
+ * One tick, now, for the scheduler's tests only: how many candidates it
+ * queued (0 when a batch is already running). The app's entry points are the
+ * timers and mail events above; the window's "enrich now" request
+ * (`contact-enrichment:trigger-now`, then `triggerEnrichmentNow`) had no caller
+ * and was removed in 1.5.4.
  */
-export async function triggerEnrichmentNow(): Promise<number> {
+export async function runEnrichmentTickForTest(): Promise<number> {
   return runTick(true);
 }
 

@@ -12,6 +12,7 @@ vi.mock('../../../../electron/services/inbox-assistant-draft', () => ({ generate
 import { extractAssistantAttachment } from '../../../../electron/services/assistant-attachment-extractor';
 import type { AssistantAttachmentResult } from '../../../../electron/services/assistant-attachment-types';
 import { changeAssistantReadFlags } from '../../../../electron/services/assistant-mail-actions';
+import { INBOX_AGENT_FAILURE_MESSAGE } from '../../../../electron/services/inbox-assistant-failure';
 import { InboxAssistantService, type InboxAssistantServiceDeps } from '../../../../electron/services/inbox-assistant-service';
 import type { InboxAssistantAccount, InboxAssistantAIUsage, InboxAssistantChat, InboxAssistantDraft, InboxAssistantDraftRequest, InboxAssistantExchange } from '../../../../src/types/inbox-assistant';
 import { openTestAccount, type TestAccount } from '../../../helpers/account-storage';
@@ -346,7 +347,10 @@ describe('independent durable Inbox Agent runs', () => {
     deps.callAIChat = vi.fn(async () => { throw new Error('Synthetic provider failure'); });
     const failed = request({ question: 'Review unread emails before October' });
     await expect(service.ask(failed)).rejects.toThrow('Synthetic provider failure');
-    expect(saved).toEqual([expect.objectContaining({ requestId: failed.requestId, question: failed.question, status: 'failed', error: expect.stringContaining('Synthetic provider failure') })]);
+    // Changed deliberately (CASA 6.2.1): the run saved in the chat keeps a
+    // sentence of ours, never the caught error's text.
+    expect(saved).toEqual([expect.objectContaining({ requestId: failed.requestId, question: failed.question, status: 'failed', error: INBOX_AGENT_FAILURE_MESSAGE })]);
+    expect(JSON.stringify(saved)).not.toContain('Synthetic provider failure');
     expect(saved[0]!.activities?.length).toBeGreaterThan(0);
     expect(chats.get('chat-main')?.runs?.[0]).toMatchObject({ status: 'failed', question: failed.question });
     expect(service.chat('chat-main').activeRun).toBeUndefined();

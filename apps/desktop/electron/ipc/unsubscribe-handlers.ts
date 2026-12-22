@@ -25,6 +25,7 @@ import { openExternalUrl, windowOfSender } from '../services/external-link-gate'
 import { getOutboxQueue, getOutboxQueueForAccount, notifyOutboxChanged } from '../services/outbox-service';
 import { postOneClick } from '../services/unsubscribe-service';
 import { getCurrentAccountId } from '../shared';
+import { ipcFailure } from '../utils/ipc-failure';
 
 const logger = createLogger('unsubscribe-handlers');
 
@@ -97,8 +98,7 @@ export function registerUnsubscribeHandlers(): void {
         logger.info(`[Unsubscribe] queued a mailto unsubscribe for ${emailId}`);
         return { success: true, route };
       } catch (error) {
-        logger.error('[Unsubscribe] run failed:', error);
-        return { success: false, error: (error as Error).message };
+        return ipcFailure(`unsubscribe:run ${route}`, error, 'The unsubscribe request failed.');
       }
     },
   );

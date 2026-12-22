@@ -3,6 +3,10 @@
  *
  * CRUD for user-defined inbox filter rules (filters:*). Rules are evaluated at
  * ingest in the core message-processor; these handlers just manage the records.
+ *
+ * A failure answers with a fixed sentence per channel (`ipcFailure`), never
+ * the caught error's message (CASA 6.2.1): a storage error can name the
+ * database's tables or the file it lives in.
  */
 
 import { collectFilterActions, computeFilterActionResult, type EmailRecord, type FilterCondition, type FilterRule, type FilterRuleInput } from '@sarvinbox/core';
@@ -10,6 +14,7 @@ import { ipcMain } from 'electron';
 
 import { emailsMatchingRule, scanEmailsForFilter } from '../services/filter-matching';
 import { requireStorage, getSyncEngine } from '../shared';
+import { ipcFailure } from '../utils/ipc-failure';
 
 /**
  * Count how many existing emails an (unsaved) rule would match — used for the
@@ -76,7 +81,7 @@ export function registerFilterHandlers(): void {
       const storage = requireStorage();
       return { success: true, data: await storage.getFilterRules() };
     } catch (error) {
-      return { success: false, error: (error as Error).message };
+      return ipcFailure('filters:list', error, 'Could not load your filters.');
     }
   });
 
@@ -85,7 +90,7 @@ export function registerFilterHandlers(): void {
       const storage = requireStorage();
       return { success: true, data: await storage.createFilterRule(input) };
     } catch (error) {
-      return { success: false, error: (error as Error).message };
+      return ipcFailure('filters:create', error, 'Could not save the filter.');
     }
   });
 
@@ -96,7 +101,7 @@ export function registerFilterHandlers(): void {
       if (!rule) return { success: false, error: 'Filter rule not found' };
       return { success: true, data: rule };
     } catch (error) {
-      return { success: false, error: (error as Error).message };
+      return ipcFailure('filters:update', error, 'Could not save the filter.');
     }
   });
 
@@ -106,7 +111,7 @@ export function registerFilterHandlers(): void {
       await storage.deleteFilterRule(id);
       return { success: true };
     } catch (error) {
-      return { success: false, error: (error as Error).message };
+      return ipcFailure('filters:delete', error, 'Could not delete the filter.');
     }
   });
 
@@ -116,7 +121,7 @@ export function registerFilterHandlers(): void {
       await storage.reorderFilterRules(orderedIds);
       return { success: true };
     } catch (error) {
-      return { success: false, error: (error as Error).message };
+      return ipcFailure('filters:reorder', error, 'Could not save the new order of your filters.');
     }
   });
 
@@ -124,7 +129,7 @@ export function registerFilterHandlers(): void {
     try {
       return { success: true, data: { count: countRuleMatches(rule) } };
     } catch (error) {
-      return { success: false, error: (error as Error).message };
+      return ipcFailure('filters:countMatches', error, 'Could not count the emails this filter matches.');
     }
   });
 
@@ -136,7 +141,7 @@ export function registerFilterHandlers(): void {
       const count = await applyRuleToExistingEmails(rule);
       return { success: true, data: { count } };
     } catch (error) {
-      return { success: false, error: (error as Error).message };
+      return ipcFailure('filters:applyToExisting', error, 'Could not apply the filter to existing emails.');
     }
   });
 }

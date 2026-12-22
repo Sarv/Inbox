@@ -263,7 +263,8 @@ describe('accounts:remove — email-content cookies and cache', () => {
   it('does not clear when the account data could not be deleted', async () => {
     h.registry = [password('a1'), password('a2')];
     h.dataWipeFails = true;
-    await expect(remove('a1')).resolves.toMatchObject({ success: false, error: 'EBUSY' });
+    // Changed deliberately (CASA 6.2.1): this used to return the error's message ("EBUSY").
+    await expect(remove('a1')).resolves.toMatchObject({ success: false, error: 'The account could not be removed. Try again.' });
     expect(h.calls).toEqual(['wipe:a1']);
   });
 });

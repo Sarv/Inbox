@@ -1,7 +1,10 @@
 import type { SMTPConfig } from '@sarvinbox/core';
+import { failureCause } from '@sarvinbox/core/error-diagnostic';
 import { accountLogLabel } from '@sarvinbox/core/log-labels';
+import { hostForLog } from '@sarvinbox/core/log-text';
 import { createLogger } from '@sarvinbox/core/logger';
 import { createSingleFlight } from '@sarvinbox/core/single-flight';
+import { FAILURE_CODES } from '@sarvinbox/core/user-facing-error';
 
 import type { AccountRevocation } from '../../../electron/services/account-revocation';
 import { EMAIL_PROVIDERS } from '../../config/email-providers';
@@ -9,8 +12,8 @@ import { isAIAssistEnabled } from '../../services/agent-settings';
 import { getDefaultProvider, removeOAuthProvidersForAccount, reportAIUnhealthy, syncAIProviderToMain } from '../../services/ai-service';
 import { isOnboardingPending } from '../../services/onboarding-progress';
 import { forgetImageTrustAccount, setImageTrustAccount } from '../../utils/remote-images';
-import { connectAccountId, loadSavedCredentials, loadSavedSmtpCredentials, saveCredentials, clearCredentials, saveSmtpCredentials, clearSmtpCredentials, deriveSmtpFromImap, forgetLegacySecretsFor, loadSmtpConfigured, saveSmtpConfigured, migrateAccounts, upsertAccount, removeAccount, saveAccounts, saveActiveAccountId, setAccountMirrored, accountIdFor, normalizeAccount, vaultEntryFor, vaultHasPassword, effectiveSmtpConfig, loadQuotaCache, saveQuotaCache, isSecurityRefusal } from '../helpers';
-import type { ConnectionSlice, EmailStore, SliceCreator, StoredAccount } from '../types';
+import { connectAccountId, loadSavedCredentials, loadSavedSmtpCredentials, saveCredentials, clearCredentials, saveSmtpCredentials, clearSmtpCredentials, deriveSmtpFromImap, extractSecrets, forgetLegacySecretsFor, loadSmtpConfigured, saveSmtpConfigured, migrateAccounts, upsertAccount, removeAccount, saveAccounts, saveActiveAccountId, saveSecretToVault, setAccountMirrored, accountIdFor, normalizeAccount, vaultHasPassword, effectiveSmtpConfig, loadQuotaCache, saveQuotaCache, isSecurityRefusal, type SecretKind, type VaultSave } from '../helpers';
+import type { ConnectionSlice, EmailStore, SecretNotSaved, SliceCreator, StoredAccount } from '../types';
 
 // Concurrent connects to the SAME account join one run.
 //
@@ -51,6 +54,70 @@ const initialSmtpConfig = initialActiveAccount
 // first paint instead of appearing a round-trip later.
 const initialQuotaCache = loadQuotaCache();
 
+const isEntryFor = (entry: SecretNotSaved, accountId: string, kind: SecretKind): boolean =>
+  entry.accountId === accountId && entry.kind === kind;
+
+/**
+ * Put the `kind` password in `config` into main's vault under `acctId`, and
+ * record a refusal for the banner (`secretsNotSaved`) instead of dropping it.
+ * A `{ success: false }` answer used to be ignored, the plaintext was
+ * stripped, and the password typed this session was then saved nowhere: the
+ * next launch asked for it again with nothing said. It is never
+ * written anywhere else (no plaintext at rest); the session keeps working from
+ * memory and "Try again" sends it once more.
+ *
+ * `adding`: main admits an account it does not list yet on the sign-in proof
+ * its probe recorded, which lasts ten minutes from that probe. A save that
+ * finds it expired (ACCOUNT_UNAVAILABLE) signs in again once — main records a
+ * fresh proof — re-sends the account list (its registry row was refused for
+ * the same reason), and saves again.
+ */
+async function vaultSecret(
+  acctId: string,
+  kind: SecretKind,
+  config: Record<string, any> | null | undefined,
+  adding: boolean,
+  set: (partial: Partial<EmailStore>) => void,
+  get: () => EmailStore,
+): Promise<VaultSave> {
+  let saved = await saveSecretToVault(acctId, kind, config);
+  if (saved.status === 'refused' && adding && kind === 'imap' && saved.code === FAILURE_CODES.ACCOUNT_UNAVAILABLE && config?.password) {
+    let reproved = false;
+    try {
+      reproved = (await window.electronAPI.imap.probeCredentials(config as any, acctId))?.success === true;
+    } catch { /* stays refused */ }
+    if (reproved) {
+      saveAccounts(get().accounts);
+      saved = await saveSecretToVault(acctId, kind, config);
+    }
+  }
+  const entries = get().secretsNotSaved ?? [];
+  const others = entries.filter((entry) => !isEntryFor(entry, acctId, kind));
+  if (saved.status === 'refused') {
+    connectionLogger.warn(`The ${kind} password of ${accountLogLabel(acctId)} was not saved (${saved.code ?? 'no code'}); it is kept for this session only`);
+    // Main's answer is always a fixed sentence; a coded one other than "not
+    // configured" names the cause the user can act on (a locked keychain).
+    const detail = saved.code && saved.code !== FAILURE_CODES.ACCOUNT_UNAVAILABLE && saved.error ? saved.error : null;
+    set({ secretsNotSaved: [...others, { accountId: acctId, kind, detail, adding }] });
+  } else if (saved.status === 'saved' && others.length !== entries.length) {
+    set({ secretsNotSaved: others });
+  }
+  return saved;
+}
+
+/**
+ * The config holding `entry`'s password in memory: the account's row (a
+ * password typed this session stays there until the app quits), else the live
+ * config while it is the active account. Null when neither has one.
+ */
+function inMemorySecretConfig(state: EmailStore, entry: SecretNotSaved): Record<string, any> | null {
+  const row = state.accounts.find((a) => a.id === entry.accountId);
+  const own = entry.kind === 'imap' ? row?.imapConfig : row?.smtpConfig;
+  if (extractSecrets(own as Record<string, any> | null | undefined)) return own as Record<string, any>;
+  const live = entry.kind === 'imap' ? state.imapConfig : state.smtpConfig;
+  return state.activeAccountId === entry.accountId && extractSecrets(live as Record<string, any> | null) ? live as Record<string, any> : null;
+}
+
 /**
  * One connect attempt for one account — the body of `connect()`, lifted out so
  * the slice method is just "resolve the identity, then coalesce". It is
@@ -64,7 +131,10 @@ async function doConnect(
   set: (partial: Partial<EmailStore>) => void,
   get: () => EmailStore,
 ): Promise<void> {
-  console.log('[Store] connect() called with:', { host: config.host, username: config.username });
+  // Labels only (CLAUDE.md, Logging): the account id spells out its owner's
+  // address, and the username IS one, so neither is written as it is.
+  const label = accountLogLabel(acctId);
+  connectionLogger.info(`connect ${label} to ${hostForLog(config.host)}`);
   // A saved account's config arrives stripped of its password. The renderer
   // never reads it back: main injects the vaulted password itself (only for the
   // host it was saved for), keyed by the account id passed here. A password the
@@ -73,10 +143,10 @@ async function doConnect(
   const activeAtStart = get().activeAccountId;
   try {
     const result = await window.electronAPI.imap.connect(connectConfig, acctId);
-    console.log('[Store] IPC connect result:', result);
+    // What main answered, never the answer itself: it carries the config back.
+    connectionLogger.info(`connect ${label}: ${result.success ? 'connected' : `not connected (${result.code ?? 'no code'})`}`);
 
     if (result.success) {
-      console.log('[Store] Connection successful, updating state...');
 
       // Main repaired an account that was marked oauth2 but whose server
       // rejected the token (it reconnected using the vaulted app password).
@@ -84,7 +154,7 @@ async function doConnect(
       // localStorage credentials, registry — records it and the repair sticks
       // instead of re-running on every launch.
       if (result.healedAuthMethod) {
-        console.warn(`[Store] Account auth repaired: oauth2 → ${result.healedAuthMethod}`);
+        connectionLogger.warn(`connect ${label}: sign-in method repaired, oauth2 → ${result.healedAuthMethod}`);
         connectConfig = {
           ...connectConfig,
           authMethod: result.healedAuthMethod,
@@ -110,12 +180,10 @@ async function doConnect(
 
       // Persist the secret to the encrypted vault (keyed by account id), then
       // save the NON-secret config to localStorage (saveCredentials strips).
-      try {
-        await window.electronAPI.secureCreds.set(acctId, { imap: vaultEntryFor(connectConfig) });
-      } catch (e) {
-        console.warn('[Store] Failed to store IMAP secret in vault:', (e as Error)?.message);
-      }
-      saveCredentials(connectConfig);
+      // A refusal is kept for the banner, never ignored (vaultSecret).
+      const adding = !get().accounts.some((a) => a.id === acctId);
+      const saved = await vaultSecret(acctId, 'imap', connectConfig, adding, set, get);
+      saveCredentials(connectConfig, { vaulted: saved.status === 'saved' });
 
       // Register/refresh this account in the multi-account registry and make
       // it the active one.
@@ -179,7 +247,6 @@ async function doConnect(
         get().handleSyncProgress(status);
       });
 
-      console.log('[Store] Loading folders...');
       await get().loadFolders();
 
       // Kick the full multi-folder email sync in the BACKGROUND — do NOT await
@@ -192,9 +259,9 @@ async function doConnect(
       // accounts were mid background-sync on the shared main thread. A sync
       // failure is not a connect failure (the socket is up), so it's logged, not
       // thrown.
-      console.log('[Store] Starting sync of all folders (background)...');
+      connectionLogger.info(`connect ${label}: folders loaded, syncing in the background`);
       void get().syncEmails().catch((e) =>
-        console.warn('[Store] background syncEmails failed:', (e as Error)?.message),
+        connectionLogger.warn(`background sync after connecting ${label} failed: ${failureCause(e)}`),
       );
     } else {
       // The server would not encrypt a STARTTLS account (CASA M-5): keep the
@@ -214,9 +281,10 @@ async function doConnect(
     }
   } catch (error) {
     // Transient startup/connection failures self-heal via the main-process
-    // reconnect ladder — log concisely (not a console.error + stack). The
-    // throw still propagates so callers (manual connect) can react.
-    console.warn('[Store] Connect failed (reconnect will retry):', (error as Error)?.message ?? error);
+    // reconnect ladder — log concisely (not a stack), and only what kind of
+    // failure it was: its message can quote the server. The throw still
+    // propagates so callers (manual connect) can react.
+    connectionLogger.warn(`connect ${label} failed (reconnect will retry): ${failureCause(error)}`);
     throw error;
   }
 }
@@ -282,6 +350,7 @@ const connectionSlice = (
   activeAccountId: initialAccounts.activeAccountId,
   deletingAccountIds: [],
   accountActionError: null,
+  secretsNotSaved: [],
   checkingConnection: true,
   connectionStatus: 'disconnected',
   // True only after a DEFINITIVE auth rejection — the one case where we
@@ -330,13 +399,11 @@ const connectionSlice = (
   },
 
   checkConnection: async () => {
-    console.log('[Store] checkConnection() called');
     set({ checkingConnection: true });
     try {
       const result = await window.electronAPI.imap.isConnected();
-      console.log('[Store] checkConnection result:', result);
       if (result.success && result.data) {
-        console.log('[Store] Main process reports connected, updating state');
+        connectionLogger.info('checkConnection: main reports connected');
         set({ connected: true, checkingConnection: false, connectionStatus: 'connected', needsReauth: false, connectionSecurityIssue: null });
 
         // Set up sync progress listener if connected (remove old first to prevent accumulation)
@@ -350,7 +417,7 @@ const connectionSlice = (
       set({ checkingConnection: false });
       return false;
     } catch (error) {
-      console.error('[Store] Failed to check connection:', error);
+      connectionLogger.error(`checkConnection failed: ${failureCause(error)}`);
       set({ checkingConnection: false });
       return false;
     }
@@ -369,7 +436,7 @@ const connectionSlice = (
 
     const pending = connectInFlight.pending(acctId);
     if (pending) {
-      console.log(`[Store] connect() already in flight for ${accountLogLabel(acctId)} — joining it`);
+      connectionLogger.info(`connect ${accountLogLabel(acctId)} already in flight — joining it`);
       return pending;
     }
 
@@ -392,7 +459,7 @@ const connectionSlice = (
         saveSmtpConfigured(false);
       }
     } catch (error) {
-      console.error('Failed to disconnect:', error);
+      connectionLogger.error(`disconnect failed: ${failureCause(error)}`);
       throw error;
     }
   },
@@ -403,7 +470,7 @@ const connectionSlice = (
       return;
     }
 
-    console.log('[Store] Attempting to reconnect...');
+    connectionLogger.info('reconnecting');
     set({ connectionStatus: 'reconnecting' });
 
     try {
@@ -411,7 +478,7 @@ const connectionSlice = (
       const reconnectAcctId = connectAccountId(get().accounts, imapConfig.username, imapConfig.host);
       const result = await window.electronAPI.imap.connect(imapConfig, reconnectAcctId);
       if (result.success) {
-        console.log('[Store] Reconnection successful');
+        connectionLogger.info('reconnected');
         set({
           connected: true,
           connectionStatus: 'connected',
@@ -441,13 +508,13 @@ const connectionSlice = (
         throw new Error(result.error || 'Reconnection failed');
       }
     } catch (error) {
-      console.error('[Store] Reconnection failed:', error);
+      connectionLogger.error(`reconnect failed: ${failureCause(error)}`);
       set({ connectionStatus: 'disconnected' });
     }
   },
 
   handleDisconnection: () => {
-    console.log('[Store] Handling disconnection');
+    connectionLogger.info('main reports disconnected');
     set({
       connected: false,
       connectionStatus: 'disconnected',
@@ -460,7 +527,7 @@ const connectionSlice = (
   handleReconnection: () => {
     // Main's reconnect ladder self-healed; mirror the manual reconnect()
     // success path so the sidebar stops claiming "Server Disconnected".
-    console.log('[Store] Main process reconnected — restoring connection state');
+    connectionLogger.info('main reconnected — restoring connection state');
     set({
       connected: true,
       connectionStatus: 'connected',
@@ -532,18 +599,16 @@ const connectionSlice = (
     }
 
     try {
-      console.log('[Store] Connecting to SMTP server:', config.host);
+      connectionLogger.info(`SMTP connect${acctId ? ` ${accountLogLabel(acctId)}` : ''} to ${hostForLog(config.host)}`);
       const result = await window.electronAPI.smtp.connect(config, acctId ?? undefined);
 
       if (result.success) {
-        // Store the SMTP secret in the encrypted vault; state/disk keep metadata only.
-        if (acctId) {
-          try { await window.electronAPI.secureCreds.set(acctId, { smtp: vaultEntryFor(config as any) }); }
-          catch (e) { console.warn('[Store] Failed to store SMTP secret in vault:', (e as Error)?.message); }
-        }
+        // Store the SMTP secret in the encrypted vault; state/disk keep metadata
+        // only. A refusal is kept for the banner, never ignored (vaultSecret).
+        const saved = acctId ? await vaultSecret(acctId, 'smtp', config as Record<string, any>, false, set, get) : null;
         set({ smtpConnected: true, smtpConfig: config });
         if (stillActive()) set({ smtpSecurityIssue: null });
-        saveSmtpCredentials(config);
+        saveSmtpCredentials(config, { vaulted: saved?.status === 'saved' });
         // Persist the SMTP config onto the ACTIVE account in the registry, so
         // switching away and back (or reconnecting) restores it from the DB
         // instead of re-prompting. connect() only stamps the account at
@@ -552,7 +617,7 @@ const connectionSlice = (
         const { accounts, activeAccountId } = get();
         const acct = activeAccountId ? accounts.find((a) => a.id === activeAccountId) : null;
         if (acct) set({ accounts: upsertAccount(accounts, { ...acct, smtpConfig: config }) });
-        console.log('[Store] SMTP connected');
+        connectionLogger.info('SMTP connected');
       } else {
         // The sending server would not encrypt (CASA M-5). Every caller but the
         // settings form swallows this error (startup, lazy send), so without
@@ -561,7 +626,7 @@ const connectionSlice = (
         throw new Error(result.error || 'Failed to connect to SMTP server');
       }
     } catch (error) {
-      console.error('[Store] Failed to connect to SMTP:', error);
+      connectionLogger.error(`SMTP connect failed: ${failureCause(error)}`);
       throw error;
     }
   },
@@ -570,11 +635,25 @@ const connectionSlice = (
     try {
       await window.electronAPI.smtp.disconnect();
       set({ smtpConnected: false });
-      console.log('[Store] SMTP disconnected');
+      connectionLogger.info('SMTP disconnected');
     } catch (error) {
-      console.error('[Store] Failed to disconnect SMTP:', error);
+      connectionLogger.error(`SMTP disconnect failed: ${failureCause(error)}`);
     }
   },
+
+  retrySecretSaves: async () => {
+    // An entry for an account that is gone (removed, or an add that rolled
+    // back) has nothing left to save.
+    const listed = (get().secretsNotSaved ?? []).filter((entry) => get().accounts.some((a) => a.id === entry.accountId));
+    set({ secretsNotSaved: listed });
+    for (const entry of listed) {
+      const config = inMemorySecretConfig(get(), entry);
+      if (config) await vaultSecret(entry.accountId, entry.kind, config, entry.adding, set, get);
+    }
+    return (get().secretsNotSaved ?? []).length === 0;
+  },
+
+  dismissSecretsNotSaved: () => set({ secretsNotSaved: [] }),
 
   markSmtpConfigured: (value = true) => {
     set({ smtpConfigured: value });
@@ -591,17 +670,19 @@ const connectionSlice = (
   removeSmtp: async () => {
     // Drop the live SMTP session (best-effort — may not be open).
     try { await window.electronAPI.smtp.disconnect(); } catch { /* ignore */ }
-    // Clear the global store fields + legacy localStorage keys...
+    // Clear the global store fields + legacy localStorage keys (this account's
+    // own sending login is being deleted; another login whose vault write was
+    // refused stays — clearSmtpCredentials)...
+    const { accounts, activeAccountId, smtpConfig } = get();
+    const acct = activeAccountId ? accounts.find((a) => a.id === activeAccountId) : null;
     saveSmtpConfigured(false);
-    clearSmtpCredentials();
+    clearSmtpCredentials({ forget: acct?.smtpConfig ?? smtpConfig });
     // ...and the active account's own registry entry, so it stays removed across
     // switches and restarts (the persisted registry is the source of truth).
-    const { accounts, activeAccountId } = get();
-    const acct = activeAccountId ? accounts.find((a) => a.id === activeAccountId) : null;
     const patch: any = { smtpConnected: false, smtpConfigured: false, smtpConfig: null, smtpSecurityIssue: null };
     if (acct) patch.accounts = upsertAccount(accounts, { ...acct, smtpConfigured: false, smtpConfig: null });
     set(patch);
-    console.log('[Store] SMTP removed for active account');
+    connectionLogger.info('SMTP removed for the active account');
   },
 
   setAccountIdentities: (accountId, aliases) => {
@@ -637,7 +718,7 @@ const connectionSlice = (
         return false;
       }
     } catch (e) {
-      console.error('[Store] setActive failed:', e);
+      connectionLogger.error(`setActive ${accountLogLabel(accountId)} failed: ${failureCause(e)}`);
     }
 
     // Make this account's credentials the "current" ones and reset the mailbox
@@ -711,7 +792,7 @@ const connectionSlice = (
 
     set({ connectionStatus: 'reconnecting' });
     get().connect(acct.imapConfig).catch((e) => {
-      console.error('[Store] selectAccount background connect failed:', e);
+      connectionLogger.error(`selectAccount: background connect ${accountLogLabel(accountId)} failed: ${failureCause(e)}`);
     });
     return true;
   },
@@ -772,7 +853,7 @@ const connectionSlice = (
     try {
       activation = await window.electronAPI.accounts.setActive(id, { adding: true });
     } catch (e) {
-      console.error('[Store] setActive (add) failed:', e);
+      connectionLogger.error(`setActive (add) ${accountLogLabel(id)} failed: ${failureCause(e)}`);
     }
     if (activation?.success === false) {
       connectionLogger.warn(`Adding ${accountLogLabel(id)} refused by main — nothing was changed`);
@@ -802,7 +883,7 @@ const connectionSlice = (
     } catch (error) {
       // Put the previous account back — both the durable pointers and the view
       // state — so a failed add leaves the app exactly as it found it.
-      console.error('[Store] addAccount: connect failed after a passing probe — rolling back');
+      connectionLogger.error(`addAccount: connecting ${accountLogLabel(id)} failed after a passing probe (${failureCause(error)}) — rolling back`);
       // Main must move back too, and say so. If it REFUSES (its registry cannot
       // be read, or the previous account cannot be reopened), it is still on
       // the half-added account — showing the previous account's name over it
@@ -815,7 +896,7 @@ const connectionSlice = (
           const restored = await window.electronAPI.accounts.setActive(prev.activeAccountId);
           mainRestored = restored?.success !== false;
         } catch (e) {
-          console.error('[Store] setActive (rollback) failed:', e);
+          connectionLogger.error(`setActive (rollback) ${accountLogLabel(prev.activeAccountId)} failed: ${failureCause(e)}`);
         }
       }
       saveActiveAccountId(prev.activeAccountId);
@@ -835,7 +916,7 @@ const connectionSlice = (
     // refresh is auxiliary: reporting it as a failed add prompts users to retry
     // credentials that worked and can hide a fully connected account.
     try { await get().loadLabels(); }
-    catch (error) { connectionLogger.warn('Account connected; label refresh will retry later:', (error as Error)?.message); }
+    catch (error) { connectionLogger.warn(`Account connected; label refresh will retry later: ${failureCause(error)}`); }
   },
 
   // Self-heal OAuth mail accounts. OAuth accounts are stored durably by the main
@@ -879,7 +960,7 @@ const connectionSlice = (
         } as StoredAccount, accounts);
         accounts = upsertAccount(accounts, account);
         changed = true;
-        console.warn(`[Store] Re-hydrated OAuth account ${oa.email} (${oa.provider}) from main — it was missing from the local registry`);
+        connectionLogger.warn(`Re-hydrated OAuth account ${accountLogLabel(id)} (${oa.provider}) from main — it was missing from the local registry`);
       }
       if (changed) {
         const activeAccountId = get().activeAccountId || accounts[0]?.id || null;
@@ -888,7 +969,7 @@ const connectionSlice = (
         if (activeAccountId) saveActiveAccountId(activeAccountId);
       }
     } catch (e) {
-      console.warn('[Store] reconcileOAuthAccounts failed:', (e as Error)?.message);
+      connectionLogger.warn(`reconcileOAuthAccounts failed: ${failureCause(e)}`);
     }
   },
 
@@ -931,7 +1012,7 @@ const connectionSlice = (
         } as StoredAccount, accounts);
         accounts = upsertAccount(accounts, account);
         changed = true;
-        console.warn(`[Store] Hydrated account ${dto.email} from the durable DB registry — it was missing locally`);
+        connectionLogger.warn(`Hydrated account ${accountLogLabel(dto.id)} from the durable DB registry — it was missing locally`);
       }
 
       // Resolve the active account: prefer the current in-memory pointer, else
@@ -954,7 +1035,7 @@ const connectionSlice = (
         if (activeAccountId) saveActiveAccountId(activeAccountId);
       }
     } catch (e) {
-      console.warn('[Store] hydrateAccountsFromDb failed:', (e as Error)?.message);
+      connectionLogger.warn(`hydrateAccountsFromDb failed: ${failureCause(e)}`);
     }
   },
 

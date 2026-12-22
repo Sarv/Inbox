@@ -114,4 +114,31 @@ describe('macOS Keychain helper build', () => {
     expect(source).toContain('SecKeychainUnlock(keychain, 0, NULL, false)');
     expect(source).not.toMatch(/SecKeychain(?:Lock|Create|Delete|Set|Change)|SecItem(?:Add|Copy|Update|Delete)|SecAccess/);
   });
+
+  // Startup skips the unlock prompt only on the --check answer. If the check
+  // ever reached SecKeychainUnlock, or printed anything but two numbers, an
+  // open keychain would again be asked to unlock, or a prompt would appear
+  // from what is meant to be a silent question.
+  it('keeps --check a non-interactive status read that prints only numbers', async () => {
+    const source = await readFile(new URL('../../native/keychain-access.m', import.meta.url), 'utf8');
+    const check = source.slice(source.indexOf('if (checkOnly) {'), source.indexOf('} else {'));
+    expect(check).toContain('SecKeychainGetStatus(keychain, &flags)');
+    expect(check).not.toContain('SecKeychainUnlock');
+    expect(source).toContain('const int checkOnly = argc == 2 && strcmp(argv[1], "--check") == 0;');
+    expect(source.match(/printf\(.*\);/g)).toEqual([
+      'printf("{\\"status\\":%d,\\"flags\\":%u}\\n", (int)status, (unsigned int)flags);',
+      'printf("{\\"status\\":%d}\\n", (int)status);',
+    ]);
+  });
+
+  // The release gate proves the SHIPPED helper still answers --check, and
+  // must never run it any other way: without --check it asks macOS to unlock.
+  it('gates a release on the shipped helper answering --check, and runs it no other way', async () => {
+    const workflow = await readFile(new URL('../../../../.github/workflows/release.yml', import.meta.url), 'utf8');
+    expect(workflow).toContain('- name: Verify the Keychain helper answers its state check');
+    expect(workflow).toContain(`ANSWER_SHAPE='^\\{"status":-?[0-9]+,"flags":[0-9]+\\}$'`);
+    const uses = workflow.split('\n').filter(line => line.includes('Sarv Inbox Keychain"')).map(line => line.trim());
+    expect(uses).toHaveLength(2);
+    for (const line of uses) expect(line.startsWith('codesign --verify ') || line.endsWith('Sarv Inbox Keychain" --check)')).toBe(true);
+  });
 });

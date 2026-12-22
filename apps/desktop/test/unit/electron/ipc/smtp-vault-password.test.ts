@@ -88,6 +88,7 @@ import { getAccessTokenForMailHost } from '../../../../electron/services/oauth-s
 import { getAccountSecrets, setAccountSecrets } from '../../../../electron/services/secure-credential-store';
 import { captureRegistryForLegacyBinding } from '../../../../electron/services/vault-credentials';
 import { getSmtpClientFor, setSmtpClientFor } from '../../../../electron/shared';
+import { FAILURE_MESSAGES } from '../../../../electron/utils/ipc-failure';
 
 const SAVED = { host: 'smtp.x.com', port: 465, secure: true, username: 'a@x.com', authMethod: 'password' };
 /** The registry row of an account sending with `smtp`. */
@@ -168,7 +169,9 @@ describe('smtp:connect', () => {
     const refusal = Object.assign(new Error('The outgoing mail server smtp.x.com did not agree to encrypt this session (STARTTLS).'), { starttlsRefused: true, code: 'ETLS' });
     h.connect.mockRejectedValueOnce(refusal);
     const res = await h.handlers.get('smtp:connect')!({}, SAVED, 'acct-a');
-    expect(res).toEqual({ success: false, error: refusal.message, code: 'STARTTLS_UNAVAILABLE' });
+    // Changed deliberately (CASA 6.2.1): this used to return the error's message
+    // (it names the server); the code's fixed sentence now.
+    expect(res).toEqual({ success: false, error: FAILURE_MESSAGES.STARTTLS_UNAVAILABLE, code: 'STARTTLS_UNAVAILABLE' });
   });
 
   // CASA 4.1.2 (1.5.3): None for a remote sending server, refused in core
@@ -179,9 +182,30 @@ describe('smtp:connect', () => {
     expect(await h.handlers.get('smtp:connect')!({}, SAVED, 'acct-a')).toEqual({ success: false, error: "Sarv Inbox connects to remote mail servers only over SSL/TLS or STARTTLS. Choose one of those in the account's server settings.", code: 'PLAINTEXT_NOT_ALLOWED' });
   });
 
-  it('does not tag other failures', async () => {
-    h.connect.mockRejectedValueOnce(Object.assign(new Error('Invalid login: 535'), { code: 'EAUTH' }));
-    expect(await h.handlers.get('smtp:connect')!({}, SAVED, 'acct-a')).toEqual({ success: false, error: 'Invalid login: 535' });
+  // Breaks: a refused password reads as a security refusal (the window would
+  // show the encryption banner), or as "could not connect" — the account form
+  // must still say the sign-in was not accepted.
+  // Changed deliberately (CASA 6.2.1): this used to return the server's reply,
+  // untagged; it is the refused sign-in's fixed sentence and code now.
+  it('tags a refused login as AUTH_REFUSED, never as a security refusal', async () => {
+    h.connect.mockRejectedValueOnce(Object.assign(new Error('Invalid login: 535 5.7.8 SENTINEL-server-text'), { code: 'EAUTH', responseCode: 535 }));
+    const res = await h.handlers.get('smtp:connect')!({}, SAVED, 'acct-a');
+    expect(res).toEqual({ success: false, error: FAILURE_MESSAGES.AUTH_REFUSED, code: 'AUTH_REFUSED' });
+    expect(JSON.stringify(res)).not.toContain('SENTINEL');
+  });
+
+  // Breaks: a dead network reads as a refused password (the form would tell
+  // the user to re-enter a password that is fine), or quotes the resolver.
+  it('tells a network failure apart from a refused login', async () => {
+    h.connect.mockRejectedValueOnce(Object.assign(new Error('getaddrinfo ENOTFOUND SENTINEL-host.example'), { code: 'ENOTFOUND' }));
+    const res = await h.handlers.get('smtp:connect')!({}, SAVED, 'acct-a');
+    expect(res).toEqual({ success: false, error: FAILURE_MESSAGES.NETWORK_UNREACHABLE, code: 'NETWORK_UNREACHABLE' });
+  });
+
+  // Breaks: an unrecognised failure answers its own text instead of the fixed one.
+  it('answers an unrecognised failure with the fixed sentence', async () => {
+    h.connect.mockRejectedValueOnce(new Error('SENTINEL something odd'));
+    expect(await h.handlers.get('smtp:connect')!({}, SAVED, 'acct-a')).toEqual({ success: false, error: 'Could not connect to the outgoing mail server.' });
   });
 });
 

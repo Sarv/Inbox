@@ -18,6 +18,36 @@ import { logger } from '../utils/logger';
 export type SendFn = (payload: SendEmailOptions) => Promise<SendResult>;
 
 /**
+ * What an Outbox row says when the send function itself threw (it is not
+ * expected to): the error's message can quote anything, so a fixed sentence
+ * (CASA 6.2.1). The send is kept and retried.
+ */
+export const SEND_ATTEMPT_FAILED_MESSAGE = 'This message could not be sent. Sarv Inbox will try again.';
+
+/**
+ * What an Outbox row says while a sent message's copy in the Sent folder is
+ * still owed: the IMAP failure's message can quote the server, so a fixed
+ * sentence (CASA 6.2.1).
+ */
+export const SENT_COPY_PENDING_MESSAGE = 'Sent. Its copy in the Sent folder could not be saved yet; Sarv Inbox will try again.';
+
+/**
+ * What an Outbox row says for a send that failed for a reason not recognised,
+ * with no server reply code to name (the desktop's outboxSendFailure). Also
+ * what a send given up on under 1.5.3 or earlier says once storage migration
+ * v108 has replaced the server's words it kept (CASA 6.2.1).
+ */
+export const SEND_NOT_SENT_MESSAGE = 'This message could not be sent.';
+
+/**
+ * What an Outbox row says once the queue has given up on a send that kept
+ * failing for a passing reason (the retry cap): nothing retries it now until
+ * the user does, so never "will try again". No count either: a manual Retry
+ * keeps the row's retry count, so a number here would undercount.
+ */
+export const SEND_GAVE_UP_MESSAGE = 'This message could not be sent after repeated attempts.';
+
+/**
  * Uploads a copy of an already-sent message into the IMAP Sent folder and
  * reconciles the local Sent row's UID by Message-ID. Injected by the main
  * process (it needs the IMAP connection), so the queue stays transport-agnostic.
@@ -352,7 +382,7 @@ export class SendQueue {
             // The SEND fully succeeded — report success. The append marker stays
             // so processQueue/restart completes the Sent copy later, on the same
             // backoff as every other deferred append.
-            await this.deferAppend(id, 0, (appendErr as Error)?.message ?? String(appendErr));
+            await this.deferAppend(id, 0, appendErr);
           }
           logger.info(`[Outbox] Send ${id} succeeded (messageId=${messageId || 'n/a'})`);
           return { status: 'success', messageId: result.messageId };
@@ -366,9 +396,8 @@ export class SendQueue {
       return this.handleFailure(id, attemptsMade, result.error ?? 'Unknown send error', result.transient ?? false, result.failure);
     } catch (error) {
       // sendFn is not expected to throw, but if it does treat it as transient so
-      // the send is retried rather than lost.
-      const msg = (error as Error)?.message ?? String(error);
-      return this.handleFailure(id, attemptsMade, msg, true, failureCause(error));
+      // the send is retried rather than lost. The row says so in fixed words.
+      return this.handleFailure(id, attemptsMade, SEND_ATTEMPT_FAILED_MESSAGE, true, failureCause(error));
     }
   }
 
@@ -379,7 +408,9 @@ export class SendQueue {
    * `error` is stored on the row for the Outbox UI and returned to the caller,
    * never logged: it can be the server's reply, which can quote the
    * recipients ("550 <bob@…>: no such user"). The log lines carry `failure`,
-   * the kind of failure, instead.
+   * the kind of failure, instead. Once the retry cap is reached the row (and
+   * the answer) say SEND_GAVE_UP_MESSAGE instead: the last attempt's words
+   * can promise a retry that will not come (SEND_ATTEMPT_FAILED_MESSAGE).
    */
   private async handleFailure(id: number, attemptsMade: number, error: string, transient: boolean, failure = 'unknown'): Promise<SendQueueResult> {
     if (!transient) {
@@ -390,9 +421,9 @@ export class SendQueue {
 
     const nextAttempt = attemptsMade + 1;
     if (nextAttempt > this.config.maxRetries) {
-      await this.storage!.markPendingSendFailed(id, `${error} (gave up after ${this.config.maxRetries} retries)`);
+      await this.storage!.markPendingSendFailed(id, SEND_GAVE_UP_MESSAGE);
       logger.warn(`[Outbox] Send ${id} dead-lettered after ${this.config.maxRetries} retries (${failure})`);
-      return { status: 'failed', error };
+      return { status: 'failed', error: SEND_GAVE_UP_MESSAGE };
     }
 
     const nextRetryAt = Math.floor(Date.now() / 1000) + Math.floor(this.backoffMs(attemptsMade) / 1000);
@@ -482,7 +513,7 @@ export class SendQueue {
         await this.storage.deletePendingSend(row.id);
         logger.info(`[Outbox] Completed deferred Sent APPEND for send ${row.id}`);
       } catch (e) {
-        await this.deferAppend(row.id, row.retryCount ?? 0, (e as Error)?.message ?? String(e));
+        await this.deferAppend(row.id, row.retryCount ?? 0, e);
       }
     }
   }
@@ -496,15 +527,16 @@ export class SendQueue {
    * copy stays owed. A store that cannot park it (no deferAppendPending) simply
    * retries on the next drain, as before.
    */
-  private async deferAppend(id: number, attemptsMade: number, error: string): Promise<void> {
+  private async deferAppend(id: number, attemptsMade: number, error: unknown): Promise<void> {
     const backoff = this.backoffMs(attemptsMade);
-    logger.warn(`[Outbox] Sent APPEND for send ${id} deferred ${Math.round(backoff / 1000)}s: ${error}`);
+    // The kind of failure only: the IMAP error's message can quote the server.
+    logger.warn(`[Outbox] Sent APPEND for send ${id} deferred ${Math.round(backoff / 1000)}s (${failureCause(error)})`);
     if (typeof this.storage?.deferAppendPending !== 'function') return;
     try {
       const nextRetryAt = Math.floor(Date.now() / 1000) + Math.floor(backoff / 1000);
-      await this.storage.deferAppendPending(id, nextRetryAt, attemptsMade + 1, error);
+      await this.storage.deferAppendPending(id, nextRetryAt, attemptsMade + 1, SENT_COPY_PENDING_MESSAGE);
     } catch (e) {
-      logger.warn(`[Outbox] Could not park the deferred Sent APPEND for send ${id}: ${(e as Error)?.message ?? e}`);
+      logger.warn(`[Outbox] Could not park the deferred Sent APPEND for send ${id} (${failureCause(e)})`);
     }
   }
 

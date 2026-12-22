@@ -146,7 +146,8 @@ describe('accounts:remove — OAuth sign-out', () => {
   // Breaks: account data is wiped while durable suppression could not be cleared.
   it('does not remove data when the warning preference store is unreadable', async () => {
     h.clearWarning.mockImplementation(() => { throw new Error('warning store unreadable'); });
-    await expect(remove('a1')).resolves.toEqual({ success: false, error: 'warning store unreadable' });
+    // Changed deliberately (CASA 6.2.1): this used to return the error's message.
+    await expect(remove('a1')).resolves.toEqual({ success: false, error: 'The account could not be removed. Try again.' });
     expect(h.calls).toEqual([]);
   });
 
@@ -240,12 +241,15 @@ describe('accounts:remove — OAuth sign-out', () => {
   });
 
   // Unreadable ≠ empty: an unreadable registry must not license a revocation.
-  it('skips sign-out when the registry cannot be read after removal', async () => {
+  // Changed deliberately (R4 follow-up): it is reported as 'unchecked', not as
+  // the 'skipped' of a grant another mailbox uses, because the sign-in is still
+  // live and the window must say so. Breaks: the user is told nothing (as for a
+  // shared grant) while the removed account's tokens and grant stay active.
+  it('keeps the grant and reports unchecked when the registry cannot be read after removal', async () => {
     h.registry = [oauth('a1', 'gmail', 'me@gmail.com')];
     // list (the pre-removal read) works; the authoritative read throws.
     h.registryThrows = true;
-    // Changed deliberately (CASA I-6): the skipped sign-out is now reported.
-    await expect(remove('a1')).resolves.toEqual({ success: true, revocation: 'skipped' });
+    await expect(remove('a1')).resolves.toEqual({ success: true, revocation: 'unchecked' });
     expect(h.calls.some((c) => c.startsWith('signout'))).toBe(false);
   });
 

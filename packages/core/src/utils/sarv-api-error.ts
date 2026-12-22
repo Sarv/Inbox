@@ -50,6 +50,41 @@ const KNOWN_CODES: ReadonlySet<SarvErrorCode> = new Set<SarvErrorCode>([
   'rate_limit_exceeded',
 ]);
 
+/**
+ * The error codes a provider's reply may name that the app acts on: the ones
+ * above, the two more the window's Sarv CAI mapping reads, and OpenAI's
+ * out-of-credit code (which arrives as a 429). An identifier from this list
+ * is all of a provider's error body main passes to the window (CASA 6.2.1).
+ */
+const FORWARDED_PROVIDER_CODES: ReadonlySet<string> = new Set<string>([
+  ...KNOWN_CODES,
+  'model_not_allowed',
+  'app_access_revoked',
+  'insufficient_quota',
+]);
+
+/**
+ * The known error code a provider's error body names (`FORWARDED_PROVIDER_CODES`),
+ * or undefined. Reads the shapes providers use: `{ error: "<code>" }` (Sarv,
+ * also inside FastAPI's `{ detail: … }`), `{ code }`, and OpenAI's / Gemini's
+ * `{ error: { code | type | status } }`. Never returns anything else from the
+ * body: its text is the provider's, and can quote the request.
+ */
+export function providerErrorCode(raw: string): string | undefined {
+  let body: unknown;
+  try { body = JSON.parse(raw); } catch { return undefined; }
+  const root = body as { detail?: unknown } | null;
+  const payload = (root && typeof root === 'object' && root.detail && typeof root.detail === 'object' ? root.detail : root) as
+    | { error?: unknown; code?: unknown }
+    | null;
+  if (!payload || typeof payload !== 'object') return undefined;
+  const nested = payload.error && typeof payload.error === 'object'
+    ? payload.error as { code?: unknown; type?: unknown; status?: unknown }
+    : undefined;
+  const candidates = [payload.error, payload.code, nested?.code, nested?.type, nested?.status];
+  return candidates.find((value): value is string => typeof value === 'string' && FORWARDED_PROVIDER_CODES.has(value));
+}
+
 /** Parse a non-2xx response from the Sarv edge / oauth surface and return a
  * ``SarvApiError`` tagged with one of the documented error codes. Handlers
  * should branch on ``err.code`` to decide what to do:

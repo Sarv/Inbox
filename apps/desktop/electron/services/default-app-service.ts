@@ -3,6 +3,7 @@ import { access } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 
+import { UserFacingError } from '@sarvinbox/core';
 import { app, shell } from 'electron';
 
 import type { DefaultAppRequestResult, DefaultAppsState, DefaultAppTarget, DefaultAppTargetStatus } from '../../src/types/default-apps';
@@ -35,7 +36,8 @@ export interface DefaultAppServiceDeps {
 export function runDefaultAppCommand(file: string, args: string[]): Promise<string> {
   return new Promise((resolve, reject) => {
     execFile(file, args, { timeout: 5_000, maxBuffer: 16_384, encoding: 'utf8', windowsHide: true }, (error, stdout) => {
-      if (error) reject(new Error('The operating system could not check or update the default application.'));
+      // Fixed words: the command's own error names the program and its output.
+      if (error) reject(new UserFacingError('The operating system could not check or update the default application.'));
       else resolve(stdout.trim());
     });
   });
@@ -87,7 +89,7 @@ export class DefaultAppService {
   }
 
   async setPromptSuppressed(suppressed: unknown): Promise<DefaultAppsState> {
-    if (typeof suppressed !== 'boolean') throw new Error('Choose whether to show the default app prompt.');
+    if (typeof suppressed !== 'boolean') throw new UserFacingError('Choose whether to show the default app prompt.');
     this.deps.writeSuppressed(suppressed);
     return this.getStatus();
   }
@@ -106,13 +108,13 @@ export class DefaultAppService {
       if (validTarget === 'email') this.deps.setDefaultMail();
       else {
         const code = await this.deps.run('/usr/bin/osascript', ['-l', 'JavaScript', '-e', MAC_CALENDAR_SET]);
-        if (code !== '0') throw new Error('macOS did not accept the calendar application change. You can choose Sarv Inbox using an .ics file’s Get Info window.');
+        if (code !== '0') throw new UserFacingError('macOS did not accept the calendar application change. You can choose Sarv Inbox using an .ics file’s Get Info window.');
         this.deps.setDefaultCalendarLink('webcal');
         this.deps.setDefaultCalendarLink('webcals');
       }
     } else if (this.deps.platform === 'linux') {
       // Recheck registration at the point of mutation; an unintegrated AppImage must not become a broken default.
-      if (!await this.deps.linuxDesktopInstalled()) throw new Error('Install Sarv Inbox’s desktop integration before choosing it as a default application.');
+      if (!await this.deps.linuxDesktopInstalled()) throw new UserFacingError('Install Sarv Inbox’s desktop integration before choosing it as a default application.');
       const mimeTypes = validTarget === 'email' ? ['x-scheme-handler/mailto'] : ['text/calendar', 'x-scheme-handler/webcal', 'x-scheme-handler/webcals'];
       for (const mimeType of mimeTypes) await this.deps.run('xdg-mime', ['default', DEFAULT_APPS_DESKTOP_ID, mimeType]);
     }
@@ -133,7 +135,7 @@ export class DefaultAppService {
   }
 
   private target(value: unknown): DefaultAppTarget {
-    if (value !== 'email' && value !== 'calendar') throw new Error('Choose email or calendar as the default application.');
+    if (value !== 'email' && value !== 'calendar') throw new UserFacingError('Choose email or calendar as the default application.');
     return value;
   }
 

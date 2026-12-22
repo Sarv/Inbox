@@ -682,4 +682,28 @@ describe('gap 3 — a write that failed answers success: false', () => {
     expect(dbState.settings.has('sarvinbox-view-mode')).toBe(false);
     expect(h.settingNotes).toEqual(['sarvinbox-view-mode']);
   });
+
+  // Breaks (CASA 3.1.4): the window writes (or deletes) a setting main keeps
+  // for itself — the default-app prompt choice, a future security switch — or
+  // stores a non-text value. Only the keys its bootstrap mirrors are taken.
+  it.each([
+    ['a key main writes itself', 'sarvinbox-default-app-prompt-suppressed'],
+    ['an unknown key', 'evil-key'],
+    ['a prototype key', '__proto__'],
+    ['a non-string key', 42],
+  ])('appSettings:set and delete refuse %s without touching the store', async (_what, key) => {
+    dbState.settings.set(String(key), 'kept');
+    await expect(call('appSettings:set', key, 'x')).resolves.toEqual({ success: false, error: 'The setting could not be saved.' });
+    await expect(call('appSettings:delete', key)).resolves.toEqual({ success: false, error: 'The setting could not be deleted.' });
+    expect(dbState.settings.get(String(key))).toBe('kept');
+    expect(h.settingNotes).toEqual([]);
+  });
+
+  // Breaks: a managed key is stored with a non-text value (the store and the
+  // boot read expect localStorage strings).
+  it.each([null, 7, { a: 1 }, ['x']])('appSettings:set refuses a non-text value %j', async (value) => {
+    await expect(call('appSettings:set', 'sarvinbox-view-mode', value)).resolves.toEqual({ success: false, error: 'The setting could not be saved.' });
+    expect(dbState.settings.has('sarvinbox-view-mode')).toBe(false);
+    expect(h.settingNotes).toEqual([]);
+  });
 });

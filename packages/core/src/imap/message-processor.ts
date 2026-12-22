@@ -1103,7 +1103,9 @@ export class MessageProcessor {
         try {
           this.autocryptSink(sighting);
         } catch (error) {
-          logger.warn(`Autocrypt sink failed: ${(error as Error)?.message ?? String(error)}`);
+          // The kind of failure only: a keyring error's message can quote the
+          // key or the sender's address it was handed (CASA 4.1.4).
+          logger.warn('Autocrypt sink failed', errorDiagnostic(error));
         }
       }
     }

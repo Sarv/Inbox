@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 
+import { UserFacingError } from '@sarvinbox/core';
 import type Database from 'better-sqlite3';
 
 import type { InboxAssistantActionMode, InboxAssistantChat, InboxAssistantChatList, InboxAssistantChatSummary, InboxAssistantExchange, InboxAssistantRunRecord, InboxAssistantUsage } from '../../src/types/inbox-assistant';
@@ -53,7 +54,7 @@ export interface InboxAssistantHistoryStore {
 }
 
 export function validateInboxAssistantChatId(value: unknown): string {
-  if (typeof value !== 'string' || !/^[a-zA-Z0-9_-]{1,100}$/.test(value)) throw new Error('Invalid Inbox Agent chat.');
+  if (typeof value !== 'string' || !/^[a-zA-Z0-9_-]{1,100}$/.test(value)) throw new UserFacingError('Invalid Inbox Agent chat.');
   return value;
 }
 
@@ -128,7 +129,7 @@ export function createInboxAssistantHistoryStore(getDb: () => HistoryDb): InboxA
     const row = getDb().prepare('SELECT data FROM core_blobs WHERE key = ?').get(key) as { data: Buffer } | undefined;
     if (!row) return undefined;
     try { return JSON.parse(Buffer.from(row.data).toString('utf8')); }
-    catch { throw new Error('A saved Inbox Agent chat could not be read. Its stored data has been preserved.'); }
+    catch { throw new UserFacingError('A saved Inbox Agent chat could not be read. Its stored data has been preserved.'); }
   };
   const writeBlob = (key: string, value: unknown): void => {
     getDb().prepare(`INSERT INTO core_blobs (key, data, updated_at) VALUES (?, ?, ?)
@@ -139,7 +140,7 @@ export function createInboxAssistantHistoryStore(getDb: () => HistoryDb): InboxA
     const snapshot = readBlob(`${REWIND_PREFIX}${chatId}`) as RewindSnapshot | undefined;
     if (snapshot === undefined) return undefined;
     if (!snapshot || snapshot.version !== 1 || !snapshot.chat || snapshot.chat.id !== chatId || !validExchanges(snapshot.chat.exchanges) || !validRuns(snapshot.chat.runs)) {
-      throw new Error('This saved conversation recovery could not be read. Its stored data has been preserved.');
+      throw new UserFacingError('This saved conversation recovery could not be read. Its stored data has been preserved.');
     }
     return { ...snapshot, chat: withSafeChatUsage(snapshot.chat) };
   };
@@ -164,7 +165,7 @@ export function createInboxAssistantHistoryStore(getDb: () => HistoryDb): InboxA
         || (item.rewindAvailable !== undefined && typeof item.rewindAvailable !== 'boolean')
         || (item.actionMode !== undefined && !['review', 'approve_for_me', ...(stored.actionModeVersion === undefined ? ['auto'] : [])].includes(item.actionMode)))
         || (stored.activeChatId !== null && !stored.chats.some(chat => chat.id === stored.activeChatId))) {
-        throw new Error('The saved Inbox Agent chat list could not be read. Its stored data has been preserved.');
+        throw new UserFacingError('The saved Inbox Agent chat list could not be read. Its stored data has been preserved.');
       }
       let changed = false;
       if (stored.actionModeVersion === undefined) {
@@ -187,7 +188,7 @@ export function createInboxAssistantHistoryStore(getDb: () => HistoryDb): InboxA
       return stored;
     }
     const legacy = readBlob(LEGACY_KEY);
-    if (legacy !== undefined && !validExchanges(legacy)) throw new Error('The previous Inbox Agent conversation could not be read. Its stored data has been preserved.');
+    if (legacy !== undefined && !validExchanges(legacy)) throw new UserFacingError('The previous Inbox Agent conversation could not be read. Its stored data has been preserved.');
     const initial: ChatIndex = { version: 2, actionModeVersion: 2, chats: [], activeChatId: null };
     getDb().transaction(() => {
       if (Array.isArray(legacy) && legacy.length) {
@@ -209,9 +210,9 @@ export function createInboxAssistantHistoryStore(getDb: () => HistoryDb): InboxA
   const readChat = (chatId: string, current = index()): InboxAssistantChat => {
     validateInboxAssistantChatId(chatId);
     const summary = current.chats.find(chat => chat.id === chatId);
-    if (!summary) throw new Error('This Inbox Agent chat is no longer available.');
+    if (!summary) throw new UserFacingError('This Inbox Agent chat is no longer available.');
     const chat = readBlob(`${CHAT_PREFIX}${chatId}`) as InboxAssistantChat | undefined;
-    if (!chat || chat.id !== chatId || !validExchanges(chat.exchanges) || !validRuns(chat.runs)) throw new Error('This saved Inbox Agent chat could not be read. Its stored data has been preserved.');
+    if (!chat || chat.id !== chatId || !validExchanges(chat.exchanges) || !validRuns(chat.runs)) throw new UserFacingError('This saved Inbox Agent chat could not be read. Its stored data has been preserved.');
     return withSafeChatUsage({ ...publicSummary(summary), exchanges: chat.exchanges, ...(chat.runs ? { runs: chat.runs } : {}), ...(chat.usage ? { usage: chat.usage } : {}) });
   };
   const mutate = <T>(run: (current: ChatIndex) => T): T => getDb().transaction(() => run(index()))();
@@ -242,7 +243,7 @@ export function createInboxAssistantHistoryStore(getDb: () => HistoryDb): InboxA
     rename(chatId, title) {
       validateInboxAssistantChatId(chatId);
       const normalized = title.replace(/\s+/g, ' ').trim();
-      if (!normalized || normalized.length > 120) throw new Error('Chat names must contain 1 to 120 characters.');
+      if (!normalized || normalized.length > 120) throw new UserFacingError('Chat names must contain 1 to 120 characters.');
       return mutate(current => {
         const chat = readChat(chatId, current);
         const summary = current.chats.find(item => item.id === chatId)!;
@@ -257,11 +258,11 @@ export function createInboxAssistantHistoryStore(getDb: () => HistoryDb): InboxA
       if (!changes || (changes.pinned === undefined && changes.actionMode === undefined) || !Object.keys(changes).every(key => ['pinned', 'actionMode'].includes(key))
         || (changes.pinned !== undefined && typeof changes.pinned !== 'boolean')
         || (changes.actionMode !== undefined && !['review', 'approve_for_me'].includes(changes.actionMode))) {
-        throw new Error('Choose a valid conversation setting.');
+        throw new UserFacingError('Choose a valid conversation setting.');
       }
       return mutate(current => {
         const summary = current.chats.find(chat => chat.id === chatId);
-        if (!summary) throw new Error('This Inbox Agent chat is no longer available.');
+        if (!summary) throw new UserFacingError('This Inbox Agent chat is no longer available.');
         if (changes.pinned !== undefined) summary.pinned = changes.pinned;
         if (changes.actionMode !== undefined) summary.actionMode = changes.actionMode;
         // The user's choice now, for what Approve for me means now (see normalizeApprovals).
@@ -276,7 +277,7 @@ export function createInboxAssistantHistoryStore(getDb: () => HistoryDb): InboxA
     delete(chatId) {
       validateInboxAssistantChatId(chatId);
       return mutate(current => {
-        if (!current.chats.some(chat => chat.id === chatId)) throw new Error('This Inbox Agent chat is no longer available.');
+        if (!current.chats.some(chat => chat.id === chatId)) throw new UserFacingError('This Inbox Agent chat is no longer available.');
         current.chats = current.chats.filter(chat => chat.id !== chatId);
         const summaries = current.chats.map(publicSummary).sort((a, b) => b.updatedAt - a.updatedAt || b.createdAt - a.createdAt);
         if (current.activeChatId === chatId) current.activeChatId = summaries[0]?.id ?? null;
@@ -290,18 +291,18 @@ export function createInboxAssistantHistoryStore(getDb: () => HistoryDb): InboxA
     },
     writeChat(chat) {
       validateInboxAssistantChatId(chat.id);
-      if (!validExchanges(chat.exchanges) || !validRuns(chat.runs)) throw new Error('Invalid Inbox Agent conversation.');
+      if (!validExchanges(chat.exchanges) || !validRuns(chat.runs)) throw new UserFacingError('Invalid Inbox Agent conversation.');
       chat = withSafeChatUsage(chat);
       mutate(current => {
         const summary = current.chats.find(item => item.id === chat.id);
-        if (!summary) throw new Error('This Inbox Agent chat is no longer available.');
+        if (!summary) throw new UserFacingError('This Inbox Agent chat is no longer available.');
         if (!summary.customTitle && !summary.exchangeCount && chat.exchanges.length) summary.title = inboxAssistantChatTitle(chat.exchanges[0]!.question);
         summary.exchangeCount = chat.exchanges.length;
         summary.updatedAt = Math.max(Date.now(), summary.updatedAt + 1);
         const exchanges = chat.exchanges.map(exchange => ({ ...exchange, chatId: chat.id }));
         const prior = readChat(chat.id, current);
         const runs = chat.runs ?? prior.runs;
-        if (runs?.some(run => run.chatId !== chat.id)) throw new Error('Invalid Inbox Agent run owner.');
+        if (runs?.some(run => run.chatId !== chat.id)) throw new UserFacingError('Invalid Inbox Agent run owner.');
         // The append-only spending ledger survives edits to conversation
         // branches. Only unique provider call IDs are summed; exchanged answer
         // copies of the same accounting are never charged again.
@@ -327,7 +328,7 @@ export function createInboxAssistantHistoryStore(getDb: () => HistoryDb): InboxA
       return mutate(current => {
         const chat = readChat(chatId, current);
         const position = chat.exchanges.findIndex(exchange => exchange.id === exchangeId);
-        if (position < 0) throw new Error('This message does not belong to the selected conversation.');
+        if (position < 0) throw new UserFacingError('This message does not belong to the selected conversation.');
         const target = chat.exchanges[position]!;
         const summary = current.chats.find(item => item.id === chatId)!;
         // This lives in the same encrypted core database, outside the list index.
@@ -348,7 +349,7 @@ export function createInboxAssistantHistoryStore(getDb: () => HistoryDb): InboxA
       return mutate(current => {
         const chat = readChat(chatId, current);
         const snapshot = readRewind(chatId);
-        if (snapshot === undefined) throw new Error('There is no saved conversation to restore.');
+        if (snapshot === undefined) throw new UserFacingError('There is no saved conversation to restore.');
         const summary = current.chats.find(item => item.id === chatId)!;
         // Swapping retains answers and mail-action audit receipts produced since
         // the rewind, so restoring an older branch cannot silently discard them.

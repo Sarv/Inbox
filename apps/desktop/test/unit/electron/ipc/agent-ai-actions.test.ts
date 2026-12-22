@@ -40,10 +40,8 @@ vi.mock('../../../../electron/services/accounts-registry', () => ({
 }));
 vi.mock('../../../../electron/services/agent-config-store', () => ({ saveAgentConfig: vi.fn(), loadAgentConfig: vi.fn() }));
 vi.mock('../../../../electron/services/unified-pipeline-service', () => ({
-  getIntelligence: vi.fn(() => null),
   getUnifiedPipeline: vi.fn(() => null),
   setPipelineUserProfile: vi.fn(),
-  getPipelineAIConfig: vi.fn(() => null),
 }));
 
 import { captureLogs, type CapturedLogs } from '../../../../../../packages/core/src/test-support/log-capture';

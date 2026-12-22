@@ -11,16 +11,17 @@
  * choice under account A.
  * A named account is therefore resolved strictly (an unknown one is an error
  * the renderer sees and retries); no id means the active account, as before.
+ *
+ * A failure answers a fixed sentence per channel (`ipcFailure`, CASA 6.2.1),
+ * never the caught error's text, which can name the account (an address) or
+ * the database; the unavailable-account refusal keeps its sentence and code.
  */
-import { accountLogLabel, createLogger } from '@sarvinbox/core';
+import { accountLogLabel } from '@sarvinbox/core';
 import { ipcMain } from 'electron';
 
 import { requireNamedOrActiveStorage } from '../services/account-target';
 import { resolveAccountIdentity } from '../services/accounts-registry';
-
-const logger = createLogger('image-trust-handlers');
-
-const fail = (error: unknown) => ({ success: false as const, error: (error as Error)?.message ?? String(error) });
+import { ipcFailure } from '../utils/ipc-failure';
 
 export function registerImageTrustHandlers(): void {
   ipcMain.handle('images:allowSender', async (_event, address: string, accountId?: string) => {
@@ -28,8 +29,7 @@ export function registerImageTrustHandlers(): void {
       await (await requireNamedOrActiveStorage(accountId)).allowSenderImages(address);
       return { success: true };
     } catch (error) {
-      logger.warn(`images:allowSender failed for account ${accountLogLabel(accountId, '(active)')}: ${(error as Error)?.message ?? error}`);
-      return fail(error);
+      return ipcFailure(`images:allowSender ${accountLogLabel(accountId, '(active)')}`, error, 'Could not remember to load images from this sender.');
     }
   });
 
@@ -37,7 +37,7 @@ export function registerImageTrustHandlers(): void {
     try {
       return { success: true, data: await (await requireNamedOrActiveStorage(accountId)).getImageAllowedSenders() };
     } catch (error) {
-      return fail(error);
+      return ipcFailure('images:getAllowedSenders', error, 'Could not load the senders whose images you allowed.');
     }
   });
 
@@ -46,7 +46,7 @@ export function registerImageTrustHandlers(): void {
       await (await requireNamedOrActiveStorage(accountId)).disallowSenderImages(address);
       return { success: true };
     } catch (error) {
-      return fail(error);
+      return ipcFailure('images:disallowSender', error, 'Could not stop loading images from this sender.');
     }
   });
 
@@ -64,7 +64,7 @@ export function registerImageTrustHandlers(): void {
       const emailed = await storage.getEmailedAddresses();
       return { success: true, data: emailed.filter((address) => !own.has(address)) };
     } catch (error) {
-      return fail(error);
+      return ipcFailure('images:getEmailedAddresses', error, 'Could not load the people you have emailed.');
     }
   });
 }

@@ -6,6 +6,9 @@ import type { AttachmentDownloadProgress } from '../../../../../electron/preload
 import { AttachmentViewer } from '../../../../../src/components/attachment-viewer/AttachmentViewer';
 import { act, fire, render, settle } from '../../../../helpers/render';
 
+// Changed deliberately (CASA 6.2.1): main marks a cancel with code CANCELLED and the
+// window branches on that code, never the words; this fixture mirrors what main sends.
+
 /**
  * The viewer's element mapping — which HTML element a given attachment is drawn
  * with. This is a SECURITY decision as much as a rendering one: the element is
@@ -197,7 +200,8 @@ describe('unsupported and failed', () => {
   // are not its type, and the viewer sits on "Retry preview" (which fails the
   // same way) or still offers the system app; it must say why and offer saving.
   it('says why and offers only Save a copy when main refuses the contents', async () => {
-    prepareAttachmentPreview.mockResolvedValue({ success: false, error: ATTACHMENT_CONTENT_MISMATCH_MESSAGE });
+    // Changed deliberately (CASA 6.2.1): told by the code, no longer the sentence.
+    prepareAttachmentPreview.mockResolvedValue({ success: false, error: ATTACHMENT_CONTENT_MISMATCH_MESSAGE, code: 'ATTACHMENT_CONTENT_MISMATCH' });
     mounted = view(['invoice.pdf']);
     await settle();
 
@@ -398,7 +402,7 @@ describe('header actions', () => {
     fire(mounted.byLabel('Cancel download of photo.png'), 'click');
     await settle();
     expect(cancelAttachmentDownload).toHaveBeenCalledWith(requestId);
-    release({ success: false, error: 'Download cancelled.' });
+    release({ success: false, error: 'Download cancelled.', code: 'CANCELLED' });
     await settle();
     expect(viewerText()).toContain('Download cancelled.');
     expect(mounted.byLabel('Cancel download of photo.png')).toBeNull();
@@ -627,7 +631,7 @@ describe('scan before viewing', () => {
     fire(mounted.byLabel('Cancel preview of report.pdf'), 'click');
     await settle();
     expect(cancelAttachmentDownload).toHaveBeenCalledWith(requestId);
-    release({ success: false, error: 'Download cancelled.' });
+    release({ success: false, error: 'Download cancelled.', code: 'CANCELLED' });
     await settle();
     expect(viewerText()).toContain('Preview cancelled.');
     expect(mounted.find('iframe')).toBeNull();

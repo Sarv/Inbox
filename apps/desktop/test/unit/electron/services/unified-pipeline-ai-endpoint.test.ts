@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 
-import type { EmailRecord, FolderRecord } from '@sarvinbox/core';
+import { AI_KEY_UNAVAILABLE_MESSAGE, type EmailRecord, type FolderRecord } from '@sarvinbox/core';
 import { SQLiteStorage } from '@sarvinbox/storage-node';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -33,6 +33,8 @@ const h = vi.hoisted(() => {
     accounts: [] as Array<{ id: string; storage: any }>,
     /** Every request that reached any AI provider. */
     sent: [] as Array<{ url: string; prompt: string }>,
+    /** Which transport each provider request took: Chromium's (`chromiumFetch`) or Node's global fetch. */
+    via: [] as Array<'chromium' | 'node'>,
     /** Everything main told the renderer window. */
     toWindow: [] as Array<[string, any]>,
     /** What main restores from disk at launch. */
@@ -43,8 +45,12 @@ const h = vi.hoisted(() => {
     signedIn: new Set<string>(),
     /** The token store cannot be opened (a locked keychain). */
     tokenStoreLocked: false,
+    /** Listing the open accounts fails the way a broken store does. */
+    runtimesUnreadable: false,
+    /** What the last step of preparing a provider throws (stands in for a refusal about the key). */
+    prepareThrows: null as unknown,
     /** The manual / timed categorization runs, which hold their own provider copy. */
-    categorization: { stop: vi.fn(), stopAutoProcess: vi.fn() },
+    categorization: { stop: vi.fn() },
     savePipelineAIConfig: vi.fn(async (_config: unknown) => {}),
     clearPipelineAIConfig: vi.fn(async () => {}),
     resolveAiKey: vi.fn(async (_id: string, _url: string | undefined): Promise<any> => ({ status: 'found', key: 'vault-key' })),
@@ -83,7 +89,10 @@ vi.mock('../../../../electron/shared', () => {
   return {
     getStorage: () => h.accounts[0]?.storage ?? null,
     requireStorage: () => h.accounts[0]?.storage,
-    getAllAccountRuntimes: () => new Map(h.accounts.map((a) => [a.id, { storage: a.storage, syncEngine: undefined }])),
+    getAllAccountRuntimes: () => {
+      if (h.runtimesUnreadable) throw Object.assign(new Error('SQLITE_CORRUPT: /Users/sentinel/Library/sarvinbox-2.db'), { code: 'SQLITE_CORRUPT' });
+      return new Map(h.accounts.map((a) => [a.id, { storage: a.storage, syncEngine: undefined }]));
+    },
     getAccountRuntime: (id: string) => (byId(id) ? { storage: byId(id) } : undefined),
     getStorageFor: (id: string) => byId(id),
     getCurrentAccountId: () => h.accounts[0]?.id ?? null,
@@ -102,7 +111,7 @@ vi.mock('../../../../electron/shared', () => {
 });
 
 vi.mock('../../../../electron/services/net-fetch', () => ({
-  chromiumFetch: (url: string, init?: RequestInit) => h.provider(url, init),
+  chromiumFetch: (url: string, init?: RequestInit) => { h.via.push('chromium'); return h.provider(url, init); },
 }));
 vi.mock('../../../../electron/services/pipeline-ai-config-store', () => ({
   savePipelineAIConfig: h.savePipelineAIConfig,
@@ -136,7 +145,7 @@ vi.mock('../../../../electron/services/gmail-label-api', () => ({
 }));
 vi.mock('../../../../electron/services/notification-service', () => ({ notifyNewMail: vi.fn() }));
 vi.mock('../../../../electron/services/oauth-service', () => ({
-  attachOAuthBearer: (c: unknown) => c,
+  attachOAuthBearer: (c: unknown) => { if (h.prepareThrows) throw h.prepareThrows; return c; },
   getValidAccessToken: vi.fn(),
 }));
 vi.mock('../../../../electron/services/oauth-token-store', () => ({
@@ -234,13 +243,15 @@ beforeEach(async () => {
   dir = mkdtempSync(join(tmpdir(), 'pipeline-ai-endpoint-'));
   h.userData = dir;
   h.sent.length = 0;
+  h.via.length = 0;
   h.toWindow.length = 0;
   h.persisted = null;
   h.persistedUnreadable = false;
   h.signedIn.clear();
   h.tokenStoreLocked = false;
+  h.runtimesUnreadable = false;
+  h.prepareThrows = null;
   h.categorization.stop.mockClear();
-  h.categorization.stopAutoProcess.mockClear();
   h.savePipelineAIConfig.mockClear();
   h.clearPipelineAIConfig.mockClear();
   h.resolveAiKey.mockReset().mockResolvedValue({ status: 'found', key: 'vault-key' });
@@ -253,7 +264,7 @@ beforeEach(async () => {
     await storage.syncFolders([folder(Math.floor(Date.now() / 1000))]);
     h.accounts.push({ id, storage });
   }
-  vi.stubGlobal('fetch', (url: string, init?: RequestInit) => h.provider(url, init));
+  vi.stubGlobal('fetch', (url: string, init?: RequestInit) => { h.via.push('node'); return h.provider(url, init); });
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
 });
 
@@ -335,12 +346,102 @@ describe('pipeline:setAIConfig refuses a plain-HTTP provider on another computer
   // An unexpected failure preparing the config (not a refusal) used to escape
   // as a raw IPC rejection. Breaks: the renderer's push throws instead of
   // getting { success: false }.
+  // Changed deliberately (CASA 6.2.1): this used to answer the error's message
+  // ('config unreadable'); now the handler's fixed sentence.
   it('reports any other failure to prepare the config as a failed result', async () => {
     const s = await launch();
     // A config whose address cannot be read stands in for "prepare failed".
-    const exploding = { ...HTTPS, get baseUrl(): string { throw new Error('config unreadable'); } };
-    await expect(s.ipc('pipeline:setAIConfig', exploding)).resolves.toEqual({ success: false, error: 'config unreadable' });
+    const exploding = { ...HTTPS, get baseUrl(): string { throw new Error('config unreadable at /Users/sentinel/vault'); } };
+    const answer = await s.ipc('pipeline:setAIConfig', exploding);
+    expect(answer).toEqual({ success: false, error: 'Could not set up the AI provider.' });
+    expect(JSON.stringify(answer)).not.toContain('sentinel');
     expect(refusalsShown()).toEqual([]);
+  });
+
+  // Only a refusal about the ADDRESS forgets the saved provider. Breaks: every
+  // address refusal leaves the refused config to come back after a restart;
+  // or a refusal about the key (a keychain locked for a moment, the reasons
+  // group g3 adds) deletes a working saved setup for good.
+  it.each([
+    ['invalid', { ...HTTPS, baseUrl: 'not a web address' }],
+    ['insecure', PLAIN_HTTP],
+    ['credentials', { ...HTTPS, baseUrl: 'https://user:pass@provider.test/v1' }],
+  ])('forgets the saved provider for an address refusal (%s)', async (_reason, config) => {
+    const s = await launch();
+    await expect(s.ipc('pipeline:setAIConfig', config)).resolves.toMatchObject({ success: false });
+    expect(h.clearPipelineAIConfig).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['key-unavailable', 'key-reentry-required', 'key-origin-mismatch', 'a-reason-added-later'])(
+    'keeps the saved provider for any other refusal (%s)',
+    async (reason) => {
+      const s = await launch();
+      const { AIEndpointRefusedError } = await import('../../../../electron/services/ai-provider-config');
+      h.prepareThrows = new AIEndpointRefusedError(reason as unknown as 'invalid', 'refused');
+      const answer = (await s.ipc('pipeline:setAIConfig', HTTPS)) as { success: boolean; error?: unknown };
+      expect(answer.success).toBe(false);
+      // A sentence for every reason, never `error: undefined` (key reasons are
+      // not in AI_ENDPOINT_REFUSALS).
+      expect(typeof answer.error === 'string' && answer.error.length > 0).toBe(true);
+      // Still refused for now (nothing is sent to it), but not forgotten.
+      expect(s.svc.getPipelineAIConfig()).toBeNull();
+      expect(h.clearPipelineAIConfig).not.toHaveBeenCalled();
+    },
+  );
+
+  // The refusal's sentence is the fixed one for its reason. Breaks: the answer
+  // is built from the error (which could one day quote the address).
+  it('answers each refusal with the fixed sentence for its reason', async () => {
+    const s = await launch();
+    await expect(s.ipc('pipeline:setAIConfig', PLAIN_HTTP)).resolves.toEqual({ success: false, error: s.core.AI_ENDPOINT_REFUSALS.insecure });
+    const withCredentials = { ...HTTPS, baseUrl: 'https://user:sentinel-pass@provider.test/v1' };
+    const answer = await s.ipc('pipeline:setAIConfig', withCredentials);
+    expect(answer).toEqual({ success: false, error: s.core.AI_ENDPOINT_REFUSALS.credentials });
+    expect(JSON.stringify(h.toWindow)).not.toContain('sentinel-pass');
+  });
+});
+
+/**
+ * CASA 4.1.2 review: every provider config the pipeline holds must call out
+ * through Chromium's network stack (`withChromiumFetch`), as its comment
+ * promised. The renderer's push and the restore from disk assigned the
+ * prepared config bare, so categorization, auto-drafts and the Inbox Agent
+ * (which reads `getPipelineAIConfig`) went through Node's fetch instead.
+ *
+ * What breaks if this block fails: AI calls on a pushed or restored provider
+ * leave through Node's TLS (an internal gateway with an incomplete chain then
+ * fails in main only), and the Inbox Agent's calls with them.
+ */
+describe('the pipeline calls the provider through Chromium', () => {
+  it('uses Chromium for a config the renderer pushed, for every account', async () => {
+    const s = await launch();
+    await expect(s.ipc('pipeline:setAIConfig', HTTPS)).resolves.toEqual({ success: true });
+    expect(s.svc.getPipelineAIConfig()?.fetchImpl).toBeTypeOf('function');
+    await deliver(s, 'acct-a', 'pushed-a');
+    await deliver(s, 'acct-b', 'pushed-b');
+    await until(() => wasSent('pushed-a') && wasSent('pushed-b'), 'mail from both accounts to reach the provider');
+    expect(h.via.length).toBeGreaterThan(0);
+    expect(h.via.every((v) => v === 'chromium')).toBe(true);
+  });
+
+  it('uses Chromium for the config restored from disk at launch', async () => {
+    h.persisted = { ...HTTPS };
+    const s = await launch();
+    await until(() => s.svc.getPipelineAIConfig() !== null, 'the saved provider to be restored');
+    expect(s.svc.getPipelineAIConfig()?.fetchImpl).toBeTypeOf('function');
+    await deliver(s, 'acct-a', 'restored-a');
+    await until(() => wasSent('restored-a'), 'mail to reach the restored provider');
+    expect(h.via.every((v) => v === 'chromium')).toBe(true);
+  });
+
+  // Idempotent re-push (the renderer's self-heal): still one transport.
+  it('keeps Chromium across a re-push of the same config', async () => {
+    const s = await launch();
+    await s.ipc('pipeline:setAIConfig', HTTPS);
+    await s.ipc('pipeline:setAIConfig', HTTPS);
+    await deliver(s, 'acct-b', 'repushed');
+    await until(() => wasSent('repushed'), 'mail to reach the provider');
+    expect(h.via.every((v) => v === 'chromium')).toBe(true);
   });
 });
 
@@ -381,16 +482,163 @@ describe('restoring the saved provider at launch', () => {
     expect(h.sent).toEqual([]);
   });
 
-  // A transient vault failure during the restore is not a refusal. Breaks:
-  // a locked keychain at launch turns into an unhandled rejection or a banner
-  // saying the address is insecure.
-  it('treats an unreadable vault as no key, not as a refusal', async () => {
-    h.resolveAiKey.mockRejectedValueOnce(new Error('keychain locked'));
+  // Changed deliberately (CASA 6.2.1 / fail closed): an unreadable vault used
+  // to restore the provider with NO key, so mail went to it unauthenticated.
+  // Now nothing is sent until the key can be read, and the banner says why.
+  // Still breaks if a locked keychain at launch turns into an unhandled
+  // rejection, a banner saying the address is insecure, or a cleared saved
+  // provider (a locked keychain is transient: the next push brings it back).
+  // Changed deliberately (R4 review, finding 4): main now tries the key again
+  // by itself, so the vault stays locked for the whole test (it used to be
+  // locked for one read, and nothing ever read it again).
+  it('sends nothing while the vault cannot be read, and says why', async () => {
+    h.resolveAiKey.mockRejectedValue(new Error('keychain locked'));
     h.persisted = { type: 'openai', apiKey: '', providerId: 'p1', model: 'm', baseUrl: 'https://provider.test/v1' };
     const s = await launch();
-    await until(() => s.svc.getPipelineAIConfig() !== null, 'the saved provider to be restored');
+    await until(() => h.toWindow.some(([channel, p]) => channel === 'ai-categorization:error' && p?.reason === AI_KEY_UNAVAILABLE_MESSAGE), 'the reason to reach the window');
+    expect(s.svc.getPipelineAIConfig()).toBeNull();
+    await deliver(s, 'acct-a', 'locked');
+    await vi.advanceTimersByTimeAsync(POLL_MS);
+    await settle();
+    expect(h.sent).toEqual([]);
+    expect(h.clearPipelineAIConfig).not.toHaveBeenCalled();
     expect(refusalsShown()).toEqual([]);
     expect(rejections).toEqual([]);
+  });
+});
+
+/**
+ * R4 review, finding 4. A saved key that cannot be READ right now (a keychain
+ * locked or not ready yet) refuses the provider with "try again in a moment",
+ * and main now does: the config is kept and tried again on a bounded backoff.
+ *
+ * What breaks if this block fails: background AI (sorting, chat summaries,
+ * contact info) stays off for the whole session after a keychain blip, since
+ * the renderer only re-pushes on a change main reports and nothing reports
+ * one when the keychain opens; or a keychain that stays locked is asked
+ * forever; or a refusal only the user can fix is retried; or a stale retry
+ * brings back a provider the user replaced or removed.
+ */
+describe('a saved key that cannot be read right now is tried again', () => {
+  const KEYED = { type: 'openai', apiKey: '', providerId: 'p-keyed', model: 'm', baseUrl: 'https://provider.test/v1' };
+  const locked = () => Promise.reject(new Error('keychain locked'));
+  const statuses = () => h.toWindow.filter(([channel]) => channel === 'ai:pipeline-status').map(([, p]) => p.available);
+  const retryDelays = async () => (await import('../../../../electron/services/unified-pipeline-service')).AI_KEY_RETRY_DELAYS_MS;
+
+  // Transient, then success: the push's config resumes by itself.
+  it('resumes a pushed provider once the key can be read, with no new push', async () => {
+    h.resolveAiKey.mockImplementationOnce(locked);
+    const s = await launch();
+    await expect(s.ipc('pipeline:setAIConfig', KEYED)).resolves.toEqual({ success: false, error: AI_KEY_UNAVAILABLE_MESSAGE });
+    expect(s.svc.getPipelineAIConfig()).toBeNull();
+    // Kept, not forgotten: a locked keychain says nothing about the config.
+    expect(h.clearPipelineAIConfig).not.toHaveBeenCalled();
+
+    await vi.advanceTimersByTimeAsync((await retryDelays())[0]);
+    await settle();
+
+    expect(s.svc.getPipelineAIConfig()).toMatchObject({ baseUrl: KEYED.baseUrl, apiKey: 'vault-key' });
+    expect(h.savePipelineAIConfig).toHaveBeenCalledWith(KEYED);
+    expect(statuses().at(-1)).toBe(true);
+    await deliver(s, 'acct-b', 'after-unlock');
+    await until(() => wasSent('after-unlock'), 'mail to reach the provider once its key opens');
+    expect(rejections).toEqual([]);
+  });
+
+  // The same for the config restored from disk at launch (keychain not ready yet).
+  it('resumes the provider restored at launch once the key can be read', async () => {
+    h.resolveAiKey.mockImplementationOnce(locked);
+    h.persisted = { ...KEYED };
+    const s = await launch();
+    await until(() => h.resolveAiKey.mock.calls.length === 1, 'the restore to ask the vault');
+    await settle();
+    expect(s.svc.getPipelineAIConfig()).toBeNull();
+
+    await vi.advanceTimersByTimeAsync((await retryDelays())[0]);
+    await settle();
+
+    expect(s.svc.getPipelineAIConfig()).toMatchObject({ apiKey: 'vault-key' });
+    expect(rejections).toEqual([]);
+  });
+
+  // Permanent: a keychain that stays locked is asked a bounded number of times.
+  it('gives up after its last delay, and sends nothing meanwhile', async () => {
+    h.resolveAiKey.mockImplementation(locked);
+    const s = await launch();
+    await s.ipc('pipeline:setAIConfig', KEYED);
+    const delays = await retryDelays();
+    for (const delay of delays) {
+      await vi.advanceTimersByTimeAsync(delay);
+      await settle();
+    }
+    const asked = h.resolveAiKey.mock.calls.length;
+    expect(asked).toBe(1 + delays.length);
+    await deliver(s, 'acct-a', 'still-locked');
+    await vi.advanceTimersByTimeAsync(60 * 60_000);
+    await settle();
+    expect(h.resolveAiKey.mock.calls.length).toBe(asked);
+    expect(s.svc.getPipelineAIConfig()).toBeNull();
+    expect(h.sent).toEqual([]);
+  });
+
+  // Only the transient reason is retried. Breaks: a key saved for another
+  // address (which only the user can sort out) is asked for again and again.
+  it('does not retry a refusal only the user can fix', async () => {
+    h.resolveAiKey.mockResolvedValue({ status: 'origin-mismatch', boundOrigin: 'https://elsewhere.test' });
+    const s = await launch();
+    await expect(s.ipc('pipeline:setAIConfig', KEYED)).resolves.toMatchObject({ success: false });
+    await vi.advanceTimersByTimeAsync(30 * 60_000);
+    await settle();
+    expect(h.resolveAiKey).toHaveBeenCalledTimes(1);
+    expect(s.svc.getPipelineAIConfig()).toBeNull();
+  });
+
+  // Readable on retry but refused for good: said once more, then stopped.
+  it('stops retrying when the retry meets a lasting refusal', async () => {
+    h.resolveAiKey.mockImplementationOnce(locked).mockResolvedValue({ status: 'reentry-required' });
+    const s = await launch();
+    await s.ipc('pipeline:setAIConfig', KEYED);
+    await vi.advanceTimersByTimeAsync(30 * 60_000);
+    await settle();
+    expect(h.resolveAiKey).toHaveBeenCalledTimes(2);
+    expect(s.svc.getPipelineAIConfig()).toBeNull();
+  });
+
+  // Interrupted: the user picks another provider while the retry waits.
+  it('lets a newer push win over a pending retry', async () => {
+    h.resolveAiKey.mockImplementationOnce(locked);
+    const s = await launch();
+    await s.ipc('pipeline:setAIConfig', KEYED);
+    await expect(s.ipc('pipeline:setAIConfig', HTTPS)).resolves.toEqual({ success: true });
+    await vi.advanceTimersByTimeAsync(30 * 60_000);
+    await settle();
+    expect(s.svc.getPipelineAIConfig()).toMatchObject({ baseUrl: HTTPS.baseUrl, apiKey: HTTPS.apiKey });
+    expect(h.resolveAiKey).toHaveBeenCalledTimes(1);
+  });
+
+  // And removes the provider: the retry must not bring it back.
+  it('does not bring back a provider removed while the retry waits', async () => {
+    h.resolveAiKey.mockImplementationOnce(locked);
+    const s = await launch();
+    await s.ipc('pipeline:setAIConfig', KEYED);
+    await s.ipc('pipeline:clearAIConfig');
+    await vi.advanceTimersByTimeAsync(30 * 60_000);
+    await settle();
+    expect(s.svc.getPipelineAIConfig()).toBeNull();
+    expect(h.resolveAiKey).toHaveBeenCalledTimes(1);
+  });
+
+  // Idempotent re-run: the renderer's self-heal re-pushes the same config when
+  // it hears "unavailable". Breaks: each push stacks another retry chain.
+  it('keeps one retry for re-pushes of the same config', async () => {
+    h.resolveAiKey.mockImplementation(locked);
+    const s = await launch();
+    await s.ipc('pipeline:setAIConfig', KEYED);
+    await s.ipc('pipeline:setAIConfig', KEYED);
+    expect(h.resolveAiKey).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync((await retryDelays())[0]);
+    await settle();
+    expect(h.resolveAiKey).toHaveBeenCalledTimes(3);
   });
 });
 
@@ -432,6 +680,23 @@ describe('the sign-in behind the AI provider is removed', () => {
     expect(s.svc.getPipelineAIConfig()).toBeNull();
     expect(h.clearPipelineAIConfig).toHaveBeenCalled();
     expect(statuses()).toEqual([false]);
+  });
+
+  // CLAUDE.md, Logging. Breaks: the line saying the provider's sign-in is gone
+  // spells out its address (`sarv:one@sarv.test`) instead of its label.
+  it('logs the removed sign-in by its label, never its address', async () => {
+    const s = await onProvider(ONE);
+    h.signedIn.delete(`sarv:${ONE}`);
+    const { captureLogs } = await import('../../../../../../packages/core/src/test-support/log-capture');
+    const { oauthSignInLogLabel } = await import('../../../../electron/services/oauth-log-label');
+    const logs = captureLogs(s.core);
+    try {
+      await expect(s.svc.disablePipelineAIIfProviderRemoved()).resolves.toBe(true);
+      expect(logs.containing('was removed')).toEqual([expect.stringContaining(`AI provider ${oauthSignInLogLabel('sarv', ONE)} was removed`)]);
+      expect(logs.containing(ONE)).toEqual([]);
+    } finally {
+      logs.stop();
+    }
   });
 
   // THE silent case, in the order it really happens. Breaks: main takes the dead
@@ -557,9 +822,9 @@ describe('the sign-in behind the AI provider is removed', () => {
     expect(s.svc.getPipelineAIConfig()).toBeNull();
     expect(h.clearPipelineAIConfig).toHaveBeenCalled();
     expect(statuses()).toEqual([false]);
-    // The manual and timed runs hold their own copy of the provider.
+    // The manual run holds its own copy of the provider. (The timed run and
+    // its stopAutoProcess were removed in 1.5.4: nothing started it.)
     expect(h.categorization.stop).toHaveBeenCalled();
-    expect(h.categorization.stopAutoProcess).toHaveBeenCalled();
     await deliver(s, 'acct-a', 'after-forget');
     await vi.advanceTimersByTimeAsync(POLL_MS);
     await settle();
@@ -633,6 +898,34 @@ describe('the sign-in behind the AI provider is removed', () => {
 // `pipeline:status` is registered again. Neither was ever bound in the
 // preload, so they were IPC surface no window used; the pipeline runs its own
 // batches. The channels the renderer does use stay registered.
+// CASA 6.2.1. What breaks if this fails: "Apply to recent mail" / "Remove all
+// Sarv Inbox labels" show the window a provider's or the database's error
+// text (General settings prints the answer as it is), or the failure leaves
+// no line in app.log.
+describe('category label channels answer a fixed sentence on failure', () => {
+  it.each([
+    ['pipeline:syncCategoryLabels', 'Could not label your recent mail.'],
+    ['pipeline:removeCategoryLabels', 'Could not remove the Sarv Inbox labels.'],
+  ])('%s', async (channel, sentence) => {
+    const s = await launch();
+    const { getLogLevel, setLogLevel, setLogSink } = s.core;
+    const { captureLogs } = await import('../../../../../../packages/core/src/test-support/log-capture');
+    h.runtimesUnreadable = true;
+    const logs = captureLogs({ getLogLevel, setLogLevel, setLogSink });
+    try {
+      const answer = await s.ipc(channel);
+      expect(answer).toEqual({ success: false, error: sentence });
+      expect(JSON.stringify(answer)).not.toContain('sentinel');
+      expect(logs.containing(`[IPC] ${channel} failed`)).toHaveLength(1);
+      expect(logs.containing("code: 'SQLITE_CORRUPT'")).toHaveLength(1);
+      expect(logs.containing('sentinel')).toEqual([]);
+    } finally {
+      logs.stop();
+      h.runtimesUnreadable = false;
+    }
+  });
+});
+
 describe('pipeline IPC surface', () => {
   it('registers no processBatch or status channel, and keeps the ones the renderer binds', async () => {
     await launch();

@@ -50,7 +50,7 @@ vi.mock('../../../../electron/services/accounts-runtime', () => ({ ensureAccount
 vi.mock('../../../../electron/services/account-target', () => ({ resolveNamedOrActiveAccountTarget: vi.fn() }));
 
 import { captureLogs, type CapturedLogs } from '../../../../../../packages/core/src/test-support/log-capture';
-import { deleteDraftsForThread, registerDraftHandlers, rendererDraftDebugFields } from '../../../../electron/ipc/draft-handlers';
+import { DRAFT_SERVER_DELETE_FAILED_MESSAGE, deleteDraftsForThread, registerDraftHandlers, rendererDraftDebugFields } from '../../../../electron/ipc/draft-handlers';
 import { resolveNamedOrActiveAccountTarget } from '../../../../electron/services/account-target';
 
 /** Text the user typed, an OS user name and an account id: none may reach a log line. */
@@ -146,7 +146,9 @@ describe('drafts:delete — what reaches the log', () => {
 
     const res = await call('drafts:delete', { subject: SUBJECT, to: TO });
 
-    expect(res).toMatchObject({ success: true, imap: false, queued: 0, error: 'Command failed' });
+    // Changed deliberately (CASA 6.2.1): this used to return the error's message.
+    expect(res).toMatchObject({ success: true, imap: false, queued: 0, error: DRAFT_SERVER_DELETE_FAILED_MESSAGE });
+    expect(JSON.stringify(res)).not.toContain('SENTINEL');
     expectNoSecrets(logs);
     expect(logs.containing('Failed to delete draft from IMAP')).toEqual([
       "[ERROR] [draft-handlers] [Drafts] Failed to delete draft from IMAP: { name: 'Error', code: 'NoConnection' }",
@@ -305,49 +307,13 @@ describe('draft error paths — what reaches the log', () => {
   });
 });
 
-describe('drafts:cleanup — what reaches the log', () => {
-  // Breaks (multi-account): the per-account sweep line names each account id
-  // and its database's full path; the result handed back keeps the id.
-  it('logs each account by its database file name only', async () => {
-    vi.mocked(resolveNamedOrActiveAccountTarget).mockImplementation(async (accountId?: string | null) => ({
-      storage: makeStorage(dbPath(accountId === ACCOUNT ? 'sarvinbox-aaaa.db' : 'sarvinbox-bbbb.db'), [{ message_id: '<x@y>', uid: 0 }]),
-      syncEngine: null,
-      accountId,
-    }) as any);
-
-    const res = await call('drafts:cleanup', { sinceMs: 1 });
-
-    expect(res.results.map((r: { accountId: string }) => r.accountId)).toEqual([ACCOUNT, OTHER_ACCOUNT]);
-    expectNoSecrets(logs);
-    expect(logs.containing("cleanup { dbFile: 'sarvinbox-aaaa.db', localDeleted: 1, imapDeleted: 0 }")).toHaveLength(1);
-    expect(logs.containing("cleanup { dbFile: 'sarvinbox-bbbb.db', localDeleted: 1, imapDeleted: 0 }")).toHaveLength(1);
-  });
-
-  // Breaks (transient: the server's date SEARCH times out): the sweep's
-  // failure line logs the error's message, or the failure stops the sweep from
-  // answering for the account.
-  it('logs a failed server date search by error class and code, and still answers', async () => {
-    const search = vi.fn(async () => { throw Object.assign(new Error(`Command timed out for ${ACCOUNT}`), { code: 'ETIMEDOUT' }); });
-    const deleteAndExpunge = vi.fn(async () => {});
-    const conn = { selectFolder: vi.fn(async () => {}), search, deleteAndExpunge };
-    vi.mocked(resolveNamedOrActiveAccountTarget).mockResolvedValue({
-      storage: makeStorage(dbPath('sarvinbox-1a2b.db')),
-      syncEngine: { isConnected: () => true, connectionPool: { withConnection: (fn: (c: unknown) => unknown) => fn(conn) } },
-      accountId: ACCOUNT,
-    } as any);
-
-    const res = await call('drafts:cleanup', { accountId: ACCOUNT, sinceMs: 1_000, beforeMs: 2_000 });
-
-    expect(search).toHaveBeenCalledWith({ since: new Date(1_000), before: new Date(2_000) });
-    expect(deleteAndExpunge).not.toHaveBeenCalled();
-    expect(res.results).toEqual([{ accountId: ACCOUNT, dbFile: 'sarvinbox-1a2b.db', localDeleted: 0, imapDeleted: 0 }]);
-    expectNoSecrets(logs);
-    expect(logs.containing("cleanup:datesearch:error { error: { name: 'Error', code: 'ETIMEDOUT' } }")).toHaveLength(1);
-  });
-
+// The drafts:cleanup sweep (no caller in the app) is gone with its three
+// sweep-only tests. Its file-name fallback is still how drafts:delete names the
+// database, so that test moved here.
+describe('drafts:delete — naming the database', () => {
   // Breaks: a database handle with no file name (an in-memory one) or one
-  // that throws when asked fails the sweep's log line, or falls back to
-  // something that is not a fixed word.
+  // that throws when asked fails the discard's log line, or falls back to
+  // something that is not a fixed word (the throw's text names the path).
   it('names a database it cannot name by a fixed word', async () => {
     const unnamed = makeStorage('');
     const throwing = makeStorage(dbPath('sarvinbox-1a2b.db'));
@@ -358,23 +324,14 @@ describe('drafts:cleanup — what reaches the log', () => {
       accountId,
     }) as any);
 
-    const res = await call('drafts:cleanup', { sinceMs: 1 });
+    const first = await call('drafts:delete', { messageId: '<d1@example.com>', accountId: ACCOUNT });
+    const second = await call('drafts:delete', { messageId: '<d2@example.org>', accountId: OTHER_ACCOUNT });
 
-    expect(res.results.map((r: { dbFile: string }) => r.dbFile)).toEqual(['unknown', 'error']);
+    expect(first).toMatchObject({ success: true });
+    expect(second).toMatchObject({ success: true });
     expectNoSecrets(logs);
-    expect(logs.containing("cleanup { dbFile: 'unknown', localDeleted: 0, imapDeleted: 0 }")).toHaveLength(1);
-    expect(logs.containing("cleanup { dbFile: 'error', localDeleted: 0, imapDeleted: 0 }")).toHaveLength(1);
-  });
-
-  // Breaks: a failed sweep logs the error's message (or the account id).
-  it('logs a failed sweep by error class', async () => {
-    vi.mocked(resolveNamedOrActiveAccountTarget).mockRejectedValue(Object.assign(new Error(`no storage for ${ACCOUNT}`), { code: 'ENOENT' }));
-
-    const res = await call('drafts:cleanup', { accountId: ACCOUNT });
-
-    expect(res.results).toEqual([{ accountId: ACCOUNT, error: `no storage for ${ACCOUNT}` }]);
-    expectNoSecrets(logs);
-    expect(logs.containing("cleanup:error { error: { name: 'Error', code: 'ENOENT' } }")).toHaveLength(1);
+    expect(logs.containing("dbFile: 'unknown'")).toHaveLength(1);
+    expect(logs.containing("dbFile: 'error'")).toHaveLength(1);
   });
 });
 
@@ -439,5 +396,44 @@ describe('rendererDraftDebugFields', () => {
   it('treats a prototype key or a non-string event as unlisted', () => {
     expect(rendererDraftDebugFields('constructor', {})).toEqual({ event: 'unlisted', fields: {} });
     expect(rendererDraftDebugFields(42, {})).toEqual({ event: 'unlisted', fields: {} });
+  });
+});
+
+// CASA 6.2.1. Changed deliberately: the draft handlers used to answer the
+// caught error's message (a database path, an ImapFlow reply quoting the
+// draft's subject). What breaks if this fails: that text reaches the composer
+// again, a channel loses its sentence, or the failure leaves no (or two)
+// lines in app.log.
+describe('draft channels answer a failure with a fixed sentence', () => {
+  const failure = () => Object.assign(new Error(`SQLITE_ERROR in ${dbPath('sarvinbox-1a2b.db')} for ${SUBJECT}`), { code: 'SQLITE_ERROR' });
+
+  it.each([
+    ['drafts:save', () => call('drafts:save', { subject: SUBJECT, to: TO, body: 'b', accountEmail: 'jane@example.com', accountId: ACCOUNT }), 'Could not save the draft.'],
+    ['drafts:find-for-thread', () => call('drafts:find-for-thread', ['<m1@example.com>'], ACCOUNT), 'Could not open the saved draft.'],
+    ['drafts:delete', () => call('drafts:delete', { threadId: 't-1', accountId: ACCOUNT }), 'Could not discard the draft.'],
+  ] as const)('%s answers its own sentence and logs one line without the message', async (channel, run, sentence) => {
+    vi.mocked(resolveNamedOrActiveAccountTarget).mockRejectedValue(failure());
+
+    const res = await run();
+
+    expect(res).toEqual({ success: false, error: sentence });
+    expect(JSON.stringify(res)).not.toContain('SENTINEL');
+    expectNoSecrets(logs);
+    const failed = logs.containing(`[IPC] ${channel} failed`);
+    expect(failed).toHaveLength(1);
+    expect(failed[0]).toContain("code: 'SQLITE_ERROR'");
+  });
+
+  // A refusal written for the user keeps its words: meeting data asked for
+  // from anything but the main window's own frame.
+  it('drafts:get-calendar-availability keeps the window-only refusal', async () => {
+    const { CALENDAR_METADATA_WINDOW_ONLY_MESSAGE } = await import('../../../../electron/ipc/draft-handlers');
+    expect(await call('drafts:get-calendar-availability', '<m1@example.com>', ACCOUNT)).toEqual({ success: false, error: CALENDAR_METADATA_WINDOW_ONLY_MESSAGE });
+  });
+
+  // drafts:get-folder and drafts:cleanup had no caller and are gone.
+  it('no longer registers drafts:get-folder or drafts:cleanup', () => {
+    expect(h.handlers.has('drafts:get-folder')).toBe(false);
+    expect(h.handlers.has('drafts:cleanup')).toBe(false);
   });
 });

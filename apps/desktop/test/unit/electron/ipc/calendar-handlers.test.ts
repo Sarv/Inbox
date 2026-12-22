@@ -1,3 +1,4 @@
+import { getLogLevel, setLogLevel, setLogSink, UserFacingError } from '@sarvinbox/core';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const h = vi.hoisted(() => ({
@@ -22,7 +23,12 @@ vi.mock('../../../../electron/services/calendar-mail-sync', () => ({ getCalendar
 vi.mock('../../../../electron/services/outbox-service', () => ({ getOutboxQueueForAccount: () => ({ enqueueAndSend: h.enqueue }), notifyOutboxChanged: h.notifyOutbox }));
 vi.mock('../../../../electron/services/accounts-registry', () => ({ registryAccountEmail: h.accountEmail }));
 
-import { registerCalendarHandlers } from '../../../../electron/ipc/calendar-handlers';
+import { captureLogs } from '../../../../../../packages/core/src/test-support/log-capture';
+import { registerCalendarHandlers, RESPONSE_NOT_SENT } from '../../../../electron/ipc/calendar-handlers';
+
+/** Planted in thrown errors: a table, a path and an invitation's text. None of it may reach an answer or app.log. */
+const SENTINEL = 'sentinel: no such table local_calendar_events in /Users/sentinel/core.db; SUMMARY:Sentinel board meeting';
+const CALENDAR_FAILED = 'The local calendar could not complete this request.';
 
 const preferences = {
   timeZone: 'UTC', workingDays: [1, 2, 3, 4, 5], workingStart: '09:00', workingEnd: '17:00',
@@ -96,9 +102,25 @@ describe('trusted local calendar IPC', () => {
 
   // Regression: a locked/unreadable profile must produce an error, rather than empty data or a change notification.
   it.each(routes)('serializes service errors without broadcasting a successful change for $channel', async route => {
-    h.service[route.method].mockImplementationOnce(() => { throw new Error('Synthetic calendar store unavailable'); });
-    expect(await call(route)).toEqual({ success: false, error: 'Synthetic calendar store unavailable' });
+    h.service[route.method].mockImplementationOnce(() => { throw Object.assign(new Error(SENTINEL), { code: 'SQLITE_ERROR' }); });
+    const logs = captureLogs({ setLogSink, setLogLevel, getLogLevel });
+    try {
+      // Changed deliberately (CASA 6.2.1): this used to return the error's message.
+      expect(await call(route)).toEqual({ success: false, error: CALENDAR_FAILED });
+      // One line in app.log says which channel failed and how, never the text.
+      expect(logs.containing(`${route.channel} failed`)).toHaveLength(1);
+      expect(logs.containing('SQLITE_ERROR')).toHaveLength(1);
+      expect(logs.containing('entinel')).toEqual([]);
+    } finally { logs.stop(); }
     expect(h.service[route.method]).toHaveBeenCalledExactlyOnceWith(route.input);
+    expect(h.sender.send).not.toHaveBeenCalled();
+  });
+
+  // The calendar services word what the user must fix (a skipped local time,
+  // a changed invitation) as UserFacingErrors: those still reach the editor.
+  it.each(routes)('shows a sentence the calendar service wrote for the user on $channel', async route => {
+    h.service[route.method].mockImplementationOnce(() => { throw new UserFacingError('Enter a valid date and time.'); });
+    expect(await call(route)).toEqual({ success: false, error: 'Enter a valid date and time.' });
     expect(h.sender.send).not.toHaveBeenCalled();
   });
 
@@ -111,7 +133,8 @@ describe('trusted local calendar IPC', () => {
 
   it('serializes a service-access failure before any calendar operation runs', async () => {
     h.getService.mockImplementationOnce(() => { throw new Error('Synthetic profile locked'); });
-    expect(await call(routes[0]!)).toEqual({ success: false, error: 'Synthetic profile locked' });
+    // Changed deliberately (CASA 6.2.1): this used to return the error's message.
+    expect(await call(routes[0]!)).toEqual({ success: false, error: CALENDAR_FAILED });
     for (const method of Object.values(h.service)) expect(method).not.toHaveBeenCalled();
     expect(h.sender.send).not.toHaveBeenCalled();
   });
@@ -143,7 +166,8 @@ describe('trusted local calendar IPC', () => {
   it('serializes an asynchronous rejected save without broadcasting', async () => {
     const route = routes.find(route => route.method === 'saveEvent')!;
     h.service.saveEvent.mockRejectedValueOnce(new Error('Synthetic save rejected'));
-    expect(await call(route)).toEqual({ success: false, error: 'Synthetic save rejected' });
+    // Changed deliberately (CASA 6.2.1): this used to return the error's message.
+    expect(await call(route)).toEqual({ success: false, error: CALENDAR_FAILED });
     expect(h.sender.send).not.toHaveBeenCalled();
   });
 });
@@ -187,9 +211,33 @@ describe('meeting invitation IPC', () => {
   });
 
   it('retains the previous response on permanent delivery failure', async () => {
-    h.enqueue.mockResolvedValue({ status: 'failed', error: 'Invalid recipient' });
-    expect(await invoke('calendar:respondToInvitation', { ...request, response: 'accepted' })).toEqual({ success: false, error: 'Invalid recipient' });
+    h.enqueue.mockResolvedValue({ status: 'failed', error: `550 5.1.1 Invalid recipient ${SENTINEL}` });
+    // Changed deliberately (CASA 6.2.1): this used to return the outbox's error,
+    // which quotes the mail server's reply.
+    const answer = await invoke('calendar:respondToInvitation', { ...request, response: 'accepted' });
+    expect(answer).toEqual({ success: false, error: RESPONSE_NOT_SENT });
+    expect(JSON.stringify(answer)).not.toContain('entinel');
     expect(h.invitationService.commitResponse).not.toHaveBeenCalled();
+  });
+
+  // An account that cannot be opened says so with a code the window can act
+  // on, and nothing is queued for it.
+  it('says the invitation account is unavailable, with its code', async () => {
+    h.storage.mockReturnValue(undefined);
+    expect(await invoke('calendar:respondToInvitation', { ...request, response: 'accepted' })).toEqual({
+      success: false, error: 'The invitation account is not available.', code: 'ACCOUNT_UNAVAILABLE',
+    });
+    expect(h.enqueue).not.toHaveBeenCalled();
+  });
+
+  // An invitation the parser refused reads its own sentence only when our code
+  // wrote it; ical.js's text (it quotes the invitation) reads the fallback.
+  it('never shows the text of a failed invitation lookup', async () => {
+    h.invitationService.lookup.mockReturnValue(undefined);
+    h.mailProcess.mockRejectedValue(new Error(`invalid line ${SENTINEL}`));
+    const answer = await invoke('calendar:invitation', request);
+    expect(answer).toEqual({ success: false, error: CALENDAR_FAILED });
+    expect(JSON.stringify(answer)).not.toContain('entinel');
   });
 
   it('rejects a changed account identity and malformed responses before enqueue', async () => {
@@ -204,7 +252,7 @@ describe('meeting invitation IPC', () => {
     h.enqueue.mockReturnValue(new Promise(resolve => { finish = resolve; }));
     const first = invoke('calendar:respondToInvitation', { ...request, response: 'accepted' });
     await Promise.resolve();
-    expect(await invoke('calendar:respondToInvitation', { ...request, emailId: 'duplicate-delivery-email', response: 'declined' })).toMatchObject({ success: false, error: 'Your meeting response is already being sent.' });
+    expect(await invoke('calendar:respondToInvitation', { ...request, emailId: 'duplicate-delivery-email', response: 'declined' })).toMatchObject({ success: false, error: 'Your meeting response is already being sent.', code: 'ALREADY_IN_PROGRESS' });
     finish({ status: 'success' }); await first; expect(h.enqueue).toHaveBeenCalledOnce();
   });
 });

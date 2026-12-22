@@ -1,6 +1,8 @@
 import { X } from 'lucide-react';
 import type { ReactNode } from 'react';
 
+import { Tooltip } from './Tooltip';
+
 /**
  * The shared shell every status banner in the app draws itself with: a full-
  * width strip under the header carrying an icon, one line of copy, its actions
@@ -42,7 +44,11 @@ export function BannerBar({
   children: ReactNode;
   actions?: ReactNode;
   onDismiss?: () => void;
-  /** Says what dismissing costs — a banner is hidden, not fixed. */
+  /**
+   * Says what dismissing costs — a banner is hidden, not fixed. Shown in the
+   * shared Tooltip at once (the native `title` waits about half a second), and
+   * wrapped, since some say a whole sentence.
+   */
   dismissTitle?: string;
 }) {
   return (
@@ -54,14 +60,16 @@ export function BannerBar({
       <span className="flex-1 min-w-0 truncate">{children}</span>
       {actions}
       {onDismiss && (
-        <button
-          onClick={onDismiss}
-          className={`p-1 rounded transition-colors flex-shrink-0 ${TONE_HOVER[tone]}`}
-          title={dismissTitle}
-          aria-label="Dismiss"
-        >
-          <X className="h-3.5 w-3.5" />
-        </button>
+        <Tooltip content={dismissTitle} delayMs={40} maxWidth={320} className="inline-flex flex-shrink-0">
+          <button
+            type="button"
+            onClick={onDismiss}
+            className={`p-1 rounded transition-colors ${TONE_HOVER[tone]}`}
+            aria-label="Dismiss"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </Tooltip>
       )}
     </div>
   );

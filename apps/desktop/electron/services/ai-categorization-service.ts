@@ -16,6 +16,10 @@ import { ensureBundledAgentPrompts } from './agent-prompt-defaults';
 import { filterAiVerdict } from './filter-ai-skip';
 import { chromiumFetch } from './net-fetch';
 import { readCategorizationSenderHistory } from './sender-history-context';
+
+/** What the AI progress panel says when a realtime run failed (CASA 6.2.1: fixed words). */
+export const REALTIME_RUN_FAILED_MESSAGE = 'These messages could not be sorted by AI.';
+
 const logger = createLogger('ai-categorization-service');
 
 // ========== Helpers ==========
@@ -157,12 +161,6 @@ const INTER_BATCH_DELAY_MS = 1500;
 const MAX_API_RETRIES = 3;
 const CIRCUIT_BREAKER_THRESHOLD = 3;
 const MAX_RECENT_ACTIVITY = 20;
-// Auto-process backoff: after this many consecutive fully-failed runs
-// (every LLM call failed — e.g. expired API key), autoTick backs off
-// exponentially instead of re-spamming ~15 doomed requests every 30s.
-const AUTO_FAIL_STREAK_THRESHOLD = 3;
-const AUTO_BACKOFF_BASE_MS = 2 * 60_000;
-const AUTO_BACKOFF_MAX_MS = 30 * 60_000;
 // Auto-restart after a bulk run is cut short by a TRANSIENT failure (network /
 // gateway / rate limit). Terminal failures (bad key, no credits) never restart —
 // they raise the Fix banner instead. Exponential backoff so a lingering outage
@@ -189,13 +187,6 @@ export class AICategorizationService {
   private categorySlugs: Set<string> = new Set();
   /** The built-in categories' slugs: logged as written; the user's own are logged as labels. */
   private systemCategorySlugs: Set<string> = new Set(['spam']);
-  private autoTimer: ReturnType<typeof setInterval> | null = null;
-  private autoConfig: AIProviderConfig | null = null;
-  private autoOptions: { userEmail?: string; maxEmails?: number; skipRead?: boolean } = {};
-  // Cross-run failure tracking for autoTick backoff (see autoTick)
-  private lastRunAllFailed = false;
-  private autoFailStreak = 0;
-  private autoBackoffUntil = 0;
   // Auto-restart of a bulk run cut short by a transient failure (see
   // scheduleBulkRestart). `lastChunkError` holds a representative rejection so
   // the circuit breaker can classify why the run stopped; `lastRunTerminal`
@@ -243,8 +234,8 @@ export class AICategorizationService {
     }
 
     // A fresh run supersedes any pending auto-restart from a prior interrupted
-    // run (whether this start() is the restart firing, a manual re-run, or an
-    // autoTick), so cancel the timer and reset the per-run terminal flag.
+    // run (whether this start() is the restart firing or a manual re-run), so
+    // cancel the timer and reset the per-run terminal flag.
     this.cancelBulkRestart();
     this.lastRunTerminal = false;
 
@@ -315,109 +306,6 @@ export class AICategorizationService {
     return { running: this.running, progress: this.progress };
   }
 
-  // ========== Auto-Processing Timer ==========
-
-  /**
-   * Start the 30-second auto-processing timer.
-   * Each tick checks for eligible emails and runs processBulk if any found.
-   */
-  startAutoProcess(
-    config: AIProviderConfig,
-    options?: { userEmail?: string; maxEmails?: number; skipRead?: boolean }
-  ): void {
-    if (this.autoTimer) {
-      // Already running — adopt the new config/options in place so e.g. a
-      // fixed API key from Settings takes effect on the next tick (the
-      // renderer never calls stopAutoProcess; dropping the new config here
-      // kept a dead key until restart).
-      this.autoConfig = config;
-      this.autoOptions = options || {};
-      this.autoFailStreak = 0;
-      this.autoBackoffUntil = 0;
-      logger.info('[AICategorizationService] Auto-process already running — config updated in place');
-      return;
-    }
-
-    this.autoConfig = config;
-    this.autoOptions = options || {};
-    this.autoFailStreak = 0;
-    this.autoBackoffUntil = 0;
-    logger.info('[AICategorizationService] Starting auto-process timer (30s interval)');
-
-    // Run first tick immediately
-    this.autoTick();
-
-    this.autoTimer = setInterval(() => this.autoTick(), 30000);
-  }
-
-  /**
-   * Stop the auto-processing timer
-   */
-  stopAutoProcess(): void {
-    if (this.autoTimer) {
-      clearInterval(this.autoTimer);
-      this.autoTimer = null;
-      this.autoConfig = null;
-      logger.info('[AICategorizationService] Auto-process timer stopped');
-    }
-  }
-
-  /**
-   * Whether the auto-process timer is active
-   */
-  isAutoProcessing(): boolean {
-    return this.autoTimer !== null;
-  }
-
-  private async autoTick(): Promise<void> {
-    if (this.running || !this.autoConfig) return;
-    // Backing off after repeated fully-failed runs (bad key, dead endpoint)
-    if (Date.now() < this.autoBackoffUntil) return;
-
-    try {
-      const storage = requireStorage();
-      const config = this.autoConfig;
-      const options = { ...this.autoOptions };
-      const skipRead = options.skipRead !== false;
-      const eligible = storage.getEligibleEmailsForAI(1, skipRead);
-
-      if (eligible.length === 0) return;
-
-      // There are eligible emails — run a full bulk process
-      const count = await storage.getUnprocessedEmailCount(10000, skipRead);
-      logger.info(`[AICategorizationService] Auto-tick: ${count} eligible emails`);
-
-      await this.startForStorage(storage, config, 'bulk', {
-        userEmail: options.userEmail,
-        maxEmails: options.maxEmails,
-        skipRead,
-      });
-
-      // Track consecutive fully-failed runs; back off exponentially so a
-      // persistently-failing provider isn't hit with a fresh volley of
-      // requests every 30 seconds. Any successful email resets the streak.
-      if (this.lastRunAllFailed) {
-        this.autoFailStreak++;
-        if (this.autoFailStreak >= AUTO_FAIL_STREAK_THRESHOLD) {
-          const backoffMs = Math.min(
-            AUTO_BACKOFF_MAX_MS,
-            AUTO_BACKOFF_BASE_MS * Math.pow(2, this.autoFailStreak - AUTO_FAIL_STREAK_THRESHOLD),
-          );
-          this.autoBackoffUntil = Date.now() + backoffMs;
-          this.emitError(
-            `AI categorization failed ${this.autoFailStreak} runs in a row — pausing auto-processing for ${Math.round(backoffMs / 60000)} min. Check your AI provider settings.`,
-          );
-        }
-      } else {
-        this.autoFailStreak = 0;
-      }
-    } catch (error) {
-      // Class and code only: the read of the backlog can fail with a message
-      // that quotes the query (and with it mail text), as 'Processing error' can.
-      logger.error('[AICategorizationService] Auto-tick error:', errorDiagnostic(error));
-    }
-  }
-
   /**
    * Queue an automatic restart of a bulk run that a TRANSIENT failure cut short
    * (network / gateway / rate limit). Exponential backoff, no hard cap on
@@ -465,7 +353,6 @@ export class AICategorizationService {
   private async processBulk(run: CategorizationRun): Promise<void> {
     this.assertRun(run);
     const storage = run.storage;
-    this.lastRunAllFailed = false;
     this.lastChunkError = null;
 
     // Get eligible emails directly — no queue needed
@@ -526,10 +413,7 @@ export class AICategorizationService {
         this.emitError(msg, info);
         if (info.terminal) {
           this.lastRunTerminal = true;
-        } else if (!this.autoTimer) {
-          // Only self-restart a one-shot (manual) run. In auto mode the 30s
-          // autoTick already re-drives processing (with its own fail-streak
-          // backoff), so scheduling a second driver would double up.
+        } else {
           this.scheduleBulkRestart(run);
         }
         break;
@@ -661,10 +545,6 @@ export class AICategorizationService {
       }
     }
 
-    // Run-level outcome for autoTick's backoff: nothing saved AND at least
-    // one LLM failure means every call in the run failed.
-    this.lastRunAllFailed = processed === 0 && (this.progress?.failed || 0) > 0;
-
     // Any forward progress means the provider is reachable again — reset the
     // transient auto-restart backoff so a fresh outage starts from the short
     // delay rather than a stale long one.
@@ -720,7 +600,10 @@ export class AICategorizationService {
       // <status> - <body>`) carries its response body, which can quote the mail.
       logger.error('[AICategorizationService] Realtime processing failed:', errorDiagnostic(error));
       this.progress.failed += emailIds.length;
-      this.progress.lastError = (error as Error).message;
+      // Shown in the window: fixed words, never the error's message, which
+      // can carry a provider's response body (CASA 6.2.1). Not classified as a
+      // provider failure: this catch also sees a template or storage error.
+      this.progress.lastError = REALTIME_RUN_FAILED_MESSAGE;
       this.emitProgress();
     }
   }

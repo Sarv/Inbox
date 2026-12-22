@@ -2,24 +2,25 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import type { ThreadMessage } from '@sarvinbox/core';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-// What breaks if this file fails: the manual "draft a reply" (agent:draftReply).
-// It had its own thread query — every row of the thread, drafts included, the
-// last ten, bodies cut to 300 characters — and handed the drafter
-// `{ from, date: number, body }`, not the ThreadMessage it declares; and it
-// always read the ACTIVE account, so a row from another account in the unified
-// view was "Email not found". It now shares the pipeline's builder and names
-// its account. Real account databases; the LLM call is refused (no provider),
-// which happens only AFTER the drafter has gathered the thread.
+// What breaks if this file fails: the agent's learning log is written into the
+// wrong account (marking Important in the unified view trains the active
+// account on another account's mail), automated actions count as the user's,
+// or a window gets a channel to write the log or draft through the AI again.
+// Real account databases.
+//
+// Changed deliberately (CASA revalidation): this file was
+// agent-draft-reply-context.test.ts. Its `agent:draftReply` block is gone with
+// the channel (nothing in the app called it, and it sent a thread to the AI
+// provider without the filters' "Skip AI checks" verdict). The shared thread
+// builder it checked is covered by thread-context.test.ts, through the
+// pipeline's drafter that still uses it.
 
 const h = vi.hoisted(() => ({
   handlers: new Map<string, (...args: unknown[]) => unknown>(),
   current: 'acct-a' as string | null,
   byId: new Map<string, unknown>(),
-  built: [] as Array<{ storage: unknown; threadId: string; messages: ThreadMessage[] }>,
-  created: [] as string[],
 }));
 
 vi.mock('electron', () => ({
@@ -37,20 +38,10 @@ vi.mock('../../../../electron/shared', () => ({
   getSyncEngineFor: () => null,
   getAllAccountRuntimes: () => [],
 }));
-// As in production: the runtime opener creates (and registers) a database for
-// ANY id it is handed; only the registry says which ids are accounts.
-vi.mock('../../../../electron/services/accounts-runtime', () => ({
-  ensureAccountRuntime: vi.fn(async (id: string) => {
-    h.created.push(id);
-    const storage = { blankDatabaseFor: id, getEmail: async () => null };
-    h.byId.set(id, storage);
-    return { storage, syncEngine: null };
-  }),
-}));
+vi.mock('../../../../electron/services/accounts-runtime', () => ({ ensureAccountRuntime: vi.fn() }));
 vi.mock('../../../../electron/services/accounts-registry', () => {
   const readRegistryAccounts = () => [{ id: 'acct-a' }, { id: 'acct-b' }];
   return {
-    resolveAccountIdentity: () => ({ email: 'me@me.test', name: 'Me', aliases: ['me@me.test'] }),
     readRegistryAccounts,
     // The shared membership check, read through this mock's registry.
     isRegisteredAccountId: (id: string) => readRegistryAccounts().some((a) => a.id === id),
@@ -58,33 +49,16 @@ vi.mock('../../../../electron/services/accounts-registry', () => {
 });
 vi.mock('../../../../electron/services/agent-config-store', () => ({ saveAgentConfig: vi.fn(), loadAgentConfig: vi.fn() }));
 vi.mock('../../../../electron/services/unified-pipeline-service', () => ({
-  getIntelligence: vi.fn(() => null),
   getUnifiedPipeline: vi.fn(() => null),
   setPipelineUserProfile: vi.fn(),
-  getPipelineAIConfig: vi.fn(() => null),
 }));
-// The REAL builder, observed: what the drafter was handed, and from which storage.
-vi.mock('../../../../electron/services/thread-context', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('../../../../electron/services/thread-context')>();
-  return {
-    ...actual,
-    buildThreadMessages: (storage: never, threadId: string, options: never) => {
-      const messages = actual.buildThreadMessages(storage, threadId, options);
-      h.built.push({ storage, threadId, messages });
-      return messages;
-    },
-  };
-});
 
 import { logUserAction, registerAgentHandlers } from '../../../../electron/ipc/agent-handlers';
-import { ACCOUNT_UNAVAILABLE_MESSAGE } from '../../../../electron/services/account-target';
 import { openTestAccount, type TestAccount } from '../../../helpers/account-storage';
 
 registerAgentHandlers();
 
 const T0 = 1_780_000_000;
-const draftReply = async (emailId: string, accountId?: string) =>
-  (await h.handlers.get('agent:draftReply')!({} as never, emailId, accountId)) as { success: boolean; error?: string };
 
 let dir = '';
 let a: TestAccount;
@@ -102,8 +76,6 @@ beforeEach(async () => {
   await b.add('t', { id: 'b3', date: T0 + 120, fromAddress: 'boss@x.test', fromName: 'Boss', subject: 'Re: Budget' });
   h.current = 'acct-a';
   h.byId = new Map<string, unknown>([['acct-a', a.storage], ['acct-b', b.storage]]);
-  h.built = [];
-  h.created = [];
 });
 
 afterEach(async () => {
@@ -111,51 +83,6 @@ afterEach(async () => {
   await a.close();
   await b.close();
   rmSync(dir, { recursive: true, force: true });
-});
-
-describe('agent:draftReply — thread context and account', () => {
-  // Breaks: the divergent second builder — untyped messages, drafts in the
-  // thread, the wrong account's rows.
-  it("hands the drafter ThreadMessage objects of the NAMED account's conversation, without drafts", async () => {
-    const result = await draftReply('b3', 'acct-b');
-
-    // It got as far as the LLM call (which is refused: no provider).
-    expect(result).toEqual({ success: false, error: 'No AI provider configured' });
-    expect(h.built).toHaveLength(1);
-    const [{ storage, threadId, messages }] = h.built;
-    expect(storage).toBe(b.storage);
-    expect(threadId).toBe('t');
-    expect(messages.map((m) => m.messageId)).toEqual(['<b1@test.example>', '<b2@test.example>', '<b3@test.example>']);
-    for (const message of messages) {
-      expect(Object.keys(message).sort()).toEqual(['body', 'cc', 'date', 'from', 'isFromUser', 'messageId', 'subject', 'to']);
-      expect(typeof message.date).toBe('string');
-    }
-    expect(messages[0]).toMatchObject({ from: 'Boss <boss@x.test>', subject: 'Budget', isFromUser: false });
-    expect(messages[1]).toMatchObject({ from: 'me@me.test', isFromUser: true });
-  });
-
-  // Breaks: without an account the handler still serves the active account
-  // (the pre-existing contract), where B's email does not exist.
-  it('reads the active account when no account is named', async () => {
-    expect(await draftReply('b3')).toEqual({ success: false, error: 'Email not found' });
-    expect(h.built).toEqual([]);
-  });
-
-  // Breaks: an account that cannot be resolved silently drafts from the
-  // active account's database — or a removed account's id recreates a blank
-  // mailbox database under it.
-  // Changed deliberately (1.5.3): the refusal is fixed words
-  // (ACCOUNT_UNAVAILABLE_MESSAGE, an AccountUnavailableError). It used to be
-  // "Account <id> is not available", and an id spells its owner's address —
-  // shown in the window and written to app.log by every caller that logged it.
-  it('fails for an account it cannot resolve instead of falling back, creating nothing', async () => {
-    const result = await draftReply('b3', 'acct-gone');
-    expect(result.success).toBe(false);
-    expect(result.error).toBe(ACCOUNT_UNAVAILABLE_MESSAGE);
-    expect(result.error).not.toContain('acct-gone');
-    expect(h.built).toEqual([]);
-    expect(h.created).toEqual([]);
-  });
 });
 
 describe('importance action account ownership', () => {
@@ -203,7 +130,32 @@ describe('importance action account ownership', () => {
     expect(h.handlers.has('agent:logActionBatch')).toBe(false);
     // Never bound in the preload: a second way to change mail from a window.
     expect(h.handlers.has('agent:executeAction')).toBe(false);
-    // The read side the Activity view uses is still there.
-    expect(h.handlers.has('agent:getActionsByEmail')).toBe(true);
+    // Changed deliberately (CASA revalidation): this used to pin
+    // `agent:getActionsByEmail` as "the read side the Activity view uses". The
+    // Activity view reads `agent:getAgentActions`; getActionsByEmail had no
+    // caller and is gone. Breaks: the Activity view's channel disappears.
+    expect(h.handlers.has('agent:getActionsByEmail')).toBe(false);
+    expect(h.handlers.has('agent:getAgentActions')).toBe(true);
+  });
+
+  // Breaks: a window can again send a thread to the AI provider through a
+  // channel that skips the filters' "Skip AI checks" verdict.
+  it('registers no reply-drafting channel', () => {
+    expect(h.handlers.has('agent:draftReply')).toBe(false);
+    expect(h.handlers.has('agent:generateReply')).toBe(false);
+  });
+
+  // CASA revalidation: the agent channels are exactly the ones the app calls
+  // (26 bound but never called were removed). Breaks: a removed one comes
+  // back, or one the Agent dashboard, Contacts, Settings or the composer
+  // calls disappears (each fails only when someone clicks it).
+  it('registers exactly the channels the app calls', () => {
+    expect([...h.handlers.keys()].sort()).toEqual([
+      'agent:addNote', 'agent:autoClassifyContacts', 'agent:deleteNote', 'agent:editNote', 'agent:getAccuracyMetrics',
+      'agent:getActionStats', 'agent:getAgentActions', 'agent:getAiActionCounts', 'agent:getCategoryReadiness',
+      'agent:getContactTypeCounts', 'agent:getDecisionHistory', 'agent:getLearningSummary', 'agent:getNotes',
+      'agent:getPeakHours', 'agent:getPipelineStats', 'agent:getProposals', 'agent:getSenderTiers', 'agent:resolveProposal',
+      'agent:setConfig', 'agent:setContactType', 'agent:setEnabled', 'agent:undoAction',
+    ]);
   });
 });

@@ -3,11 +3,42 @@ import { createReadStream } from 'node:fs';
 import * as fs from 'node:fs/promises';
 import path from 'node:path';
 
-import { TimeoutError, waitForAbortableOperation, type ExtensionManager } from '@sarvinbox/core';
+import { FAILURE_CODES, UserFacingError, waitForAbortableOperation, type ExtensionManager } from '@sarvinbox/core';
 
+import { ATTACHMENT_DOWNLOAD_IN_PROGRESS_MESSAGE } from '../../src/utils/attachment-open-failures';
 import type { AttachmentScannerSummary, ScanFailureRecord } from '../../src/utils/attachment-scan-failures';
 
 import { markDownloadedFromInternet } from './mark-downloaded';
+
+/**
+ * The sentences below reach the app window as written (each is a
+ * `UserFacingError`, CASA 6.2.1): the attachment handlers answer a failure with
+ * `ipcFailure`, which shows a sentence our code wrote and replaces any other
+ * error's text with a fixed one. The renderer allowlists the ones it displays
+ * (useAttachmentActions.ts) and branches on `code`, never the words.
+ */
+
+/** What every cancelled download says: the reader's Cancel, the app closing, the warning dismissed. */
+export const DOWNLOAD_CANCELLED_MESSAGE = 'Download cancelled.';
+
+/** A cancel, coded CANCELLED so the window reports it as cancelled rather than failed. */
+export const downloadCancelled = (): UserFacingError =>
+  new UserFacingError(DOWNLOAD_CANCELLED_MESSAGE, { code: FAILURE_CODES.CANCELLED });
+
+/**
+ * The download's own deadline, as the abort reason. A timeout to core's
+ * `isTimeoutError` (`isTimeout`), so the scanner can tell it from the reader's
+ * cancel, and a sentence the window may show.
+ */
+export class AttachmentDownloadTimeoutError extends UserFacingError {
+  readonly isTimeout = true;
+  constructor() {
+    super('Attachment download timed out.', { code: FAILURE_CODES.NETWORK_TIMEOUT });
+    this.name = 'AttachmentDownloadTimeoutError';
+  }
+}
+
+const invalidRequest = (): UserFacingError => new UserFacingError('Invalid attachment download request');
 
 export type AttachmentDownloadPhase = 'downloading' | 'uploading' | 'scanning' | 'saving';
 
@@ -172,12 +203,12 @@ export class AttachmentOperationProtection {
     this.requireRequestId(requestId);
     const request = this.requests.get(requestId);
     if (!request) return false;
-    request.abort(new Error('Download cancelled.'));
+    request.abort(downloadCancelled());
     return true;
   }
 
   cancelAll(): void {
-    for (const request of this.requests.values()) request.abort(new Error('Download cancelled.'));
+    for (const request of this.requests.values()) request.abort(downloadCancelled());
   }
 
   dispose(): void {
@@ -187,7 +218,7 @@ export class AttachmentOperationProtection {
 
   private requireRequestId(requestId: string): void {
     if (typeof requestId !== 'string' || !/^[a-zA-Z0-9_-]{1,128}$/.test(requestId)) {
-      throw new Error('Invalid attachment download request');
+      throw invalidRequest();
     }
   }
 
@@ -199,7 +230,7 @@ export class AttachmentOperationProtection {
       !enabled[0].active ||
       !enabled[0].granted
     ) {
-      throw new Error('Antivirus scanning was disabled or changed. Download cancelled.');
+      throw new UserFacingError('Antivirus scanning was disabled or changed. Download cancelled.');
     }
   }
 
@@ -213,7 +244,7 @@ export class AttachmentOperationProtection {
     action: AttachmentWarningAction = 'view',
     options: { allowSecurityPrompt?: boolean; onApprovalWait?: (waiting: boolean) => void } = {}
   ): Promise<T> {
-    if (this.closed) throw new Error('Download cancelled.');
+    if (this.closed) throw downloadCancelled();
     this.requireRequestId(requestId);
     if (
       !messageId ||
@@ -223,18 +254,18 @@ export class AttachmentOperationProtection {
       !filename ||
       typeof filename !== 'string'
     ) {
-      throw new Error('Invalid attachment download request');
+      throw invalidRequest();
     }
     if (this.requests.has(requestId))
-      throw new Error('This attachment download is already in progress');
+      throw new UserFacingError(ATTACHMENT_DOWNLOAD_IN_PROGRESS_MESSAGE, { code: FAILURE_CODES.ALREADY_IN_PROGRESS });
     if (this.requests.size >= 4)
-      throw new Error('Too many attachment downloads. Wait for a download to finish.');
+      throw new UserFacingError('Too many attachment downloads. Wait for a download to finish.', { code: FAILURE_CODES.RATE_LIMITED });
     const controller = new AbortController();
     const { signal } = controller;
     this.requests.set(requestId, controller);
-    // A TimeoutError, so the scanner can tell its deadline from the user's cancel.
+    // A timeout (isTimeoutError), so the scanner can tell its deadline from the user's cancel.
     const timer = setTimeout(
-      () => controller.abort(new TimeoutError('Attachment download timed out.')),
+      () => controller.abort(new AttachmentDownloadTimeoutError()),
       this.deps.timeoutMs ?? 300_000
     );
     timer.unref?.();
@@ -245,7 +276,7 @@ export class AttachmentOperationProtection {
     let completed = false;
     const assertNotCancelled = () => {
       if (signal.aborted)
-        throw signal.reason instanceof Error ? signal.reason : new Error('Download cancelled.');
+        throw signal.reason instanceof Error ? signal.reason : downloadCancelled();
     };
     const progress = (phase: AttachmentDownloadPhase, bytes?: AttachmentTransferBytes) => {
       assertNotCancelled();
@@ -255,7 +286,7 @@ export class AttachmentOperationProtection {
     try {
       const scanners = this.deps.scanners().filter((item) => item.enabled && item.scanner);
       if (scanners.length > 1)
-        throw new Error(
+        throw new UserFacingError(
           'More than one antivirus extension is enabled. Enable one scanner before downloading.'
         );
       const scanner = scanners[0];
@@ -268,7 +299,7 @@ export class AttachmentOperationProtection {
           else await missingSetup!.assertCurrent();
           this.assertCurrentScanner(scanner.id);
         } else if (this.scanningRequired()) {
-          throw new Error(
+          throw new UserFacingError(
             'Antivirus scanning was enabled. Retry the download to scan this attachment.'
           );
         }
@@ -277,7 +308,7 @@ export class AttachmentOperationProtection {
       if (scanner) {
         if (!scanner.active || !scanner.granted) {
           if (options.allowSecurityPrompt !== false) await this.deps.openSetup(scanner.id);
-          throw new Error(
+          throw new UserFacingError(
             scanner.granted
               ? 'The antivirus extension could not be loaded, so attachments cannot be scanned. Reinstall it, or turn it off to read attachments without scanning. Download blocked.'
               : 'The antivirus extension does not have permission to scan attachments. Download blocked.'
@@ -291,7 +322,7 @@ export class AttachmentOperationProtection {
           // Background readers must not create a prompt after a setup change
           // between their preflight and this authoritative security check.
           if (options.allowSecurityPrompt === false)
-            throw new Error('Attachment scanning needs attention. Explicit approval is required to read this file without scanning.');
+            throw new UserFacingError('Attachment scanning needs attention. Explicit approval is required to read this file without scanning.');
           // Revalidate before remembering a warning choice as well as before
           // consuming bytes: a stale popup must never create durable consent.
           const verifyMissingSetup = async () => {
@@ -304,7 +335,7 @@ export class AttachmentOperationProtection {
           await verifyMissingSetup();
           if (!this.deps.confirmUnscanned) {
             await this.deps.openSetup(scanner.id);
-            throw new Error(
+            throw new UserFacingError(
               'Set up antivirus scanning and allow this account before downloading attachments.'
             );
           }
@@ -323,14 +354,15 @@ export class AttachmentOperationProtection {
           } finally { approvalWait(false); }
           assertNotCancelled();
           if (choice === 'setup') await this.deps.openSetup(scanner.id);
-          if (choice !== 'continue') throw new Error('Download cancelled.');
+          if (choice !== 'continue') throw downloadCancelled();
           // Choosing Continue grants only this action. It cannot survive scanner,
           // account or configuration changes while the warning was displayed.
           notScanned = true;
         } else {
           // Derived/decrypted content has no MIME receipt. Never upload it just
           // to authorize an operation that the configured scanner cannot cover.
-          if (unscannableReason) throw new Error(unscannableReason);
+          // Every caller passes fixed words (the calendar import's, OpenPGP's).
+          if (unscannableReason) throw new UserFacingError(unscannableReason);
           scanned = await this.deps.scan(scanner.id, messageId, accountId, filename, {
             signal,
             onProgress: progress,
@@ -418,7 +450,7 @@ export class AttachmentDownloadProtection {
           if (operation.notScanned) {
             await assertCurrent();
             if (!this.deps.readLegacy || !legacyPath)
-              throw new Error('The attachment could not be saved.');
+              throw new UserFacingError('The attachment could not be saved.');
             unscanned = await this.deps.readLegacy(legacyPath, signal);
             await assertCurrent();
           }
@@ -478,7 +510,7 @@ export async function readUnscannedAttachment(
       size += bytes.length;
       if (size > maxBytes) {
         bytes.fill(0);
-        throw new Error('Attachment is too large to open or save without scanning.');
+        throw new UserFacingError('Attachment is too large to open or save without scanning.', { code: FAILURE_CODES.ATTACHMENT_SIZE_LIMIT });
       }
       chunks.push(bytes);
     }

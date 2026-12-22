@@ -136,6 +136,7 @@ import { resetFakeCoreDb } from '../../../../electron/services/__testing__/fake-
 import { ensureAccountRuntime } from '../../../../electron/services/accounts-runtime';
 import { setAccountSecrets } from '../../../../electron/services/secure-credential-store';
 import { setCurrentAccount } from '../../../../electron/shared';
+import { FAILURE_MESSAGES } from '../../../../electron/utils/ipc-failure';
 
 const NONE_ACCOUNT = {
   host: 'mail.example.org', port: 143, secure: false, security: 'none', allowInsecureTLS: true,
@@ -218,8 +219,10 @@ describe('imap:connect — connection security (CASA M-5)', () => {
   it('reports a STARTTLS refusal with its code, not retryable, and keeps the saved account', async () => {
     const refusal = Object.assign(new Error('The incoming mail server mail.example.org did not agree to encrypt this session (STARTTLS)'), { code: 'STARTTLS_UNAVAILABLE' });
     h.engine.connect.mockRejectedValue(refusal);
+    // Changed deliberately (CASA 6.2.1): this used to return the error's message
+    // (it names the server); the code's fixed sentence now.
     expect(await connect({ ...NONE_ACCOUNT, security: 'starttls' })).toEqual({
-      success: false, error: refusal.message, retryable: false, code: 'STARTTLS_UNAVAILABLE',
+      success: false, error: FAILURE_MESSAGES.STARTTLS_UNAVAILABLE, retryable: false, code: 'STARTTLS_UNAVAILABLE',
     });
     expect(h.clearImapAccount).not.toHaveBeenCalled();
     expect(h.saveImapAccount).not.toHaveBeenCalled();
@@ -264,7 +267,8 @@ describe('imap:connect — connection security (CASA M-5)', () => {
   it('tells the window when the server stops encrypting mid-session, without forgetting the account', async () => {
     await connect(NONE_ACCOUNT);
     h.listeners.get('security-error')!(Object.assign(new Error('The incoming mail server … did not agree to encrypt'), { code: 'STARTTLS_UNAVAILABLE' }));
-    expect(h.sent).toContainEqual(['imap:security-error', 'The incoming mail server … did not agree to encrypt', 'STARTTLS_UNAVAILABLE']);
+    // Changed deliberately (CASA 6.2.1): the event used to carry the error's message.
+    expect(h.sent).toContainEqual(['imap:security-error', FAILURE_MESSAGES.STARTTLS_UNAVAILABLE, 'STARTTLS_UNAVAILABLE']);
     expect(h.clearImapAccount).not.toHaveBeenCalled();
   });
 
@@ -283,7 +287,8 @@ describe('imap:connect — connection security (CASA M-5)', () => {
   it('tells the window when a reconnect meets a certificate the account does not trust', async () => {
     await connect(NONE_ACCOUNT);
     h.listeners.get('security-error')!(Object.assign(new Error('… presented a certificate Sarv Inbox does not trust …'), { code: 'CERTIFICATE_UNTRUSTED' }));
-    expect(h.sent).toContainEqual(['imap:security-error', '… presented a certificate Sarv Inbox does not trust …', 'CERTIFICATE_UNTRUSTED']);
+    // Changed deliberately (CASA 6.2.1): the event used to carry the error's message.
+    expect(h.sent).toContainEqual(['imap:security-error', FAILURE_MESSAGES.CERTIFICATE_UNTRUSTED, 'CERTIFICATE_UNTRUSTED']);
     expect(h.clearImapAccount).not.toHaveBeenCalled();
   });
 });
@@ -437,7 +442,9 @@ describe('accounts:backgroundSync — a security refusal for an account not on s
     ['CERTIFICATE_UNTRUSTED', 'mail.example.org presented a certificate Sarv Inbox does not trust'],
   ])('reports %s with its code, not retryable, and keeps the account', async (code, message) => {
     h.engine.connect.mockRejectedValue(Object.assign(new Error(message), { code }));
-    expect(await backgroundSync()).toEqual({ success: false, error: message, retryable: false, code });
+    // Changed deliberately (CASA 6.2.1): this used to return the error's message;
+    // the code's fixed sentence now (the same words for PLAINTEXT_NOT_ALLOWED).
+    expect(await backgroundSync()).toEqual({ success: false, error: FAILURE_MESSAGES[code as keyof typeof FAILURE_MESSAGES], retryable: false, code });
     expect(h.engine.connect).toHaveBeenCalledTimes(1);
     expect(h.forgetImapAccountFor).not.toHaveBeenCalled();
     expect(h.clearImapAccount).not.toHaveBeenCalled();
@@ -445,11 +452,14 @@ describe('accounts:backgroundSync — a security refusal for an account not on s
 
   // Breaks: a connection blip is reported as a security refusal, and the
   // window marks a healthy account as unable to connect securely.
-  it('leaves a transient failure untagged', async () => {
+  // Changed deliberately (CASA 6.2.1): the answer used to carry the error's
+  // message and no code; it says what it was now — a network failure, with
+  // its own code, which is not one of the security refusals the window marks.
+  it('leaves a transient failure untagged as a security refusal', async () => {
     h.engine.connect.mockRejectedValue(Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET' }));
     const res = await backgroundSync();
-    expect(res).toMatchObject({ success: false, error: 'read ECONNRESET' });
-    expect(res).not.toHaveProperty('code');
+    expect(res).toEqual({ success: false, error: FAILURE_MESSAGES.NETWORK_UNREACHABLE, code: 'NETWORK_UNREACHABLE' });
+    expect(['STARTTLS_UNAVAILABLE', 'CERTIFICATE_UNTRUSTED', 'PLAINTEXT_NOT_ALLOWED']).not.toContain(res.code);
     expect(res).not.toHaveProperty('retryable');
   });
 });
