@@ -332,10 +332,11 @@ describe('a held or scheduled send is named by its account, end to end', () => {
     const a = realQueue(sentBy.a);
     const b = realQueue(sentBy.b);
     await a.queue.enqueueHeld(PAYLOAD as any, 60_000);
-    await b.queue.scheduleSend(PAYLOAD as any, Math.floor(Date.now() / 1000) + 86_400);
+    const tomorrow = Math.floor(Date.now() / 1000) + 86_400;
+    await b.queue.scheduleSend(PAYLOAD as any, tomorrow);
     h.queues.set('acct-1', a.queue);
     h.queues.set('acct-2', b.queue);
-    return { a, b, sentBy };
+    return { a, b, sentBy, tomorrow };
   }
 
   // Breaks: THE regression. The user sends from acct-1 and switches to acct-2
@@ -347,7 +348,7 @@ describe('a held or scheduled send is named by its account, end to end', () => {
     ['smtp:cancelSend', [1]],
     ['smtp:rescheduleSend', [1, 1_900_000_000]],
   ] as const)('%s with no account touches no outbox', async (channel, args) => {
-    const { a, b, sentBy } = await twoOutboxesWithRowOne();
+    const { a, b, sentBy, tomorrow } = await twoOutboxesWithRowOne();
     h.current = 'acct-2';
 
     const result = await call(channel, ...args);
@@ -358,7 +359,8 @@ describe('a held or scheduled send is named by its account, end to end', () => {
     expect(sentBy.b).not.toHaveBeenCalled();
     expect(a.rows.get(1)).toMatchObject({ status: 'pending' });
     expect(a.rows.get(1)!.nextRetryAt).not.toBeNull();
-    expect(b.rows.get(1)).toMatchObject({ status: 'pending', nextRetryAt: Math.floor(Date.now() / 1000) + 86_400 });
+    // The time it was scheduled for, not the clock read again: a second may tick over in between.
+    expect(b.rows.get(1)).toMatchObject({ status: 'pending', nextRetryAt: tomorrow });
   });
 
   // The same switch, with the account named: the commit reaches acct-1's row
