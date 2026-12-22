@@ -1,5 +1,6 @@
 import { errorDiagnostic } from '@sarvinbox/core/error-diagnostic';
 import { escapeHtml } from '@sarvinbox/core/html-escape';
+import { hostForLog } from '@sarvinbox/core/log-text';
 import { createLogger } from '@sarvinbox/core/logger';
 import { useEffect, useState, useCallback, useRef } from 'react';
 import { useShallow } from 'zustand/react/shallow';
@@ -389,8 +390,9 @@ function App() {
     console.log('[App] Component mounted');
     console.log('[App] Connected:', connected);
     console.log('[App] Checking Connection:', checkingConnection);
-    console.log('[App] IMAP Config exists:', !!imapConfig);
-    console.log('[App] IMAP Config:', imapConfig ? { host: imapConfig.host, username: imapConfig.username } : 'null');
+    // The server only: the user name is the user's own address, and a release
+    // forwards this line to app.log.
+    connectionLog.info(`Saved IMAP config: ${imapConfig ? hostForLog(imapConfig.host) : 'none'}`);
 
     // Auto-connect on mount if credentials exist
     const autoConnect = async () => {

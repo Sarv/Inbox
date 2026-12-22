@@ -132,7 +132,7 @@ export function notifyNewMail(m: NewMailNotice): void {
   };
   try {
     if (logger.isLevelEnabled('trace')) {
-      logger.trace(`[notifications] consider ${m.emailId} mode=${config.mode} cats=${m.categories ? m.categories.length : 'none'} date=${m.date} from=${m.fromAddress}`);
+      logger.trace(`[notifications] consider ${m.emailId} mode=${config.mode} cats=${m.categories ? m.categories.length : 'none'} date=${m.date} from=${m.fromAddress ? 'known' : 'none'}`);
     }
     if (config.mode === 'off') return drop('mode=off');
     if (notified.has(m.emailId)) return drop('already notified');
@@ -144,7 +144,7 @@ export function notifyNewMail(m: NewMailNotice): void {
     // Inbound only.
     if (NON_INBOUND_RE.test(m.tags || '')) return drop('not inbound (sent/spam/trash)');
     // Per-account opt-out (default on when the account isn't in the map yet).
-    if (config.accounts[m.accountId]?.notify === false) return drop(`account ${m.accountId} notify=off`);
+    if (config.accounts[m.accountId]?.notify === false) return drop('notifications are off for its account');
     // Mode filter. 'all' fires regardless of AI (arrival path is fine). Only
     // 'important' needs the AI verdict: on the arrival path categories are
     // UNDEFINED, so we bail and let the post-categorisation call decide.

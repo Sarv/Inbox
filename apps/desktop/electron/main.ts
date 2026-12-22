@@ -1184,7 +1184,8 @@ app.whenReady().then(async () => {
     // from_address, which used to pick vendor/no-reply senders). On connect,
     // sync-handlers additionally sets it from the live IMAP username.
     const userEmail = resolveAccountEmail(getStorage());
-    logger.info(`[Main] Pipeline userEmail: "${userEmail || '(none)'}"`);
+    // Whether we know it, never the address itself: this line is in every release log.
+    logger.info(`[Main] Pipeline userEmail ${userEmail ? 'known' : 'not known yet'}`);
     // Restore the persisted AI Assist state so it survives a restart. Default
     // is OFF (empty or unreadable store) — an install that never turned AI
     // Assist on stays off; but once the user enables it, new mail keeps
