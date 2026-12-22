@@ -1,6 +1,18 @@
 import type { AntivirusSetupStatus } from '@sarvinbox/core';
 import { useEffect, useRef, useState } from 'react';
 
+/** The bundled scanner extension and the one scanner a Sarv sign-in connects to. */
+const SARV_SCANNER_EXTENSION_ID = 'clamav-scan';
+const SARV_SCANNER_ORIGIN = 'https://av.sarv.com';
+
+/**
+ * How a scanner is connected. `sarv`: Sarv Scanner through the browser sign-in
+ * (OAuth, the same flow as onboarding); the window never sees a credential.
+ * `manual`: any scanner by address, with an optional credential typed here,
+ * handed to main and cleared at once.
+ */
+type ScannerMethod = 'sarv' | 'manual';
+
 /** Mounted by the app, outside every extension frame. */
 export function AntivirusSetupModal() {
   const [extensionId, setExtensionId] = useState<string | null>(null);
@@ -13,6 +25,8 @@ export function AntivirusSetupModal() {
 export function AntivirusSetupDialog({ extensionId, onClose }: { extensionId: string; onClose(): void }) {
   const [setup, setSetup] = useState<AntivirusSetupStatus | null>(null);
   const [endpoint, setEndpoint] = useState('');
+  const offersSarv = extensionId === SARV_SCANNER_EXTENSION_ID;
+  const [method, setMethod] = useState<ScannerMethod>(offersSarv ? 'sarv' : 'manual');
   const [credential, setCredential] = useState('');
   const [challenge, setChallenge] = useState<string | null>(null);
   const [oauthAccountId, setOAuthAccountId] = useState<string | null>(null);
@@ -34,8 +48,14 @@ export function AntivirusSetupDialog({ extensionId, onClose }: { extensionId: st
   const oauthGeneration = useRef(0);
   const api = window.electronAPI?.antivirus;
   const sessionOnly = setup?.credentialStorage === 'session';
-  const canRecoverWithSarv = (savedCredentialsLocked || savedSignInRejected) && extensionId === 'clamav-scan' &&
-    (!endpoint.trim() || endpoint.trim() === 'https://av.sarv.com');
+  // Mirrors main's rule (antivirus-oauth-service `replaceable`): a Sarv sign-in
+  // may set scanning up where none is, or replace a saved Sarv sign-in that is
+  // locked or that Sarv refused. A working setup, and any other scanner's, is
+  // never replaced from here.
+  const savedIsSarv = !setup?.endpoint || setup.endpoint === SARV_SCANNER_ORIGIN;
+  const sarvSignIn = offersSarv && method === 'sarv' && Boolean(setup) &&
+    (!setup!.configured || ((savedCredentialsLocked || savedSignInRejected) && savedIsSarv));
+  const sarvConnected = offersSarv && method === 'sarv' && Boolean(setup?.configured) && savedIsSarv && !sarvSignIn;
 
   useEffect(() => {
     activeRef.current = true;
@@ -64,7 +84,9 @@ export function AntivirusSetupDialog({ extensionId, onClose }: { extensionId: st
         setSetup(response.data);
         setSavedCredentialsLocked(Boolean(response.data.savedCredentialsLocked));
         setSavedSignInRejected(Boolean(response.data.signInRejected));
-        setEndpoint(response.data.endpoint || (response.data.savedCredentialsLocked && extensionId === 'clamav-scan' ? 'https://av.sarv.com' : ''));
+        const sarv = extensionId === SARV_SCANNER_EXTENSION_ID && (!response.data.endpoint || response.data.endpoint === SARV_SCANNER_ORIGIN);
+        setMethod(sarv ? 'sarv' : 'manual');
+        setEndpoint(sarv ? SARV_SCANNER_ORIGIN : response.data.endpoint);
         setSelectedAccounts(response.data.allowedAccountIds);
         setAllowBody(response.data.allowBody);
         if (warningPreferences?.success && warningPreferences.data) {
@@ -111,8 +133,16 @@ export function AntivirusSetupDialog({ extensionId, onClose }: { extensionId: st
     setBodyConsent(false);
   };
 
-  const recoverWithSarv = async () => {
-    if (!api?.connectSarvOAuth || busy || !canRecoverWithSarv || selectedAccounts.length !== 1) return;
+  /** Switching connection type starts over: no challenge, consent, mailbox choice or typed credential carries across. */
+  const chooseMethod = (next: ScannerMethod) => {
+    if (next === method || busy) return;
+    invalidate(); setCredential(''); setError(''); setSelectedAccounts([]); setAllowBody(false);
+    setMethod(next);
+    setEndpoint(next === 'sarv' ? SARV_SCANNER_ORIGIN : setup?.endpoint && setup.endpoint !== SARV_SCANNER_ORIGIN ? setup.endpoint : '');
+  };
+
+  const connectSarv = async () => {
+    if (!api?.connectSarvOAuth || busy || !sarvSignIn || selectedAccounts.length !== 1) return;
     const accountId = selectedAccounts[0]!;
     invalidate(); setCredential(''); setError(''); setBusy('connecting');
     const generation = oauthGeneration.current;
@@ -121,7 +151,7 @@ export function AntivirusSetupDialog({ extensionId, onClose }: { extensionId: st
       const response = await api.connectSarvOAuth(accountId);
       if (!activeRef.current || generation !== oauthGeneration.current) return;
       if (!response.success || !response.data) throw new Error(response.error || 'Scanner sign-in failed. Try again.');
-      if (!response.data.challenge || response.data.setup.endpoint !== 'https://av.sarv.com' ||
+      if (!response.data.challenge || response.data.setup.endpoint !== SARV_SCANNER_ORIGIN ||
         !response.data.setup.accounts?.some(account => account.id === accountId)) {
         throw new Error('Scanner access does not match this mailbox. Sign in again.');
       }
@@ -139,13 +169,15 @@ export function AntivirusSetupDialog({ extensionId, onClose }: { extensionId: st
     }
   };
 
+  /** Check a scanner. Sarv Scanner is checked with the saved sign-in only; a typed credential goes to main once and is cleared. */
   const probe = async () => {
-    if (!api || busy || !endpoint.trim()) return;
+    const target = method === 'sarv' ? SARV_SCANNER_ORIGIN : endpoint.trim();
+    if (!api || busy || !target) return;
     setBusy('probing'); setError(''); invalidate();
-    const secret = credential.trim() || undefined;
+    const secret = method === 'manual' ? credential.trim() || undefined : undefined;
     setCredential('');
     try {
-      const response = await api.probe(extensionId, endpoint.trim(), secret);
+      const response = await api.probe(extensionId, target, secret);
       if (!activeRef.current) return;
       if (!response.success || !response.data) throw new Error(response.error || 'Could not verify scanner');
       setSetup(response.data.setup);
@@ -249,24 +281,49 @@ export function AntivirusSetupDialog({ extensionId, onClose }: { extensionId: st
               ))}
             </section>
           )}
-          <label className="block">Scanner endpoint
-            <input aria-label="Scanner endpoint" type="url" value={endpoint} disabled={Boolean(busy)} placeholder="https://scanner.example" onChange={(event) => {
-              setEndpoint(event.target.value); invalidate(); setSelectedAccounts([]); setAllowBody(false);
-            }} className="mt-1 w-full rounded border border-border bg-background px-3 py-2" />
-          </label>
-          <label className="block">Authentication credential (optional)
-            <input aria-label="Authentication credential" type="password" autoComplete="off" value={credential} disabled={Boolean(busy)} onChange={(event) => { setCredential(event.target.value); invalidate(); }} className="mt-1 w-full rounded border border-border bg-background px-3 py-2" />
-            <span className="mt-1 block text-xs text-muted-foreground">{sessionOnly ? 'Kept only in app memory for this session and never returned to the extension.' : 'Stored by the app in its credential store and never returned to the extension.'} Leave blank to retain an existing credential for this endpoint.</span>
-          </label>
-          <button type="button" disabled={Boolean(busy) || !endpoint.trim()} onClick={() => { void probe(); }} className="rounded border border-border px-3 py-2 hover:bg-muted disabled:opacity-50">{busy === 'probing' ? 'Verifying…' : 'Verify scanner'}</button>
-          {canRecoverWithSarv && <section aria-label="Recover scanner sign-in" className="space-y-2 rounded border border-border p-3">
-            <p className="text-muted-foreground">{savedCredentialsLocked
-              ? 'Choose exactly one mailbox below, then sign in again and review scanner sharing. Your locked saved sign-in will be kept.'
-              : 'Choose exactly one mailbox below, then sign in again and review scanner sharing. The new sign-in replaces the one the scanner refused.'}</p>
-            <button type="button" disabled={Boolean(busy) || Boolean(oauthAccountId) || selectedAccounts.length !== 1 || !api?.connectSarvOAuth} onClick={() => { void recoverWithSarv(); }} className="rounded border border-border px-3 py-2 hover:bg-muted disabled:opacity-50">{busy === 'connecting' ? 'Waiting for browser sign-in…' : savedCredentialsLocked ? 'Sign in with Sarv for this session' : 'Sign in with Sarv again'}</button>
-            {busy === 'connecting' && <button type="button" onClick={() => { invalidate(); setBusy(null); }} className="ml-2 text-primary underline underline-offset-2">Cancel sign-in</button>}
-            {oauthAccountId && <><p className="text-muted-foreground">This sign-in is limited to {setup?.accounts?.find(account => account.id === oauthAccountId)?.email || 'the selected mailbox'}. Email body scanning stays off.</p><button type="button" disabled={Boolean(busy)} onClick={() => { invalidate(); }} className="text-primary underline underline-offset-2">Change mailbox</button></>}
+          {offersSarv && <fieldset disabled={Boolean(busy)} className="space-y-2">
+            <legend className="mb-2 font-medium">How to connect a scanner</legend>
+            <label className="flex items-start gap-2 rounded border border-border p-3">
+              <input type="radio" name="scanner-method" aria-label="Connect Sarv Scanner" checked={method === 'sarv'} onChange={() => chooseMethod('sarv')} className="mt-1" />
+              <span><span className="font-medium">Connect Sarv Scanner</span>
+                <span className="block text-xs text-muted-foreground">Sign in with Sarv in your browser to use {SARV_SCANNER_ORIGIN}. There is no address or credential to type.</span></span>
+            </label>
+            <label className="flex items-start gap-2 rounded border border-border p-3">
+              <input type="radio" name="scanner-method" aria-label="Add a scanner manually" checked={method === 'manual'} onChange={() => chooseMethod('manual')} className="mt-1" />
+              <span><span className="font-medium">Add a scanner manually</span>
+                <span className="block text-xs text-muted-foreground">Enter your own scanner&apos;s address and, if it needs one, its credential.</span></span>
+            </label>
+          </fieldset>}
+          {method === 'sarv' && <section aria-label="Sarv Scanner sign-in" className="space-y-2 rounded border border-border p-3">
+            <p className="text-xs text-muted-foreground">Scanner address: <span className="break-all">{SARV_SCANNER_ORIGIN}</span></p>
+            {sarvSignIn && <>
+              <p className="text-muted-foreground">{savedCredentialsLocked
+                ? 'Choose exactly one mailbox below, then sign in again and review scanner sharing. Your locked saved sign-in will be kept.'
+                : savedSignInRejected
+                  ? 'Choose exactly one mailbox below, then sign in again and review scanner sharing. The new sign-in replaces the one the scanner refused.'
+                  : 'Choose exactly one mailbox below, then connect. Sarv opens in your browser to sign in; Inbox keeps the sign-in and never gives it to the extension. You review the scanner\'s privacy terms before anything is shared.'}</p>
+              <button type="button" disabled={Boolean(busy) || Boolean(oauthAccountId) || selectedAccounts.length !== 1 || !api?.connectSarvOAuth} onClick={() => { void connectSarv(); }} className="rounded border border-border px-3 py-2 hover:bg-muted disabled:opacity-50">{busy === 'connecting' ? 'Waiting for browser sign-in…' : savedCredentialsLocked ? 'Sign in with Sarv for this session' : savedSignInRejected ? 'Sign in with Sarv again' : 'Connect Sarv Scanner'}</button>
+              {busy === 'connecting' && <button type="button" onClick={() => { invalidate(); setBusy(null); }} className="ml-2 text-primary underline underline-offset-2">Cancel sign-in</button>}
+              {oauthAccountId && <><p className="text-muted-foreground">This sign-in is limited to {setup?.accounts?.find(account => account.id === oauthAccountId)?.email || 'the selected mailbox'}. Email body scanning stays off.</p><button type="button" disabled={Boolean(busy)} onClick={() => { invalidate(); }} className="text-primary underline underline-offset-2">Change mailbox</button></>}
+            </>}
+            {sarvConnected && <>
+              <p className="text-muted-foreground">Sarv Scanner is connected. To change which mailboxes share attachments, or email body scanning, check it again with the saved sign-in.</p>
+              <button type="button" disabled={Boolean(busy)} onClick={() => { void probe(); }} className="rounded border border-border px-3 py-2 hover:bg-muted disabled:opacity-50">{busy === 'probing' ? 'Verifying…' : 'Verify Sarv Scanner'}</button>
+            </>}
+            {!sarvSignIn && !sarvConnected && setup && <p className="text-muted-foreground">Another scanner is set up. To use Sarv Scanner instead, turn scanning off first.</p>}
           </section>}
+          {method === 'manual' && <>
+            <label className="block">Scanner endpoint
+              <input aria-label="Scanner endpoint" type="url" value={endpoint} disabled={Boolean(busy)} placeholder="https://scanner.example" onChange={(event) => {
+                setEndpoint(event.target.value); invalidate(); setSelectedAccounts([]); setAllowBody(false);
+              }} className="mt-1 w-full rounded border border-border bg-background px-3 py-2" />
+            </label>
+            <label className="block">Authentication credential (optional)
+              <input aria-label="Authentication credential" type="password" autoComplete="off" value={credential} disabled={Boolean(busy)} onChange={(event) => { setCredential(event.target.value); invalidate(); }} className="mt-1 w-full rounded border border-border bg-background px-3 py-2" />
+              <span className="mt-1 block text-xs text-muted-foreground">{sessionOnly ? 'Kept only in app memory for this session and never returned to the extension.' : 'Stored by the app in its credential store and never returned to the extension.'} Leave blank to retain an existing credential for this endpoint.</span>
+            </label>
+            <button type="button" disabled={Boolean(busy) || !endpoint.trim()} onClick={() => { void probe(); }} className="rounded border border-border px-3 py-2 hover:bg-muted disabled:opacity-50">{busy === 'probing' ? 'Verifying…' : 'Verify scanner'}</button>
+          </>}
           {setup && (challenge || setup.configured) && (
             <section aria-label="Scanner privacy details" className="space-y-2 rounded border border-border bg-muted/30 p-3">
               <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1">
