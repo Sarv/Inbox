@@ -80,6 +80,7 @@
   "pnpm": {
     "auditConfig": {
       "ignoreCves": [
+        "CVE-2026-124078",
         "CVE-2026-140118",
         "CVE-2026-140119",
         "CVE-2026-140229",
@@ -123,6 +124,7 @@
       "flatted": "^3.4.4",
       "follow-redirects@1": "^1.16.2",
       "form-data": "^4.0.6",
+      "http-cache-semantics": "^4.3.0",
       "ip-address": "^10.7.4",
       "joi": "^17.13.9",
       "js-yaml@3": "^3.15.2",

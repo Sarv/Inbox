@@ -125,8 +125,22 @@ A handful cannot be fixed that way. Those are listed in
 pnpm 8 offers — and every entry must be justified here. An undocumented entry is
 a bug: the point of the gate is that nothing high-severity is silently carried.
 
-Reviewed 2026-12-19: `pnpm audit --audit-level=high` exits 0. The ignore list
-holds 21 CVEs, all in `tar` 7, published between 1 and 7 December 2026:
+Reviewed 2026-12-22: `pnpm audit --audit-level=high` exits 0, and
+`pnpm audit --prod` finds nothing high in the packages the app ships. The ignore
+list holds 22 CVEs. One is in `plist`:
+
+- [CVE-2026-124078](https://github.com/advisories/GHSA-rwwr-mcmf-whxp) (high,
+  `plist` < 5.0.1, a crafted binary property list makes `parseBinary` recurse
+  until memory runs out). `electron-builder` uses 3.1.0 to write and read the
+  app's own `Info.plist` while packaging; the app does not ship it. The advisory
+  covers every version below 5.0.1, but 3.1.0 reads XML property lists only and
+  has no binary parser. plist 5 is an ES module that `electron-builder` 26 was
+  not written for, so it is not forced on it.
+  `apps/desktop/test/unit/scripts/plist-advisory.test.ts` fails if the installed
+  version gains a binary parser while it is still below 5.0.1. **Remove the
+  entry** when `electron-builder` moves to plist 5.0.1 or later.
+
+The other 21 are all in `tar` 7, published between 1 and 7 December 2026:
 [CVE-2026-140118](https://github.com/advisories/GHSA-343g-5v7x-x325),
 [CVE-2026-140119](https://github.com/advisories/GHSA-5qxq-cgm8-6j7r),
 [CVE-2026-140229](https://github.com/advisories/GHSA-9239-v992-p74f),
@@ -177,8 +191,15 @@ tar 8, a rewrite with a new API.
   to tar 8.
   The non-blocking full report in CI shows them until then.
 
-Fixed by overrides, all in tooling the desktop app does not ship. On
-2026-12-19:
+Fixed by upgrading, all in tooling the desktop app does not ship. On
+2026-12-22:
+[GHSA-wp8c-jm64-5g84](https://github.com/advisories/GHSA-wp8c-jm64-5g84)
+(high, `parse5` < 8.1.1, two low surrogates in a row throw), used only by the
+desktop tests, is fixed by requiring 8.1.1.
+[GHSA-f27v-pv5m-c5g6](https://github.com/advisories/GHSA-f27v-pv5m-c5g6)
+(high, `http-cache-semantics` < 4.3.0, `Vary` wildcards match wrongly), used by
+`electron-builder` to download its own tools, is fixed by an override to ^4.3.0.
+On 2026-12-19:
 [GHSA-p4f5-76q4-ffq7](https://github.com/advisories/GHSA-p4f5-76q4-ffq7)
 (critical, `vite` 8.3.0–8.3.6, a dev server exposed to the network permits
 remote code execution), used for the dev server, the test runner and the
