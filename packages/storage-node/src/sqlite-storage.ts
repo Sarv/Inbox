@@ -128,6 +128,13 @@ export interface SQLiteStorageConfig {
    * (tests, tools), where provenance simply isn't tracked.
    */
   accountId?: string;
+  /**
+   * The addresses of EVERY configured account, lowercased: mail may never name
+   * these contacts. Must THROW when they cannot be read, and then no contact is
+   * named at all until they can. Omitted where there is no account registry
+   * (tests, tools): no address is treated as the user's own.
+   */
+  ownAddresses?: () => ReadonlySet<string>;
   /** Provider host scopes provider-specific upgrades to this mailbox. */
   providerHost?: string;
   /**
@@ -207,7 +214,7 @@ export class SQLiteStorage implements IEmailStorage {
 
   private get contactRepo(): ContactRepository {
     if (!this._contactRepo) {
-      this._contactRepo = new ContactRepository(() => this.db!, () => this.accountKey());
+      this._contactRepo = new ContactRepository(() => this.db!, () => this.accountKey(), this.config.ownAddresses);
     }
     return this._contactRepo;
   }
@@ -1673,6 +1680,12 @@ export class SQLiteStorage implements IEmailStorage {
   async getRecentInboundEmailsForContact(email: string, limit = 20, bodyReadyOnly = false) {
     this.ensureInitialized();
     return this.contactRepo.getRecentInboundEmails(email, limit, bodyReadyOnly);
+  }
+
+  /** Give the user's own addresses their own names in the shared directory; see the repository. */
+  repairOwnContactNames(own: ReadonlyMap<string, string | null>): number {
+    this.ensureInitialized();
+    return this.contactRepo.repairOwnNames(own);
   }
 
   async extractContactsFromEmail(email: EmailRecord, direction: 'sent' | 'received'): Promise<void> {

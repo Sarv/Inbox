@@ -60,6 +60,7 @@ const h = vi.hoisted(() => ({
 
 vi.mock('../../../../electron/services/accounts-registry', () => ({
   listRegistryAccounts: () => h.registry,
+  readOwnAddresses: () => new Set(h.registry.map((account) => account.id)),
   // The throwing membership check ensureAccountRuntime gates on.
   isRegisteredAccountId: (id: string) => {
     h.registryAsked.push(id);
@@ -340,6 +341,18 @@ describe('createAccountRuntime', () => {
     await createAccountRuntime('unknown.db', 'unknown');
     expect(h.storages[0].opts.providerHost).toBe('imap.gmail.com');
     expect(h.storages[1].opts.providerHost).toBeUndefined();
+  });
+
+  // Regression: a mailbox opened without the user's own addresses lets any
+  // message name them again ("American Express" on the user's own address). They
+  // are asked for each time, so an account added later counts at once.
+  it('tells every mailbox which addresses are the user\'s own, as the registry stands when asked', async () => {
+    h.registry = [];
+    await createAccountRuntime('own.db', 'own');
+    const ownAddresses = h.storages[0].opts.ownAddresses as () => ReadonlySet<string>;
+    expect([...ownAddresses()]).toEqual([]);
+    h.registry = [{ id: 'added-later', imapConfig: null }];
+    expect([...ownAddresses()]).toEqual(['added-later']);
   });
 
   it('opens the DB under userData with the shared encryption key', async () => {

@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **You can change a contact's name.** Open the contact and click the pencil
+  next to the name. Your name for them is used in Contacts, in the To field and
+  in search, exactly as you typed it, and no email can replace it. Empty the
+  field to go back to the name from their email.
+
+### Fixed
+- **Your own address no longer takes a name from an email.** Anyone can send a
+  message that claims to come from you under another name, and Sarv Inbox kept
+  the first name it saw, so your own address could be suggested in the To field
+  as, for example, "American Express". Your addresses, in every account you
+  have added, now carry the Full Name from Settings → Accounts, or no name if
+  you have not entered one. A wrong name already saved is corrected by itself.
+- **An email that fails the sender check no longer names a contact.** When the
+  checks (SPF, DKIM, DMARC) show that a message may not come from the address
+  it claims, its sender name, and the name and phone numbers in its signature,
+  are no longer saved to that contact.
+
 ## [1.5.4] - 2026-12-22
 
 ### Security

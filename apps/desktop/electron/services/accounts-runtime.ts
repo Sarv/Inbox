@@ -21,7 +21,7 @@ import type { AccountRuntime } from '../shared';
 import { claimDefaultRuntime, getAccountIdForStorage, getAccountRuntime, hasAccountRuntime, registerAccountRuntime, rekeyRuntime, sendToWindow, setCurrentAccount, unregisterRuntime } from '../shared';
 import { logPath } from '../utils/log-path';
 
-import { derivedAccountId, isRegisteredAccountId, listRegistryAccounts, registerRekeyedAccount, rekeySourceAccount, removeRegistryAccount } from './accounts-registry';
+import { derivedAccountId, isRegisteredAccountId, listRegistryAccounts, readOwnAddresses, registerRekeyedAccount, rekeySourceAccount, removeRegistryAccount } from './accounts-registry';
 import { deleteAccountAttachments, rekeyAccountAttachments } from './attachment-cache';
 import { getMeta, readMeta, setMeta, writeMeta } from './core-db';
 import { getDbEncryptionKey } from './db-key-store';
@@ -94,6 +94,7 @@ export async function createAccountRuntime(
     verbose: false,
     key: getDbEncryptionKey(),
     cacheSizeKb: isPrimaryDb ? 32768 : 8192,
+    ownAddresses: readOwnAddresses,
     // Contacts live in ONE directory shared by every account (see
     // shared-contacts.ts); the id is what lets the directory record which
     // mailbox an address was actually seen in. Omitted only by callers that

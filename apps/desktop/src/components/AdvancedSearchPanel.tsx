@@ -12,6 +12,9 @@ interface Contact {
   displayName: string | null;
 }
 
+/** The name the user typed for a contact wins over the one from mail. */
+const suggestionName = (contact: Contact): string | null => contact.displayName || contact.name;
+
 interface AdvancedSearchParams {
   from: string;
   to: string;
@@ -139,13 +142,13 @@ function ContactAutocomplete({
                   className="w-full px-3 py-2 text-left hover:bg-accent flex items-center gap-2 text-sm"
                 >
                   <div className="w-7 h-7 rounded-full bg-primary/10 flex items-center justify-center text-xs font-medium text-primary flex-shrink-0">
-                    {(contact.name || contact.email)[0].toUpperCase()}
+                    {(suggestionName(contact) || contact.email)[0].toUpperCase()}
                   </div>
                   <div className="min-w-0 flex-1">
-                    {contact.name && (
-                      <div className="font-medium truncate">{contact.name}</div>
+                    {suggestionName(contact) && (
+                      <div className="font-medium truncate">{suggestionName(contact)}</div>
                     )}
-                    <div className={`truncate ${contact.name ? 'text-muted-foreground text-xs' : ''}`}>
+                    <div className={`truncate ${suggestionName(contact) ? 'text-muted-foreground text-xs' : ''}`}>
                       {contact.email}
                     </div>
                   </div>

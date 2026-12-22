@@ -46,19 +46,22 @@ const isValidEmailFormat = (input: string): boolean => {
   return isValidEmail(email);
 };
 
-// Capitalize first letter of each word
+// Capitalize each word written all in one case; "McDonald" is already as its owner writes it.
 const capitalizeWords = (str: string): string => {
   return str
     .split(/[\s]+/)
-    .map(word => word.charAt(0).toUpperCase() + word.slice(1).toLowerCase())
+    .map(word => (word === word.toLowerCase() || word === word.toUpperCase()
+      ? word.charAt(0).toUpperCase() + word.slice(1).toLowerCase()
+      : word))
     .join(' ');
 };
 
-// Format contact display name with proper capitalization
-const formatDisplayName = (contact: { displayName: string | null; name: string | null; email: string }): string => {
-  const name = contact.displayName || contact.name || contact.email.split('@')[0];
-  return capitalizeWords(name);
-};
+/** A contact's name: as the user typed it, else the one from mail with its words capitalized. */
+const contactName = (contact: { displayName: string | null; name: string | null }): string | null =>
+  contact.displayName || (contact.name ? capitalizeWords(contact.name) : null);
+
+const formatDisplayName = (contact: { displayName: string | null; name: string | null; email: string }): string =>
+  contactName(contact) ?? capitalizeWords(contact.email.split('@')[0]);
 
 export function EmailInput({ value, onChange, placeholder, autoFocus, onTabOut, onPendingChange }: EmailInputProps) {
   const [inputValue, setInputValue] = useState('');
@@ -242,8 +245,9 @@ export function EmailInput({ value, onChange, placeholder, autoFocus, onTabOut, 
     }
 
     // Format as "Name <email>" if name exists, otherwise just email
-    const name = contact.displayName || contact.name;
-    const formatted = name ? `${capitalizeWords(name)} <${contact.email}>` : contact.email;
+    // The field is split at commas, so a name must not bring its own ("Doe, Alice").
+    const name = contactName(contact)?.replace(/[",;<>]/g, ' ').replace(/\s+/g, ' ').trim();
+    const formatted = name ? `${name} <${contact.email}>` : contact.email;
 
     const newEmails = [...emails, formatted];
     onChange(newEmails.join(', '));

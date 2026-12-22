@@ -586,6 +586,16 @@ Established shared helpers (extend this list as you add more):
   scheme), a query or options object (the names of its set fields, or of its
   fields with their sizes) and any value (its type and size), never the text
   itself.
+- `failedAuthentication(authStatus)` — `packages/core/src/utils/failed-authentication.ts`.
+  Whether a stored message (`emails.auth_status`) failed sender authentication, by
+  mailguard's one rule; no verdict is not a failure. Ask it before learning anything
+  about a person (a name, a phone number) from their mail.
+- `readOwnAddresses()` / `readOwnAddressNames()` — `apps/desktop/electron/services/accounts-registry.ts`.
+  Every configured account's addresses, and the name each one's contact should carry;
+  both THROW when the registry cannot be read. Mail never names an own address: every
+  `new SQLiteStorage` in main passes `ownAddresses: readOwnAddresses`, and
+  `repairOwnContactNames` (`own-contact-names.ts`) sets the user's own name. A name the
+  user types for a contact is `displayName`, which wins over `name` everywhere it shows.
 - `captureLogs(controls)` — `packages/core/src/test-support/log-capture.ts`. Every
   logger line AND raw `console.*` call a test's code makes, as app.log would get
   it. Use it for a sentinel test that mail or typed text never reaches the log.

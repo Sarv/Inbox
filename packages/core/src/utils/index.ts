@@ -77,6 +77,7 @@ export * from './image-allowlist';
 export * from './sender-identity-policy';
 export * from './lru-cache';
 export * from './ai-categories';
+export * from './failed-authentication';
 export * from './single-flight';
 export * from './mutex';
 

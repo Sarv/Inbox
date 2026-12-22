@@ -28,6 +28,7 @@ import { enrichContact } from '../services/contact-enrichment-service';
 
 import { Avatar } from './Avatar';
 import { contactDisplayName, contactProfileCoverage } from './contacts/contact-profile';
+import { ContactNameField } from './contacts/ContactNameField';
 import { ContactProfile } from './contacts/ContactProfile';
 import { EnrichmentStatus } from './contacts/EnrichmentStatus';
 import { Tooltip } from './Tooltip';
@@ -421,8 +422,22 @@ export function Contacts({ onSearchMail }: { onSearchMail?: (query: string) => v
     }
   };
 
+  /** Save the name the user typed for a contact (null: back to the one from mail). */
+  const handleRename = async (contactId: string, displayName: string | null): Promise<boolean> => {
+    try {
+      const result = await window.electronAPI.contacts.update(contactId, { displayName });
+      if (!result.success) return false;
+      const rename = (c: Contact): Contact => (c.id === contactId ? { ...c, displayName } : c);
+      setContacts((prev) => prev.map(rename));
+      setSelectedContact((prev) => prev && rename(prev));
+      return true;
+    } catch {
+      return false; // the field says so; main has logged why
+    }
+  };
+
   const handleDelete = async (contact: Contact) => {
-    if (!confirm(`Delete contact "${contact.name || contact.email}"?`)) {
+    if (!confirm(`Delete contact "${contact.displayName || contact.name || contact.email}"?`)) {
       return;
     }
 
@@ -652,9 +667,11 @@ export function Contacts({ onSearchMail }: { onSearchMail?: (query: string) => v
                 {/* Info */}
                 <div className="flex-1 min-w-0">
                   <div className="flex items-center gap-2">
-                    <h2 className="text-2xl font-semibold">
-                      {formatDisplayName(selectedContact)}
-                    </h2>
+                    <ContactNameField
+                      key={selectedContact.id}
+                      contact={selectedContact}
+                      onSave={(name) => handleRename(selectedContact.id, name)}
+                    />
                     <Tooltip content={selectedContact.isFavorite ? 'Remove from favorites' : 'Add to favorites'} delayMs={40}>
                       <button
                         onClick={() => handleToggleFavorite(selectedContact)}

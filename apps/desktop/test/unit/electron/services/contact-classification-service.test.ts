@@ -8,6 +8,7 @@ const h = vi.hoisted(() => ({
   identityError: false,
   evidence: new Map<object, Map<string, Record<string, boolean>>>(),
   notify: vi.fn(),
+  repair: vi.fn((_storages: readonly object[]) => 0),
 }));
 vi.mock('../../../../electron/shared', () => ({
   getMainWindow: () => ({ isDestroyed: () => false, webContents: { send: h.notify } }),
@@ -20,6 +21,7 @@ vi.mock('../../../../electron/services/accounts-registry', () => ({
     return h.identities.get(storage) ?? '';
   },
 }));
+vi.mock('../../../../electron/services/own-contact-names', () => ({ repairOwnContactNames: h.repair }));
 
 import { contactClassificationIdentities, refreshContactClassifications, startContactClassificationRefresh, stopContactClassificationRefresh } from '../../../../electron/services/contact-classification-service';
 
@@ -43,6 +45,7 @@ beforeEach(() => {
   h.identityError = false;
   h.evidence.clear();
   h.notify.mockClear();
+  h.repair.mockReset().mockReturnValue(0);
 });
 afterEach(() => {
   stopContactClassificationRefresh();
@@ -157,5 +160,22 @@ describe('shared contact classification refresh', () => {
     classify.mockReturnValue(0);
     expect(refreshContactClassifications(undefined, true)).toBe(0);
     expect(h.notify).toHaveBeenCalledTimes(1);
+  });
+
+  // Opening Contacts or typing in To lists contacts, which refreshes first: this
+  // is what corrects a wrong own name, so it must run even when the other half
+  // of the refresh fails, reach the window, and not run on every keystroke.
+  it('corrects the user\'s own names on each refresh, and tells Contacts only when one changed', () => {
+    account('a', 'me@one.example', 0);
+    refreshContactClassifications();
+    expect(h.repair).toHaveBeenCalledExactlyOnceWith([h.storages[0].storage]);
+    expect(h.notify).not.toHaveBeenCalled();
+    refreshContactClassifications();
+    expect(h.repair).toHaveBeenCalledTimes(1);
+
+    h.repair.mockReturnValue(1);
+    h.storages[0].storage = { getRepositories: () => { throw new Error('evidence unavailable'); } };
+    expect(refreshContactClassifications(undefined, true)).toBe(0);
+    expect(h.notify).toHaveBeenCalledExactlyOnceWith('contacts:updated');
   });
 });

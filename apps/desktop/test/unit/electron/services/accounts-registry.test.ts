@@ -78,6 +78,8 @@ import {
   markAccountRemoved,
   getRegistryActiveAccountId,
   listRegistryAccounts,
+  readOwnAddresses,
+  readOwnAddressNames,
   readRegistryAccounts,
   registerRekeyedAccount,
   registryAccountEmail,
@@ -801,6 +803,56 @@ describe('the active-account pointer', () => {
     dbState.fail.delete('meta-write');
     writeRegistryActiveAccountId(null);
     expect(getRegistryActiveAccountId()).toBeNull();
+  });
+});
+
+describe('readOwnAddresses / readOwnAddressNames', () => {
+  const settings = (value: string) => dbState.settings.set('sarvinbox-settings', value);
+
+  // Missing one means mail may name that address. The sign-in name counts only
+  // when it is an address; case and spaces must not hide a match.
+  it('lists every account by its address and its sign-in address, lowercased', () => {
+    upsertRegistryAccount(account({ email: ' A@Example.com ', imapConfig: { username: 'Login@Example.com' } }));
+    upsertRegistryAccount(account({ id: 'acct-b', email: 'b@example.com', imapConfig: { username: 'plain-login' } }));
+    upsertRegistryAccount(account({ id: 'acct-c', email: 'c@example.com', imapConfig: null }));
+    expect([...readOwnAddresses()]).toEqual(['a@example.com', 'login@example.com', 'b@example.com', 'c@example.com']);
+  });
+
+  // "Could not read" answered as "none" would let mail name the user again.
+  it('throws when the registry or the settings cannot be read', () => {
+    upsertRegistryAccount(account());
+    dbState.fail.add('select');
+    expect(() => readOwnAddresses()).toThrow();
+    expect(() => readOwnAddressNames()).toThrow();
+    dbState.fail.clear();
+    dbState.fail.add('settings');
+    expect(() => readOwnAddressNames()).toThrow();
+  });
+
+  // The account's own name is the more specific one; a shared mailbox must not
+  // wear one person's name.
+  it('prefers the account name, then the Full Name from Settings, and gives a shared mailbox neither', () => {
+    settings(JSON.stringify({ profileName: ' Asha Rao ' }));
+    upsertRegistryAccount(account({ name: 'Asha at Work' }));
+    upsertRegistryAccount(account({ id: 'acct-b', email: 'b@example.com', imapConfig: null }));
+    upsertRegistryAccount(account({ id: 'acct-c', email: 'support@example.com', imapConfig: null }));
+    expect([...readOwnAddressNames()]).toEqual([
+      ['a@example.com', 'Asha at Work'], ['b@example.com', 'Asha Rao'], ['support@example.com', null],
+    ]);
+  });
+
+  // The same address on two servers: a later nameless row must not erase the name.
+  it('keeps the name when the same address is configured twice', () => {
+    upsertRegistryAccount(account({ name: 'Asha' }));
+    upsertRegistryAccount(account({ id: 'acct-b', imapConfig: null }));
+    expect([...readOwnAddressNames()]).toEqual([['a@example.com', 'Asha']]);
+  });
+
+  // No usable Full Name means "no name", never the text "undefined" or a crash.
+  it.each([undefined, '{broken', 'null', '{}', '{"profileName":"  "}', '{"profileName":7}'])('has no name when Settings holds %j', (value) => {
+    if (value !== undefined) settings(value);
+    upsertRegistryAccount(account());
+    expect(readOwnAddressNames().get('a@example.com')).toBeNull();
   });
 });
 

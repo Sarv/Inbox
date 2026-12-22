@@ -10,6 +10,7 @@ import {
   type EmailRecord,
   type ContactEnrichmentReview,
   contactNameForAddress,
+  failedAuthentication,
   isRoleAddress,
   parseAddressList,
   PUBLIC_DOMAINS,
@@ -46,6 +47,16 @@ const INCOMPLETE_PROFILE = `(${profileField('fullName')} = '' OR ${profileField(
 
 /** Provenance account id used when a storage was opened with no account. */
 const UNKNOWN_ACCOUNT = 'unknown-account';
+
+/** A storage opened with no account registry behind it (tests, tools) owns no address. */
+const NO_ADDRESSES: ReadonlySet<string> = new Set();
+
+/**
+ * How many pages of a sender's mail {@link ContactRepository.getRecentInboundEmails}
+ * reads past messages that failed authentication. A bound, so an address forged
+ * thousands of times cannot make one contact's review read them all.
+ */
+const MAX_INBOUND_PAGES = 5;
 
 /**
  * The ONLY fields {@link ContactRepository.update} may write (CASA 3.1.4).
@@ -202,9 +213,34 @@ export class ContactRepository extends BaseRepository {
    *   default rather than a required argument because a storage opened with no
    *   account behind it (the seeding script, the test fixtures) still has to
    *   work — it just cannot say whose contacts these are.
+   * @param ownAddresses  the addresses of EVERY configured account (the
+   *   directory is shared), lowercased. THROWS when they cannot be read: "I do
+   *   not know which addresses are ours" must never read as "none of them are".
    */
-  constructor(getDb: DatabaseAccessor, private readonly accountKey: () => string = () => UNKNOWN_ACCOUNT) {
+  constructor(
+    getDb: DatabaseAccessor,
+    private readonly accountKey: () => string = () => UNKNOWN_ACCOUNT,
+    private readonly ownAddresses: () => ReadonlySet<string> = () => NO_ADDRESSES,
+  ) {
     super(getDb);
+  }
+
+  /**
+   * Whether a name read out of mail (a From or To header, a signature) may name
+   * `address`. Never one of the user's own addresses: anyone can write a From
+   * naming it, and the first name seen for an address is the one kept, so one
+   * forged message once showed the user to themselves as "American Express".
+   * Their own name comes from {@link repairOwnNames}.
+   *
+   * Unknown ownership answers no as well. That costs nothing lasting: a contact
+   * left nameless takes its name from the next message.
+   */
+  private mailMayName(address: string): boolean {
+    try {
+      return !this.ownAddresses().has(this.normalizeEmailKey(address));
+    } catch {
+      return false; // the registry's reader reports it: see own-contact-names.ts
+    }
   }
 
   /**
@@ -279,7 +315,7 @@ export class ContactRepository extends BaseRepository {
         updates.emailCount = (existing.emailCount || 0) + 1;
       }
 
-      if (contact.name && !existing.name) {
+      if (contact.name && !existing.name && this.mailMayName(contact.email)) {
         updates.name = contact.name;
       }
       if (contact.sentCount !== undefined) {
@@ -302,7 +338,7 @@ export class ContactRepository extends BaseRepository {
       const newContact: ContactRecord = {
         id: randomUUID(),
         email: this.normalizeEmailKey(contact.email),
-        name: contact.name || null,
+        name: contact.name && this.mailMayName(contact.email) ? contact.name : null,
         displayName: contact.displayName || null,
         avatarUrl: contact.avatarUrl || null,
         avatarStatus: contact.avatarStatus ?? null,
@@ -451,7 +487,9 @@ export class ContactRepository extends BaseRepository {
       sql = `SELECT * FROM ${CONTACTS}`;
       sql += where;
       params.push(...filterParams);
-      sql += ` ORDER BY ${sortColumn} ${sortDirection}`;
+      // By the name on screen: the one the user typed, else the one from mail.
+      const sortKey = sortColumn === 'name' ? "COALESCE(NULLIF(display_name, ''), name)" : sortColumn;
+      sql += ` ORDER BY ${sortKey} ${sortDirection}`;
     }
 
     sql += ' LIMIT ? OFFSET ?';
@@ -576,7 +614,10 @@ export class ContactRepository extends BaseRepository {
 
     if (direction === 'received') {
       if (email.fromAddress) {
-        contacts.push({ email: email.fromAddress, name: email.fromName, direction: 'received' });
+        // A From that failed authentication may be someone else's: it still
+        // counts as mail from the address, but it does not get to name it.
+        const name = failedAuthentication(email.authStatus) ? null : email.fromName;
+        contacts.push({ email: email.fromAddress, name, direction: 'received' });
       }
     } else {
       // M4 fix: rely solely on the display name that parseAddressList extracts
@@ -610,6 +651,39 @@ export class ContactRepository extends BaseRepository {
         receivedCount: contact.direction === 'received' ? 1 : 0,
       });
     }
+  }
+
+  /**
+   * Give each of the user's own addresses its owner's name, or none, replacing
+   * whatever mail once called it. Returns how many contacts changed.
+   *
+   * `own` maps every configured account's address (lowercased) to the name the
+   * user gave themselves, null when they gave none. Rows that already agree are
+   * not written, so running it again changes nothing. A name the user typed
+   * (`display_name`, or a profile they saved) is never touched, and an address
+   * with no contact row does not get one.
+   */
+  repairOwnNames(own: ReadonlyMap<string, string | null>): number {
+    const write = this.db.prepare(
+      `UPDATE ${CONTACTS} SET name = ?, enrichment = ?, updated_at = ? WHERE id = ?`
+    );
+    let repaired = 0;
+    this.db.transaction(() => {
+      for (const [address, ownName] of own) {
+        const contact = this.getByEmailSync(address);
+        if (!contact) continue;
+        // The profile's full name stands in wherever the name is missing, so a
+        // wrong one there would come straight back on screen.
+        const profile = contact.enrichment ?? null;
+        const profileIsWrong = contact.enrichmentSource !== 'user'
+          && !!profile?.fullName && profile.fullName !== ownName;
+        if ((contact.name || null) === ownName && !profileIsWrong) continue;
+        const enrichment = profileIsWrong ? { ...profile, fullName: ownName } : profile;
+        write.run(ownName, enrichment ? JSON.stringify(enrichment) : null, this.now(), contact.id);
+        repaired += 1;
+      }
+    })();
+    return repaired;
   }
 
   // ========== Sender Stats Operations ==========
@@ -1298,6 +1372,10 @@ export class ContactRepository extends BaseRepository {
         if (contact.enrichment?.personalPhone) enrichment.personalPhone = contact.enrichment.personalPhone;
         if (contact.enrichment?.companyPhone) enrichment.companyPhone = contact.enrichment.companyPhone;
       }
+      // A signature is mail text too: it never names one of the user's own
+      // addresses. What the row says already stands (repairOwnNames keeps it).
+      const mayName = input.source === 'user' || this.mailMayName(contact.email);
+      if (!mayName) enrichment.fullName = contact.enrichment?.fullName ?? null;
       // Human-staffed role mailboxes carry signatures, but never person identity.
       const isRole = isRoleAddress(contact.email);
       const newMobile = isRole ? null : (preserveUser || olderRecovery ? contact.mobileE164 ?? null : input.mobileE164 ?? contact.mobileE164 ?? null);
@@ -1408,7 +1486,7 @@ export class ContactRepository extends BaseRepository {
         currentName.toLowerCase() === localPart ||
         currentName.toLowerCase() === this.normalizeEmailKey(contact.email);
       const signatureName = (enrichment.fullName || '').trim();
-      const newName = nameIsPlaceholder && signatureName ? signatureName : null;
+      const newName = mayName && nameIsPlaceholder && signatureName ? signatureName : null;
 
       this.db.prepare(`
         UPDATE ${CONTACTS} SET
@@ -1576,19 +1654,30 @@ export class ContactRepository extends BaseRepository {
    * Recent received emails from a contact, used as the LLM enrichment
    * source. Returns raw EmailRecord shape so the caller can feed
    * subject/body/html into signature regexing.
+   *
+   * Mail that FAILED sender authentication is left out: it may be someone else
+   * writing as this address, and its signature would put their name and phone
+   * numbers on the contact.
    */
   async getRecentInboundEmails(email: string, limit = 20, bodyReadyOnly = false): Promise<EmailRecord[]> {
-    const rows = this.db.prepare(`
+    const page = this.db.prepare(`
       SELECT ${this.emailSelect()} FROM emails
       WHERE LOWER(from_address) = LOWER(?)
       ${bodyReadyOnly ? `AND ${hasBodyClause('emails', this.bodyLengthsReady())}` : ''}
       ORDER BY date DESC
-      LIMIT ?
-    `).all(email, limit) as any[];
+      LIMIT ? OFFSET ?
+    `);
+    const usable: any[] = [];
+    // One page is all it takes unless some of it failed authentication.
+    for (let read = 0; read < MAX_INBOUND_PAGES && usable.length < limit; read += 1) {
+      const rows = page.all(email, limit, read * limit) as any[];
+      usable.push(...rows.filter((row) => !failedAuthentication(row.auth_status)));
+      if (rows.length < limit) break;
+    }
     // Delegate row→record conversion to storage-level helper by returning
     // the shape the AgentRepository already consumes. Callers accept the
     // raw row via an "as EmailRecord" when they only need a few fields.
-    return rows as unknown as EmailRecord[];
+    return usable.slice(0, limit) as unknown as EmailRecord[];
   }
 
   /**

@@ -4,6 +4,7 @@ import { getMainWindow } from '../shared';
 
 import { openAccountStorages } from './account-target';
 import { listRegistryAccounts, resolveAccountEmail } from './accounts-registry';
+import { repairOwnContactNames } from './own-contact-names';
 
 const logger = createLogger('contact-classification');
 const refreshed = new WeakMap<object, { at: number; identities: string }>();
@@ -57,6 +58,8 @@ export function refreshContactClassifications(fallback?: string, force = false):
     const previous = refreshed.get(storage);
     return previous?.identities === key && now - previous.at < REFRESH_INTERVAL_MS;
   })) return 0;
+  // Before the evidence, which can fail on its own: the two are unrelated.
+  if (repairOwnContactNames(accounts.map(({ storage }) => storage)) > 0) notifyContactsUpdated();
   const evidence = new Map<string, Record<string, boolean>>();
   // Read every account BEFORE committing to the shared directory. Otherwise a
   // mailbox with no mail for this contact can erase another account's evidence.
@@ -83,11 +86,13 @@ export function refreshContactClassifications(fallback?: string, force = false):
       logger.warn('Could not refresh contact relationships:', (error as Error).message);
     }
   }
-  if (changed > 0) {
-    try {
-      const window = getMainWindow();
-      if (window && !window.isDestroyed()) window.webContents.send('contacts:updated');
-    } catch { /* the window may have closed after the database update */ }
-  }
+  if (changed > 0) notifyContactsUpdated();
   return changed;
+}
+
+function notifyContactsUpdated(): void {
+  try {
+    const window = getMainWindow();
+    if (window && !window.isDestroyed()) window.webContents.send('contacts:updated');
+  } catch { /* the window may have closed after the database update */ }
 }

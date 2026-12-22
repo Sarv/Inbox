@@ -15,13 +15,13 @@
 import { existsSync, unlinkSync } from 'fs';
 import { join } from 'path';
 
-import { accountLogLabel, accountIdFor, oauthImapPreset, createLogger, UserFacingError, type OAuthProviderId } from '@sarvinbox/core';
+import { accountLogLabel, accountIdFor, oauthImapPreset, createLogger, isRoleAddress, UserFacingError, type OAuthProviderId } from '@sarvinbox/core';
 import { app } from 'electron';
 
 import { getAccountIdForStorage } from '../shared';
 
 import { loadPrimaryAccountId } from './accounts-runtime';
-import { getCoreDb, getMeta, readMeta, setMeta, writeMeta, coreDbExists, hasBlob } from './core-db';
+import { getCoreDb, getMeta, readAppSetting, readMeta, setMeta, writeMeta, coreDbExists, hasBlob } from './core-db';
 import { loadImapAccount } from './imap-account-store';
 import { loadAccounts as loadOAuthAccounts } from './oauth-token-store';
 
@@ -482,6 +482,57 @@ export function rekeySourceAccount(oldId: string, newId: string): RekeyRows {
  */
 export function registerRekeyedAccount(source: RegistryAccount, newId: string): void {
   writeRegistryRow({ ...source, id: newId });
+}
+
+/** The address-shaped names a registry row signs in or sends as, lowercased. */
+function addressesOf(account: RegistryAccount): string[] {
+  return [account.email, account.imapConfig?.username]
+    .filter((value): value is string => typeof value === 'string' && value.includes('@'))
+    .map((value) => value.trim().toLowerCase());
+}
+
+/**
+ * The addresses of EVERY configured account, lowercased. THROWS when the
+ * registry cannot be read: the contact directory asks this before letting mail
+ * name an address, and "could not find out" must not answer "not ours".
+ */
+export function readOwnAddresses(): Set<string> {
+  return new Set(readRegistryAccounts().flatMap(addressesOf));
+}
+
+/**
+ * The name the user gave themselves in Settings (Profile Information, Full
+ * Name), or null. THROWS when the settings cannot be read; a saved blob that
+ * will not parse holds no name.
+ */
+function readProfileName(): string | null {
+  const raw = readAppSetting('sarvinbox-settings');
+  if (!raw) return null;
+  try {
+    const name = (JSON.parse(raw) as { profileName?: unknown } | null)?.profileName;
+    return typeof name === 'string' && name.trim() ? name.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Every own address with the name its contact should carry: the account's own
+ * name, else the user's Full Name from Settings, else null (no name). A shared
+ * mailbox (support@, info@) does not get the person's name. THROWS when the
+ * registry or the settings cannot be read, so a caller that rewrites contacts
+ * from this changes nothing then.
+ */
+export function readOwnAddressNames(): Map<string, string | null> {
+  const profileName = readProfileName();
+  const own = new Map<string, string | null>();
+  for (const account of readRegistryAccounts()) {
+    for (const address of addressesOf(account)) {
+      const name = account.name?.trim() || (isRoleAddress(address) ? null : profileName);
+      own.set(address, own.get(address) ?? name);
+    }
+  }
+  return own;
 }
 
 export interface AccountIdentity { email: string; name: string; aliases: string[] }
