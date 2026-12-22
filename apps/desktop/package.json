@@ -104,7 +104,7 @@
     "electron": "44.9.3",
     "electron-builder": "^26.17.0",
     "happy-dom": "^21.0.4",
-    "parse5": "^8.0.1",
+    "parse5": "^8.1.1",
     "semver": "^7.7.3",
     "tailwindcss": "^3.4.1",
     "typescript": "^6.0.0",
