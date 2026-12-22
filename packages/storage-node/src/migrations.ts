@@ -6,6 +6,7 @@ import { basename, join } from 'path';
 
 import {
   logger,
+  accountLogLabel,
   isRoleAddress,
   isNoReplyAddress,
   contactNameForAddress,
@@ -2708,7 +2709,7 @@ export const unifiedContactDirectory: Migration = {
     ).n;
     logger.info(
       `Unified contact directory (v77): adopted ${localCount} contacts from account ` +
-      `${accountKey}; directory now holds ${directoryCount}`,
+      `${accountLogLabel(accountKey)}; directory now holds ${directoryCount}`,
     );
   },
 

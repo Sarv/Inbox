@@ -361,6 +361,7 @@ export function registerSyncHandlers(): void {
   const registerIdleBridges = (accountId: string | null, engine: any): void => {
     const key = accountId ?? '__active__';
     const tag = accountId ?? undefined; // undefined → renderer treats as the active account
+    const logLabel = accountId ? accountLogLabel(accountId) : '(active)';
     const prev = idleBridgesByAccount.get(key);
     if (prev) {
       for (const { event, handler } of prev.listeners) prev.engine.removeListener(event, handler);
@@ -368,7 +369,7 @@ export function registerSyncHandlers(): void {
     // Resolve the live window at send-time via sendToWindow — these listeners
     // outlive a renderer reload; a captured window would point at the destroyed one.
     const bridge = (type: 'new' | 'flagsChanged' | 'deleted') => (emailId: string, folderPath: string) => {
-      noteIdleEvent(`${type} account=${tag ?? '(active)'} folder=${folderPath}`);
+      noteIdleEvent(`${type} account=${logLabel} folder=${folderLogLabel(folderPath)}`);
       sendToWindow('idle:event', { type, emailId, folderPath, accountId: tag });
     };
     const onNewEmail = bridge('new');

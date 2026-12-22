@@ -1,4 +1,4 @@
-import { getLogLevel, OAuthError, setLogLevel, setLogSink, TimeoutError } from '@sarvinbox/core';
+import { accountLogLabel, folderLogLabel, getLogLevel, OAuthError, setLogLevel, setLogSink, TimeoutError } from '@sarvinbox/core';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 // CASA 6.2.1 in sync-handlers.ts: a failed connect, probe or sync answers what
@@ -361,5 +361,36 @@ describe('the other imap:* channels — a failure answers the channel\'s sentenc
     expect(answer).not.toHaveProperty('timedOut');
     expect(h.engine.stopSync).not.toHaveBeenCalled();
     expect(answer).toMatchObject({ success: false, code: 'NETWORK_TIMEOUT' });
+  });
+});
+
+describe('the summary of mail events the server pushed', () => {
+  // Breaks: every new mail, flag change and deletion writes the account's id
+  // (it spells out the owner's address) and the name the user gave the folder
+  // to app.log again. The line is built in a counter, so the guard that reads
+  // log calls (mail-text-log-guard.test.ts) cannot see it.
+  it('names the account and the folder by their labels, and still tells the window which they are', async () => {
+    const id = `acct-jane-${SENTINEL}-example-org--mail-example-org`;
+    const folder = `Clients/${SENTINEL} Ltd`;
+    h.current = id;
+    h.engine.isConnected.mockReturnValue(true);
+    vi.useFakeTimers();
+    try {
+      await call('imap:startIdle', 'INBOX');
+      const onNewEmail = h.engine.on.mock.calls.find(([event]) => event === 'new-email')?.[1] as (emailId: string, path: string) => void;
+      expect(onNewEmail).toBeDefined();
+      onNewEmail('e1', folder);
+      onNewEmail('e2', 'INBOX');
+      vi.advanceTimersByTime(1_000);
+    } finally {
+      vi.useRealTimers();
+    }
+
+    const summary = logs.containing('[IDLE] events:');
+    expect(summary).toHaveLength(1);
+    expect(summary[0]).toContain(`account=${accountLogLabel(id)}`);
+    expect(summary[0]).toContain(`folder=${folderLogLabel(folder)}`);
+    expect(summary[0]).toContain('folder=INBOX');
+    expectNothingQuoted(null, logs);
   });
 });

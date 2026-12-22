@@ -67,10 +67,11 @@ const METADATA_CALLS = new Set([
   'accountLogLabel', 'oauthSignInLogLabel', 'hostForLog',
 ]);
 
-/** The names our code gives an address or a mail login (which is an address). */
+/** The names our code gives an address, a mail login (which is an address) or an account id (which spells one out). */
 const ADDRESS_NAMES = [
   'email', 'username', 'userEmail', 'accountEmail', 'emailAddress', 'senderEmail', 'ownerEmail', 'loginEmail',
   'fromAddress', 'from_address',
+  'accountId', 'activeAccountId', 'targetAccountId', 'accountKey', 'acctId',
 ];
 
 /** Every folder whose code writes to app.log, from {@link DESKTOP}. */
@@ -179,7 +180,8 @@ describe('no log call anywhere prints an address', () => {
     .filter((name) => /\.tsx?$/.test(name) && !/\.(test|d)\.tsx?$/.test(name))
     .map((name) => resolve(DESKTOP, root, name)));
 
-  // Breaks: a startup, connect or notification line writes the user's address
+  // Breaks: a startup, connect or notification line writes the user's address,
+  // or their account id (`acct-<local part>-<domain>--<host>`),
   // (or a sender's) to app.log again, in the clear, on every launch. The user
   // attaches that file to bug reports, and the 1.5.4 notes and the security
   // assessment say no such line exists. The account's label is accountLogLabel.
@@ -250,8 +252,9 @@ describe('the guard itself', () => {
       "console.log('[App] IMAP Config:', imapConfig ? { host: imapConfig.host, username: imapConfig.username } : 'null');",
       'this.logger.trace(`from=${m.fromAddress}`);',
       "log.info(`registered for ${account.email}`);",
+      'logger.info(`adopted for ${accountKey}`, m.accountId);',
     ].join('\n');
-    expect(findMailTextInLogCalls('bad.ts', source, ADDRESS_NAMES, { fieldsCarry: false })).toHaveLength(4);
+    expect(findMailTextInLogCalls('bad.ts', source, ADDRESS_NAMES, { fieldsCarry: false })).toHaveLength(5);
     const ok = "log.info(`${userEmail ? 'known' : 'not known yet'} ${accountLogLabel(account.email)} ${email.id}`, { email: 1 });";
     expect(findMailTextInLogCalls('ok.ts', ok, ADDRESS_NAMES, { fieldsCarry: false })).toEqual([]);
   });
