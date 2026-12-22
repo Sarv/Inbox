@@ -52,13 +52,15 @@ vi.mock('../../../../electron/services/accounts-registry', () => {
   };
 });
 vi.mock('../../../../electron/services/assistant-attachment-reader', () => ({ readAssistantAttachment: vi.fn() }));
-vi.mock('../../../../electron/services/assistant-mailbox-download', () => ({ fetchAssistantMessageBody: vi.fn() }));
+vi.mock('../../../../electron/services/assistant-mailbox-download', () => ({ fetchAssistantMessageBody: vi.fn(), ensureAssistantMailboxConnection: vi.fn() }));
 vi.mock('../../../../electron/services/inbox-assistant-history', () => ({ inboxAssistantHistory: { read: vi.fn(), write: vi.fn() } }));
 // Only the provider call is replaced. The module's constants (the system prompt
 // the handler must send) stay real, so the test below can check the real one.
 vi.mock('../../../../electron/services/inbox-assistant-usage', async importOriginal => ({
   ...await importOriginal<typeof import('../../../../electron/services/inbox-assistant-usage')>(), callInboxAssistantAI: vi.fn(),
 }));
+vi.mock('../../../../electron/services/local-calendar-service', () => ({ getLocalCalendarService: vi.fn() }));
+vi.mock('../../../../electron/services/local-calendar-invitations', () => ({ getLocalCalendarInvitationService: vi.fn() }));
 vi.mock('../../../../electron/services/unified-pipeline-service', () => ({ getPipelineAIConfig: vi.fn() }));
 vi.mock('../../../../electron/services/inbox-assistant-service', () => ({
   InboxAssistantService: class {
@@ -82,9 +84,12 @@ vi.mock('../../../../electron/services/inbox-assistant-service', () => ({
 import { captureLogs, type CapturedLogs } from '../../../../../../packages/core/src/test-support/log-capture';
 import { registerInboxAssistantHandlers } from '../../../../electron/ipc/inbox-assistant-handlers';
 import { fetchAssistantMessageBody } from '../../../../electron/services/assistant-mailbox-download';
+import { searchAssistantServer } from '../../../../electron/services/assistant-server-search';
 import { INBOX_AGENT_FAILURE_MESSAGE } from '../../../../electron/services/inbox-assistant-failure';
 import type { InboxAssistantServiceDeps } from '../../../../electron/services/inbox-assistant-service';
 import { callInboxAssistantAI, INBOX_ASSISTANT_SYSTEM_PROMPT } from '../../../../electron/services/inbox-assistant-usage';
+import { getLocalCalendarInvitationService } from '../../../../electron/services/local-calendar-invitations';
+import { getLocalCalendarService } from '../../../../electron/services/local-calendar-service';
 import { getPipelineAIConfig } from '../../../../electron/services/unified-pipeline-service';
 import type { InboxAssistantActivity } from '../../../../src/types/inbox-assistant';
 
@@ -184,6 +189,23 @@ describe('Inbox Agent trusted IPC and source ownership', () => {
     })).digest('hex');
     expect(identity).toMatch(/^[a-f0-9]{64}$/);
     expect(identity).not.toBe(unkeyed('letmein'));
+  });
+
+  // Breaks: the agent is never offered the mail server, so older mail stays out of reach.
+  it('lets the agent search the mail server', () => {
+    expect(h.serviceDeps.searchServer).toBe(searchAssistantServer);
+  });
+
+  // Breaks: the agent answers "when is my next meeting" from mail alone.
+  it('lets the agent read the calendar events that came from mail', () => {
+    const event = { id: 'e1', title: 'Sync', location: '', allDay: false, status: 'tentative' };
+    const occurrences = [{ eventId: 'e1', startMs: 1, endMs: 2, event }, { eventId: 'private', startMs: 1, endMs: 2, event: { ...event, title: 'Doctor' } }];
+    const snapshot = vi.fn(() => ({ occurrences }));
+    vi.mocked(getLocalCalendarService).mockReturnValue({ snapshot } as never);
+    vi.mocked(getLocalCalendarInvitationService).mockReturnValue({ eventSources: () => new Map([['e1', { accountId: 'sales-account', emailId: 'm1', organizer: 'a@b.example', response: 'needs-action' }]]) } as never);
+    const range = { startMs: 0, endMs: 10 };
+    expect(h.serviceDeps.calendarEvents!(range)).toEqual([expect.objectContaining({ title: 'Sync', emailId: 'm1' })]);
+    expect(snapshot).toHaveBeenCalledExactlyOnceWith(range);
   });
 
   it('downloads the original when research identifies an incomplete nonempty preview', async () => {

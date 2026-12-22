@@ -413,7 +413,14 @@ describe('Inbox Agent grounded-fact verification', () => {
   it('requires each cited source to have its own exact supporting excerpt', () => {
     const result = verify([{ text: 'The quotation changed.', sourceIds: ['S1', 'S2'], quotes: [{ sourceId: 'S1', text: firstQuote.text }] }], [firstQuote, latestQuote]);
     expect(result.facts).toEqual([]);
-    expect(result.rejectedFacts).toEqual([{ index: 1, reason: 'missing_exact_quote' }]);
+    expect(result.rejectedFacts).toEqual([{ index: 1, reason: 'missing_exact_quote', quote: { check: 'no_quote', sourceId: 'S2' } }]);
+  });
+
+  // Breaks: a quote credited to the wrong email is reported as text that exists nowhere, so the repair cannot fix the id.
+  it('names the source that does hold a quote credited to another', () => {
+    const result = verify([fact('The quotation changed.', 'S1', latestQuote.text)], [firstQuote, latestQuote]);
+    expect(result.facts).toEqual([]);
+    expect(result.rejectedFacts).toEqual([{ index: 1, reason: 'missing_exact_quote', quote: { check: 'other_source', sourceId: 'S1', foundIn: 'S2' } }]);
   });
 
   // Breaks: an invented amount is kept because its source id is real.
@@ -423,7 +430,8 @@ describe('Inbox Agent grounded-fact verification', () => {
       fact('The quotation is INR 500,000.', 'S2', latestQuote.text),
     ], [latestQuote]);
     expect(result.facts).toEqual([]);
-    expect(result.rejectedFacts).toEqual([{ index: 1, reason: 'missing_exact_quote' }, { index: 2, reason: 'unsupported_number_or_currency' }]);
+    // Since 2026-12-22 a number refusal also names the check that refused (here the amount).
+    expect(result.rejectedFacts).toEqual([{ index: 1, reason: 'missing_exact_quote', quote: { check: 'not_found', sourceId: 'S2' } }, { index: 2, reason: 'unsupported_number_or_currency', check: 'amount' }]);
   });
 
   // Breaks: a changed tax rate, reference or currency is accepted as long as the quote is real.
@@ -648,7 +656,7 @@ describe('Inbox Agent grounded-fact verification', () => {
     expect(inboxAssistantEvidenceText(source)).not.toContain('Hidden price');
     const result = verify([fact('The quote is INR 999999.', 'S1', 'Hidden price INR 999999.')], [source]);
     expect(result.facts).toEqual([]);
-    expect(result.rejectedFacts).toEqual([{ index: 1, reason: 'missing_exact_quote' }]);
+    expect(result.rejectedFacts).toEqual([{ index: 1, reason: 'missing_exact_quote', quote: { check: 'not_found', sourceId: 'S1' } }]);
   });
 });
 
@@ -680,5 +688,100 @@ describe('diagnostics helpers for model replies', () => {
   // so the evaluation measures truncation the app would not have.
   it('defines the output limits once', () => {
     expect(INBOX_ASSISTANT_OUTPUT_TOKENS).toEqual({ plan: 1_600 });
+  });
+});
+
+describe('times and dates the way calendars and booking pages write them', () => {
+  const booking = makeSource({ id: 'S1', subject: 'Booking confirmed', date: Date.UTC(2026, 11, 17, 5, 30) / 1_000,
+    text: 'Monday Dec 21 \u22c5 3:30 \u2013 3:50pm (India Standard Time - Kolkata). Lunch 11:30 - 12:30pm.' });
+  const quote = 'Monday Dec 21 \u22c5 3:30 \u2013 3:50pm (India Standard Time - Kolkata)';
+  const lunch = 'Lunch 11:30 - 12:30pm';
+  const check = (text: string, quoted = quote) => {
+    const result = verify([fact(text, 'S1', quoted)], [booking]);
+    return result.facts.length ? 'kept' : result.rejectedFacts[0]!.check ?? result.rejectedFacts[0]!.reason;
+  };
+
+  // Breaks: "3:30 – 3:50pm" is read as 3:30 in the morning, so a correct
+  // "3:30 PM" is refused (2026-12-22 dev re-test).
+  it('reads the first time of a range with the am/pm of the second', () => {
+    expect(check('It runs from 3:30 PM to 3:50 PM.')).toBe('kept');
+    expect(check('It runs from 15:30 to 15:50.')).toBe('kept');
+    expect(check('Lunch is from 11:30 AM to 12:30 PM.', lunch)).toBe('kept');
+  });
+
+  // Breaks: the range rule accepts a time the email does not state.
+  it('still refuses a time the range does not state', () => {
+    expect(check('It starts at 4:30 PM.')).toBe('clock');
+    expect(check('Lunch starts at 11:30 PM.', lunch)).toBe('clock');
+    expect(check('It ends at 3:50 AM.')).toBe('clock');
+  });
+
+  // Breaks: "December 21, 2026" is refused because the email, sent days
+  // before, wrote "Monday Dec 21" with no year (2026-12-22 dev re-test).
+  it('accepts the year the email means for a month and day it wrote without one', () => {
+    expect(check('The meeting is on December 21, 2026.')).toBe('kept');
+    expect(check('The meeting is on 21st December 2026.')).toBe('kept');
+  });
+
+  // Breaks: any year, or a year for a day the quote never names, is accepted.
+  it('refuses another year, or a year for a day the quote does not name', () => {
+    expect(check('The meeting is on December 21, 2027.')).toBe('year');
+    expect(check('The meeting is on December 22, 2026.')).toBe('number');
+    expect(check('The meeting is in 2026.')).toBe('year');
+    // Mail sent in June meant no December of an adjacent year.
+    const far = { ...booking, date: Date.UTC(2026, 5, 1) / 1_000 };
+    expect(verify([fact('The meeting is on December 21, 2026.', 'S1', quote)], [far]).rejectedFacts[0]?.check).toBe('year');
+  });
+
+  // Breaks: a date that already carries its year is checked against the year it carries.
+  it('keeps checking a year the quote does write', () => {
+    const dated = makeSource({ id: 'S1', date: Date.UTC(2026, 11, 17) / 1_000, text: 'Monday Dec 21, 2025 at 3:30pm.' });
+    expect(verify([fact('It is on December 21, 2026.', 'S1', 'Monday Dec 21, 2025 at 3:30pm')], [dated]).rejectedFacts[0]?.check).toBe('year');
+  });
+});
+
+describe('a quote copied with plain punctuation for typographic marks', () => {
+  const calendar = makeSource({ id: 'S1', date: Date.UTC(2026, 11, 3) / 1_000,
+    text: 'Chat with Kevin | Anthropic\nMonday Dec 7, 2026 \u22c5 5:35pm \u2013 5:55pm\nIndia Standard Time - Kolkata\nIt\u2019s on \u201cGoogle Meet\u201d.' });
+  const kept = (quoted: string, text = 'The chat was on Monday, December 7, 2026, from 5:35 PM to 5:55 PM.') =>
+    verify([fact(text, 'S1', quoted)], [calendar]);
+
+  // Breaks: the 2026-12-22 dev re-test ("last meeting with Anthropic"). The
+  // agent quoted Google Calendar's "Monday Dec 7, 2026 ⋅ 5:35pm – 5:55pm" back
+  // with "·" and "-", the exact-quote check refused it, the repair made the
+  // same swap, and the answer said no time at all.
+  it('accepts a dot, dash or quote mark written in its plain form', () => {
+    expect(kept('Monday Dec 7, 2026 \u00b7 5:35pm - 5:55pm').facts).toHaveLength(1);
+    expect(kept('Monday Dec 7, 2026 \u2022 5:35pm \u2014 5:55pm').facts).toHaveLength(1);
+    expect(kept('Monday Dec 7, 2026 \u22c5 5:35pm \u2013 5:55pm').facts).toHaveLength(1);
+    expect(kept('It\'s on "Google Meet"', 'The chat is on Google Meet.').facts).toHaveLength(1);
+    // An invisible character in the copy is not a different line either.
+    expect(kept('Monday Dec 7, 2026 \u22c5 5:35\u200bpm \u2013 5:55pm').facts).toHaveLength(1);
+    // The quote is kept as the model wrote it.
+    expect(kept('Monday Dec 7, 2026 \u00b7 5:35pm - 5:55pm').facts[0]!.quotes[0]!.text).toBe('Monday Dec 7, 2026 \u00b7 5:35pm - 5:55pm');
+  });
+
+  // Breaks: folding punctuation lets a quote change a letter, a digit or drop
+  // a mark the source does not have, so an invented line passes as a quote.
+  it('still refuses a quote that differs in anything but those marks', () => {
+    expect(kept('Monday Dec 8, 2026 \u00b7 5:35pm - 5:55pm').rejectedFacts[0]?.reason).toBe('missing_exact_quote');
+    expect(kept('Tuesday Dec 7, 2026 \u00b7 5:35pm - 5:55pm').rejectedFacts[0]?.reason).toBe('missing_exact_quote');
+    expect(kept('Monday Dec 7, 2026 5:35pm - 5:55pm').rejectedFacts[0]?.reason).toBe('missing_exact_quote');
+    expect(kept('Monday Dec 7, 2026 \u00b7 5:35pm / 5:55pm').rejectedFacts[0]?.reason).toBe('missing_exact_quote');
+    // A time the folded quote does not state is still the clock check's to refuse.
+    expect(kept('Monday Dec 7, 2026 \u00b7 5:35pm - 5:55pm', 'The chat started at 6:35 PM.').rejectedFacts[0]?.check).toBe('clock');
+  });
+});
+
+describe('a time written the other way round', () => {
+  // Breaks: "15:30" for "3:30pm" (or the reverse) passes the clock check and
+  // is then refused anyway, digit by digit, as numbers the quote lacks.
+  it('accepts a 24-hour time for a 12-hour one and back, and nothing else', () => {
+    const twelve = makeSource({ id: 'S1', text: 'The call starts at 3:30pm.' });
+    const twentyFour = makeSource({ id: 'S1', text: 'The call starts at 15:30.' });
+    expect(verify([fact('It starts at 15:30.', 'S1', 'The call starts at 3:30pm')], [twelve]).facts).toHaveLength(1);
+    expect(verify([fact('It starts at 3:30 PM.', 'S1', 'The call starts at 15:30')], [twentyFour]).facts).toHaveLength(1);
+    expect(verify([fact('It starts at 16:30.', 'S1', 'The call starts at 3:30pm')], [twelve]).rejectedFacts[0]?.check).toBe('clock');
+    expect(verify([fact('It starts at 15:30 for 45 minutes.', 'S1', 'The call starts at 3:30pm')], [twelve]).rejectedFacts[0]?.check).toBe('number');
   });
 });

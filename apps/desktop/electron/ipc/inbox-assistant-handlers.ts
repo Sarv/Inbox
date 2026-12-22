@@ -8,9 +8,11 @@ import { requireAccountStorage, resolveNamedOrActiveAccountTarget } from '../ser
 import { readRegistryAccounts, resolveAccountIdentity } from '../services/accounts-registry';
 import { forgetAiActions, recordAiActions } from '../services/ai-action-record';
 import { readAssistantAttachment } from '../services/assistant-attachment-reader';
+import { assistantCalendarEvents } from '../services/assistant-calendar-events';
 import { changeAssistantReadFlags, changeAssistantStarFlags } from '../services/assistant-mail-actions';
 import { changeAssistantMailLocation } from '../services/assistant-mail-moves';
 import { fetchAssistantMessageBody } from '../services/assistant-mailbox-download';
+import { searchAssistantServer } from '../services/assistant-server-search';
 import { changeEmailCategory } from '../services/classification-actions';
 import { readBlob, setBlob } from '../services/core-db';
 import { agentSpamVerdicts, createAgentLabel, dropAgentLabel, labelAgentEmails, revertAgentSpamVerdicts, snoozeAgentEmails } from '../services/inbox-agent-mail-actions';
@@ -21,6 +23,7 @@ import { inboxAgentFailureMessage } from '../services/inbox-assistant-failure';
 import { inboxAssistantHistory } from '../services/inbox-assistant-history';
 import { InboxAssistantService } from '../services/inbox-assistant-service';
 import { callInboxAssistantAI, callInboxAssistantChat, INBOX_ASSISTANT_SYSTEM_PROMPT } from '../services/inbox-assistant-usage';
+import { getLocalCalendarInvitationService } from '../services/local-calendar-invitations';
 import { getLocalCalendarService } from '../services/local-calendar-service';
 import { getPipelineAIConfig } from '../services/unified-pipeline-service';
 import { getMainWindow } from '../shared';
@@ -132,6 +135,11 @@ const service = new InboxAssistantService({
       },
     };
   },
+  searchServer: searchAssistantServer,
+  calendarEvents: range => assistantCalendarEvents({
+    snapshot: value => getLocalCalendarService().snapshot(value),
+    eventSources: () => getLocalCalendarInvitationService().eventSources(),
+  }, range),
   readAttachment: readAssistantAttachment,
   // Open cards survive a restart: one blob in the encrypted core database. A
   // read that fails throws (readBlob), so the journal is then left alone.

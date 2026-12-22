@@ -746,6 +746,28 @@ describe('Inbox Agent', () => {
     expect(api.updateChat).not.toHaveBeenCalled();
   });
 
+  it('confirms and processes only the 31 selected emails in a filtered 43-email proposal', async () => {
+    const proposal = changeExchange('pending', 'trash');
+    const card = proposal.changeSets![0]!;
+    card.summary = 'Move 43 emails to Trash';
+    card.items = Array.from({ length: 43 }, (_, i) => ({
+      ...card.items[0]!, id: `c1-${i + 1}`, emailId: `m${i}`, subject: i < 12 ? 'Keep' : 'Sale',
+    }));
+    api.chat.mockImplementation(async id => ok(chat(id, id === 'chat-1' ? [proposal] : [])));
+    api.changeSet.mockImplementationOnce(() => new Promise(() => {}));
+    const view = await mount();
+    expect(view.all('input[aria-label^="Include:"]')).toHaveLength(43);
+    typeInto(view.byLabel('Search emails in this change'), 'Keep');
+    fire(button(view, 'Deselect all matches'), 'click');
+    fire(button(view, 'Move 31 emails to Trash'), 'click');
+    await settle();
+    expect(confirm.mock.calls[0]![0].message).toContain('Move 31 emails to Trash? Only 31 of 43');
+    expect(api.changeSet).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ itemIds: card.items.slice(12).map(item => item.id) }));
+    expect(view.byLabel('Current agent work')?.textContent).toContain('Move 31 emails to Trash');
+    expect(view.container.textContent).toContain('Processing 31 of 43');
+    expect(view.container.textContent).not.toContain(card.summary);
+  });
+
   // Breaks: declining the Trash confirmation still moves mail, or resets the rows the user chose.
   it('does not move any mail or clear the explicit selection when Trash confirmation is rejected', async () => {
     api.chat.mockImplementation(async id => ok(chat(id, id === 'chat-1' ? [twoEmailExchange('trash')] : [])));

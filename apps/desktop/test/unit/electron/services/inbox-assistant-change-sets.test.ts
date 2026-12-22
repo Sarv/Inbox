@@ -7,6 +7,7 @@ import {
   INBOX_AGENT_CHANGE_LIMITS, NOT_DOWNLOADED, openApprovalWindow, stageChangeSet, undoChangeSet, undoHides, type HeldChangeSet, type InboxAgentMailActions,
 } from '../../../../electron/services/inbox-assistant-change-sets';
 import type { InboxAgentChangeAction } from '../../../../src/types/inbox-assistant-changes';
+import { mailDecisionLabel } from '../../../../src/utils/inbox-assistant-approval';
 import { emailRecord } from '../../../helpers/email-fixtures';
 
 const T0 = 1_800_000_000_000;
@@ -291,6 +292,21 @@ describe('staging a change set', () => {
 });
 
 describe('applying a change set', () => {
+  it('labels and moves exactly 31 of 43 emails and limits Undo to those same messages', async () => {
+    const ids = Array.from({ length: 43 }, (_, i) => `m${i}`);
+    const box = mailbox(ids.map(id => ({ id })));
+    const held = stage(box, 'trash', ids, { protect: ['m0'] });
+    const itemIds = held.set.items.slice(12).map(item => item.id);
+    expect(mailDecisionLabel(held.set, 'approve', itemIds)).toBe('Move 31 emails to Trash · 31 of 43 proposed');
+    await applyChangeSet(held, options(box, { itemIds }));
+    expect(box.calls).toEqual([{ op: 'move', accountId: 'a1', ids: ids.slice(12), arg: 'trash' }]);
+    expect(changeCounts(held.set)).toMatchObject({ applied: 31, skipped: 12 });
+    ids.forEach((id, i) => expect(box.row(id).folderId).toBe(i < 12 ? 'f-inbox' : 'f-trash'));
+    expect(mailDecisionLabel(held.set, 'undo')).toBe('Restore 31 emails from Trash · 31 of 43 proposed');
+    await undoChangeSet(held, options(box));
+    expect(box.calls[1]?.ids).toEqual(ids.slice(12));
+  });
+
   // Breaks: approving the card changes protected mail the user never ticked.
   it('applies every unprotected row by default and declines the rest', async () => {
     const box = mailbox([{ id: 'm1' }, { id: 'm2' }, { id: 'm3' }]);

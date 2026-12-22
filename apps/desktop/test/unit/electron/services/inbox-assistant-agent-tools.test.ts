@@ -1,9 +1,10 @@
 import type { EmailRecord } from '@sarvinbox/core';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { INBOX_AGENT_LIMITS, INBOX_AGENT_TOOLS, InboxAgentRegistry, InboxAgentToolError, type InboxAgentToolContext } from '../../../../electron/services/inbox-assistant-agent-tools';
+import type { AssistantCalendarEvent } from '../../../../electron/services/assistant-calendar-events';
+import { INBOX_AGENT_CALENDAR_TOOLS, INBOX_AGENT_LIMITS, INBOX_AGENT_SERVER_TOOLS, INBOX_AGENT_TOOLS, InboxAgentRegistry, InboxAgentToolError, type InboxAgentToolContext } from '../../../../electron/services/inbox-assistant-agent-tools';
 import type { AssistantResearchMailbox } from '../../../../electron/services/inbox-assistant-retrieval';
-import type { InboxAssistantEvidence } from '../../../../src/types/inbox-assistant';
+import type { InboxAssistantAccountCoverage, InboxAssistantEvidence } from '../../../../src/types/inbox-assistant';
 import { createAssistantHarness, type AssistantHarness } from '../../../helpers/assistant-harness';
 
 // Each Inbox Agent tool on its own, over REAL account databases. These are the
@@ -20,7 +21,7 @@ beforeEach(async () => { harness = await createAssistantHarness(); });
 afterEach(async () => { await harness.close(); });
 
 function tool(name: string) {
-  return INBOX_AGENT_TOOLS.find(item => item.definition.name === name)!;
+  return [...INBOX_AGENT_TOOLS, ...INBOX_AGENT_SERVER_TOOLS, ...INBOX_AGENT_CALENDAR_TOOLS].find(item => item.definition.name === name)!;
 }
 
 function context(over: Partial<InboxAgentToolContext> = {}): InboxAgentToolContext {
@@ -28,7 +29,7 @@ function context(over: Partial<InboxAgentToolContext> = {}): InboxAgentToolConte
     accounts: harness.accounts, question: '', deps: harness.deps, signal: new AbortController().signal, timeZone: 'Asia/Kolkata',
     registry: new InboxAgentRegistry(), coverage: new Map(), progress: vi.fn(),
     classify: vi.fn(async () => '{"results":[]}'), deepSearch: vi.fn(async () => ({ evidence: [], coverage: [] })),
-    remaining: { attachments: 8, classified: 400, deepSearches: 3 }, mailboxes: new Map(), ...over,
+    remaining: { attachments: 8, classified: 400, deepSearches: 3, serverSearches: 4 }, mailboxes: new Map(), ...over,
   };
 }
 
@@ -131,7 +132,11 @@ describe('search rows', () => {
   it('says when a page is past the end, and when nothing matched', async () => {
     await mail('a');
     expect(await tool('search_mail').run({ offset: 5 }, context())).toContain('Total matching: 1. No rows at this offset.');
-    expect(await tool('search_mail').run({ text: 'zzzz' }, context())).toBe('Total matching: 0.');
+    // The harness's folders have never finished downloading older mail, so an
+    // empty result says so (changed 2026-12-22: before, it was a bare "0").
+    expect(await tool('search_mail').run({ text: 'zzzz' }, context())).toBe(['Total matching: 0.',
+      'rc@sarv.example: older mail is not on this computer yet.',
+      'sales@sarv.example: older mail is not on this computer yet.'].join('\n'));
   });
 
   // Breaks: every answer built on a paged list says "the search reached its local result
@@ -366,7 +371,7 @@ describe('deep search', () => {
       ],
     })) });
     const output = await tool('deep_search').run({ question: 'What was quoted?' }, ctx);
-    expect(output).toMatch(/^Found 4 excerpts \(of 5; the rest did not fit\):/);
+    expect(output).toMatch(/^Found 4 excerpts \(of 5; the rest did not fit\), best match first, NOT in date order:/);
     expect(output).toContain('Source: S2\nKind: attachment');
     expect(ctx.registry.bodiesRead).toEqual(new Set(['S1', 'S3', 'S4']));
     expect(ctx.coverage.get('primary')).toMatchObject({ matchedMessages: 4, reviewedMessages: 2, missingBodies: 1, attachmentsRead: 1, truncated: true, warnings: ['w'] });
@@ -385,7 +390,7 @@ describe('deep search', () => {
   // Breaks: one excerpt is described as plural.
   it('describes a single excerpt', async () => {
     const ctx = context({ deepSearch: vi.fn(async () => ({ evidence: [item({})], coverage: [] })) });
-    expect(await tool('deep_search').run({ question: 'q' }, ctx)).toMatch(/^Found 1 excerpt:/);
+    expect(await tool('deep_search').run({ question: 'q' }, ctx)).toMatch(/^Found 1 excerpt, best match first, NOT in date order:/);
   });
 });
 
@@ -553,5 +558,308 @@ describe('labels, snoozed mail and contacts', () => {
     expect(await tool('find_contact').run({ query: 'acme' }, failing)).toBe('The address book could not be read.');
     const none = context({ deps: patched(() => ({ getContacts: undefined }) as never) });
     expect(await tool('find_contact').run({ query: 'acme' }, none)).toBe('The address book is not available.');
+  });
+});
+
+describe('dates and searches that could not see everything', () => {
+  const coverage = (over: Partial<InboxAssistantAccountCoverage> = {}): InboxAssistantAccountCoverage => ({
+    accountId: 'primary', email: 'rc@sarv.example', status: 'searched', matchedMessages: 0, reviewedMessages: 0, missingBodies: 0,
+    attachmentsRead: 0, attachmentsSkipped: 0, truncated: false, warnings: [], ...over,
+  });
+
+  // Breaks: an empty date-filtered search reads to the model as "the meeting's
+  // mail does not exist", when its invitation simply arrived before the dates.
+  it('explains after/before when they found nothing, and only then', async () => {
+    await mail('reminder', { subject: 'Reminder: Meeting with Anthropic @ Mon Dec 21, 2026', date: T0 });
+    const ctx = context();
+    const dated = await tool('search_mail').run({ text: 'Anthropic', after: '2027-01-01', before: '2027-01-02' }, ctx);
+    expect(dated).toContain('Total matching: 0.');
+    expect(dated).toContain('after/before matched the date each email was sent or received');
+    expect(await tool('count_mail').run({ text: 'Anthropic', after: '2027-01-01' }, ctx)).toContain('after/before matched the date each email was sent or received');
+    expect(await tool('search_mail').run({ text: 'Anthropic' }, ctx)).not.toContain('after/before');
+    expect(await tool('search_mail').run({ text: 'nothing-like-this', after: '2020-01-01' }, ctx)).toContain('after/before');
+    expect(await tool('search_mail').run({ text: 'Anthropic', after: '2020-01-01' }, ctx)).not.toContain('after/before');
+    // The schema says which date the filters are.
+    expect(JSON.stringify(tool('search_mail').definition.parameters)).toContain('not the date of an event it mentions');
+  });
+
+  // Breaks: a mailbox still downloading its older mail answers "0" with no hint
+  // that the count is not final.
+  it('says when older mail is not downloaded yet, and records it', async () => {
+    const folders = (complete: boolean) => context({ deps: patched((_id, storage) => ({
+      getFolders: async () => (await storage.getFolders()).map(folder => ({ ...folder, backfillComplete: complete })),
+    })) });
+    const syncing = folders(false);
+    expect(await tool('search_mail').run({ text: 'x' }, syncing)).toContain('rc@sarv.example: older mail is not on this computer yet');
+    expect(await tool('count_mail').run({ text: 'x' }, syncing)).toContain('older mail is not on this computer yet');
+    expect(syncing.coverage.get('primary')?.syncIncomplete).toBe(true);
+    // With matches the note is left out of the output, but the coverage still says it.
+    await mail('x1', { subject: 'x marks' });
+    const found = folders(false);
+    expect(await tool('search_mail').run({ text: 'marks' }, found)).not.toContain('not on this computer');
+    expect(found.coverage.get('primary')?.syncIncomplete).toBe(true);
+    const done = folders(true);
+    expect(await tool('search_mail').run({ text: 'zzzz' }, done)).toBe('Total matching: 0.');
+    expect(done.coverage.get('primary')?.syncIncomplete).toBeUndefined();
+  });
+
+  // Breaks: an empty deep search over an incomplete search is reported as a
+  // plain "nothing found", which the model turns into "no such mail exists".
+  it('tells the model an empty deep search was incomplete, and why', async () => {
+    const ctx = context({ deepSearch: vi.fn(async () => ({ evidence: [], coverage: [
+      coverage({ truncated: true, syncIncomplete: true, warnings: ['Nothing matched in mail dated 2026-10-22 to 2026-12-29 (exclusive), Asia/Kolkata, so mail of every date was searched.'] }),
+      coverage({ accountId: 'secondary', email: 'sales@sarv.example', status: 'unavailable' }),
+    ] })) });
+    const output = await tool('deep_search').run({ question: 'When was the Anthropic meeting?' }, ctx);
+    expect(output).toMatch(/^No matching mail or documents were found\./);
+    expect(output).toContain('Note: Nothing matched in mail dated 2026-10-22');
+    expect(output).toContain('rc@sarv.example: a search limit was reached; rc@sarv.example: older mail is not on this computer yet; sales@sarv.example could not be searched');
+    expect(output).toContain('Do not say the mail does not exist');
+    expect(ctx.coverage.get('primary')?.syncIncomplete).toBe(true);
+    const complete = await tool('deep_search').run({ question: 'q' }, context({ deepSearch: vi.fn(async () => ({ evidence: [], coverage: [coverage()] })) }));
+    expect(complete).toBe('No matching mail or documents were found.');
+  });
+});
+
+describe('search_server', () => {
+  type Search = NonNullable<InboxAgentToolContext['deps']['searchServer']>;
+  const DAY = 86_400;
+  /** A server on which only `path` holds the given emails. */
+  const only = (path: string, emailIds: string[], over: { matched?: number; downloaded?: number } = {}): Search => async (_account, folder) =>
+    folder === path ? { matched: emailIds.length, downloaded: 0, emailIds, ...over } : { matched: 0, downloaded: 0, emailIds: [] };
+  const setup = (search: Search, over: Partial<InboxAgentToolContext> = {}) => {
+    const searchServer = vi.fn(search);
+    const ctx = context({ accounts: [harness.accounts[0]!], ...over, deps: { ...(over.deps ?? harness.deps), searchServer } });
+    return { ctx, searchServer, run: (args: Record<string, unknown>) => tool('search_server').run(args, ctx) };
+  };
+
+  // Breaks: mail that is only on the server stays unreachable for the agent, or
+  // comes back as rows it can neither read nor cite.
+  it('shows what the server matched as rows with ids the other tools accept', async () => {
+    await mail('old', { subject: 'Agreement 2019', date: T0 - 9 * DAY });
+    await mail('new', { subject: 'Agreement 2026', date: T0 });
+    const { ctx, searchServer, run } = setup(only('INBOX', ['old', 'new', 'gone'], { downloaded: 2 }));
+    const output = await run({ text: 'Agreement' });
+    expect(output).toContain('Found on the mail server: 2.');
+    expect(output).toContain('rc@sarv.example: 3 matching on the server, 2 newly downloaded.');
+    expect(output.indexOf('Agreement 2026')).toBeLessThan(output.indexOf('Agreement 2019'));
+    expect(await tool('read_message').run({ id: 'S1' }, ctx)).toContain('new body');
+    expect(searchServer.mock.calls[0]![2]).toMatchObject({ textQuery: 'Agreement' });
+    expect(ctx.remaining.serverSearches).toBe(3);
+  });
+
+  // Breaks: a server search downloads or reports mail from Spam, Trash or Drafts nobody asked about.
+  it('searches Inbox and Sent first and never Spam, Trash or Drafts unless named', async () => {
+    const { searchServer, run } = setup(only('INBOX', []));
+    await run({ from: 'asha' });
+    const paths = searchServer.mock.calls.map(call => call[1]);
+    expect(paths.slice(0, 2)).toEqual(['INBOX', 'Sent']);
+    const special = new Set((await harness.mailbox('primary').storage.getFolders()).filter(item => /drafts|junk|trash/i.test(item.specialUse ?? '')).map(item => item.path));
+    expect(paths.some(path => special.has(path))).toBe(false);
+    searchServer.mockClear();
+    await run({ from: 'asha', folder: 'inbox' });
+    expect(searchServer.mock.calls.map(call => call[1])).toEqual(['INBOX']);
+    expect(await run({ from: 'asha', folder: 'nowhere' })).toContain('has no folder "nowhere"');
+  });
+
+  // Breaks: the server's day (its own time zone) drops an email on the edge of
+  // the user's day, or lets one from the day before in.
+  it('asks the server a day wider and holds matches to the user\'s own days', async () => {
+    const start = Date.parse('2026-05-29T00:00:00+05:30');
+    await mail('before', { date: start / 1_000 - 1 });
+    await mail('first', { date: start / 1_000 });
+    await mail('last', { date: start / 1_000 + DAY - 1 });
+    await mail('after', { date: start / 1_000 + DAY });
+    const { searchServer, run } = setup(only('INBOX', ['before', 'first', 'last', 'after']));
+    const output = await run({ text: 'Subject', after: '2026-05-29', before: '2026-05-30' });
+    expect(searchServer.mock.calls[0]![2]).toMatchObject({ dateFrom: start - DAY * 1_000, dateTo: start + 2 * DAY * 1_000 });
+    expect(output).toContain('Found on the mail server: 2.');
+    expect(output).toContain('Subject first');
+    expect(output).toContain('Subject last');
+  });
+
+  // Breaks: a server that refuses to search message text (imap.sarv.com does in
+  // a large folder) is read as "nothing there".
+  it('checks subject and sender when the server refuses a text search, and says so', async () => {
+    await mail('hit', { subject: 'Anthropic chat' });
+    const { ctx, searchServer, run } = setup(async (_account, folder, query) => query.textQuery || folder !== 'INBOX' ? null
+      : query.subject ? { matched: 1, downloaded: 1, emailIds: ['hit'] } : null);
+    const output = await run({ text: 'Anthropic', folder: 'inbox' });
+    expect(output).toContain('Anthropic chat');
+    expect(output).toContain('only subjects and senders were checked');
+    expect(searchServer.mock.calls.map(call => Object.entries(call[2]).filter(([, value]) => value).map(([key]) => key))).toEqual([['textQuery'], ['subject'], ['from']]);
+    expect(ctx.registry.serverSearched.size).toBe(0);
+    // Its own subject and sender filters are never replaced by the words.
+    searchServer.mockClear();
+    await run({ text: 'Anthropic', subject: 'chat', from: 'kevin', folder: 'inbox' });
+    expect(searchServer).toHaveBeenCalledTimes(1);
+  });
+
+  // Breaks: offline reads as "no such mail", or one folder's failure hides the rest.
+  it('says when the server could not be searched, for all folders or some', async () => {
+    const offline = setup(async () => { throw new Error('offline'); });
+    expect(await offline.run({ from: 'asha' })).toContain('the mail server could not be searched right now');
+    expect(offline.ctx.registry.serverSearched.size).toBe(0);
+    const refused = setup(async () => null);
+    expect(await refused.run({ from: 'asha' })).toContain('could not be searched right now');
+    const partly = setup(async (_account, folder) => folder === 'Sent' ? null : { matched: 0, downloaded: 0, emailIds: [] });
+    expect(await partly.run({ from: 'asha' })).toContain('not searched: Sent.');
+    expect(partly.ctx.registry.serverSearched.size).toBe(0);
+    const locked = setup(only('INBOX', []), { deps: { ...harness.deps, openMailbox: async () => { throw new Error('locked'); } } });
+    expect(await locked.run({ from: 'asha' })).toContain('could not be opened');
+  });
+
+  // Breaks: a search that saw only part of the account is recorded as complete,
+  // so "not found" is stated without its limit.
+  it('records an account as searched only when nothing was left out', async () => {
+    const full = setup(only('INBOX', []));
+    await full.run({ from: 'asha', folder: 'inbox' });
+    expect(full.ctx.registry.serverSearched.size).toBe(0);
+    const named = async (count: number) => patched((_id, storage) => ({ getFolders: async () => {
+      const inbox = (await storage.getFolders()).find(item => item.path === 'INBOX')!;
+      return [inbox, ...Array.from({ length: count }, (_, index) => ({ ...inbox, id: `p${index}`, path: `P${index}`, name: `P${index}`, specialUse: null, totalCount: index }))] as typeof inbox[];
+    } }));
+    const complete = setup(only('INBOX', []), { deps: await named(1) });
+    await complete.run({ from: 'asha' });
+    expect([...complete.ctx.registry.serverSearched]).toEqual(['primary']);
+    // Now an empty search no longer says that older mail was missed.
+    expect(await tool('search_mail').run({ text: 'zzzz' }, complete.ctx)).toBe('Total matching: 0.');
+    const many = setup(only('INBOX', []), { deps: await named(8) });
+    const output = await many.run({ from: 'asha' });
+    // Largest first; the smallest are the ones left out, by name.
+    expect(output).toContain('folders not searched: P2, P1, P0.');
+    expect(many.ctx.registry.serverSearched.size).toBe(0);
+    const capped = setup(only('INBOX', [], { matched: 90 }), { deps: await named(1) });
+    expect(await capped.run({ from: 'asha' })).toContain('more emails match than are shown');
+    expect(capped.ctx.registry.serverSearched.size).toBe(0);
+    // Only subjects and senders were looked at: the message text was not.
+    const headers = setup(async (_account, _folder, query) => query.textQuery ? null : { matched: 0, downloaded: 0, emailIds: [] }, { deps: await named(1) });
+    await headers.run({ text: 'asha' });
+    expect(headers.ctx.registry.serverSearched.size).toBe(0);
+  });
+
+  // Breaks: an empty call downloads a whole folder, or a run searches the server without end.
+  it('refuses a call without terms, with bad dates, over the allowance or with no server', async () => {
+    const { ctx, searchServer, run } = setup(only('INBOX', []));
+    await expect(run({ after: '2026-01-01' })).rejects.toThrow('at least one of');
+    await expect(run({ text: 'x', after: '2026-01-02', before: '2026-01-02' })).rejects.toThrow('must be earlier');
+    ctx.remaining.serverSearches = 0;
+    await expect(run({ text: 'x' })).rejects.toThrow('allowance');
+    expect(searchServer).not.toHaveBeenCalled();
+    await expect(tool('search_server').run({ text: 'x' }, context())).rejects.toThrow('cannot be searched here');
+  });
+
+  // Breaks: pressing Stop leaves the agent searching folder after folder.
+  it('stops at once when the user cancels', async () => {
+    const controller = new AbortController();
+    const { searchServer, run } = setup(async () => { controller.abort(new Error('stopped')); throw new Error('closed'); }, { signal: controller.signal });
+    await expect(run({ from: 'asha' })).rejects.toThrow('stopped');
+    expect(searchServer).toHaveBeenCalledTimes(1);
+  });
+
+  // Breaks: an empty local search does not tell the agent it can look on the server.
+  it('is suggested by an empty search and an empty deep search', async () => {
+    const deps = { ...patched((_id, storage) => ({ getFolders: async () => (await storage.getFolders()).map(item => ({ ...item, backfillComplete: false })) })) };
+    const { ctx } = setup(only('INBOX', []), { deps, deepSearch: vi.fn(async () => ({ evidence: [], coverage: [{ accountId: 'primary', email: 'rc@sarv.example', status: 'searched' as const,
+      matchedMessages: 0, reviewedMessages: 0, missingBodies: 0, attachmentsRead: 0, attachmentsSkipped: 0, truncated: false, warnings: [], syncIncomplete: true }] })) });
+    expect(await tool('search_mail').run({ text: 'zzzz' }, ctx)).toContain('Call search_server');
+    expect(await tool('deep_search').run({ question: 'q' }, ctx)).toContain('Call search_server');
+  });
+});
+
+describe('list_events', () => {
+  const NOW = Date.parse('2026-12-22T21:00:00+05:30');
+  const DAY = 86_400_000;
+  const at = (text: string) => Date.parse(`${text}+05:30`);
+  const event = (over: Partial<AssistantCalendarEvent> = {}): AssistantCalendarEvent => ({ accountId: 'primary', emailId: 'none', organizer: 'kevin@anthropic.example', response: 'needs-action',
+    title: 'Chat with Kevin | Anthropic', location: '', startMs: at('2026-12-21T15:30:00'), endMs: at('2026-12-21T15:50:00'), allDay: false, status: 'tentative', ...over });
+  const setup = (events: AssistantCalendarEvent[], over: Partial<InboxAgentToolContext> = {}) => {
+    const calendarEvents = vi.fn(() => events);
+    const ctx = context({ nowMs: NOW, ...over, deps: { ...(over.deps ?? harness.deps), calendarEvents } });
+    return { ctx, calendarEvents, run: (args: Record<string, unknown> = {}) => tool('list_events').run(args, ctx) };
+  };
+
+  // Breaks: "when is my next meeting" is answered from mail, or with a time in the
+  // wrong zone, or without saying which meetings are over or cancelled.
+  it('gives each event its date, time, state and invitation email', async () => {
+    await mail('invite', { subject: 'Invitation: Chat with Kevin' });
+    const { ctx, run } = setup([
+      event({ startMs: at('2026-12-07T17:35:00'), endMs: at('2026-12-07T17:55:00'), status: 'cancelled' }),
+      event({ emailId: 'invite', organizerName: 'Kevin M', location: 'Meet' }),
+      event({ title: 'Now', startMs: NOW - 60_000, endMs: NOW + 60_000, response: 'accepted' }),
+      event({ title: 'Overnight', startMs: at('2026-12-31T23:30:00'), endMs: at('2027-01-01T00:30:00'), response: 'declined' }),
+    ]);
+    const output = await run();
+    expect(output).toContain('Now: Tue, Dec 22, 2026, 9:00 PM. All times are the user\'s own (Asia/Kolkata).');
+    expect(output).toContain('Mon, Dec 7, 2026, 5:35 PM to 5:55 PM | past | CANCELLED |');
+    expect(output).toContain('Mon, Dec 21, 2026, 3:30 PM to 3:50 PM | past | not answered yet | Title: Chat with Kevin | Anthropic | Organizer: Kevin M <kevin@anthropic.example> | Location: Meet | Invitation email: S1');
+    expect(output).toContain('| happening now | accepted | Title: Now');
+    expect(output).toContain('Thu, Dec 31, 2026, 11:30 PM to Fri, Jan 1, 2027, 12:30 AM | upcoming | declined');
+    // The line can be quoted under the invitation email, so the answer links to it.
+    expect(ctx.registry.context().get('S1')).toContain('Mon, Dec 21, 2026, 3:30 PM to 3:50 PM');
+  });
+
+  // Breaks: an all-day event moves to the day before in a zone behind UTC.
+  it('writes whole days without a time or a zone shift', async () => {
+    const { run } = setup([event({ allDay: true, startDate: '2027-03-23', endDate: '2027-03-25' }), event({ allDay: true, startDate: '2027-04-01', endDate: '2027-04-02' })], { timeZone: 'America/Los_Angeles' });
+    const output = await run();
+    expect(output).toContain('Tue, Mar 23, 2027 to Wed, Mar 24, 2027, all day |');
+    expect(output).toContain('\nThu, Apr 1, 2027, all day |');
+  });
+
+  // Breaks: another account's meeting, or one the words do not match, is given as the answer.
+  it('keeps to the selected accounts and to every word asked for', async () => {
+    const { run } = setup([event(), event({ title: 'Oxylabs', organizer: 'x@oxylabs.example' }), event({ accountId: 'secondary', title: 'Anthropic sales' })], { accounts: [harness.accounts[0]!] });
+    expect(await run({ text: 'KEVIN anthropic' })).toMatch(/: 1\.\n.*Chat with Kevin/);
+    expect(await run()).toMatch(/: 2\.\n/);
+    expect(await run({ text: 'nobody' })).toContain('Not in the calendar does not mean there was no meeting');
+  });
+
+  // Breaks: a date limits the wrong days, or a range the calendar refuses fails the whole question.
+  it('reads the dates as the user\'s own days, within what the calendar allows', async () => {
+    const { calendarEvents, run } = setup([]);
+    await run({ after: '2026-09-01', before: '2026-10-01' });
+    expect(calendarEvents).toHaveBeenLastCalledWith({ startMs: at('2026-09-01T00:00:00'), endMs: at('2026-10-01T00:00:00') });
+    await run({ after: '2026-09-01' }); await run({ before: '2026-09-01' }); await run();
+    for (const [range] of calendarEvents.mock.calls as unknown as Array<[{ startMs: number; endMs: number }]>) expect(range.endMs - range.startMs).toBeLessThanOrEqual(400 * DAY);
+    await expect(run({ after: '2026-10-01', before: '2026-09-01' })).rejects.toThrow('must be earlier');
+    await expect(run({ after: '2024-01-01', before: '2026-01-01' })).rejects.toThrow('400 days');
+    await expect(tool('list_events').run({}, context())).rejects.toThrow('cannot be read here');
+  });
+
+  // Breaks: a busy calendar shows old meetings and hides the next one.
+  it('shows the events nearest to now when there are too many', async () => {
+    const { run } = setup(Array.from({ length: 60 }, (_, index) => event({ title: `Daily ${index}`, startMs: NOW + (index - 58) * DAY, endMs: NOW + (index - 58) * DAY + 1 })));
+    const output = await run();
+    expect(output).toContain(': 60. Showing the 50 nearest to now');
+    expect(output).toContain('Title: Daily 59');
+    expect(output).not.toContain('Title: Daily 9 ');
+    expect(output.indexOf('Daily 57')).toBeLessThan(output.indexOf('Daily 59'));
+  });
+
+  // Breaks: one unreadable mailbox or missing email loses the meeting itself.
+  it('lists an event whose email cannot be read', async () => {
+    const failing = setup([event()], { deps: patched(() => ({ getEmail: async () => { throw new Error('busy'); } })) });
+    expect(await failing.run()).toContain('Title: Chat with Kevin');
+    const locked = setup([event()], { deps: { ...harness.deps, openMailbox: async () => { throw new Error('locked'); } } });
+    expect(await locked.run()).toContain('Title: Chat with Kevin');
+  });
+});
+
+describe('files a deep search left closed', () => {
+  // Breaks: the search stops to ask about an unrelated file, or the agent never
+  // learns that the file with the answer was not opened.
+  it('names them so the agent can ask for the one it needs', async () => {
+    const covered: InboxAssistantAccountCoverage = { accountId: 'primary', email: 'rc@sarv.example', status: 'searched', matchedMessages: 1, reviewedMessages: 1, missingBodies: 0, attachmentsRead: 0, attachmentsSkipped: 1, truncated: false, warnings: [], unopenedFiles: ['offer.pdf', 'offer.pdf'] };
+    const ctx = context({ deepSearch: vi.fn(async () => ({ evidence: [evidence()], coverage: [covered] })) });
+    expect(await tool('deep_search').run({ question: 'q' }, ctx)).toContain('without asking the user: offer.pdf. Only if the answer must come from one of them, call read_attachment');
+    expect(ctx.coverage.get('primary')).not.toHaveProperty('unopenedFiles');
+  });
+
+  // Breaks: "the last email from Kevin" is answered with whichever email matched
+  // best: three runs named three different emails (seen live 2026-12-22).
+  it('says its results are not in date order', async () => {
+    const ctx = context({ deepSearch: vi.fn(async () => ({ evidence: [evidence()], coverage: [] })) });
+    expect(await tool('deep_search').run({ question: 'q' }, ctx)).toMatch(/^Found 1 excerpt, best match first, NOT in date order:/);
   });
 });

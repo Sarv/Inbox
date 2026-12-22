@@ -5,6 +5,7 @@ import ICAL from 'ical.js';
 
 import type { LocalCalendar, LocalCalendarEvent, LocalCalendarEventInput, LocalCalendarRecurrence } from '../../src/types/local-calendar';
 import { addLocalDays, dateInTimeZone, instantToWallClock, localWeekDay, startOfLocalDate, validLocalDate, validateTimeZone, wallClockToInstant } from '../../src/utils/local-calendar';
+import { calendarTimeZone } from '../../src/utils/windows-time-zones';
 
 import { validateEvent } from './local-calendar-model';
 import { expandLocalEvent } from './local-calendar-recurrence';
@@ -31,7 +32,7 @@ export function readLocalCalendarIcsTime(property: Property, value: Time, defaul
   const date = dateText(value);
   const parameter = property.getParameter('tzid');
   if (Array.isArray(parameter)) throw new UserFacingError('Multiple timezones are not supported.');
-  const timeZone = value.isDate ? defaultZone : value.zone?.tzid === 'UTC' ? 'UTC' : typeof parameter === 'string' ? parameter : undefined;
+  const timeZone = value.isDate ? defaultZone : value.zone?.tzid === 'UTC' ? 'UTC' : typeof parameter === 'string' ? calendarTimeZone(parameter) : undefined;
   if (!timeZone) throw new UserFacingError('Floating event times are not supported. Include a timezone or use UTC.');
   validateTimeZone(timeZone);
   const wall = `${date}T${value.isDate ? '00:00' : `${String(value.hour).padStart(2, '0')}:${String(value.minute).padStart(2, '0')}`}`;
@@ -127,7 +128,7 @@ export function parseLocalCalendarIcs(text: string, calendarId: string, now: num
   if (root.getAllSubcomponents().some(component => !['vevent', 'vtimezone'].includes(component.name))) throw new UserFacingError('This file contains unsupported calendar entries.');
   const calendarZone = root.getFirstPropertyValue('x-wr-timezone');
   const timeZone = validateTimeZone(typeof calendarZone === 'string' ? calendarZone : defaultZone);
-  root.getAllSubcomponents('vtimezone').forEach(component => validateTimeZone(String(component.getFirstPropertyValue('tzid') ?? '')));
+  root.getAllSubcomponents('vtimezone').forEach(component => calendarTimeZone(String(component.getFirstPropertyValue('tzid') ?? '')));
   const components = root.getAllSubcomponents('vevent');
   if (!components.length || components.length > 2000) throw new UserFacingError('Import a calendar with between 1 and 2000 events.');
   const uidOf = (component: Component) => {

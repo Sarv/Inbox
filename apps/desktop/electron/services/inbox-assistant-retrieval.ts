@@ -1,12 +1,14 @@
-import type { ContactRecord, EmailRecord, FolderRecord, SearchQuery } from '@sarvinbox/core';
+import type { ContactRecord, EmailRecord, FolderRecord, ParsedSearchQuery, SearchQuery } from '@sarvinbox/core';
 import { errorDiagnostic, htmlToPlainText, parseAddresses, parseAttachmentNames, waitForAbortableOperation } from '@sarvinbox/core';
 import type { SQLiteStorage } from '@sarvinbox/storage-node';
 
-import type { InboxAssistantAccount, InboxAssistantAccountCoverage, InboxAssistantAccountDiagnostics, InboxAssistantEvidence, InboxAssistantProgress, InboxAssistantRunDiagnostics } from '../../src/types/inbox-assistant';
+import type { InboxAssistantAccount, InboxAssistantAccountCoverage, InboxAssistantAccountDiagnostics, InboxAssistantEvidence, InboxAssistantProgress, InboxAssistantRunDiagnostics, InboxAssistantTurnAwayReason } from '../../src/types/inbox-assistant';
 
 import type { AssistantAttachmentResult } from './assistant-attachment-types';
+import type { AssistantCalendarEvent } from './assistant-calendar-events';
+import type { AssistantServerSearchResult } from './assistant-server-search';
 import type { InboxAssistantSearchPlan } from './inbox-assistant-answer';
-import { inboxAssistantTermWords, matchesInboxAssistantTerm, meaningfulInboxAssistantTerms } from './inbox-assistant-search-scope';
+import { inboxAssistantEventDateMatcher, inboxAssistantMeetingEvidence, inboxAssistantSentNearEvent, inboxAssistantTermWords, isInboxAssistantMeetingGroup, matchesInboxAssistantTerm, meaningfulInboxAssistantTerms } from './inbox-assistant-search-scope';
 
 export type AssistantResearchStorage = Pick<SQLiteStorage,
   'getFolders' | 'searchEmails' | 'getEmail' | 'getContacts' | 'getAttachments'>
@@ -21,6 +23,10 @@ export interface AssistantResearchMailbox {
 
 export interface AssistantResearchDeps {
   openMailbox(accountId: string): Promise<AssistantResearchMailbox>;
+  /** Search one folder on the mail server and download what is missing here. Null: the server could not run it. */
+  searchServer?(accountId: string, folderPath: string, query: ParsedSearchQuery, options: { limit: number; signal?: AbortSignal }): Promise<AssistantServerSearchResult | null>;
+  /** The calendar's events that came from mail invitations (at most 400 days at once). */
+  calendarEvents?(range: { startMs: number; endMs: number }): AssistantCalendarEvent[];
   readAttachment(ref: { accountId: string; emailId: string; filename: string }, options: { signal?: AbortSignal; onProgress?: (progress: InboxAssistantProgress) => void; allowSecurityPrompt?: boolean; onApprovalWait?: (waiting: boolean) => void }): Promise<AssistantAttachmentResult>;
 }
 
@@ -46,7 +52,7 @@ const MAX_SEGMENTS_PER_FILE = 12;
 const MAX_THREAD_SEEDS = 8;
 const MAX_THREAD_MEMBERS = 120;
 const MAX_RAW_BODY_CHARS = 500_000;
-const EXCLUDED_ROLES = new Set(['\\drafts', '\\junk', '\\trash']);
+export const EXCLUDED_ROLES = new Set(['\\drafts', '\\junk', '\\trash']);
 const SENT_NAMES = new Set(['sent', 'sent items', 'sent mail', '[gmail]/sent mail']);
 
 function checkAbort(signal?: AbortSignal): void {
@@ -140,6 +146,11 @@ export function addresses(value: string | null): string[] {
   return parseAddresses(value ?? '').map(address => address.toLowerCase());
 }
 
+/** Whether some synchronized folder has not downloaded its older mail yet, so a search cannot see all of it. */
+export function folderSyncIncomplete(folders: FolderRecord[]): boolean {
+  return folders.some(folder => folder.syncEnabled !== false && folder.backfillComplete === false);
+}
+
 export function isExcluded(email: EmailRecord, folders: FolderRecord[]): boolean {
   if (/\|(?:draft|deleted|outbox|queued|Trash|Spam|Drafts|Junk|Junk Email|Deleted Items)\|/i.test(email.tags)) return true;
   return folders.some(folder => EXCLUDED_ROLES.has((folder.specialUse ?? '').toLowerCase())
@@ -200,16 +211,51 @@ export async function researchInboxAssistant(
   accounts: InboxAssistantAccount[], plan: InboxAssistantSearchPlan,
   deps: AssistantResearchDeps, signal?: AbortSignal, options: InboxAssistantResearchOptions = {},
 ): Promise<InboxAssistantResearch> {
-  const rejected: PassRejections = { requiredTopics: new Set(), topics: new Set() };
+  const window = plan.scope?.timeWindow;
+  const eventDated = plan.scope?.dateSubject === 'event' && !!window;
+  // Mail of every date is searched for the meeting itself before company
+  // mail that reads as no meeting is offered as the closest matches.
+  const found = await researchTopics(accounts, plan, deps, signal, options, { relaxMeetingWords: !eventDated });
+  if (found.evidence.length || !eventDated || !plan.scope || !window) return found;
+  // A question about an event searched the weeks around it first. Nothing
+  // there is not proof the mail does not exist (an invitation sent months
+  // ahead, a date the question got wrong), so search every date once more
+  // before the answer says it found nothing.
+  checkAbort(signal);
+  options.onProgress?.({ stage: 'search', status: 'warning', message: 'Nothing found around the event date', detail: 'Searching mail of every date.' });
+  if (options.diagnostics) {
+    options.diagnostics.accounts = [];
+    options.diagnostics.searchBroadened = [...(options.diagnostics.searchBroadened ?? []), 'event_dates'];
+  }
+  const { timeWindow: _window, ...anyDate } = plan.scope;
+  const widened = await researchTopics(accounts, { ...plan, filters: { ...plan.filters, after: undefined, before: undefined }, scope: anyDate }, deps, signal, options, { relaxMeetingWords: true });
+  const note = `Nothing matched in mail dated ${window.label.replace(/;.*$/, '')}, so mail of every date was searched.`;
+  for (const covered of widened.coverage) covered.warnings = unique([note, ...covered.warnings], 12);
+  return widened;
+}
+
+/** One search, then, if its own checks turned found mail away, one wider search. */
+async function researchTopics(
+  accounts: InboxAssistantAccount[], plan: InboxAssistantSearchPlan,
+  deps: AssistantResearchDeps, signal: AbortSignal | undefined, options: InboxAssistantResearchOptions,
+  widen: { relaxMeetingWords: boolean },
+): Promise<InboxAssistantResearch> {
+  const rejected: PassRejections = { requiredTopics: new Set(), topics: new Set(), meetingWords: new Set() };
   const strict = await researchPass(accounts, plan, deps, signal, options, rejected, false);
   if (strict.evidence.length) return strict;
   // Widen only what actually turned found mail away, and only once.
   const groups = plan.requiredTopicGroups ?? [];
   const dropGroups = groups.length > 0 && rejected.requiredTopics.size > 0;
   const useEntities = !!plan.topicTerms?.length && plan.entityTerms.length > 0 && rejected.topics.size > 0;
-  if (!dropGroups && !useEntities) return strict;
+  // Mail that names the subject ("Anthropic") but reads as no meeting: shown
+  // as the closest matches, labelled, rather than reported as nothing found.
+  const scopeGroups = plan.scope?.topicGroups ?? [];
+  const dropMeetingWords = widen.relaxMeetingWords && rejected.meetingWords.size > 0 && scopeGroups.some(isInboxAssistantMeetingGroup);
+  if (!dropGroups && !useEntities && !dropMeetingWords) return strict;
   checkAbort(signal);
+  const anchors = scopeGroups.filter(group => !isInboxAssistantMeetingGroup(group)).map(group => group[0]);
   const warnings = [
+    ...(dropMeetingWords ? [`No email${anchors.length ? ` about ${anchors.join(', ')}` : ''} reads as a meeting, call or invitation. These are the closest matches; check that they are about the right thing.`] : []),
     ...(dropGroups ? [`No email mentions all of: ${groups.map(group => group[0]).join(', ')}. These are the closest matches; check that they are about the right thing.`] : []),
     ...(useEntities ? [`No email matched the search exactly, so emails that mention ${plan.entityTerms.slice(0, 3).join(', ')} are shown; check that they are about the right thing.`] : []),
   ];
@@ -217,16 +263,22 @@ export async function researchInboxAssistant(
   // The diagnostics describe the search the answer was built from.
   if (options.diagnostics) {
     options.diagnostics.accounts = [];
-    options.diagnostics.searchBroadened = [...(dropGroups ? ['required_topics' as const] : []), ...(useEntities ? ['model_topics' as const] : [])];
+    options.diagnostics.searchBroadened = [...(options.diagnostics.searchBroadened ?? []).filter(step => step === 'event_dates'),
+      ...(dropMeetingWords ? ['meeting_words' as const] : []),
+      ...(dropGroups ? ['required_topics' as const] : []), ...(useEntities ? ['model_topics' as const] : [])];
   }
   const { requiredTopicGroups: _strict, ...withoutGroups } = plan;
-  const relaxed = await researchPass(accounts, dropGroups ? withoutGroups : plan, deps, signal, options, { requiredTopics: new Set(), topics: new Set() }, useEntities);
+  const widened = dropGroups ? withoutGroups : plan;
+  const relaxedPlan = dropMeetingWords && widened.scope
+    ? { ...widened, scope: { ...widened.scope, topicGroups: widened.scope.topicGroups.filter(group => !isInboxAssistantMeetingGroup(group)) } }
+    : widened;
+  const relaxed = await researchPass(accounts, relaxedPlan, deps, signal, options, { requiredTopics: new Set(), topics: new Set(), meetingWords: new Set() }, useEntities);
   for (const covered of relaxed.coverage) covered.warnings = unique([...warnings, ...covered.warnings], 12);
   return relaxed;
 }
 
 /** The emails a pass's own checks turned away, which decide whether a wider pass is worth running. */
-interface PassRejections { requiredTopics: Set<string>; topics: Set<string> }
+interface PassRejections { requiredTopics: Set<string>; topics: Set<string>; meetingWords: Set<string> }
 
 async function researchPass(
   accounts: InboxAssistantAccount[], plan: InboxAssistantSearchPlan, deps: AssistantResearchDeps,
@@ -256,8 +308,10 @@ async function researchPass(
     const charsBefore = totalChars;
     // Counts and failure classes only. The caught errors themselves can quote
     // query words or mail text, so they are reduced before they are kept.
-    const traced: Pick<InboxAssistantAccountDiagnostics, 'searches' | 'bodyDownloadFailures' | 'attachmentFailures' | 'failure'>
-      = { searches: 0, bodyDownloadFailures: 0, attachmentFailures: {} };
+    const traced: Pick<InboxAssistantAccountDiagnostics, 'searches' | 'rowsReturned' | 'turnedAway' | 'bodyDownloadFailures' | 'attachmentFailures' | 'failure'>
+      = { searches: 0, rowsReturned: 0, bodyDownloadFailures: 0, attachmentFailures: {} };
+    // Which check last turned each returned email away (ids stay here, only counts leave).
+    const turnedAway = new Map<string, InboxAssistantTurnAwayReason>();
     const attachmentFailed = (reason: string) => { traced.attachmentFailures[reason] = (traced.attachmentFailures[reason] ?? 0) + 1; };
     // Reserve evidence space and extraction work for every selected account.
     // A busy first account must not consume the entire answer context.
@@ -336,9 +390,15 @@ async function researchPass(
         }
         return parts.length ? parts.join('') + value.slice(cursor) : value;
       };
-      if (folders.some(folder => folder.syncEnabled !== false && folder.backfillComplete === false)) {
-        covered.warnings.push('Older mail is still synchronizing. This answer covers locally searchable mail.');
+      if (folderSyncIncomplete(folders)) {
+        // Recorded, not said under the answer: the agent searches the server
+        // instead (search_server), and only an unsupported answer carries a note.
+        covered.syncIncomplete = true;
       }
+      // An event question ranks mail that names the event's day above mail
+      // that merely falls in the searched weeks. It never excludes mail.
+      const mentionsEventDate = inboxAssistantEventDateMatcher(plan.scope?.eventWindow);
+      const sentNearEvent = inboxAssistantSentNearEvent(plan.scope?.eventWindow);
       const entities = meaningfulInboxAssistantTerms(plan.scope?.meetingIntent
         ? plan.scope.topicTerms.filter(term => term !== 'meeting') : plan.entityTerms).slice(0, 6);
       const plannedTopics = plan.scope?.meetingIntent ? plan.scope.topicTerms : plan.topicTerms?.length
@@ -411,7 +471,8 @@ async function researchPass(
       const score = (email: EmailRecord, body = fullBody(email), threadMatch = false): number => {
         const header = `${email.subject ?? ''} ${email.attachmentNames ?? ''} ${participantText(email)}`;
         const subject = `${email.subject ?? ''} ${email.attachmentNames ?? ''}`;
-        const content = `${body}\n${plan.scope?.invitationIntent ? calendarInvitation(email) : ''}`;
+        const calendar = plan.scope?.meetingIntent ? calendarInvitation(email) : '';
+        const content = `${body}\n${calendar}`;
         // The user's own company/domain occurs on nearly every mail header and
         // in quoted signatures. It is identity metadata, not proof that an
         // otherwise unrelated message concerns the requested customer/product.
@@ -428,30 +489,45 @@ async function researchPass(
           return words.length > 1 && words.every(word => topicInHeader(word) || topicInBody(word));
         };
         const searchable = `${header}\n${content}`;
+        const away = (reason: InboxAssistantTurnAwayReason) => { turnedAway.set(email.id, reason); return -1; };
         const invited = plan.scope?.invitationIntent === true && invitationEvidence(email, body);
-        if (plan.scope?.invitationIntent && !invited) return -1;
+        if (plan.scope?.invitationIntent && !invited) return away('invitation');
+        // Calendar data is a meeting whatever its subject says ("Anthropic <> Sarv sync"),
+        // and so is mail that reads as one: a call, a chat "about to start", a booking.
+        const meetingEvidence = invited || !!calendar || (plan.scope?.meetingIntent === true && inboxAssistantMeetingEvidence(subject, searchable));
         const meetingTerm = (term: string) => /^(?:meetings?|invites?|invitations?|appointments?)$/i.test(term);
-        if (!threadMatch && plan.scope?.topicGroups.some(group => !group.some(term => matchesTerm(searchable, term) || invited && meetingTerm(term)))) return -1;
+        const missingGroups = threadMatch ? [] : (plan.scope?.topicGroups ?? []).filter(group =>
+          !group.some(term => matchesTerm(searchable, term)) && !(meetingEvidence && isInboxAssistantMeetingGroup(group)));
+        if (missingGroups.length) {
+          // Only the meeting words missing: the mail is about the subject, and a wider pass may show it.
+          if (missingGroups.every(isInboxAssistantMeetingGroup)) { rejected.meetingWords.add(email.id); return away('meeting_words'); }
+          return away('topic_groups');
+        }
         if (!threadMatch && requiredTopicGroups.some(group => !group.some(term => topicInHeader(term) || topicInBody(term) || topicByWords(term)))) {
           rejected.requiredTopics.add(email.id);
-          return -1;
+          return away('required_topics');
         }
-        if (!threadMatch && requireCustomerProduct && !customerProductAnchors.some(term => topicInHeader(term) || topicInBody(term))) return -1;
+        if (!threadMatch && requireCustomerProduct && !customerProductAnchors.some(term => topicInHeader(term) || topicInBody(term))) return away('customer_product');
         const inHeader = topics.filter(topicInHeader).length;
-        const inBody = topics.filter(topic => topicInBody(topic) || invited && meetingTerm(topic)).length;
+        const inBody = topics.filter(topic => topicInBody(topic) || meetingEvidence && meetingTerm(topic)).length;
         const byWords = topics.filter(topic => !topicInHeader(topic) && !topicInBody(topic) && topicByWords(topic)).length;
         const byEntity = !inHeader && !inBody && !byWords && entityTopics.some(term => topicInHeader(term) || topicInBody(term) || topicByWords(term));
         const reopenedWithoutNewTopic = pinnedIds.has(email.id) && !plannedTopics.length && !plan.scope?.meetingIntent;
         if (topics.length && !inHeader && !inBody && !byWords && !byEntity && !threadMatch && !reopenedWithoutNewTopic) {
           rejected.topics.add(email.id);
-          return -1;
+          return away('topics');
         }
         const person = people.some(term => matchesTerm(participantText(email), term));
         const authoredByPerson = people.some(term => matchesTerm(`${email.fromAddress} ${email.fromName ?? ''}`, term));
-        if (!topics.length && !person && !threadMatch && !pinnedIds.has(email.id) && !plan.scope?.timeWindow) return -1;
-        return inHeader * 80 + inBody * 25 + byWords * 12 + Number(byEntity) * 8 + Number(person) * 40 + Number(authoredByPerson) * 160
+        if (!topics.length && !person && !threadMatch && !pinnedIds.has(email.id) && !plan.scope?.timeWindow) return away('unanchored');
+        turnedAway.delete(email.id);
+        return Number(plan.scope?.meetingIntent === true && meetingEvidence) * 30 + inHeader * 80 + inBody * 25 + byWords * 12 + Number(byEntity) * 8 + Number(person) * 40 + Number(authoredByPerson) * 160
           + Number(plan.quoteIntent && /quot|proposal|pricing|price.?bid|commercial/i.test(`${email.subject ?? ''} ${email.attachmentNames ?? ''}`)) * 30
-          + Number(pinnedIds.has(email.id)) * 10 + Number(threadMatch) * 5;
+          + Number(pinnedIds.has(email.id)) * 10 + Number(threadMatch) * 5
+          + Number(!!mentionsEventDate?.(searchable)) * 60
+          // Mail about a meeting is sent in the days before it; at the row and
+          // review limits it then ranks above newer mail naming the same company.
+          + Number(plan.scope?.meetingIntent === true && meetingEvidence && !!sentNearEvent?.(email.date)) * 40;
       };
       // Follow-up questions re-read their actual cited messages. A vague phrase
       // such as "read the attached document" must not lose the previous source.
@@ -475,10 +551,11 @@ async function researchPass(
         checkAbort(signal);
         const rows = await mailbox.storage.searchEmails(request);
         traced.searches++;
+        traced.rowsReturned! += rows.length;
         if (rows.length >= QUERY_LIMIT) covered.truncated = true;
         for (const email of rows) {
-          if (!eligible(email)) continue;
-          if (plan.scope?.invitationIntent && !invitationEvidence(email)) continue;
+          if (!eligible(email)) { if (!found.has(email.id)) turnedAway.set(email.id, 'filters'); continue; }
+          if (plan.scope?.invitationIntent && !invitationEvidence(email)) { if (!found.has(email.id)) turnedAway.set(email.id, 'invitation'); continue; }
           found.set(email.id, email);
           relevance.set(email.id, Math.max(relevance.get(email.id) ?? -1, score(email)));
         }
@@ -490,7 +567,7 @@ async function researchPass(
       for (const [id] of found) {
         checkAbort(signal);
         const email = await mailbox.storage.getEmail(id);
-        if (!email || !eligible(email)) { found.delete(id); continue; }
+        if (!email || !eligible(email)) { found.delete(id); turnedAway.set(id, 'filters'); continue; }
         const value = score(email);
         if (value < 0 && email.rawBody) { found.delete(id); continue; }
         found.set(id, email);
@@ -638,7 +715,9 @@ async function researchPass(
             const ref = { accountId: account.id, emailId: email.id, filename };
             const result = await download((attachmentSignal, onApprovalWait) => deps.readAttachment(ref, {
               signal: attachmentSignal,
-              allowSecurityPrompt: true,
+              // Read on the search's own initiative, so it never stops the answer
+              // to ask about a file nobody chose; read_attachment asks.
+              allowSecurityPrompt: false,
               onApprovalWait,
               ...(options.onProgress ? { onProgress: (activity: InboxAssistantProgress) => { if (!attachmentSignal.aborted) progress(activity); } } : {}),
             }));
@@ -646,7 +725,8 @@ async function researchPass(
             if (result.status !== 'ready' || !result.segments.length) {
               attachmentFailed(result.status === 'ready' ? 'empty' : result.status);
               covered.attachmentsSkipped++;
-              covered.warnings.push(`${filename}: ${result.message || result.status.replace(/_/g, ' ')}.`);
+              if (result.status === 'blocked') (covered.unopenedFiles ??= []).push(filename);
+              else covered.warnings.push(`${filename}: ${result.message || result.status.replace(/_/g, ' ')}.`);
               progress({ stage: 'attachment', status: 'warning', accountId: account.id, emailId: email.id, filename, message: `${filename} could not be read`, detail: result.message || result.status.replace(/_/g, ' ') });
               continue;
             }
@@ -702,6 +782,7 @@ async function researchPass(
       covered.warnings.push('This account could not be fully searched. Its results may be incomplete.');
       progress({ stage: 'search', status: 'warning', accountId: account.id, message: `${account.email} could not be fully searched`, detail: 'Results from this account may be incomplete.' });
     } finally {
+      for (const reason of turnedAway.values()) (traced.turnedAway ??= {})[reason] = (traced.turnedAway[reason] ?? 0) + 1;
       // Also on cancellation, so a stopped run still shows how far it got.
       if (options.diagnostics) (options.diagnostics.accounts ??= []).push({
         accountId: account.id, status: covered.status, ...traced,

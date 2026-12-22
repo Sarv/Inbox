@@ -1,13 +1,14 @@
-import type { AIToolDefinition, EmailRecord, FilterRule, FolderRecord, SearchQuery } from '@sarvinbox/core';
+import type { AIToolDefinition, EmailRecord, FilterRule, FolderRecord, ParsedSearchQuery, SearchQuery } from '@sarvinbox/core';
 import { parseAttachmentNames, parseTags, trimCharsStart } from '@sarvinbox/core';
 
 import type { InboxAssistantAccount, InboxAssistantAccountCoverage, InboxAssistantActionMode, InboxAssistantEvidence, InboxAssistantProgress } from '../../src/types/inbox-assistant';
 import type { InboxAgentUndoRequest } from '../../src/types/inbox-assistant-changes';
 import { instantToWallClock, startOfLocalDate, validLocalDate } from '../../src/utils/local-calendar';
 
+import type { AssistantCalendarEvent } from './assistant-calendar-events';
 import { inboxAssistantEvidenceText, jsonObject, normalizeExcerpt } from './inbox-assistant-answer';
 import type { HeldChangeSet } from './inbox-assistant-change-sets';
-import { addresses, bodyEvidence, fullBody, isSent, type AssistantResearchDeps, type AssistantResearchMailbox, type InboxAssistantResearch } from './inbox-assistant-retrieval';
+import { addresses, bodyEvidence, EXCLUDED_ROLES, folderSyncIncomplete, fullBody, isSent, type AssistantResearchDeps, type AssistantResearchMailbox, type InboxAssistantResearch } from './inbox-assistant-retrieval';
 import type { HeldSettingChange, InboxAgentSettingActions } from './inbox-assistant-setting-changes';
 
 /**
@@ -38,6 +39,12 @@ export const INBOX_AGENT_LIMITS = {
   classifyBodyChars: 1_500,
   classifyParallel: 3,
   bodyDownloadMs: 60_000,
+  calendarRows: 50,
+  serverSearchesPerRun: 4,
+  serverFolders: 6,
+  serverMatches: 30,
+  /** For one account's folders together. */
+  serverSearchMs: 60_000,
 } as const;
 
 const SUPPORTED_DOCUMENT = /\.(?:pdf|docx|xlsx|pptx|csv|tsv|txt)$/i;
@@ -57,8 +64,14 @@ export class InboxAgentRegistry {
   private readonly evidenceById = new Map<string, InboxAssistantEvidence>();
   private readonly shown = new Map<string, string[]>();
   private resultCount = 0;
+  /** Accounts whose mail server was searched in full, so mail not downloaded yet was looked at too. */
+  readonly serverSearched = new Set<string>();
+  /** The calendar line read from each invitation email, by the email's id. */
+  readonly eventLines = new Map<string, string>();
   /** Messages whose body (not just a list row) was read. */
   readonly bodiesRead = new Set<string>();
+  /** The ones among them the model opened itself with read_message, oldest first. */
+  readonly opened = new Set<string>();
   /**
    * Messages already counted in their account's "reviewed" total: read in
    * full, sorted from an excerpt by classify_messages, or returned by deep
@@ -129,6 +142,8 @@ export interface InboxAgentToolContext {
   deps: AssistantResearchDeps;
   signal: AbortSignal;
   timeZone: string;
+  /** When the question was asked. Default: now. */
+  nowMs?: number;
   registry: InboxAgentRegistry;
   coverage: Map<string, InboxAssistantAccountCoverage>;
   progress(progress: InboxAssistantProgress): void;
@@ -137,7 +152,7 @@ export interface InboxAgentToolContext {
   /** The tuned one-shot search: plan, search, read bodies and attachments. */
   deepSearch(question: string): Promise<InboxAssistantResearch>;
   /** How much of each per-run allowance is left. Tools decrement it. */
-  remaining: { attachments: number; classified: number; deepSearches: number };
+  remaining: { attachments: number; classified: number; deepSearches: number; serverSearches: number };
   /** Opened mailboxes and their folders, per account. */
   mailboxes: Map<string, Promise<{ mailbox: AssistantResearchMailbox; folders: FolderRecord[] }>>;
   /** Each classify_messages result's verdicts by email id, under the result's T id. */
@@ -381,8 +396,8 @@ const FILTER_PROPERTIES = {
   subject: { type: 'string', description: 'Words in the subject.' },
   folder: { type: 'string', description: `One of ${FOLDER_ROLES.join(', ')}, "everywhere" (also Trash, Spam and Drafts), or a folder name from list_folders. Default: all mail except Trash, Spam and Drafts.` },
   account: { type: 'string', description: 'One account address. Default: every selected account.' },
-  after: { type: 'string', description: 'Only mail on or after this local date, YYYY-MM-DD.' },
-  before: { type: 'string', description: 'Only mail before this local date, YYYY-MM-DD.' },
+  after: { type: 'string', description: 'Only mail sent or received on or after this local date, YYYY-MM-DD. The email\'s own date, not the date of an event it mentions.' },
+  before: { type: 'string', description: 'Only mail sent or received before this local date, YYYY-MM-DD. An invitation or reminder for an event arrives before the event.' },
   unread: { type: 'boolean', description: 'true: only unread. false: only read.' },
   starred: { type: 'boolean', description: 'true: only starred. false: only not starred.' },
   has_attachment: { type: 'boolean' },
@@ -408,7 +423,12 @@ interface PreparedSearch {
   query: SearchQuery;
 }
 
-async function prepareSearch(args: Record<string, unknown>, context: InboxAgentToolContext): Promise<{ prepared: PreparedSearch[]; notes: string[] }> {
+/**
+ * Accounts still downloading older mail are recorded in coverage on every
+ * search; the model is told only with an empty result, where "nothing" is the
+ * claim the missing mail could disprove.
+ */
+async function prepareSearch(args: Record<string, unknown>, context: InboxAgentToolContext): Promise<{ prepared: PreparedSearch[]; notes: string[]; syncing: string[] }> {
   const text = optionalText(args, 'text', 300);
   const from = optionalText(args, 'from');
   const to = optionalText(args, 'to');
@@ -425,9 +445,14 @@ async function prepareSearch(args: Record<string, unknown>, context: InboxAgentT
   const accounts = selectedAccounts(args, context);
   const prepared: PreparedSearch[] = [];
   const notes: string[] = [];
+  const syncing: string[] = [];
   for (const account of accounts) {
     const opened = await openAccount(context, account);
     if (!opened) { notes.push(`${account.email} could not be opened and was not searched.`); continue; }
+    if (folderSyncIncomplete(opened.folders)) {
+      coverageFor(context, account).syncIncomplete = true;
+      if (!context.registry.serverSearched.has(account.id)) syncing.push(`${account.email}: older mail is not on this computer yet.${context.deps.searchServer ? ' Call search_server to search it on the mail server.' : ''}`);
+    }
     const base: SearchQuery = {
       query: text ?? '',
       ...(from ? { from } : {}), ...(to ? { to } : {}), ...(subject ? { subject } : {}),
@@ -469,8 +494,17 @@ async function prepareSearch(args: Record<string, unknown>, context: InboxAgentT
     }
     for (const match of matches) prepared.push({ account, ...opened, query: { ...base, folderPath: match.path, scope: 'folder' } });
   }
-  return { prepared, notes };
+  return { prepared, notes, syncing };
 }
+
+/** What an empty search adds: mail not downloaded yet, and what after/before measured. */
+function emptyResultNotes(total: number, args: Record<string, unknown>, syncing: string[]): string[] {
+  if (total) return [];
+  return [...syncing, ...(args.after || args.before ? [DATE_FILTER_HINT] : [])];
+}
+
+/** Said with an empty result that was limited by mail date, so the model does not read it as "the event's mail does not exist". */
+const DATE_FILTER_HINT = 'after/before matched the date each email was sent or received. An invitation or reminder for an event on these dates was sent earlier: search again without dates, or with an earlier "after".';
 
 async function countMatches(item: PreparedSearch): Promise<number> {
   const { limit: _limit, offset: _offset, ...query } = item.query;
@@ -498,7 +532,7 @@ const searchMail: InboxAgentTool = {
     if (sortValue && !['newest', 'oldest', 'relevance'].includes(sortValue)) throw new InboxAgentToolError('"sort" must be newest, oldest or relevance.');
     const sort = sortValue ?? (args.text ? 'relevance' : 'newest');
     const window = Math.min(INBOX_AGENT_LIMITS.searchWindow, offset + limit);
-    const { prepared, notes } = await prepareSearch(args, context);
+    const { prepared, notes, syncing } = await prepareSearch(args, context);
     let total = 0;
     const ranked: Array<{ item: PreparedSearch; email: EmailRecord; rank: number }> = [];
     for (const item of prepared) {
@@ -527,7 +561,7 @@ const searchMail: InboxAgentTool = {
       ? `Total matching: ${total}. Showing ${offset + 1}–${offset + rows.length}${total > offset + rows.length ? '; use offset to see more' : ''}.`
       : `Total matching: ${total}.${total ? ' No rows at this offset.' : ''}`;
     context.progress({ stage: 'search', status: 'done', message: `Found ${total} matching ${total === 1 ? 'email' : 'emails'}` });
-    return [header, ...notes, ...rows].join('\n');
+    return [header, ...notes, ...emptyResultNotes(total, args, syncing), ...rows].join('\n');
   },
 };
 
@@ -540,7 +574,7 @@ const countMail: InboxAgentTool = {
   },
   async run(raw, context) {
     const args = readArgs(raw, FILTER_KEYS);
-    const { prepared, notes } = await prepareSearch(args, context);
+    const { prepared, notes, syncing } = await prepareSearch(args, context);
     const perAccount = new Map<string, number>();
     for (const item of prepared) {
       context.signal.throwIfAborted();
@@ -551,7 +585,7 @@ const countMail: InboxAgentTool = {
     }
     const total = [...perAccount.values()].reduce((sum, value) => sum + value, 0);
     context.progress({ stage: 'search', status: 'done', message: `Counted ${total} matching ${total === 1 ? 'email' : 'emails'}` });
-    return [`Total: ${total}`, ...[...perAccount].map(([email, count]) => `${email}: ${count}`), ...notes].join('\n');
+    return [`Total: ${total}`, ...[...perAccount].map(([email, count]) => `${email}: ${count}`), ...notes, ...emptyResultNotes(total, args, syncing)].join('\n');
   },
 };
 
@@ -654,6 +688,7 @@ const readMessage: InboxAgentTool = {
         body = fullBody(email);
       }
     }
+    context.registry.opened.add(source.id);
     if (!context.registry.bodiesRead.has(source.id)) {
       context.registry.bodiesRead.add(source.id);
       if (!body || unavailable) coverage.missingBodies++;
@@ -781,6 +816,7 @@ const deepSearch: InboxAgentTool = {
       coverage.attachmentsRead += covered.attachmentsRead;
       coverage.attachmentsSkipped += covered.attachmentsSkipped;
       coverage.truncated ||= covered.truncated;
+      if (covered.syncIncomplete) coverage.syncIncomplete = true;
       coverage.warnings = [...new Set([...coverage.warnings, ...covered.warnings])].slice(0, 12);
     }
     const blocks: string[] = [];
@@ -801,8 +837,239 @@ const deepSearch: InboxAgentTool = {
       context.registry.show(id, block);
       blocks.push(block);
     }
-    if (!blocks.length) return 'No matching mail or documents were found.';
-    return [`Found ${blocks.length} ${blocks.length === 1 ? 'excerpt' : 'excerpts'}${blocks.length < research.evidence.length ? ` (of ${research.evidence.length}; the rest did not fit)` : ''}:`, ...blocks].join('\n\n---\n\n');
+    if (!blocks.length) return noDeepSearchResults(research, context);
+    // What the search had to widen or could not see ("These are the closest
+    // matches; check that they are about the right thing"): without it the
+    // model reads closest matches as the answer.
+    const unopened = [...new Set(research.coverage.flatMap(covered => covered.unopenedFiles ?? []))].slice(0, 10);
+    const notes = [...new Set(research.coverage.flatMap(covered => covered.warnings))].slice(0, 6);
+    if (unopened.length) notes.push(`Not opened, because attachment security did not allow it without asking the user: ${unopened.join(', ')}. Only if the answer must come from one of them, call read_attachment for that file; the user is then asked.`);
+    return [[`Found ${blocks.length} ${blocks.length === 1 ? 'excerpt' : 'excerpts'}${blocks.length < research.evidence.length ? ` (of ${research.evidence.length}; the rest did not fit)` : ''}, best match first, NOT in date order:`,
+      ...notes.map(note => `Note: ${note}`)].join('\n'), ...blocks].join('\n\n---\n\n');
+  },
+};
+
+/**
+ * What an empty deep search tells the model: what was searched and, when the
+ * search could not see everything, why "nothing found" is not "it does not exist".
+ */
+function noDeepSearchResults(research: InboxAssistantResearch, context: InboxAgentToolContext): string {
+  const notDownloaded = research.coverage.filter(covered => covered.syncIncomplete && !context.registry.serverSearched.has(covered.accountId));
+  const gaps = [...new Set(research.coverage.flatMap(covered => [
+    ...(covered.status === 'unavailable' ? [`${covered.email} could not be searched`] : []),
+    ...(covered.truncated ? [`${covered.email}: a search limit was reached`] : []),
+    ...(notDownloaded.includes(covered) ? [`${covered.email}: older mail is not on this computer yet`] : []),
+  ]))];
+  const notes = [...new Set(research.coverage.flatMap(covered => covered.warnings))].slice(0, 6);
+  return [
+    'No matching mail or documents were found.',
+    ...notes.map(note => `Note: ${note}`),
+    ...(gaps.length ? [`The search was incomplete (${gaps.join('; ')}). Do not say the mail does not exist: say it was not found in the mail searched so far.`] : []),
+    ...(notDownloaded.length && context.deps.searchServer ? ['Call search_server to search that older mail on the mail server before you answer.'] : []),
+  ].join('\n');
+}
+
+/** The folders a server search covers when none is named: Inbox, Sent, Archive, then the largest. */
+function serverFolders(folders: FolderRecord[]): FolderRecord[] {
+  const first = ['inbox', 'sent', 'archive'].flatMap(role => roleFolders(folders, role));
+  const rest = folders.filter(folder => folder.syncEnabled !== false).sort((a, b) => (b.totalCount ?? 0) - (a.totalCount ?? 0));
+  return [...new Set([...first, ...rest])].filter(folder => !EXCLUDED_ROLES.has((folder.specialUse ?? '').toLowerCase()));
+}
+
+const DAY_MS = 86_400_000;
+
+/**
+ * One folder on the server. A server may refuse to search message text (some
+ * do in a large folder); the words are then looked for in the subject and the
+ * sender, which it can, and the result says so. Null: neither could be run.
+ */
+async function searchServerFolder(context: InboxAgentToolContext, accountId: string, path: string, query: ParsedSearchQuery, signal: AbortSignal): Promise<{ matched: number; downloaded: number; emailIds: string[]; headersOnly: boolean } | null> {
+  const run = (next: ParsedSearchQuery) => context.deps.searchServer!(accountId, path, next, { limit: INBOX_AGENT_LIMITS.serverMatches, signal });
+  const full = await run(query);
+  if (full) return { ...full, headersOnly: false };
+  const { textQuery, ...others } = query;
+  if (!textQuery) return null;
+  const partial = [
+    ...(others.subject ? [] : [await run({ ...others, subject: textQuery })]),
+    ...(others.from ? [] : [await run({ ...others, from: textQuery })]),
+  ].filter(item => item !== null);
+  if (!partial.length) return null;
+  const emailIds = [...new Set(partial.flatMap(item => item.emailIds))];
+  return { matched: Math.max(emailIds.length, ...partial.map(item => item.matched)), downloaded: partial.reduce((sum, item) => sum + item.downloaded, 0), emailIds, headersOnly: true };
+}
+
+const searchServer: InboxAgentTool = {
+  activity: 'Searching the mail server',
+  definition: {
+    name: 'search_server',
+    description: 'Search the mail server itself and download the matches, including older mail that is not on this computer yet and message text not downloaded yet. Slower than search_mail. Use it when search_mail or deep_search did not find what the user asked about, before saying it was not found. Returns rows with ids; read_message downloads the full body.',
+    parameters: { type: 'object', additionalProperties: false, properties: {
+      text: { type: 'string', description: 'One distinctive word or an exact phrase found anywhere in the email, such as a name, company or reference number. Not a list of keywords: the server matches it as one phrase.' },
+      from: { type: 'string', description: 'Sender name or address (partial match).' },
+      to: { type: 'string', description: 'Recipient name or address (partial match).' },
+      subject: { type: 'string', description: 'An exact phrase in the subject.' },
+      folder: { type: 'string', description: `One of ${FOLDER_ROLES.join(', ')}, or a folder name from list_folders. Default: Inbox, Sent, Archive and the largest other folders.` },
+      account: FILTER_PROPERTIES.account, after: FILTER_PROPERTIES.after, before: FILTER_PROPERTIES.before,
+    } },
+  },
+  async run(raw, context) {
+    const args = readArgs(raw, ['text', 'from', 'to', 'subject', 'folder', 'account', 'after', 'before']);
+    const text = optionalText(args, 'text');
+    const from = optionalText(args, 'from');
+    const to = optionalText(args, 'to');
+    const subject = optionalText(args, 'subject');
+    const folder = optionalText(args, 'folder', 200)?.toLowerCase();
+    const after = optionalDate(args, 'after');
+    const before = optionalDate(args, 'before');
+    if (after && before && after >= before) throw new InboxAgentToolError('"after" must be earlier than "before".');
+    if (!text && !from && !to && !subject) throw new InboxAgentToolError('Give at least one of "text", "from", "to" or "subject".');
+    if (!context.deps.searchServer) throw new InboxAgentToolError('The mail server cannot be searched here. Use search_mail.');
+    if (context.remaining.serverSearches <= 0) throw new InboxAgentToolError('The server search allowance for this question is used up. Work with the results you have.');
+    const accounts = selectedAccounts(args, context);
+    context.remaining.serverSearches--;
+    const fromMs = after ? startOfLocalDate(after, context.timeZone) : undefined;
+    const beforeMs = before ? startOfLocalDate(before, context.timeZone) : undefined;
+    // The server compares whole days in its own time zone: ask one day wider
+    // on each side, and hold each match to the user's dates below.
+    const query: ParsedSearchQuery = { textQuery: text, from, to, subject,
+      ...(fromMs !== undefined ? { dateFrom: fromMs - DAY_MS } : {}), ...(beforeMs !== undefined ? { dateTo: beforeMs + DAY_MS } : {}) };
+
+    const searchAccount = async (account: InboxAssistantAccount) => {
+      const notes: string[] = [];
+      const found = new Map<string, EmailRecord>();
+      const opened = await openAccount(context, account);
+      if (!opened) return { account, found, notes: [`${account.email} could not be opened and was not searched.`] };
+      const candidates = folder ? roleFolders(opened.folders, folder) : serverFolders(opened.folders);
+      if (!candidates.length) return { account, opened, found, notes: [`${account.email} has no folder "${folder ?? 'inbox'}".`] };
+      const chosen = candidates.slice(0, INBOX_AGENT_LIMITS.serverFolders);
+      const skipped = candidates.slice(INBOX_AGENT_LIMITS.serverFolders).map(item => item.path);
+      const failed: string[] = [];
+      let matched = 0;
+      let downloaded = 0;
+      let capped = false;
+      let headersOnly = false;
+      context.progress({ stage: 'search', status: 'running', accountId: account.id, message: 'Searching the mail server', detail: account.email });
+      const signal = AbortSignal.any([context.signal, AbortSignal.timeout(INBOX_AGENT_LIMITS.serverSearchMs)]);
+      for (const target of chosen) {
+        try {
+          const result = await searchServerFolder(context, account.id, target.path, query, signal);
+          if (!result) { failed.push(target.path); continue; }
+          matched += result.matched;
+          downloaded += result.downloaded;
+          headersOnly ||= result.headersOnly;
+          capped ||= result.matched > result.emailIds.length;
+          for (const id of result.emailIds) {
+            const email = await opened.mailbox.storage.getEmail(id);
+            if (email && (fromMs === undefined || email.date * 1_000 >= fromMs) && (beforeMs === undefined || email.date * 1_000 < beforeMs)) found.set(id, email);
+          }
+        } catch {
+          // Stopped by the user: end the run. Offline, refused or timed out: say so.
+          context.signal.throwIfAborted();
+          failed.push(target.path);
+        }
+      }
+      if (failed.length === chosen.length) notes.push(`${account.email}: the mail server could not be searched right now. Tell the user in one short sentence only if you did not find what they asked for.`);
+      else {
+        notes.push(`${account.email}: ${matched} matching on the server, ${downloaded} newly downloaded.`);
+        if (failed.length) notes.push(`${account.email}: not searched: ${failed.join(', ')}.`);
+        if (headersOnly) notes.push(`${account.email}: the server would not search message text, so only subjects and senders were checked. Give after/before dates to make a text search small enough.`);
+        if (capped) notes.push(`${account.email}: more emails match than are shown. Narrow the search.`);
+        if (skipped.length) notes.push(`${account.email}: folders not searched: ${skipped.slice(0, 10).join(', ')}. Name one in "folder" to search it.`);
+        if (!folder && !failed.length && !headersOnly && !capped && !skipped.length) context.registry.serverSearched.add(account.id);
+      }
+      const coverage = coverageFor(context, account);
+      coverage.matchedMessages = Math.max(coverage.matchedMessages, found.size);
+      return { account, opened, found, notes };
+    };
+
+    const results = await Promise.all(accounts.map(searchAccount));
+    context.signal.throwIfAborted();
+    const ranked = results.flatMap(({ account, opened, found }) => opened ? [...found.values()].map(email => ({ account, opened, email })) : [])
+      .sort((a, b) => b.email.date - a.email.date);
+    const rows = ranked.slice(0, INBOX_AGENT_LIMITS.searchMax).flatMap(({ account, opened, email }) =>
+      messageRow(context, account, opened.folders, opened.mailbox.aliases.map(alias => alias.toLowerCase()), categorySlugs(opened.mailbox), email) ?? []);
+    context.progress({ stage: 'search', status: 'done', message: `Found ${ranked.length} on the mail server` });
+    return [`Found on the mail server: ${ranked.length}.${ranked.length > rows.length ? ` Showing the newest ${rows.length}.` : ''}`, ...results.flatMap(result => result.notes), ...rows].join('\n');
+  },
+};
+
+/** `3:30 PM`, in the user's time zone. */
+function clockText(ms: number, timeZone: string): string {
+  return new Intl.DateTimeFormat('en-US', { timeZone, hour: 'numeric', minute: '2-digit', hour12: true }).format(ms).replace(/\s/g, ' ');
+}
+
+function dayText(ms: number, timeZone: string): string {
+  return new Intl.DateTimeFormat('en-US', { timeZone, weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' }).format(ms);
+}
+
+/** One event's date and time as a person writes it, so a fact can quote it. */
+function eventTime(event: AssistantCalendarEvent, timeZone: string): string {
+  if (event.startDate && event.endDate) {
+    // Whole days have no time zone: read as UTC dates, never moved by one.
+    const last = Date.parse(event.endDate) - DAY_MS;
+    const first = dayText(Date.parse(event.startDate), 'UTC');
+    return `${first}${last > Date.parse(event.startDate) ? ` to ${dayText(last, 'UTC')}` : ''}, all day`;
+  }
+  const start = dayText(event.startMs, timeZone);
+  const end = dayText(event.endMs, timeZone);
+  return `${start}, ${clockText(event.startMs, timeZone)} to ${end === start ? '' : `${end}, `}${clockText(event.endMs, timeZone)}`;
+}
+
+const listEvents: InboxAgentTool = {
+  activity: 'Checking the calendar',
+  definition: {
+    name: 'list_events',
+    description: 'List meetings in the user\'s calendar that came from mail invitations, in time order, with each one\'s date, time, organizer, status and the id of its invitation email. The first tool for any question about when a meeting is or was, the next or last meeting, or which meetings there are. An event can be missing here (an invitation the calendar could not read, a booking without one, an entry the user typed): if so, search mail.',
+    parameters: { type: 'object', additionalProperties: false, properties: {
+      text: { type: 'string', description: 'Words that must all appear in the title, location or organizer, such as a company or a person. Leave out to list every meeting.' },
+      after: { type: 'string', description: 'Only events on or after this local date, YYYY-MM-DD: the date of the event itself. Default: about six months ago.' },
+      before: { type: 'string', description: 'Only events before this local date, YYYY-MM-DD. Default: about six months ahead.' },
+      account: FILTER_PROPERTIES.account,
+    } },
+  },
+  async run(raw, context) {
+    const args = readArgs(raw, ['text', 'after', 'before', 'account']);
+    const words = (optionalText(args, 'text') ?? '').toLowerCase().split(/\s+/).filter(Boolean);
+    const after = optionalDate(args, 'after');
+    const before = optionalDate(args, 'before');
+    const accounts = selectedAccounts(args, context);
+    if (!context.deps.calendarEvents) throw new InboxAgentToolError('The calendar cannot be read here. Search mail instead.');
+    const nowMs = context.nowMs ?? Date.now();
+    const startMs = after ? startOfLocalDate(after, context.timeZone) : before ? startOfLocalDate(before, context.timeZone) - 366 * DAY_MS : nowMs - 190 * DAY_MS;
+    const endMs = before ? startOfLocalDate(before, context.timeZone) : after ? startMs + 366 * DAY_MS : nowMs + 190 * DAY_MS;
+    if (endMs <= startMs) throw new InboxAgentToolError('"after" must be earlier than "before".');
+    if (endMs - startMs > 400 * DAY_MS) throw new InboxAgentToolError('Ask for at most 400 days at once.');
+    const events = context.deps.calendarEvents({ startMs, endMs })
+      .filter(event => accounts.some(account => account.id === event.accountId))
+      .filter(event => { const text = `${event.title} ${event.location} ${event.organizerName ?? ''} ${event.organizer}`.toLowerCase(); return words.every(word => text.includes(word)); });
+    // Too many to show: the ones nearest to now, still in time order.
+    const shown = [...events].sort((a, b) => Math.abs(a.startMs - nowMs) - Math.abs(b.startMs - nowMs)).slice(0, INBOX_AGENT_LIMITS.calendarRows).sort((a, b) => a.startMs - b.startMs);
+    const rows: string[] = [];
+    for (const event of shown) {
+      const account = accountOf(context, event.accountId);
+      const opened = await openAccount(context, account);
+      let email: EmailRecord | null | undefined;
+      try { email = await opened?.mailbox.storage.getEmail(event.emailId); } catch { /* The event stands without its email. */ }
+      const line = [
+        eventTime(event, context.timeZone),
+        event.endMs <= nowMs ? 'past' : event.startMs <= nowMs ? 'happening now' : 'upcoming',
+        // An invitation the user has not answered is "tentative" in the calendar.
+        event.status === 'cancelled' ? 'CANCELLED' : event.response === 'needs-action' ? 'not answered yet' : event.response,
+        `Title: ${oneLine(event.title, 200)}`,
+        `Organizer: ${event.organizerName ? `${oneLine(event.organizerName, 80)} <${event.organizer}>` : event.organizer}`,
+        ...(event.location ? [`Location: ${oneLine(event.location, 200)}`] : []),
+      ].join(' | ');
+      // The event was read from this email, so its line can be quoted under the
+      // email's id too, and the answer links to the invitation.
+      const row = email && opened ? messageRow(context, account, opened.folders, opened.mailbox.aliases.map(alias => alias.toLowerCase()), categorySlugs(opened.mailbox), email) : undefined;
+      const id = row ? /^S\d+/.exec(row)![0] : undefined;
+      if (id) { context.registry.show(id, line); context.registry.eventLines.set(id, line); }
+      rows.push(id ? `${line} | Invitation email: ${id}` : line);
+    }
+    const range = `${dayText(startMs, context.timeZone)} to ${dayText(endMs - 1, context.timeZone)}`;
+    context.progress({ stage: 'search', status: 'done', message: `Found ${events.length} calendar ${events.length === 1 ? 'event' : 'events'}` });
+    return [`Now: ${dayText(nowMs, context.timeZone)}, ${clockText(nowMs, context.timeZone)}. All times are the user's own (${context.timeZone}). Events ${range}: ${events.length}.${events.length > shown.length ? ` Showing the ${shown.length} nearest to now; narrow the dates to see the rest.` : ''}`,
+      ...(events.length ? [] : ['Not in the calendar does not mean there was no meeting: search mail for its invitation or reminder.']), ...rows].join('\n');
   },
 };
 
@@ -987,3 +1254,9 @@ export const INBOX_AGENT_TOOLS: readonly InboxAgentTool[] = [
   searchMail, countMail, readMessage, readThread, readAttachment, deepSearch, classifyMessages, listAccounts, listFolders, listCategories,
   listLabels, listSnoozed, findContact,
 ];
+
+/** Offered when the host can reach the mail server. */
+export const INBOX_AGENT_SERVER_TOOLS: readonly InboxAgentTool[] = [searchServer];
+
+/** Offered when the host can read the calendar. */
+export const INBOX_AGENT_CALENDAR_TOOLS: readonly InboxAgentTool[] = [listEvents];

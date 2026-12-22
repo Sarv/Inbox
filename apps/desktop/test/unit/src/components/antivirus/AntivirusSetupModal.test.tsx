@@ -39,7 +39,10 @@ const open = async () => {
   act(() => openSetup?.({ extensionId: 'clamav-scan' }));
   await settle();
 };
+/** The Sarv Scanner extension opens on "Connect Sarv Scanner"; manual setup is the other choice (changed 2026-12-22). */
+const chooseManual = () => toggle(mounted.byLabel('Add a scanner manually'));
 const probe = async () => {
+  if (!mounted.byLabel('Scanner endpoint')) chooseManual();
   typeInto(mounted.byLabel('Scanner endpoint'), verified.endpoint);
   typeInto(mounted.byLabel('Authentication credential'), 'synthetic-credential');
   fire(button('Verify scanner'), 'click');
@@ -94,9 +97,18 @@ describe('trusted antivirus setup', () => {
     api.getSetup.mockResolvedValueOnce({ success: true, data: { ...locked, endpoint } });
     await open();
     if (!endpoint) {
-      expect((mounted.byLabel('Scanner endpoint') as HTMLInputElement).value).toBe('https://av.sarv.com');
+      // Sarv Scanner is chosen and its fixed address shown (before 2026-12-22, as a prefilled endpoint field).
+      expect((mounted.byLabel('Connect Sarv Scanner') as HTMLInputElement).checked).toBe(true);
+      expect(mounted.byLabel('Sarv Scanner sign-in')?.textContent).toContain('https://av.sarv.com');
       expect(button('Sign in with Sarv for this session')).toBeDefined();
-    } else expect(button('Sign in with Sarv for this session')).toBeUndefined();
+    } else {
+      expect((mounted.byLabel('Add a scanner manually') as HTMLInputElement).checked).toBe(true);
+      expect(button('Sign in with Sarv for this session')).toBeUndefined();
+      // Choosing Sarv does not offer to replace another scanner's saved setup.
+      toggle(mounted.byLabel('Connect Sarv Scanner'));
+      expect(button('Sign in with Sarv for this session')).toBeUndefined();
+      expect(mounted.byLabel('Sarv Scanner sign-in')?.textContent).toContain('Another scanner is set up');
+    }
     expect(api.connectSarvOAuth).not.toHaveBeenCalled();
   });
 
@@ -236,7 +248,7 @@ describe('trusted antivirus setup', () => {
   // Regression: ordinary OS-backed scanner setup must not be described as temporary sign-in.
   it('retains keychain-backed credential copy without the session warning', async () => {
     api.getSetup.mockResolvedValueOnce({ success: true, data: { ...base, credentialStorage: 'os-keychain' } });
-    await open();
+    await open(); chooseManual();
     expect(mounted.byLabel('Scanner credential storage')).toBeNull();
     expect(mounted.container.textContent).toContain('Stored by the app in its credential store and never returned to the extension');
     expect(button('Enable scanning').disabled).toBe(true);
@@ -264,6 +276,10 @@ describe('trusted antivirus setup', () => {
     expect(api.getSetup).toHaveBeenCalledWith('clamav-scan');
     expect(mounted.all('input[type="checkbox"]').every((input) => !(input as HTMLInputElement).checked)).toBe(true);
     expect(button('Enable scanning').disabled).toBe(true);
+    // A new setup opens on Sarv Scanner, with no credential field (changed 2026-12-22); manual setup still offers one.
+    expect((mounted.byLabel('Connect Sarv Scanner') as HTMLInputElement).checked).toBe(true);
+    expect(mounted.byLabel('Authentication credential')).toBeNull();
+    chooseManual();
     expect(mounted.byLabel('Authentication credential')).not.toBeNull();
   });
 
@@ -360,6 +376,8 @@ describe('trusted antivirus setup', () => {
     else api.getUnscannedWarningPreferences.mockRejectedValueOnce(new Error('synthetic preference failure'));
     await open();
     expect(mounted.find('[role="dialog"]')).not.toBeNull();
+    expect(button('Connect Sarv Scanner')).toBeDefined();
+    chooseManual();
     expect(mounted.byLabel('Scanner endpoint')).not.toBeNull();
     expect(mounted.byLabel('Missing-setup warnings')).toBeNull();
     expect(mounted.find('[role="alert"]')).toBeNull();
@@ -417,5 +435,145 @@ describe('trusted antivirus setup', () => {
     await act(async () => reject(new Error('late preference failure')));
     expect(mounted.find('[role="dialog"]')).toBeNull();
     expect(mounted.find('[role="alert"]')).toBeNull();
+  });
+});
+
+describe('connecting Sarv Scanner or adding a scanner manually', () => {
+  // Breaks: Security → Attachment scanning → Set up scanning offers only an
+  // endpoint and a credential, so Sarv Scanner cannot be connected through its
+  // sign-in unless an earlier sign-in had already failed (reported 2026-12-22).
+  it('connects Sarv Scanner for a new setup through the browser sign-in, behind one mailbox and attachment consent', async () => {
+    await open();
+    expect(button('Connect Sarv Scanner').disabled).toBe(true);
+    toggle(checkbox('Work'));
+    expect(button('Connect Sarv Scanner').disabled).toBe(false);
+    fire(button('Connect Sarv Scanner'), 'click'); await settle();
+    expect(api.connectSarvOAuth).toHaveBeenCalledExactlyOnceWith('work');
+    expect(api.probe).not.toHaveBeenCalled();
+    // The privacy terms come from the signed-in scanner, and nothing is shared yet.
+    expect(mounted.byLabel('Scanner privacy details')?.textContent).toContain('Example operator');
+    expect(mounted.container.textContent).toContain('This sign-in is limited to work@example.test. Email body scanning stays off.');
+    expect((checkbox('Allow email body scanning') as HTMLInputElement).disabled).toBe(true);
+    expect(checkbox('Personal')?.closest('fieldset')?.hasAttribute('disabled')).toBe(true);
+    expect(button('Enable scanning').disabled).toBe(true);
+    toggle(checkbox('I agree to send selected attachments'));
+    fire(button('Enable scanning'), 'click'); await settle();
+    expect(api.completeSarvOAuth).toHaveBeenCalledExactlyOnceWith({ challenge: 'oauth-challenge', accountId: 'work', attachmentConsent: true });
+    expect(api.configure).not.toHaveBeenCalled();
+    expect(mounted.find('[role="dialog"]')).toBeNull();
+  });
+
+  // Breaks: the Sarv sign-in is bound to more than one mailbox, or runs with no mailbox chosen.
+  it('connects only with exactly one mailbox chosen', async () => {
+    await open();
+    toggle(checkbox('Work')); toggle(checkbox('Personal'));
+    expect(button('Connect Sarv Scanner').disabled).toBe(true);
+    fire(button('Connect Sarv Scanner'), 'click'); await settle();
+    expect(api.connectSarvOAuth).not.toHaveBeenCalled();
+  });
+
+  // Breaks: a sign-in for a different scanner, or for a mailbox not chosen, is accepted.
+  it.each([
+    ['another scanner', { challenge: 'oauth-challenge', setup: verified }],
+    ['another mailbox', { challenge: 'oauth-challenge', setup: { ...recovered, accounts: [{ id: 'personal', name: 'Personal', email: 'personal@example.test' }] } }],
+    ['no challenge', { challenge: '', setup: recovered }],
+  ])('refuses a sign-in result for %s', async (_case, data) => {
+    api.connectSarvOAuth.mockResolvedValueOnce({ success: true, data });
+    await open(); toggle(checkbox('Work'));
+    fire(button('Connect Sarv Scanner'), 'click'); await settle();
+    expect(mounted.find('[role="alert"]')?.textContent).toContain('Scanner access does not match this mailbox');
+    expect(api.cancelSarvOAuth).toHaveBeenCalled();
+    toggle(checkbox('I agree to send selected attachments'));
+    expect(button('Enable scanning').disabled).toBe(true);
+    expect(api.completeSarvOAuth).not.toHaveBeenCalled();
+  });
+
+  // Breaks: a failed or refused sign-in leaves a stale consent behind, or claims scanning is on.
+  it('shows a failed sign-in and keeps scanning off', async () => {
+    api.connectSarvOAuth.mockResolvedValueOnce({ success: false, error: 'Synthetic sign-in failure' } as never);
+    await open(); toggle(checkbox('Work'));
+    fire(button('Connect Sarv Scanner'), 'click'); await settle();
+    expect(mounted.find('[role="alert"]')?.textContent).toContain('Synthetic sign-in failure');
+    expect(button('Connect Sarv Scanner').disabled).toBe(false);
+    expect(api.completeSarvOAuth).not.toHaveBeenCalled(); expect(api.configure).not.toHaveBeenCalled();
+  });
+
+  // Breaks: switching to manual setup keeps the Sarv sign-in transaction, its
+  // consent or its mailbox, so a manual scanner is enabled under consent given to Sarv.
+  it('starts over when the connection type changes', async () => {
+    await open(); toggle(checkbox('Work'));
+    fire(button('Connect Sarv Scanner'), 'click'); await settle();
+    toggle(checkbox('I agree to send selected attachments'));
+    chooseManual();
+    expect(api.cancelSarvOAuth).toHaveBeenCalledOnce();
+    expect((checkbox('Work') as HTMLInputElement).checked).toBe(false);
+    expect((checkbox('I agree to send selected attachments') as HTMLInputElement).checked).toBe(false);
+    expect(mounted.byLabel('Scanner endpoint')).not.toBeNull();
+    expect((mounted.byLabel('Scanner endpoint') as HTMLInputElement).value).toBe('');
+    expect(button('Enable scanning').disabled).toBe(true);
+    // A typed credential does not survive the switch back either.
+    typeInto(mounted.byLabel('Authentication credential'), 'synthetic-credential');
+    toggle(mounted.byLabel('Connect Sarv Scanner'));
+    chooseManual();
+    expect((mounted.byLabel('Authentication credential') as HTMLInputElement).value).toBe('');
+    expect(api.completeSarvOAuth).not.toHaveBeenCalled(); expect(api.configure).not.toHaveBeenCalled();
+  });
+
+  // Breaks: manual setup is lost, or its credential leaks into the saved setup or the Sarv sign-in.
+  it('keeps manual setup with an endpoint, an optional credential and both consents', async () => {
+    await open(); chooseManual();
+    expect(button('Connect Sarv Scanner')).toBeUndefined();
+    await probe();
+    expect(api.probe).toHaveBeenCalledExactlyOnceWith('clamav-scan', verified.endpoint, 'synthetic-credential');
+    expect((mounted.byLabel('Authentication credential') as HTMLInputElement).value).toBe('');
+    toggle(checkbox('Work')); toggle(checkbox('Personal'));
+    toggle(checkbox('I agree to send selected attachments'));
+    toggle(checkbox('Allow email body scanning'));
+    expect(button('Enable scanning').disabled).toBe(true);
+    toggle(checkbox('I separately agree to share email body text'));
+    fire(button('Enable scanning'), 'click'); await settle();
+    expect(api.configure).toHaveBeenCalledExactlyOnceWith('clamav-scan', {
+      challenge: 'verified-challenge', allowedAccountIds: ['work', 'personal'], allowBody: true, attachmentConsent: true, bodyConsent: true,
+    });
+    expect(JSON.stringify(api.configure.mock.calls)).not.toContain('synthetic-credential');
+    expect(api.connectSarvOAuth).not.toHaveBeenCalled(); expect(api.completeSarvOAuth).not.toHaveBeenCalled();
+  });
+
+  // Breaks: a connected Sarv Scanner can only be replaced by a new sign-in, or
+  // its mailboxes and body option can no longer be changed; or the check sends
+  // a credential the window typed instead of the saved sign-in.
+  it('changes a connected Sarv Scanner\'s mailboxes and body consent with the saved sign-in', async () => {
+    const connected = { ...recovered, configured: true, enabled: true, allowedAccountIds: ['work'], credentialStorage: 'os-keychain' as const };
+    api.getSetup.mockResolvedValueOnce({ success: true, data: connected });
+    api.probe.mockResolvedValueOnce({ success: true, data: { challenge: 'sarv-challenge', setup: connected } });
+    await open();
+    expect(button('Connect Sarv Scanner')).toBeUndefined();
+    expect(mounted.byLabel('Authentication credential')).toBeNull();
+    fire(button('Verify Sarv Scanner'), 'click'); await settle();
+    expect(api.probe).toHaveBeenCalledExactlyOnceWith('clamav-scan', 'https://av.sarv.com', undefined);
+    expect(api.connectSarvOAuth).not.toHaveBeenCalled();
+    toggle(checkbox('Personal'));
+    toggle(checkbox('I agree to send selected attachments'));
+    toggle(checkbox('Allow email body scanning'));
+    toggle(checkbox('I separately agree to share email body text'));
+    fire(button('Enable scanning'), 'click'); await settle();
+    expect(api.configure).toHaveBeenCalledExactlyOnceWith('clamav-scan', {
+      challenge: 'sarv-challenge', allowedAccountIds: ['work', 'personal'], allowBody: true, attachmentConsent: true, bodyConsent: true,
+    });
+    expect(api.completeSarvOAuth).not.toHaveBeenCalled();
+  });
+
+  // Breaks: a configured custom scanner opens on the Sarv option, or another
+  // extension is offered a Sarv sign-in it cannot use.
+  it('opens a configured custom scanner on manual setup, and offers no Sarv option to other extensions', async () => {
+    api.getSetup.mockResolvedValueOnce({ success: true, data: { ...verified, configured: true, enabled: true, allowedAccountIds: ['work'] } });
+    await open();
+    expect((mounted.byLabel('Add a scanner manually') as HTMLInputElement).checked).toBe(true);
+    expect((mounted.byLabel('Scanner endpoint') as HTMLInputElement).value).toBe(verified.endpoint);
+    cleanup(); document.body.innerHTML = '';
+    mounted = render(<AntivirusSetupModal />);
+    act(() => openSetup?.({ extensionId: 'other-scanner' })); await settle();
+    expect(mounted.byLabel('Connect Sarv Scanner')).toBeNull();
+    expect(mounted.byLabel('Scanner endpoint')).not.toBeNull();
   });
 });
