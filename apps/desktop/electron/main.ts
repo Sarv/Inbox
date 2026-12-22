@@ -54,9 +54,9 @@ import {
 import { loadAgentConfig } from './services/agent-config-store';
 import { getAllAiSecrets } from './services/ai-secret-store';
 import { createAntivirusDesktopBackend } from './services/antivirus-desktop-backend';
+import { installDefaultAntivirusExtension } from './services/antivirus-onboarding';
 import { cleanupOrphanedAttachmentStores } from './services/attachment-cache';
 import { migrateLegacyAttachmentCache } from './services/attachment-cache-legacy';
-import { attachmentScanRequired } from './services/attachment-download-protection';
 import { getAttachmentPreviewProtection } from './services/attachment-preview-protection';
 import {
   ATTACHMENT_SCHEME_PRIVILEGES,
@@ -112,6 +112,7 @@ import { loadPipelineAIConfigSync } from './services/pipeline-ai-config-store';
 import { startPipelineEventPersister, stopPipelineEventPersister } from './services/pipeline-event-persister';
 import { bootPipelineConfig } from './services/pipeline-init-config';
 import { attachReputation } from './services/reputation-service';
+import { attachmentScanRequiredNow } from './services/scanners-in-use';
 import { migrateSecureCredsFromFile } from './services/secure-credential-store';
 import { relaunchForSecureStorage, restoreSecureStorageLaunchInputs } from './services/secure-storage-relaunch';
 import { ensureSecureStorageForStartup, reportStartupInitializationFailure } from './services/secure-storage-startup';
@@ -544,7 +545,7 @@ function createWindow(): void {
   // Install before navigation, and tie the listener to this window's lifecycle.
   const removeNativeDownloadGuard = installNativeAttachmentDownloadGuard(mainWindow.webContents.session, {
     inboxWebContents: () => mainWindow.isDestroyed() ? undefined : mainWindow.webContents,
-    scanningRequired: () => attachmentScanRequired(getExtensionManager()),
+    scanningRequired: attachmentScanRequiredNow,
     notifyBlocked: () => dialog.showMessageBox(mainWindow, {
       type: 'info',
       title: 'Attachment download protected',
@@ -893,6 +894,11 @@ async function initializeExtensionManager(): Promise<void> {
     // installed is left alone, so this is a no-op on every run but the first.
     void installSystemExtensions().catch((error) => {
       logger.warn('[Main] Could not install the default extensions:', error);
+    });
+    // The antivirus extension is on by default but does nothing until the
+    // user signs in to the scanner; once per profile, never over their choice.
+    void installDefaultAntivirusExtension().catch((error) => {
+      logger.warn('[Main] Could not install the antivirus extension by default:', errorDiagnostic(error));
     });
   } catch (error) {
     logger.error('[Main] Failed to initialize extension manager:', error);

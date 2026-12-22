@@ -5,7 +5,6 @@ import { useCallback, useEffect, useId, useMemo, useState } from 'react';
 
 import { useEmailStore } from '../../store/email-store';
 import { accountDisplayLabel } from '../../store/helpers';
-import type { AttachmentScannerSummary } from '../../utils/attachment-scan-failures';
 import { LEVEL_COPY, type SecurityLevel } from '../../utils/email-security';
 import {
   forgetImagesAllowed,
@@ -18,17 +17,18 @@ import {
 } from '../../utils/remote-images';
 import { removeLinkRule, useLinkRules, type LinkRule } from '../../utils/security-rules';
 import { reloadTrustedSenders } from '../../utils/trusted-senders';
+import { useScannerExtensionOn } from '../antivirus/useScannerExtensionOn';
 import { useConfirm } from '../ConfirmDialog';
 import { BlockedSendersPanel } from '../settings/BlockedSendersPanel';
 import { Tooltip } from '../Tooltip';
 
-import { AttachmentScanningTab } from './AttachmentScanningTab';
+import { AntivirusTab } from './AntivirusTab';
 import { BlocklistsTab } from './BlocklistsTab';
 import { CredentialStorageStatus } from './CredentialStorageStatus';
 import { RememberedLinkSites } from './RememberedLinkSites';
 import { TrustedSendersPanel } from './TrustedSendersPanel';
 
-type SecurityTab = 'overview' | 'links' | 'senders' | 'images' | 'identity' | 'blocklists' | 'spam' | 'scanning';
+type SecurityTab = 'overview' | 'links' | 'senders' | 'images' | 'identity' | 'blocklists' | 'spam' | 'antivirus';
 
 const tabs: { id: SecurityTab; label: string }[] = [
   { id: 'overview', label: 'Overview' },
@@ -38,27 +38,10 @@ const tabs: { id: SecurityTab; label: string }[] = [
   { id: 'identity', label: 'Sender identity' },
   { id: 'blocklists', label: 'Blocklists' },
   { id: 'spam', label: 'Spam' },
-  // Listed only while a scanner extension is turned on.
-  { id: 'scanning', label: 'Attachment scanning' },
 ];
 
-/**
- * The scanner extensions that are turned on, as main reports them. `null`
- * until the first answer, so a tab asked for by name is not dropped before
- * main has said whether it exists.
- */
-function useEnabledScanners(): { scanners: AttachmentScannerSummary[] | null; reload: () => void } {
-  const [scanners, setScanners] = useState<AttachmentScannerSummary[] | null>(null);
-  const reload = useCallback(() => {
-    const api = window.electronAPI?.antivirus;
-    if (!api?.listScanners) { setScanners([]); return; }
-    api.listScanners()
-      .then((r) => setScanners(r?.success && Array.isArray(r.data) ? r.data : []))
-      .catch(() => setScanners([]));
-  }, []);
-  useEffect(() => { reload(); }, [reload]);
-  return { scanners, reload };
-}
+/** Shown only while the Sarv scanner extension is on: its setup lives here and nowhere else. */
+const ANTIVIRUS_TAB: { id: SecurityTab; label: string } = { id: 'antivirus', label: 'Antivirus' };
 
 const LEVEL_ICON: Record<SecurityLevel, typeof Shield> = {
   verified: ShieldCheck, authenticated: Shield, unverified: ShieldQuestion, caution: ShieldAlert, danger: ShieldX,
@@ -77,15 +60,15 @@ const LEVEL_ORDER: SecurityLevel[] = ['verified', 'authenticated', 'unverified',
  * trusted, and every allowance the user has granted. The shield beside each
  * sender is the per-message view; this is the whole picture.
  */
-export function Security({ initialTab }: { initialTab?: SecurityTab } = {}) {
+export function Security({ initialTab, tabRequestId }: { initialTab?: SecurityTab; tabRequestId?: number } = {}) {
   const [activeTab, setActiveTab] = useState<SecurityTab>(initialTab ?? 'overview');
-  const { scanners, reload: reloadScanners } = useEnabledScanners();
-  const hasScanner = (scanners?.length ?? 0) > 0;
-  const visibleTabs = hasScanner ? tabs : tabs.filter((tab) => tab.id !== 'scanning');
-  // A scanner turned off elsewhere takes its tab with it.
-  useEffect(() => {
-    if (scanners !== null && !hasScanner && activeTab === 'scanning') setActiveTab('overview');
-  }, [scanners, hasScanner, activeTab]);
+  const antivirusOn = useScannerExtensionOn();
+  // A new request for a tab (Security opened again from a "Set up antivirus"
+  // button) switches to it even when Security is already on screen.
+  useEffect(() => { setActiveTab(initialTab ?? 'overview'); }, [initialTab, tabRequestId]);
+  const shownTabs = antivirusOn ? [...tabs, ANTIVIRUS_TAB] : tabs;
+  // The Antivirus tab, or a link to it, while the extension is off falls back to Overview.
+  const shownTab: SecurityTab = activeTab === 'antivirus' && antivirusOn === false ? 'overview' : activeTab;
 
   return (
     <div className="flex flex-col min-w-0 w-full h-full bg-background">
@@ -98,12 +81,12 @@ export function Security({ initialTab }: { initialTab?: SecurityTab } = {}) {
 
       <div className="px-6 border-b border-border">
         <nav className="flex gap-1 -mb-px overflow-x-auto" aria-label="Security sections">
-          {visibleTabs.map((tab) => (
+          {shownTabs.map((tab) => (
             <button
               key={tab.id}
               onClick={() => setActiveTab(tab.id)}
               className={`px-4 py-3 text-sm font-medium whitespace-nowrap border-b-2 transition-colors ${
-                activeTab === tab.id
+                shownTab === tab.id
                   ? 'border-primary text-primary'
                   : 'border-transparent text-muted-foreground hover:text-foreground hover:border-border'
               }`}
@@ -115,16 +98,16 @@ export function Security({ initialTab }: { initialTab?: SecurityTab } = {}) {
       </div>
 
       <div className="flex-1 min-w-0 overflow-y-auto">
-        {activeTab === 'overview' && <OverviewTab />}
-        {activeTab === 'links' && <LinksTab />}
-        {activeTab === 'senders' && (
+        {shownTab === 'overview' && <OverviewTab />}
+        {shownTab === 'links' && <LinksTab />}
+        {shownTab === 'senders' && (
           <div className="w-full p-6"><BlockedSendersPanel /></div>
         )}
-        {activeTab === 'images' && <ImagesTab />}
-        {activeTab === 'identity' && <IdentityTab />}
-        {activeTab === 'blocklists' && <BlocklistsTab />}
-        {activeTab === 'spam' && <SpamTab />}
-        {activeTab === 'scanning' && hasScanner && <AttachmentScanningTab scanners={scanners ?? []} onChanged={reloadScanners} />}
+        {shownTab === 'images' && <ImagesTab />}
+        {shownTab === 'identity' && <IdentityTab />}
+        {shownTab === 'blocklists' && <BlocklistsTab />}
+        {shownTab === 'spam' && <SpamTab />}
+        {shownTab === 'antivirus' && antivirusOn && <AntivirusTab />}
       </div>
     </div>
   );

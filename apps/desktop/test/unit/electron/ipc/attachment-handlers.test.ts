@@ -917,7 +917,7 @@ describe('per-action missing antivirus setup warnings', () => {
 
   it.each(['Download blocked: ClamAV detected a threat.', 'Download blocked: the attachment could not be fully scanned.',
     // The scanner's own failures now say why (they were one generic "scanning failed" message).
-    'Download blocked: the scanner sign-in is no longer valid. Sign in again in Security → Attachment scanning.',
+    'Download blocked: the scanner sign-in is no longer valid. Sign in again in Security → Antivirus.',
     'Download blocked: the scanner could not be reached. Check your connection and try again.',
     'Download blocked: the scanner is busy with other files. Try again in a moment.'])('offers no warning for configured scan failure: %s', async error => {
     enableScanner(); h.scanDownload.mockRejectedValue(new UserFacingError(error));

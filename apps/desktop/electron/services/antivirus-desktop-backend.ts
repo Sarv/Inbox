@@ -7,7 +7,7 @@ import { requireAccountStorage } from './account-target';
 import { readRegistryAccounts } from './accounts-registry';
 import { initializeAntivirusScanService, type ScanSource, type ScannerConfiguration } from './antivirus-scan-service';
 import { unscannedWarningPreferences } from './attachment-warning-preferences';
-import { getBlob, getCoreDb, setBlob, deleteBlob } from './core-db';
+import { getBlob, getCoreDb, readBlob, setBlob, deleteBlob } from './core-db';
 import { isOsBackedEncryption } from './os-encryption';
 import { isEncryptedEnvelope, noteFirstUnseal, openJson, sealJson, type EnvelopeErrors } from './safe-storage-envelope';
 
@@ -96,7 +96,27 @@ function scannerConfigurationStore() {
       prepareScannerCredentialStorage();
       return !session.has(id) && !isOsBackedEncryption() && !!getBlob(key(id));
     },
+    // Whether a configuration exists, saved or for this session, without
+    // opening it. A store that cannot be read answers true: someone who set
+    // scanning up must not lose it to a broken read.
+    isSetUp: (id: string): boolean => {
+      try { return session.has(id) || readBlob(key(id)) !== null; }
+      catch { return true; }
+    },
   };
+}
+
+let activeStore: { isSetUp(id: string): boolean } | null = null;
+
+/**
+ * Whether the user has set up this scanner: signed in, or saved its
+ * configuration. The Sarv scanner extension is on for everyone, and one
+ * nobody has signed in to must protect, warn and block nothing. Answers true
+ * before the store exists or when it cannot be read, so the doubt always
+ * falls on the side of scanning.
+ */
+export function isScannerSetUp(extensionId: string): boolean {
+  return activeStore ? activeStore.isSetUp(extensionId) : true;
 }
 
 function names(value: string | null): string[] {
@@ -167,7 +187,9 @@ async function read(source: ScanSource, maxBytes: number, signal?: AbortSignal, 
 }
 
 export function createAntivirusDesktopBackend(): ExtensionSecurityBackend {
-  return initializeAntivirusScanService({ ...scannerConfigurationStore(),
+  const store = scannerConfigurationStore();
+  activeStore = store;
+  return initializeAntivirusScanService({ ...store,
     accounts: () => readRegistryAccounts().map(a => ({ id: a.id, name: a.name || a.email, email: a.email })), sources, read,
     allowDevelopmentLoopback: isDevBuild(),
     openSetup: extensionId => getMainWindow()?.webContents.send('antivirus:openSetup', { extensionId }),

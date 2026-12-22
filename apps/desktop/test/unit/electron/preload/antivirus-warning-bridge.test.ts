@@ -49,7 +49,7 @@ describe('trusted antivirus warning preload bridge', () => {
     ]);
   });
 
-  // Breaks: Security → Attachment scanning asks the wrong channel, or the test forgets which scanner.
+  // Breaks: Security → Antivirus asks the wrong channel, or the test forgets which scanner.
   it('lists scanners and tests one scanner over their own channels', async () => {
     await h.api!.antivirus.listScanners();
     await h.api!.antivirus.testConnection('clamav-scan');

@@ -631,7 +631,7 @@ const download = (f: ReturnType<typeof fixture>, accountId = 'account-b', filena
 // refused sign-in, a dead connection and an unreadable mailbox all look alike and nobody can act on it.
 describe('why a scan before viewing failed', () => {
   it.each([
-    ['the scanner refuses the credential (401)', 'sign-in-rejected', false, /scanner sign-in is no longer valid\. Sign in again in Security → Attachment scanning/,
+    ['the scanner refuses the credential (401)', 'sign-in-rejected', false, /scanner sign-in is no longer valid\. Sign in again in Security → Antivirus/,
       (f: ReturnType<typeof fixture>) => failRequest(f, capabilitiesCall, status(401))],
     ['the scanner refuses the request under its policy (403)', 'forbidden-by-policy', false, /operator’s policy refused this request/,
       (f: ReturnType<typeof fixture>) => failRequest(f, capabilitiesCall, status(403))],

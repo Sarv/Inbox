@@ -8,12 +8,55 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Antivirus has its own place: Security → Antivirus.** It takes the place of
+  the "Attachment scanning" tab and is shown while the antivirus extension is
+  on. Choose a mailbox and **Sign in with Sarv**, the same browser sign-in as in
+  onboarding, review the scanner's privacy terms and turn scanning on. The same
+  tab lists the mailboxes that are scanned, changes them, tests the connection,
+  shows why the last scan failed, brings back warnings you hid and turns
+  scanning off. "Set up antivirus" on an attachment warning, and "Configure
+  scanner" in the scan panel, open it. The old setup window, and its form for
+  typing a scanner address and key, are gone; a scanner you already set up that
+  way keeps working.
+- **The antivirus extension comes switched on.** Every profile gets it once,
+  but it sends nothing, warns about nothing and blocks nothing until you sign in
+  under Security → Antivirus, so attachments open exactly as before until then.
+  If you had switched it off, it stays off; if you remove it, it does not come
+  back.
 - **You can change a contact's name.** Open the contact and click the pencil
   next to the name. Your name for them is used in Contacts, in the To field and
   in search, exactly as you typed it, and no email can replace it. Empty the
   field to go back to the name from their email.
 
 ### Fixed
+- **Inbox Agent finds the mail about a meeting by the meeting's date.** "What
+  time was the meeting with Anthropic yesterday?" searched only for mail that
+  arrived yesterday, so an invitation or reminder sent earlier was missed. It now
+  searches the weeks around the meeting and counts a chat, call, booking or
+  video link as a meeting. "The last meeting" goes by when meetings took place,
+  not by when their mail arrived, and a time written like "3:30 – 3:50pm" is no
+  longer refused as unverified. When your mail could not be searched in full, the
+  agent says it did not find the mail so far, not that there is none.
+- **Inbox Agent looks on the mail server for mail that is not on this
+  computer yet.** When it does not find what you asked about, it now searches
+  the server, downloads the matching emails and reads them, instead of
+  answering that older mail is still synchronizing. An answer that found what
+  you asked no longer adds remarks about which mail was searched.
+  "The last email from…" now goes by date instead of by best match.
+- **Inbox Agent reads your calendar for questions about meetings.** "When is
+  my next meeting?" or "Which meetings did they invite me to in September?" is
+  answered from the meetings in your calendar that came from mail invitations,
+  with their date and time, and it knows which were cancelled. Entries you
+  typed into the calendar yourself are not read. While searching, the agent
+  also no longer stops to ask permission for an unscanned attachment it merely
+  came across; it asks only for a file the answer needs.
+- **Meeting invitations no longer go missing from the calendar.** Invitations
+  from Outlook and Teams, which name the time zone the Windows way ("India
+  Standard Time"), were refused and now appear at the right time. An
+  invitation whose calendar data arrived base64-encoded but labelled as plain
+  text was treated as having none; it is now read, and a damaged copy no
+  longer hides the good one in the same email. Invitations refused for these
+  reasons are added after the update.
 - **Your own address no longer takes a name from an email.** Anyone can send a
   message that claims to come from you under another name, and Sarv Inbox kept
   the first name it saw, so your own address could be suggested in the To field
@@ -373,78 +416,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   account's address.
 
 ### Fixed
-- **Sarv Scanner can be connected from Security → Attachment scanning.**
-  "Set up scanning" offered only a scanner address and a credential; signing
-  in to Sarv appeared only after a saved sign-in had stopped working. It now
-  offers two choices: **Connect Sarv Scanner**, which signs in with Sarv in
-  your browser (as during first-time setup) for one mailbox you choose, and
-  **Add a scanner manually**, with an address and an optional credential as
-  before. Either way you review the scanner's privacy terms and agree to
-  share attachments before anything is sent, and email body scanning needs
-  its own, separate agreement. A connected Sarv Scanner can be checked again
-  with its saved sign-in to change which mailboxes share attachments.
-- **Inbox Agent finds the mail about a meeting you ask about by its date.**
-  Asking "What time was the meeting with Anthropic yesterday?" used
-  yesterday as the date of the EMAIL, so the invitation or reminder sent
-  before the meeting was never searched and the agent said there was no such
-  mail. A date that belongs to a meeting, call or appointment now searches
-  the weeks around it (from two months before to a week after), ranks mail
-  that names the meeting's day first, and searches every date once more when
-  that finds nothing. "Invites I received yesterday" still means mail that
-  arrived yesterday. Words that ask about the meeting ("what time", "where")
-  are no longer required in the mail, and a calendar invitation counts as a
-  meeting whatever its subject says. Your own words decide this even when the
-  agent rewords your question for its search ("find the meeting invite…", "the
-  meeting I received a reminder for"), so its wording can no longer turn the
-  meeting's day into a filter on when mail arrived, or skip the reminder
-  because it is not a calendar invitation. An answer citing a booking or
-  calendar email that writes "Monday Dec 21 ⋅ 3:30 – 3:50pm" is no longer
-  refused as unverified: the first time of such a range takes the "pm" of
-  the second, a date written without a year takes the year the email meant
-  (the one nearest the day it was sent), and a time may be written in 24-hour
-  form. Any other time or year is still refused. A quote copied from such a
-  line with a plain "·" or "-" for the calendar's "⋅" and "–" (or straight
-  quote marks for curly ones) now counts as the line it copies, so the agent's
-  answer keeps the meeting time instead of dropping it as unverified; any
-  other difference in the quote still refuses it. "The last meeting" is
-  ordered by the meetings' own dates, not by when their emails arrived. When
-  no statement can be verified, "Related emails" now lists the best matches
-  (first the ones the refused statement cited) instead of the weakest ones,
-  and the agent is told exactly which citation to correct. Mail about a meeting that
-  never says "meeting" ("Chat with Kevin | Anthropic is about to start", a
-  call, a booking, a Meet or Zoom link) now counts as meeting mail (a word
-  such as "call" or "session" only in the subject or as "chat with …", so a
-  payment notice's "call us at" does not), mail sent in the two weeks before
-  the meeting ranks first, and the agent gives a time as the email writes it
-  rather than converting it to another time zone. It is
-  searched for by name with "chat", "call" and "session" so newer mail about
-  the same company cannot crowd it out. Only the words of your own question
-  are required in the mail, not words the agent added when rewording it. When
-  mail names the company but reads as no meeting, it is shown as the closest
-  matches, labelled as such, after every date was searched. When the search could not see all your
-  mail (a result limit, older mail still downloading, an account that could
-  not be opened), the agent no longer says the mail does not exist: it says it
-  did not find it in the mail searched so far.
-- **Inbox Agent looks on the mail server for mail that is not on this
-  computer yet.** When it does not find what you asked about, it now searches
-  the server, downloads the matching emails and reads them, instead of
-  answering that older mail is still synchronizing. An answer that found what
-  you asked no longer adds remarks about which mail was searched.
-  "The last email from…" now goes by date instead of by best match.
-- **Inbox Agent reads your calendar for questions about meetings.** "When is
-  my next meeting?" or "Which meetings did they invite me to in September?" is
-  answered from the meetings in your calendar that came from mail invitations,
-  with their date and time, and it knows which were cancelled. Entries you
-  typed into the calendar yourself are not read. While searching, the agent
-  also no longer stops to ask permission for an unscanned attachment it merely
-  came across; it asks only for a file the answer needs.
-- **Meeting invitations no longer go missing from the calendar.** Invitations
-  from Outlook and Teams, which name the time zone the Windows way ("India
-  Standard Time"), were refused and now appear at the right time. An
-  invitation whose calendar data arrived base64-encoded but labelled as plain
-  text was treated as having none; it is now read, and a damaged copy no
-  longer hides the good one in the same email. Invitations refused for these
-  reasons are added after the update.
 - **Long reply chains no longer freeze the reader.** Opening a long
   conversation in which every reply quotes everything before it (a 56-message
   thread was measured) could leave the window unresponsive for close to a

@@ -4,7 +4,7 @@
  * Shared by main (which classifies the failure, words the "Download blocked"
  * error and keeps the last one per scanner) and the renderer (which lets those
  * exact messages through to the user and describes the last failure under
- * Security → Attachment scanning). One table, so the words cannot drift apart.
+ * Security → Antivirus). One table, so the words cannot drift apart.
  *
  * Nothing here carries what was being scanned: a reason is a code, never a
  * file name, a message id or a server's own words.
@@ -61,14 +61,14 @@ export function isTransientScanFailure(reason: ScanFailureReason): boolean {
  */
 export const SCAN_FAILURE_DOWNLOAD_MESSAGES: Readonly<Record<ScanFailureReason, string>> = {
   busy: 'Download blocked: the scanner is busy with other files. Try again in a moment.',
-  'sign-in-rejected': 'Download blocked: the scanner sign-in is no longer valid. Sign in again in Security → Attachment scanning.',
-  'forbidden-by-policy': 'Download blocked: the scanner accepted the sign-in, but its operator’s policy refused this request. Review scanner setup in Security → Attachment scanning.',
+  'sign-in-rejected': 'Download blocked: the scanner sign-in is no longer valid. Sign in again in Security → Antivirus.',
+  'forbidden-by-policy': 'Download blocked: the scanner accepted the sign-in, but its operator’s policy refused this request. Review scanner setup in Security → Antivirus.',
   unreachable: 'Download blocked: the scanner could not be reached. Check your connection and try again.',
-  'untrusted-connection': 'Download blocked: the scanner’s certificate or redirect could not be trusted. Check the scanner address in Security → Attachment scanning.',
+  'untrusted-connection': 'Download blocked: the scanner’s certificate or redirect could not be trusted. Check the scanner address in Security → Antivirus.',
   'scanner-unavailable': 'Download blocked: the scanner is not accepting files right now. Try again later.',
   'scanner-error': 'Download blocked: the scanner could not finish this file. Try again.',
   'read-failed': 'Download blocked: the attachment could not be fetched from the mail server for scanning. Check this account’s connection and try again.',
-  'policy-changed': 'Download blocked: the scanner changed its privacy terms or scan policy. Review scanner setup in Security → Attachment scanning.',
+  'policy-changed': 'Download blocked: the scanner changed its privacy terms or scan policy. Review scanner setup in Security → Antivirus.',
   'outdated-definitions': 'Download blocked: the scanner’s virus definitions are out of date. Try again later.',
   'too-large': 'Download blocked: this attachment is too large to scan.',
   // Kept word for word: this message was already specific before reasons existed.
@@ -78,7 +78,7 @@ export const SCAN_FAILURE_DOWNLOAD_MESSAGES: Readonly<Record<ScanFailureReason, 
   // Kept word for word: this message was already specific before reasons existed.
   'setup-changed': 'Download blocked: scanner settings changed. Review scanner setup and try again.',
   'not-set-up': 'Configure ClamAV Scan before downloading attachments.',
-  'setup-unreadable': 'Download blocked: the saved scanner sign-in could not be opened. Unlock the system keychain, or sign in again in Security → Attachment scanning.',
+  'setup-unreadable': 'Download blocked: the saved scanner sign-in could not be opened. Unlock the system keychain, or sign in again in Security → Antivirus.',
 };
 
 /** What happened, in words, for the Security page's last failure and connection test. */
@@ -109,7 +109,7 @@ export interface ScanFailureRecord {
   at: number;
 }
 
-/** An enabled scanner extension, as Security → Attachment scanning lists it. */
+/** An enabled scanner extension, as Security → Antivirus lists it. */
 export interface AttachmentScannerSummary {
   extensionId: string;
   /** The extension's own name, from its manifest. */
