@@ -915,7 +915,7 @@ export function initializeUnifiedPipeline(
           return row?.importance_score || 0;
         } catch { return 0; }
       },
-      getCategoryCorrelations: () => { try { return pRepos().agent.getAllCategoryCorrelations(); } catch { return {}; } },
+      getCategoryCorrelations: (slugs) => { try { return pRepos().agent.getAllCategoryCorrelations(slugs); } catch { return {}; } },
       saveNotes: (notes) => { try { return pRepos().agent.addNotesBatch(notes); } catch { return 0; } },
       getNotesForPrompt: (email) => { try { return pRepos().agent.getNotesForPrompt(email); } catch { return ''; } },
       getPromptTemplate: (id: string) => {

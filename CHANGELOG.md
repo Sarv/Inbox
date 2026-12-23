@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **The app no longer freezes while the AI sorts your mail.** After each email
+  the AI sorted, Sarv Inbox went through your whole mailbox again to learn what
+  you usually do with that kind of mail, and every window stood still for up to
+  a second. It now looks up only the mail in that email's own categories, which
+  takes a few thousandths of a second. What it learns, and what it does
+  automatically, is unchanged. The AI dashboard opens faster for the same reason.
+
 ## [1.5.4] - 2026-12-22
 
 ### Security

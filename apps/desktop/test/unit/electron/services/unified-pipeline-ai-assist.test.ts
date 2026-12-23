@@ -932,3 +932,47 @@ describe('a filter with "Skip AI checks" keeps matching mail from the AI', () =>
     expect((await h.accounts[1].storage.getEmail(copyB.id)).tags).not.toContain('promotions');
   });
 });
+
+describe('sorting one email does not read the whole mailbox', () => {
+  // Breaks: the 1.5.4 freeze is back. After every AI verdict the main process
+  // re-read the whole mailbox (twice per category) to learn the user's habits, and
+  // every window stood still for up to a second. Counts statements, not time.
+  it('learns the habit for the verdict\'s category from the index, and still acts on it', async () => {
+    seedMirror(JSON.stringify({ enabled: true, autoRead: true, backfillRequeuedAccounts: h.accounts.map((a) => a.id) }));
+    const storage = h.accounts[0].storage;
+    // The user always marks promotions read, and always deletes social mail.
+    for (const [category, action] of [['promotions', 'read'], ['social', 'delete']]) {
+      for (let i = 0; i < 6; i++) {
+        const past = mail(`past-${category}-${i}`, `Past ${category} ${i}`);
+        past.tags = `|INBOX|read|${category}|`;
+        await storage.insertEmail(past);
+        await storage.getRepositories().agent.logAction({
+          id: `act-${category}-${i}`, emailId: past.id, threadId: null, actionType: action, actionValue: null, source: 'user',
+          senderAddress: past.fromAddress, timestamp: past.date, createdAt: past.date,
+        });
+      }
+    }
+    const provider = vi.spyOn(h, 'provider').mockImplementation(async () => new Response(JSON.stringify({ choices: [{ message: {
+      content: JSON.stringify([{ emailId: 'fresh', categories: ['promotions'], is_spam: false, confidence: 0.9, reasoning: 'test' }]),
+    } }] }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
+    const s = await launch();
+    const prepare = vi.spyOn(storage.db, 'prepare');
+    let statements: string[];
+    try {
+      await deliver(s, 'acct-a', 'fresh', 'event');
+      await until(() => row('acct-a', 'fresh').ai_categories !== null, 'the verdict to be saved');
+    } finally {
+      statements = prepare.mock.calls.map(([sql]) => String(sql));
+      prepare.mockRestore();
+      provider.mockRestore();
+    }
+
+    // Learning reads the action log by category: through the tag index, or (up to
+    // 1.5.4) by matching the tag string of every email.
+    const habits = statements.filter((sql) => /\buser_action_log\b/.test(sql) && (/\bemail_tags\b/.test(sql) || sql.includes("'|' || ? || '|'")));
+    expect(habits).toHaveLength(1);
+    expect(habits[0]).not.toMatch(/\bemails\b/);
+    // The habit still drives the automatic action, for this category and not the other.
+    expect((await storage.getEmail('fresh')).tags).toBe('|INBOX|promotions|read|');
+  });
+});
