@@ -29,6 +29,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   field to go back to the name from their email.
 
 ### Fixed
+- **The app no longer freezes while the AI sorts your mail.** After each email
+  the AI sorted, Sarv Inbox went through your whole mailbox again to learn what
+  you usually do with that kind of mail, and every window stood still for up to
+  a second. It now looks up only the mail in that email's own categories, which
+  takes a few thousandths of a second. What it learns, and what it does
+  automatically, is unchanged. The AI dashboard opens faster for the same reason.
 - **Inbox Agent finds the mail about a meeting by the meeting's date.** "What
   time was the meeting with Anthropic yesterday?" searched only for mail that
   arrived yesterday, so an invitation or reminder sent earlier was missed. It now

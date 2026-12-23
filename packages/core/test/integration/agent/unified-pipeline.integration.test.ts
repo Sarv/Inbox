@@ -444,6 +444,42 @@ describe('known provider/filter Spam bypasses core intelligence', () => {
   });
 });
 
+// What the user usually does with a category is read from their action history on
+// the main thread, for every sorted email. In 1.5.4 every category was read each
+// time and the app froze for up to a second per email.
+describe('UnifiedPipeline — learned habits', () => {
+  const habits = () => vi.fn((_slugs: readonly string[]) => ({
+    invoice: { action: 'archive', rate: 0.9 },
+    important: { action: 'delete', rate: 0.95 },
+  }));
+
+  // Breaks: a category this email does not have is read (or acted on) too, or the
+  // habit of the category it does have no longer reaches the auto-action.
+  it('reads the habits of the verdict\'s own categories once, and still acts on them', async () => {
+    const getCategoryCorrelations = habits();
+    const { pipeline, callAI, saved } = makePipeline({ getCategoryCorrelations }, { enabled: true, autoTriage: true });
+    callAI.mockResolvedValue(aiResponse([{ emailId: 'e1', categories: ['invoice'], confidence: 0.9 }]));
+    const result = await pipeline.processEmail(mkEmail());
+    expect(getCategoryCorrelations.mock.calls).toEqual([[['invoice']]]);
+    expect(saved.actions).toEqual([{ id: 'e1', action: 'archive', value: undefined }]);
+    expect(result).toMatchObject({ categories: ['invoice'], predictedAction: 'archive', executed: true });
+  });
+
+  // Breaks: mail the AI put in no category, or could not sort, pays for a read
+  // whose answer cannot be used.
+  it.each([
+    ['no category', [{ emailId: 'e1', categories: [], confidence: 0.9 }]],
+    ['no verdict', []],
+  ])('reads no habits for mail with %s', async (_what, rows) => {
+    const getCategoryCorrelations = habits();
+    const { pipeline, callAI, saved } = makePipeline({ getCategoryCorrelations }, { enabled: true, autoTriage: true });
+    callAI.mockResolvedValue(aiResponse(rows));
+    expect(await pipeline.processEmail(mkEmail())).toMatchObject({ predictedAction: null, executed: false });
+    expect(getCategoryCorrelations).not.toHaveBeenCalled();
+    expect(saved.actions).toEqual([]);
+  });
+});
+
 // The prompt tells the AI whether the user is a direct (To) or Cc recipient —
 // "CC: just looped in" changes what it files as needs-response. To and Cc are a
 // stranger's headers; the addresses were pulled out with

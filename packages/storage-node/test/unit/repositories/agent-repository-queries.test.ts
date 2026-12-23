@@ -1620,6 +1620,90 @@ describe('AgentRepository — category/action correlation', () => {
     expect(repo.getAllCategoryCorrelations()).toEqual({});
   });
 
+  // The per-category SQL this repository used up to 1.5.4, kept as the oracle:
+  // the counts it returned are what auto-actions have always been learned from.
+  const oldCorrelation = (slug: string): Array<{ action: string; count: number; rate: number }> => {
+    const total = (db.prepare(`SELECT COUNT(*) AS count FROM user_action_log a JOIN emails e ON a.email_id = e.id
+      WHERE instr(e.tags, '|' || ? || '|') > 0`).get(slug) as { count: number }).count;
+    const rows = db.prepare(`SELECT a.action_type AS action, COUNT(*) AS count FROM user_action_log a JOIN emails e ON a.email_id = e.id
+      WHERE instr(e.tags, '|' || ? || '|') > 0 AND a.action_type NOT IN ('open', 'unread', 'unstar', 'unimportant')
+      GROUP BY a.action_type ORDER BY count DESC`).all(slug) as Array<{ action: string; count: number }>;
+    return rows.map((row) => ({ ...row, rate: Math.round((row.count / total) * 100) / 100 }));
+  };
+
+  /** A mailbox with overlapping categories, equal counts, re-tagged and deleted mail. */
+  const seedMixedMailbox = (categories: number): string[] => {
+    const slugs = Array.from({ length: categories }, (_, index) => `cat_${index}`);
+    const actions: UserActionType[] = ['read', 'archive', 'delete', 'reply', 'open', 'star', 'unread'];
+    for (const slug of slugs) seedCategory(db, { slug });
+    for (let index = 0; index < 120; index += 1) {
+      const tags = ['INBOX', slugs[index % categories], ...(index % 3 === 0 ? [slugs[(index * 7) % categories]] : [])];
+      seedEmail(db, { id: `mx${index}`, tags: `|${[...new Set(tags)].join('|')}|` });
+      for (let n = 0; n <= index % 4; n += 1) {
+        seedAction(db, { id: `mx${index}-${n}`, emailId: `mx${index}`, actionType: actions[(index * 3 + n * n) % actions.length], timestamp: FIXED_NOW_SEC + n });
+      }
+    }
+    // Tags change after the action was logged, and mail goes away.
+    db.prepare("UPDATE emails SET tags = '|INBOX|' WHERE id IN ('mx4', 'mx8')").run();
+    db.prepare(`UPDATE emails SET tags = '|Trash|${slugs[1]}|' WHERE id = 'mx12'`).run();
+    db.prepare("DELETE FROM emails WHERE id IN ('mx5', 'mx9')").run();
+    return slugs;
+  };
+
+  // Breaks: the single query learns different habits than the per-category ones
+  // did, so mail starts (or stops) being read or archived automatically.
+  it('learns exactly what the per-category queries learned', () => {
+    const slugs = seedMixedMailbox(5);
+    const expected: Record<string, { action: string; rate: number }> = {};
+    for (const slug of slugs) {
+      const old = oldCorrelation(slug);
+      expect(old.length).toBeGreaterThan(1); // a real comparison, never [] against []
+      expect(repo.getCategoryActionCorrelation(slug)).toEqual(old);
+      if (old[0].rate >= 0.3) expected[slug] = { action: old[0].action, rate: old[0].rate };
+    }
+    expect(repo.getAllCategoryCorrelations()).toEqual(expected);
+  });
+
+  // Breaks: the pipeline, which asks only about the categories of the email it
+  // just sorted, acts on another category's habit or on a disabled category's.
+  it('answers only for the categories asked about, and only enabled ones', () => {
+    for (const slug of ['asked', 'other']) {
+      seedCategory(db, { slug });
+      seedEmail(db, { id: `on-${slug}`, tags: `|INBOX|${slug}|` });
+      seedAction(db, { id: `oa-${slug}`, emailId: `on-${slug}`, actionType: 'archive', timestamp: FIXED_NOW_SEC });
+    }
+    seedCategory(db, { slug: 'off', enabled: 0 });
+    seedEmail(db, { id: 'on-off', tags: '|INBOX|off|' });
+    seedAction(db, { id: 'oa-off', emailId: 'on-off', actionType: 'archive', timestamp: FIXED_NOW_SEC });
+
+    expect(repo.getAllCategoryCorrelations(['asked', 'off', 'never_defined'])).toEqual({ asked: { action: 'archive', rate: 1 } });
+    expect(repo.getAllCategoryCorrelations([])).toEqual({});
+    expect(Object.keys(repo.getAllCategoryCorrelations()).sort()).toEqual(['asked', 'other']);
+  });
+
+  // THE freeze in 1.5.4: this ran twice per category over every row of `emails`
+  // for each email the AI sorted, blocking the main process for 0.4-1.0 s. Work
+  // is counted, not timed: one statement however many categories there are, and
+  // a plan that seeks the tag index and never touches the `emails` table.
+  it.each([
+    ['the pipeline', (r: AgentRepository) => r.getAllCategoryCorrelations()],
+    ['the AI dashboard', (r: AgentRepository) => r.getCategoryReadiness()],
+  ])('reads the action log once for %s, without reading the mailbox', (_caller, call) => {
+    seedMixedMailbox(12);
+    const spy = vi.spyOn(db, 'prepare');
+    call(repo);
+    const learned = spy.mock.calls.map(([sql]) => sql).filter((sql) => sql.includes('user_action_log'));
+    spy.mockRestore();
+
+    expect(learned).toHaveLength(1);
+    const slots = (learned[0].match(/\?/g) ?? []).map((_, index) => `cat_${index}`);
+    expect(slots).toHaveLength(12);
+    const plan = (db.prepare(`EXPLAIN QUERY PLAN ${learned[0]}`).all(...slots) as Array<{ detail: string }>).map((row) => row.detail);
+    expect(plan.join(' | ')).toContain('idx_email_tags_tag');
+    expect(plan.filter((step) => step.startsWith('SCAN'))).toEqual([]);
+    expect(learned[0]).not.toMatch(/\bemails\b/);
+  });
+
   // Readiness is what the UI explains to the user ("Newsletters: 3 actions, too
   // few to lock in"). A category must NOT be ready on a tiny sample even at a
   // perfect rate, and the reported totals must match the seeded actions.

@@ -65,7 +65,8 @@ export interface UnifiedPipelineDeps {
   executeAction: (emailId: string, action: UserActionType, value?: string) => Promise<void>;
   getContactType: (email: string) => ContactType;
   getImportanceScore: (emailId: string) => number;
-  getCategoryCorrelations: () => Record<string, { action: string; rate: number }>;
+  /** What the user usually does with mail in these categories (only these are read). */
+  getCategoryCorrelations: (slugs: readonly string[]) => Record<string, { action: string; rate: number }>;
   /** Save extracted contact notes */
   saveNotes?: (notes: Array<{ email: string; note: string; category: string; sourceEmailId?: string }>) => number;
   /** Get existing notes for a sender (for LLM prompt) */
@@ -608,7 +609,8 @@ export class UnifiedPipeline {
     // the effective floor for auto-action ~94% — almost impossible for any
     // real user's category to cross. Using rate directly means a 0.85
     // autoActThreshold fires at an 85% pattern, which is realistic.
-    const correlations = this.deps.getCategoryCorrelations();
+    if (catResult.categories.length === 0) return null;
+    const correlations = this.deps.getCategoryCorrelations(catResult.categories);
     for (const cat of catResult.categories) {
       const corr = correlations[cat];
       if (corr && corr.rate >= 0.5) {

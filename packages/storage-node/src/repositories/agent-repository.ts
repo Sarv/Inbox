@@ -45,6 +45,7 @@ import {
   type ContactClassificationRow,
   type RelationshipEvidence,
 } from './contact-classification';
+import { EMAIL_TAGS_TABLE } from './tag-membership';
 
 /*
  * Contacts and their notes live in the SHARED directory (see shared-contacts.ts),
@@ -98,6 +99,21 @@ type PendingLabelRow = {
   id: string; uid: number; folderId: string; tags: string;
   aiCategories: string | null; manualCategories: string | null; serverCategories: string | null; gmailCategoriesPending: number; gmailImportant: number | null; manualImportant: number | null; date: number;
 };
+
+/** Counted in a category's total, but never reported as what the user DOES with it. */
+const PASSIVE_ACTIONS: ReadonlySet<string> = new Set(['open', 'unread', 'unstar', 'unimportant']);
+
+/** One category's action counts as its total and each real action's share of it, most frequent first. */
+function actionRates(counts: ReadonlyArray<{ action: string; count: number }> = []): {
+  total: number;
+  rates: Array<{ action: string; count: number; rate: number }>;
+} {
+  const total = counts.reduce((sum, row) => sum + row.count, 0);
+  const rates = counts
+    .filter((row) => !PASSIVE_ACTIONS.has(row.action))
+    .map((row) => ({ ...row, rate: Math.round((row.count / total) * 100) / 100 }));
+  return { total, rates };
+}
 
 /**
  * A copy of an email that must never be re-labelled: labelling the Spam or
@@ -1714,47 +1730,58 @@ export class AgentRepository extends BaseRepository implements IAgentStorage {
   // ========== Category-Action Correlations ==========
 
   /**
+   * How often each action was taken on mail carrying each of these categories,
+   * passive actions included. ONE statement for any number of categories, driven
+   * off the `email_tags` index, so it reads only the mail in those categories.
+   *
+   * It runs on the main thread for every email the AI sorts. It used to be two
+   * statements PER category, each `instr(emails.tags, ...)` over every row of
+   * `emails`: 16 passes over the mailbox per sorted email. Once that table
+   * outgrew the connection's page cache (8 MB) every pass decrypted it again,
+   * and the whole app froze for 0.4-1.0 s each time (1.5.4).
+   */
+  private categoryActionCounts(slugs: readonly string[]): Map<string, Array<{ action: string; count: number }>> {
+    const bySlug = new Map<string, Array<{ action: string; count: number }>>();
+    if (slugs.length === 0) return bySlug;
+    const rows = this.db.prepare(`
+      SELECT t.tag AS slug, a.action_type AS action, COUNT(*) AS count
+      FROM ${EMAIL_TAGS_TABLE} t
+      JOIN user_action_log a ON a.email_id = t.email_id
+      WHERE t.tag IN (${slugs.map(() => '?').join(',')})
+      GROUP BY t.tag, a.action_type
+      ORDER BY count DESC, action
+    `).all(...slugs) as Array<{ slug: string; action: string; count: number }>;
+    for (const { slug, action, count } of rows) {
+      const counts = bySlug.get(slug);
+      if (counts) counts.push({ action, count });
+      else bySlug.set(slug, [{ action, count }]);
+    }
+    return bySlug;
+  }
+
+  /**
    * Learn which user actions correlate with which AI categories.
    * e.g., "80% of needs_response emails get a reply action"
    */
   getCategoryActionCorrelation(categorySlug: string): Array<{ action: string; count: number; rate: number }> {
-    const total = this.db.prepare(`
-      SELECT COUNT(*) as count FROM user_action_log a
-      JOIN emails e ON a.email_id = e.id
-      WHERE instr(e.tags, '|' || ? || '|') > 0
-    `).get(categorySlug) as { count: number };
-
-    if (!total || total.count === 0) return [];
-
-    const rows = this.db.prepare(`
-      SELECT a.action_type as action, COUNT(*) as count
-      FROM user_action_log a
-      JOIN emails e ON a.email_id = e.id
-      WHERE instr(e.tags, '|' || ? || '|') > 0
-        AND a.action_type NOT IN ('open', 'unread', 'unstar', 'unimportant')
-      GROUP BY a.action_type
-      ORDER BY count DESC
-    `).all(categorySlug) as { action: string; count: number }[];
-
-    return rows.map(r => ({
-      action: r.action,
-      count: r.count,
-      rate: Math.round((r.count / total.count) * 100) / 100,
-    }));
+    return actionRates(this.categoryActionCounts([categorySlug]).get(categorySlug)).rates;
   }
 
   /**
-   * Get all category-action correlations for enabled categories.
-   * Returns a map: categorySlug → dominant action + confidence boost.
+   * Category-action correlations: categorySlug → dominant action + confidence
+   * boost, for every enabled category, or only for those named in `slugs`.
    */
-  getAllCategoryCorrelations(): Record<string, { action: string; rate: number }> {
-    const allCats = this.db.prepare('SELECT slug FROM ai_category_definitions WHERE is_enabled = 1').all() as { slug: string }[];
+  getAllCategoryCorrelations(slugs?: readonly string[]): Record<string, { action: string; rate: number }> {
+    const enabled = (this.db.prepare('SELECT slug FROM ai_category_definitions WHERE is_enabled = 1').all() as { slug: string }[])
+      .map((cat) => cat.slug)
+      .filter((slug) => !slugs || slugs.includes(slug));
+    const counts = this.categoryActionCounts(enabled);
     const result: Record<string, { action: string; rate: number }> = {};
 
-    for (const cat of allCats) {
-      const corr = this.getCategoryActionCorrelation(cat.slug);
-      if (corr.length > 0 && corr[0].rate >= 0.3) {
-        result[cat.slug] = { action: corr[0].action, rate: corr[0].rate };
+    for (const slug of enabled) {
+      const top = actionRates(counts.get(slug)).rates[0];
+      if (top && top.rate >= 0.3) {
+        result[slug] = { action: top.action, rate: top.rate };
       }
     }
 
@@ -1793,24 +1820,19 @@ export class AgentRepository extends BaseRepository implements IAgentStorage {
       ready: boolean;
     }> = [];
 
+    const counts = this.categoryActionCounts(cats.map((cat) => cat.slug));
     for (const cat of cats) {
-      const corr = this.getCategoryActionCorrelation(cat.slug);
-      const total = this.db.prepare(`
-        SELECT COUNT(*) as count FROM user_action_log a
-        JOIN emails e ON a.email_id = e.id
-        WHERE instr(e.tags, '|' || ? || '|') > 0
-      `).get(cat.slug) as { count: number };
-
-      const top = corr[0];
+      const { total, rates } = actionRates(counts.get(cat.slug));
+      const top = rates[0];
       out.push({
         slug: cat.slug,
         name: cat.name || cat.slug,
-        totalActions: total?.count || 0,
+        totalActions: total,
         dominantAction: top?.action ?? null,
         rate: top?.rate ?? 0,
         // Minimum sample threshold (5) prevents tiny-sample coincidences
         // from being reported as "ready".
-        ready: !!top && total.count >= 5 && top.rate >= autoActThreshold,
+        ready: !!top && total >= 5 && top.rate >= autoActThreshold,
       });
     }
 
