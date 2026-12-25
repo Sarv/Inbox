@@ -550,6 +550,15 @@ mailbox".
   quitting. Screen readers name the buttons of the mail list and the writing
   box.
 
+### Security
+- **A sender's website can no longer freeze the app through its icon.** To
+  show a sender's logo, the app downloads the icon from their domain's
+  website. A specially made icon of a few hundred bytes could keep the app
+  busy for seconds, or for minutes, while it checked whether the file was an
+  SVG, and the whole app stopped responding in that time. The check now takes
+  the same tiny moment for any icon (`@sarv-in/mailguard` 0.4.5,
+  GHSA-rwhm-jh34-2g2x).
+
 ## [1.5.4] - 2026-12-22
 
 ### Security
