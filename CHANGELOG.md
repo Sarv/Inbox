@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.6.0] - 2026-12-25
+
 > **1.6.0 is for macOS and Linux only.** The service that signs the Windows
 > installer is still moving, so this release has no Windows installer either.
 > Windows stays on 1.5.2 until a later release, and its update check may say it
@@ -2824,7 +2826,8 @@ built. Its changes ship in 1.3.7.
   `allowInsecureTLS`.
 - `openExternal` restricted to an allowlist of URL schemes.
 
-[Unreleased]: https://github.com/Sarv/Inbox/compare/v1.5.4...HEAD
+[Unreleased]: https://github.com/Sarv/Inbox/compare/v1.6.0...HEAD
+[1.6.0]: https://github.com/Sarv/Inbox/releases/tag/v1.6.0
 [1.5.4]: https://github.com/Sarv/Inbox/releases/tag/v1.5.4
 [1.5.3]: https://github.com/Sarv/Inbox/releases/tag/v1.5.3
 [1.5.2]: https://github.com/Sarv/Inbox/releases/tag/v1.5.2
