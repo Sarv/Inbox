@@ -267,7 +267,7 @@ export async function quitInOrder(steps: QuitSteps): Promise<void> {
     steps.exit();
   }, FORCE_EXIT_MS);
   let start = Date.now();
-  let watchdog = forceExit();
+  const watchdog = forceExit();
 
   const kept = steps.erased ? 'kept' : await keepOpenMessages();
   if (loses(kept) && !leaving && !noQuestions.signal.aborted) {
@@ -278,7 +278,7 @@ export async function quitInOrder(steps: QuitSteps): Promise<void> {
       return;
     }
     start = Date.now();
-    watchdog = forceExit();
+    forceExit();
   }
 
   leaving = true;

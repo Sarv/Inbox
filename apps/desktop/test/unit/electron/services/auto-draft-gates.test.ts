@@ -44,8 +44,8 @@ vi.mock('electron', () => ({
   safeStorage: {
     isEncryptionAvailable: () => !h.locked,
     getSelectedStorageBackend: () => 'gnome_libsecret',
-    encryptString: (text: string) => Buffer.from(text, 'utf8'),
-    decryptString: (sealed: Buffer) => sealed.toString('utf8'),
+    encryptString: (text: string) => Buffer.from(`v11${text}`, 'utf8'), // 'v11': on Linux only this counts as protected
+    decryptString: (sealed: Buffer) => sealed.toString('utf8').slice(3),
   },
 }));
 vi.mock('../../../../electron/shared', () => ({

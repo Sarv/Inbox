@@ -29,7 +29,13 @@ vi.mock('electron', () => ({
   shell: { openExternal: async () => {} },
   app: { getPath: () => '/tmp', getName: () => 'Sarv Inbox Test', isPackaged: false },
   BrowserWindow: { fromWebContents: () => null },
-  safeStorage: { isEncryptionAvailable: () => true, encryptString: (text: string) => Buffer.from(text), decryptString: (bytes: Buffer) => bytes.toString() },
+  // Its text begins as the keyring of the platform marks it: on Linux only 'v11' counts as protected.
+  safeStorage: {
+    isEncryptionAvailable: () => true,
+    getSelectedStorageBackend: () => 'gnome_libsecret',
+    encryptString: (text: string) => Buffer.from(`v11${text}`),
+    decryptString: (bytes: Buffer) => bytes.toString().slice(3),
+  },
 }));
 vi.mock('@sarvinbox/core', async (orig) => ({
   ...(await orig<typeof import('@sarvinbox/core')>()),

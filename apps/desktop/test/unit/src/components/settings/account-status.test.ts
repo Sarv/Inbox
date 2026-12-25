@@ -32,7 +32,7 @@ describe('receivingStatus', () => {
     for (const connectionStatus of ['disconnected', 'connected']) {
       const status = receivingStatus({ ...receiving, connected: false, connectionStatus });
       expect(status.tone).toBe('bad');
-      expect(status.label).not.toMatch(/^Connected|Connecting/);
+      expect(status.label).not.toMatch(/^(?:Connected|Connecting)/);
     }
   });
 
