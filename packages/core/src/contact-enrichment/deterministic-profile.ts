@@ -101,6 +101,17 @@ function organizationFrom(lines: string[], domain: string): string | null {
 }
 
 /**
+ * "Plot 12, Ring Road": a number and, somewhere after it, a word that names a place.
+ * Not one regex: `\d.*` starts over at every digit, and a sender's line has any length.
+ */
+function hasPlaceAfterNumber(line: string): boolean {
+  const number = line.search(/\d/);
+  if (number < 0) return false;
+  const places = [...line.matchAll(/\b(?:road|street|avenue|lane|industrial area|building|floor|suite|sector)\b/gi)];
+  return (places.at(-1)?.index ?? -1) > number;
+}
+
+/**
  * Derive whatever can be known without an LLM.
  *
  * `fromAddress` supplies the domain used to sanity-check the organization and
@@ -116,7 +127,9 @@ export function extractDeterministicProfile(
     return { ...EMPTY, otherSocials: [] };
   }
 
-  const lines = block.split(/\r?\n|\s+\|\s+/).map((l) => l.trim()).filter(Boolean);
+  // At most 50 spaces before a bar: without a limit the search starts over at every
+  // space of a long run. The rest of a longer one is trimmed off.
+  const lines = block.split(/\r?\n|\s{1,50}\|\s+/).map((l) => l.trim()).filter(Boolean);
   const named = organizationFrom(lines, domain);
   // Still found above, so that a company's name is never taken for the person's.
   const mayEmploy = !signals.companyUnproven;
@@ -132,9 +145,9 @@ export function extractDeterministicProfile(
   let title = lines.find(line => looksLikeTitleLine(line) && !/@|https?:|www\.|\d{5,}/i.test(line)) ?? null;
   if (title) title = title.replace(/^(?:designation|position|title)\s*[:–—-]\s*/i, '');
   if (title?.includes(',') && COMPANY_WORD.test(title.split(',').slice(1).join(','))) title = title.split(',')[0].trim();
-  const department = lines.map(line => line.match(/^(?:department|dept\.?|division|team)\s*[:–—-]\s*(.+)$/i)?.[1]?.trim()
+  const department = lines.map(line => line.match(/^(?:department|dept\.?|division|team)\s*[:–—-]\s*(\S.*)$/i)?.[1]?.trim()
     || (/^(?:sales|marketing|engineering|finance|human resources|talent acquisition|procurement|customer success|IT procurement)$/i.test(line) ? line : null)).find(Boolean) ?? null;
-  const addressIndex = lines.findIndex(line => /^(?:office\s+|company\s+)?address\s*:/i.test(line) || /\d.*\b(?:road|street|avenue|lane|industrial area|building|floor|suite|sector)\b/i.test(line));
+  const addressIndex = lines.findIndex(line => /^(?:office\s+|company\s+)?address\s*:/i.test(line) || hasPlaceAfterNumber(line));
   const addressLines = addressIndex < 0 ? [] : [lines[addressIndex].replace(/^(?:office\s+|company\s+)?address\s*:\s*/i, '')];
   if (addressIndex >= 0) {
     for (const line of lines.slice(addressIndex + 1, addressIndex + 4)) {

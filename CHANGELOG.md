@@ -387,8 +387,8 @@ mailbox".
   opens with one, press `r` or click it to write on.
 - **Many small corrections in writing:** "Add link" works, a space in the To
   field no longer ends a name, a clicked draft opens, tables and empty lines
-  survive in the mail you send, and a reply begun on your phone quotes the
-  message once.
+  survive in the mail you send, a reply begun on your phone quotes the message
+  once, and a new message leaves the cursor where you clicked.
 - **A message goes out once, even if the connection breaks at the last moment.**
   If the mail server had the message but did not confirm it, the app sent it
   again. It now waits in the Outbox as "May have been sent", and only you can
@@ -513,7 +513,8 @@ mailbox".
   server or an extension.
 - **Smaller security corrections:** invisible characters can no longer change
   how a subject or name reads, forwarded mail is not marked "Be careful" when
-  DMARC confirmed the sender, and the block list takes only email addresses.
+  DMARC confirmed the sender, the block list takes only email addresses, and a
+  very long sender name or signature can no longer freeze the app.
 - **The connection comes back by itself after sleep, a network change or an
   outage**, and mail that arrived meanwhile is fetched. On a Mac this needs the
   window: if you closed it, open it again after sleep.

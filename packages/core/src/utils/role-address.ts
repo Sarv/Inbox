@@ -94,6 +94,22 @@ function isMachineLocalPart(local: string): boolean {
 }
 
 /**
+ * `text` with every "(…)" as one space, in linear time. The regex for it looks for
+ * the closing bracket again from each opening one, and a sender chooses the name.
+ */
+function withoutBrackets(text: string): string {
+  let rest = '';
+  let from = 0;
+  for (;;) {
+    const open = text.indexOf('(', from);
+    const close = open < 0 ? -1 : text.indexOf(')', open);
+    if (close < 0) return rest + text.slice(from);
+    rest += `${text.slice(from, open)} `;
+    from = close + 1;
+  }
+}
+
+/**
  * Is this the service's own display name ("Shop News" from shop.test, "Client
  * Billing Team"), rather than the person a notification is about?
  *
@@ -102,7 +118,7 @@ function isMachineLocalPart(local: string): boolean {
  * Google Docs)" names a person and only then the service, so it is not.
  */
 function isServiceName(name: string, domain: string): boolean {
-  const said = name.replace(/\([^)]*\)/g, ' ').toLowerCase();
+  const said = withoutBrackets(name).toLowerCase();
   if (/\bvia\b/.test(said)) return false;
   const words: string[] = said.match(/[\p{L}\p{N}]+/gu) ?? [];
   const joined = words.join('').replace(/^the(?=.{5})/, '');

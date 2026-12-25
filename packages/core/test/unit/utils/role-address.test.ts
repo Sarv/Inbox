@@ -234,6 +234,23 @@ describe('contactNameForAddress', () => {
     expect(contactNameForAddress(null, 'Someone')).toBe('Someone');
   });
 
+  // Breaks: what stands in brackets decides whose name it is ("Bhupesh Chugh (Shop)"),
+  // or a bracket nobody closed swallows the name.
+  it.each([
+    ['Priya Rao (Shop)', 'shop.test'],
+    ['Shop (Priya) News (daily)', 'Shop (Priya) News (daily)'],
+    ['Shop News (daily', 'Shop News (daily'],
+    ['Priya) Shop (', 'Priya) Shop ('],
+  ])('reads the brackets in "%s"', (name, shown) => {
+    expect(contactNameForAddress('news@shop.test', name)).toBe(shown);
+  });
+
+  // Breaks (ReDoS): a sender's display name freezes the app. 32,000 opening brackets
+  // took 0.4 s, and each doubling four times as long.
+  it('reads a name of a million opening brackets in linear time', () => {
+    expect(contactNameForAddress('noreply@shop.test', `${'('.repeat(1_000_000)}Shop`)).toContain('Shop');
+  });
+
   it('drops a www. prefix so the service reads as one name', () => {
     expect(contactNameForAddress('noreply@www.example.com', 'A Person')).toBe('example.com');
   });
