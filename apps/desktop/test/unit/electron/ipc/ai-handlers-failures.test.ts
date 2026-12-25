@@ -64,6 +64,8 @@ describe('ai handlers — a failure answers a fixed sentence, never the error te
     ['ai:getCategoryCounts', [], 'Could not count the emails in each category.'],
     ['ai:getCategoryDefinitions', [], 'Could not load your categories.'],
     ['ai:getEmailCategoriesBatch', [['e1'], 'acct-1'], 'Could not load the categories of these emails.'],
+    ['ai:createCategoryDefinition', [{ name: 'sentinel-name', prompt: 'p' }], 'Could not add the category.'],
+    ['ai:restoreCategoryDefinition', ['x'], 'Could not restore the category.'],
     ['ai:upsertCategoryDefinition', [{ slug: 'x', name: 'X' }], 'Could not save the category.'],
     ['ai:deleteCategoryDefinition', ['x'], 'Could not delete the category.'],
     ['ai:toggleCategoryDefinition', ['x', true], 'Could not save the category.'],

@@ -49,7 +49,7 @@ function mount(over: Record<string, unknown> = {}): Mounted {
     connected: true, imapConfig: ME.imapConfig, connect: h.connect, addAccount: h.addAccount, disconnect: vi.fn(),
     connectionStatus: 'connected', smtpConfigured: false, smtpConfig: null, accounts: [ME], activeAccountId: ME.id,
     selectAccount: vi.fn(async () => true), removeAccountById: vi.fn(), removeSmtp: vi.fn(),
-    setAccountIdentities: vi.fn(), deletingAccountIds: [], accountActionError: null,
+    updateAccount: vi.fn(), deletingAccountIds: [], accountActionError: null,
     runBackgroundSyncCycle: h.runBackgroundSyncCycle,
     ...over,
   };

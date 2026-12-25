@@ -4,7 +4,9 @@
 // the main process only CAPTURES the raw ICS text. The shared safety guard and
 // the CalendarInvite type come from core so both sides agree on one definition.
 
-import type { CalendarInvite } from '@sarvinbox/core';
+import { stripBidiControls } from '@sarv-in/mailguard/attachments';
+import type { CalendarInvite as CoreCalendarInvite } from '@sarvinbox/core';
+import { findMeetingLink, type MeetingLink } from '@sarvinbox/core/meeting-link';
 import {
   differenceInCalendarDays,
   format,
@@ -15,7 +17,22 @@ import {
 } from 'date-fns';
 import ICAL from 'ical.js';
 
-export type { CalendarInvite };
+import type { LocalCalendarRecurrence } from '../types/local-calendar';
+
+import { resolveCalendarZones } from './calendar-file-zones';
+import { conferenceTexts } from './calendar-meeting-link';
+import { readRecurrenceRule } from './calendar-rule';
+import { clockTime, dateRange, wallClockToInstant } from './local-calendar';
+import { knownCalendarTimeZone } from './windows-time-zones';
+
+export interface CalendarInvite extends Omit<CoreCalendarInvite, 'startMs'> {
+  /** The absolute instant, or null when the invitation's time zone is unknown: then any time shown would be a guess. */
+  startMs: number | null;
+  /** The link that joins it online, when the invitation has one of a known meeting service. */
+  meeting?: MeetingLink;
+  /** How the meeting repeats, and the zone its days are meant in. Null: it does, in a way that cannot be said here. Absent: it does not. */
+  repeats?: { rule: LocalCalendarRecurrence; timeZone: string } | null;
+}
 
 const MS_PER_DAY = 24 * 60 * 60 * 1000;
 
@@ -36,10 +53,45 @@ function guardIcs(text: string | null | undefined): string | null {
   return trimmed;
 }
 
-/** Trim + length-cap a free-text field so it is safe/compact to render. */
+type Time = InstanceType<typeof ICAL.Time>;
+
+/**
+ * The instant of a time in a zone, or null for a zone nobody can place. Read as
+ * a local time, which is what ical.js does with a TZID that comes without its
+ * rules, a meeting at 10:00 in New York would show 10:00 here too.
+ */
+function instantOf(property: InstanceType<typeof ICAL.Property>, time: Time): number | null {
+  const tzid = property.getParameter('tzid');
+  if (time.isDate || typeof tzid !== 'string' || time.zone === ICAL.Timezone.utcTimezone) return time.toJSDate().getTime();
+  const zone = knownCalendarTimeZone(tzid);
+  if (!zone) return null;
+  const wall = `${String(time.year).padStart(4, '0')}-${String(time.month).padStart(2, '0')}-${String(time.day).padStart(2, '0')}T${String(time.hour).padStart(2, '0')}:${String(time.minute).padStart(2, '0')}`;
+  try { return wallClockToInstant(wall, zone); } catch { return null; }
+}
+
+/** The zone a time is written in. A date or a time without one is read on the user's own clock, and one nobody can place is, too. */
+function zoneOf(property: InstanceType<typeof ICAL.Property>, time: Time, ownZone: string): string {
+  if (time.isDate) return ownZone;
+  if (time.zone === ICAL.Timezone.utcTimezone) return 'UTC';
+  const tzid = property.getParameter('tzid');
+  return (typeof tzid === 'string' && knownCalendarTimeZone(tzid)) || ownZone;
+}
+
+/** How the event repeats; null when it does in a way nobody can put into words here, undefined when it does not. */
+function repeatsOf(vevent: InstanceType<typeof ICAL.Component>, startMs: number | null, timeZone: string, allDay: boolean): CalendarInvite['repeats'] {
+  if (!vevent.hasProperty('rrule') && !vevent.hasProperty('rdate')) return undefined;
+  // Its days are those of its own zone: without one, no day can be named.
+  if (startMs === null) return null;
+  try {
+    const rule = readRecurrenceRule(vevent, { startMs, timeZone, allDay }, (_code, message) => new Error(message));
+    return rule ? { rule, timeZone } : null;
+  } catch { return null; }
+}
+
+/** Trim + length-cap a free-text field so it is safe/compact to render. Without the signs that turn text around: "gpj.exe" could read "exe.jpg". */
 const cap = (value: unknown, max: number): string | null => {
   if (value == null) return null;
-  const text = String(value).trim();
+  const text = stripBidiControls(String(value)).trim();
   if (!text) return null;
   return text.length > max ? `${text.slice(0, max)}…` : text;
 };
@@ -60,16 +112,20 @@ export function parseCalendarInvite(icsText: string | null | undefined): Calenda
     const comp = new ICAL.Component(jcal);
     const vevent = comp.getFirstSubcomponent('vevent');
     if (!vevent) return null;
+    const ownZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    resolveCalendarZones(comp, ownZone);
 
     const event = new ICAL.Event(vevent);
 
     const startDate = event.startDate;
     if (!startDate) return null;
-    const startMs = startDate.toJSDate().getTime();
-    if (!Number.isFinite(startMs)) return null;
+    const startProperty = vevent.getFirstProperty('dtstart')!;
+    const startMs = instantOf(startProperty, startDate);
+    if (startMs !== null && !Number.isFinite(startMs)) return null;
 
+    // Without a DTEND it is the start plus the duration, on the start's clock.
     const endDate = event.endDate;
-    const endMsRaw = endDate ? endDate.toJSDate().getTime() : null;
+    const endMsRaw = endDate && startMs !== null ? instantOf(vevent.getFirstProperty('dtend') ?? startProperty, endDate) : null;
     const endMs = endMsRaw != null && Number.isFinite(endMsRaw) ? endMsRaw : null;
 
     // Organizer: prefer the CN display name, else the bare mailto address.
@@ -87,6 +143,8 @@ export function parseCalendarInvite(icsText: string | null | undefined): Calenda
 
     const method = comp.getFirstPropertyValue('method');
     const status = vevent.getFirstPropertyValue('status');
+    const meeting = findMeetingLink(event.location, event.description, ...conferenceTexts(vevent));
+    const repeats = repeatsOf(vevent, startMs, zoneOf(startProperty, startDate, ownZone), Boolean(startDate.isDate));
 
     return {
       summary: cap(event.summary, 300),
@@ -98,6 +156,8 @@ export function parseCalendarInvite(icsText: string | null | undefined): Calenda
       attendeeCount: vevent.getAllProperties('attendee').length,
       method: cap(method, 40),
       status: cap(status, 40),
+      ...(meeting ? { meeting } : {}),
+      ...(repeats === undefined ? {} : { repeats }),
     };
   } catch {
     // Malformed ICS → no card. Deliberately swallowed; never surface to the UI.
@@ -152,17 +212,11 @@ export function formatEventRange(
     return `${dayLabel(start, now)} – ${dayLabel(lastDay, now)}`;
   }
 
-  const startFull = format(start, 'h:mm a');
-  if (!end) return `${dayLabel(start, now)} · ${startFull}`;
-
-  if (isSameDay(start, end)) {
-    // Collapse the meridiem on the start time when both fall in the same period
-    // ("3:00 – 4:00 PM" rather than "3:00 PM – 4:00 PM").
-    const sameMeridiem = format(start, 'a') === format(end, 'a');
-    const startStr = sameMeridiem ? format(start, 'h:mm') : startFull;
-    return `${dayLabel(start, now)} · ${startStr} – ${format(end, 'h:mm a')}`;
-  }
-
+  // The times as the calendar writes them; the thin spaces of some languages become ordinary ones.
+  const plain = (text: string) => text.replace(/\s/g, ' ');
+  if (!end || !(end > start)) return plain(`${dayLabel(start, now)} · ${clockTime(startMs)}`);
+  // "3:00 – 4:00 PM", not "3:00 PM – 4:00 PM".
+  if (isSameDay(start, end)) return plain(`${dayLabel(start, now)} · ${dateRange(startMs, end.getTime())}`);
   // Spans multiple days.
-  return `${dayLabel(start, now)} ${startFull} – ${dayLabel(end, now)} ${format(end, 'h:mm a')}`;
+  return plain(`${dayLabel(start, now)} ${clockTime(startMs)} – ${dayLabel(end, now)} ${clockTime(end.getTime())}`);
 }

@@ -1,6 +1,8 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 
 import { formatEventRange, isInviteCancelled, parseCalendarInvite } from '../../../../src/utils/calendar-invite';
+import { onClock } from '../../../helpers/clock';
+import { EU_RULES, zoneRules } from '../../../helpers/invitation-ics';
 
 /** Wrap VEVENT lines in a minimal, valid VCALENDAR envelope (CRLF, per RFC 5545). */
 const cal = (...lines: string[]): string =>
@@ -109,6 +111,25 @@ describe('parseCalendarInvite — field extraction', () => {
     expect(invite?.isAllDay).toBe(false);
   });
 
+  // Breaks: a 10:00 meeting in New York shows as 10:00 here, and the user is hours late.
+  it('knows a zone by its name when the invitation does not explain it', () => {
+    expect(parseCalendarInvite(vevent('DTSTART;TZID=America/New_York:20260915T100000', 'DTEND;TZID=America/New_York:20260915T110000'))).toMatchObject({ startMs: Date.UTC(2026, 8, 15, 14), endMs: Date.UTC(2026, 8, 15, 15) });
+    expect(parseCalendarInvite(vevent('DTSTART;TZID=India Standard Time:20260915T100000', 'DURATION:PT1H'))).toMatchObject({ startMs: Date.UTC(2026, 8, 15, 4, 30), endMs: Date.UTC(2026, 8, 15, 5, 30) });
+  });
+
+  // Breaks: a meeting in a zone Outlook named itself shows at the wrong time, or not at all.
+  it('reads a zone of its own by the rules sent with it', () => {
+    const ics = cal(...zoneRules('Customized Time Zone', EU_RULES), 'BEGIN:VEVENT', 'UID:u', 'DTSTART;TZID=Customized Time Zone:20260915T100000', 'DTEND;TZID=Customized Time Zone:20260915T110000', 'END:VEVENT');
+    expect(parseCalendarInvite(ics)).toMatchObject({ startMs: Date.UTC(2026, 8, 15, 8), endMs: Date.UTC(2026, 8, 15, 9) });
+  });
+
+  // Breaks: a guessed time looks certain.
+  it('says that the time is unknown in a zone nobody can place', () => {
+    expect(parseCalendarInvite(vevent('SUMMARY:Review', 'DTSTART;TZID=Moon/Base:20260915T100000', 'DTEND;TZID=Moon/Base:20260915T110000'))).toMatchObject({ summary: 'Review', startMs: null, endMs: null });
+    // A clock time that does not exist there: 02:30 on the night summer time starts.
+    expect(parseCalendarInvite(vevent('DTSTART;TZID=America/New_York:20260308T023000'))?.startMs).toBeNull();
+  });
+
   it('flags an all-day event and keeps DTEND exclusive as given', () => {
     // VALUE=DATE ⇒ isAllDay. The times land at LOCAL midnight (a floating date),
     // which is what makes the day label read correctly for the viewer.
@@ -175,6 +196,12 @@ describe('parseCalendarInvite — field extraction', () => {
     expect(invite?.location).toBeNull();
   });
 
+  // Breaks: "Pay gnp.exe" reads "Pay exe.png" on the card.
+  it('takes out the signs that turn text around', () => {
+    const invite = parseCalendarInvite(vevent('SUMMARY:Pay \u202Egnp.exe', 'LOCATION:\u2067Room\u2069', 'ORGANIZER;CN=\u202EOlga:mailto:olga@example.com', 'DTSTART:20260820T093000Z'));
+    expect(invite).toMatchObject({ summary: 'Pay gnp.exe', location: 'Room', organizer: 'Olga' });
+  });
+
   it('length-caps an absurdly long summary with an ellipsis', () => {
     // Keeps one hostile invite from blowing out the banner layout.
     const invite = parseCalendarInvite(vevent('DTSTART:20260820T093000Z', `SUMMARY:${'S'.repeat(400)}`));
@@ -236,12 +263,29 @@ describe('formatEventRange', () => {
   const NOW = new Date(2026, 7, 19, 10, 0, 0);
   const at = (day: number, hour: number, minute = 0) => new Date(2026, 7, day, hour, minute).getTime();
 
+  let restore: () => void;
   beforeEach(() => {
     vi.useFakeTimers();
     vi.setSystemTime(NOW);
+    restore = onClock({ hourCycle: 'h12', language: 'en-US' });
   });
   afterEach(() => {
     vi.useRealTimers();
+    restore();
+  });
+
+  // Breaks: the card in the mail says 3:00 PM on a computer whose calendar says 15:00 (audit CAL-D23).
+  it('writes the times as the system does', () => {
+    restore(); restore = onClock({ hourCycle: 'h23', language: 'en-GB' });
+    expect(formatEventRange(at(20, 15), at(20, 16), false, NOW)).toMatch(/^Tomorrow · 15:00 ?– ?16:00$/);
+    expect(formatEventRange(at(20, 22), at(21, 1), false, NOW)).toBe('Tomorrow 22:00 – Friday 01:00');
+  });
+
+  // Breaks: an invitation that ends before it starts reads as a meeting from 3:00 to 2:00, or one whose end is no date takes the email down.
+  it('shows only the start when the end is not after it', () => {
+    expect(formatEventRange(at(20, 15), at(20, 14), false, NOW)).toBe('Tomorrow · 3:00 PM');
+    expect(formatEventRange(at(20, 15), at(20, 15), false, NOW)).toBe('Tomorrow · 3:00 PM');
+    expect(formatEventRange(at(20, 15), Number.NaN, false, NOW)).toBe('Tomorrow · 3:00 PM');
   });
 
   it('collapses the meridiem on the start time within one period', () => {
@@ -295,5 +339,38 @@ describe('formatEventRange', () => {
 
   it('defaults `now` to the current clock when omitted', () => {
     expect(formatEventRange(at(22, 9), at(22, 10), false)).toBe('Saturday · 9:00 – 10:00 AM');
+  });
+});
+
+// Accept answers for every date of a series. Breaks: the card reads the rule
+// otherwise than the calendar does, or keeps quiet about one it cannot read.
+describe('parseCalendarInvite — how the meeting repeats', () => {
+  const own = Intl.DateTimeFormat().resolvedOptions().timeZone;
+  const repeats = (lines: string[], start = 'DTSTART;TZID=Europe/Berlin:20270107T140000') => parseCalendarInvite([
+    'BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//t//EN', 'BEGIN:VEVENT', 'UID:r', 'DTSTAMP:20261201T000000Z', start, ...lines, 'SUMMARY:Series', 'END:VEVENT', 'END:VCALENDAR',
+  ].join('\r\n'))?.repeats;
+
+  it.each([
+    ['a number of times', 'RRULE:FREQ=WEEKLY;COUNT=5;INTERVAL=1;BYDAY=TH;WKST=MO', { frequency: 'weekly', interval: 1, count: 5, weekDays: [4] }],
+    ['until a time', 'RRULE:FREQ=WEEKLY;UNTIL=20270128T130000Z', { frequency: 'weekly', interval: 1, until: '2027-01-28' }],
+    ['every second month', 'RRULE:FREQ=MONTHLY;INTERVAL=2;BYMONTHDAY=7', { frequency: 'monthly', interval: 2 }],
+  ])('reads %s, with the zone its days are meant in', (_name, line, rule) => {
+    expect(repeats([line])).toEqual({ rule, timeZone: 'Europe/Berlin' });
+  });
+
+  it('reads it in UTC, on whole days and without a zone too', () => {
+    expect(repeats(['RRULE:FREQ=DAILY'], 'DTSTART:20270107T140000Z')).toEqual({ rule: { frequency: 'daily', interval: 1 }, timeZone: 'UTC' });
+    expect(repeats(['RRULE:FREQ=DAILY;UNTIL=20270110'], 'DTSTART;VALUE=DATE:20270107')).toEqual({ rule: { frequency: 'daily', interval: 1, until: '2027-01-10' }, timeZone: own });
+    expect(repeats(['RRULE:FREQ=DAILY'], 'DTSTART:20270107T140000')).toEqual({ rule: { frequency: 'daily', interval: 1 }, timeZone: own });
+  });
+
+  it('is null for a rule nobody can put into words, and when the zone is unknown', () => {
+    for (const lines of [['RRULE:FREQ=YEARLY'], ['RRULE:FREQ=MONTHLY;BYDAY=2TH'], ['RDATE;TZID=Europe/Berlin:20270108T140000'], ['RRULE:FREQ=WEEKLY;BYDAY=MO']]) expect(repeats(lines)).toBeNull();
+    expect(repeats(['RRULE:FREQ=DAILY'], 'DTSTART;TZID=Moon/Base:20270107T140000')).toBeNull();
+  });
+
+  it('is absent for a single meeting, and for one changed meeting of a series', () => {
+    expect(repeats([])).toBeUndefined();
+    expect(repeats(['RECURRENCE-ID;TZID=Europe/Berlin:20270114T140000'])).toBeUndefined();
   });
 });

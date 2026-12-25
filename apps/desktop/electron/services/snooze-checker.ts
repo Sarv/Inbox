@@ -1,97 +1,151 @@
 /**
  * Snooze Checker Service
  *
- * Periodically checks for snoozed emails that are due
- * and unsnoozes them, notifying the renderer.
+ * Once a minute, brings back the snoozed mail whose time has come, in every
+ * account and not just the active one: unread here and on the server, with one
+ * notification for all of it. Snoozed mail that went to Trash or Spam meanwhile
+ * loses its snooze instead. And when somebody writes in a snoozed conversation,
+ * it is back at once: all of it, so that nothing of it comes back a second time.
  */
 
-import { createLogger } from '@sarvinbox/core';
+import { accountLogLabel, createLogger, errorDiagnostic, getEventBus, type PipelineEvent } from '@sarvinbox/core';
+import type { SQLiteStorage } from '@sarvinbox/storage-node';
 
-import { getStorage, getStorageFor, getAllAccountIds, getMainWindow } from '../shared';
+import { findStorageForEmail, getMainWindow } from '../shared';
+
+import { pushFlagToServer } from './flag-push';
+import { followUpStores } from './follow-up-checker';
+import { notifySnoozeReturned, type SnoozeReturnedNotice } from './notification-service';
+
 const logger = createLogger('snooze-checker');
 
+const CHECK_INTERVAL_MS = 60 * 1000;
+/** New mail comes in batches: the window reads its lists again once for all of it. */
+const TELL_WINDOW_AFTER_MS = 300;
+
+/** The slice of storage the checker needs. */
+type SnoozeStore = Pick<SQLiteStorage,
+  'clearSnoozesOfDeletedMail' | 'getDueSnoozedEmails' | 'getEmail' | 'getFolder' | 'unsnoozeEmail'>;
+
+type NewMailEvent = Extract<PipelineEvent, { type: 'email:synced' }>;
+
 let snoozeCheckInterval: NodeJS.Timeout | null = null;
+let checking = false;
+let unsubscribeNewMail: (() => void) | null = null;
+let answered: string[] = [];
+let tellTimer: NodeJS.Timeout | null = null;
+
+interface Returned extends SnoozeReturnedNotice {
+  /** The user's own reply in the conversation is not what came back. */
+  received: boolean;
+  date: number;
+}
+
+/** Wake one mail. Null when it is gone since the list of due mail was read. */
+async function wake(accountId: string, storage: SnoozeStore, emailId: string): Promise<Returned | null> {
+  const email = await storage.getEmail(emailId);
+  const ended = await storage.unsnoozeEmail(emailId, true);
+  if (!email || !ended) return null;
+  // The server still has it as read, and the next sync would take it over.
+  if (ended.markedUnread) await pushFlagToServer(storage, email, { tag: 'read', value: false });
+  return {
+    accountId, emailId, threadId: email.threadId ?? null, sender: email.fromName || email.fromAddress, subject: email.subject ?? '',
+    received: ended.received, date: email.date,
+  };
+}
 
 /**
- * Wake all due snoozed emails for a single account's storage.
- * Returns the emailIds that were unsnoozed (empty if none/on error).
+ * One account's pass. Errors are per account and per mail: what could not be
+ * woken stays snoozed, and the next minute tries it again.
  */
-async function wakeDueSnoozedForStorage(
-  storage: NonNullable<ReturnType<typeof getStorage>>,
-): Promise<string[]> {
+async function wakeDueMail(accountId: string, storage: SnoozeStore): Promise<Returned[]> {
+  const returned: Returned[] = [];
   try {
-    const dueSnoozed = await storage.getDueSnoozedEmails();
-    if (dueSnoozed.length === 0) return [];
-
-    for (const snoozed of dueSnoozed) {
-      await storage.unsnoozeEmail(snoozed.emailId, true); // Mark as unread
+    for (const { emailId } of await storage.getDueSnoozedEmails()) {
+      try {
+        const notice = await wake(accountId, storage, emailId);
+        if (notice) returned.push(notice);
+      } catch (error) {
+        logger.warn('[Snooze] could not bring back a mail of', accountLogLabel(accountId), errorDiagnostic(error));
+      }
     }
-    return dueSnoozed.map(s => s.emailId);
+    await storage.clearSnoozesOfDeletedMail();
   } catch (error) {
-    logger.error('[Snooze] Error checking due snoozed emails:', error);
-    return [];
+    logger.warn('[Snooze] check failed for', accountLogLabel(accountId), errorDiagnostic(error));
   }
+  return returned;
 }
 
-/**
- * Check for due snoozed emails across ALL accounts and unsnooze them.
- *
- * Fans out over every initialized account's storage (not just the active one),
- * so a mail snoozed in a background account still un-snoozes at its due time
- * instead of being stranded/hidden forever. Falls back to the active-account
- * storage during the pre-account default-slot window (before any real account
- * runtime is registered).
- */
+const tellWindow = (emailIds: string[]): void => {
+  getMainWindow()?.webContents.send('snooze:wakeup', { count: emailIds.length, emailIds });
+};
+
+/** Every account's pass; returns how many mails came back. */
 async function checkDueSnoozedEmails(): Promise<number> {
-  const accountIds = getAllAccountIds();
-  const storages =
-    accountIds.length > 0
-      ? accountIds.map(id => getStorageFor(id)).filter((s): s is NonNullable<typeof s> => !!s)
-      : [getStorage()].filter((s): s is NonNullable<typeof s> => !!s);
+  // A pass that takes longer than a minute is not joined by a second one: both
+  // would report the same mail.
+  if (checking) return 0;
+  checking = true;
+  try {
+    const targets = followUpStores<SnoozeStore>();
+    const returned = (await Promise.all(targets.map(({ accountId, store }) => wakeDueMail(accountId, store)))).flat();
+    if (returned.length === 0) return 0;
 
-  if (storages.length === 0) {
-    // No storage initialized yet, skip silently
-    return 0;
+    tellWindow(returned.map((notice) => notice.emailId));
+    // A conversation is announced by its newest received mail, the last of it here.
+    notifySnoozeReturned([...returned].sort((a, b) => Number(a.received) - Number(b.received) || a.date - b.date));
+    logger.info(`[Snooze] ${returned.length} emails back across ${targets.length} account(s)`);
+    return returned.length;
+  } finally {
+    checking = false;
   }
-
-  const wokenPerAccount = await Promise.all(storages.map(wakeDueSnoozedForStorage));
-  const emailIds = wokenPerAccount.flat();
-  if (emailIds.length === 0) return 0;
-
-  // Notify renderer of unsnoozed emails (aggregated across accounts).
-  const mainWindow = getMainWindow();
-  if (mainWindow) {
-    mainWindow.webContents.send('snooze:wakeup', {
-      count: emailIds.length,
-      emailIds,
-    });
-  }
-
-  logger.info(`[Snooze] Unsnoozed ${emailIds.length} emails across ${storages.length} account(s)`);
-  return emailIds.length;
 }
 
+const runCheck = (): void => {
+  checkDueSnoozedEmails().catch((error) => logger.warn('[Snooze] pass failed:', errorDiagnostic(error)));
+};
+
 /**
- * Start snooze checker interval
+ * New mail is stored, and the user's filters are done with it. Mail that is only
+ * fetched late (a backfill) sends no such event. The mail that arrived has its
+ * own notification, so what wakes with it gets none. A failure leaves the
+ * snooze as it was: the mail comes back at its time.
  */
+async function wakeWithReply({ isNew, email }: NewMailEvent): Promise<void> {
+  if (!isNew) return;
+  try {
+    const woken = await findStorageForEmail(email.id, email.accountId)?.wakeAnsweredConversation(email.id);
+    if (!woken?.length) return;
+    answered.push(...woken);
+    tellTimer ??= setTimeout(() => {
+      tellTimer = null;
+      const emailIds = answered;
+      answered = [];
+      logger.info(`[Snooze] ${emailIds.length} emails back with a reply`);
+      tellWindow(emailIds);
+    }, TELL_WINDOW_AFTER_MS);
+  } catch (error) {
+    logger.warn('[Snooze] could not wake a conversation that was answered:', errorDiagnostic(error));
+  }
+}
+
+/** Check every minute, and once now; and whenever new mail comes. */
 export function startSnoozeChecker(): void {
   if (snoozeCheckInterval) return;
-
-  // Check every minute
-  snoozeCheckInterval = setInterval(() => {
-    checkDueSnoozedEmails().catch(() => {});
-  }, 60 * 1000);
-
-  // Also check immediately on start
-  checkDueSnoozedEmails().catch(() => {});
+  snoozeCheckInterval = setInterval(runCheck, CHECK_INTERVAL_MS);
+  unsubscribeNewMail = getEventBus().on<NewMailEvent>('email:synced', wakeWithReply);
+  runCheck();
 }
 
-/**
- * Stop snooze checker interval
- */
+/** Stop looking: neither the time nor new mail wakes anything. */
 export function stopSnoozeChecker(): void {
   if (snoozeCheckInterval) {
     clearInterval(snoozeCheckInterval);
     snoozeCheckInterval = null;
   }
+  unsubscribeNewMail?.();
+  unsubscribeNewMail = null;
+  if (tellTimer) clearTimeout(tellTimer);
+  tellTimer = null;
+  answered = [];
 }

@@ -20,7 +20,8 @@ const h = vi.hoisted(() => ({
   activeEngine: { bulkMarkAsRead: vi.fn(), bulkMarkAsUnread: vi.fn(), bulkStar: vi.fn(), bulkUnstar: vi.fn(), move: vi.fn(), isConnected: vi.fn(), fetchUidByMessageId: vi.fn() },
   salesEngine: { bulkMarkAsRead: vi.fn(), bulkMarkAsUnread: vi.fn(), bulkStar: vi.fn(), bulkUnstar: vi.fn(), move: vi.fn(), isConnected: vi.fn(), fetchUidByMessageId: vi.fn() },
   restore: vi.fn(), changeCategory: vi.fn(),
-  setReadFlag: vi.fn(), logUserAction: vi.fn(),
+  setReadFlag: vi.fn(), logUserAction: vi.fn(), logActionUndone: vi.fn(),
+  spamVerdicts: vi.fn(),
   requireStorage: vi.fn(),
   ensureRuntime: vi.fn(),
   serviceDeps: undefined as unknown as InboxAssistantServiceDeps,
@@ -29,11 +30,15 @@ const h = vi.hoisted(() => ({
 
 vi.mock('electron', () => ({ ipcMain: { handle: (channel: string, handler: Handler) => h.handlers.set(channel, handler) } }));
 vi.mock('@sarvinbox/core', async importOriginal => ({ ...await importOriginal<typeof import('@sarvinbox/core')>(), callAIWithRetry: vi.fn(), setEmailReadFlag: h.setReadFlag }));
-vi.mock('../../../../electron/ipc/agent-handlers', () => ({ logUserAction: h.logUserAction }));
+vi.mock('../../../../electron/ipc/agent-handlers', () => ({ logUserAction: h.logUserAction, logActionUndone: h.logActionUndone }));
 vi.mock('../../../../electron/ipc/email-handlers', () => ({ restoreEmailsFromTrash: h.restore }));
+vi.mock('../../../../electron/services/inbox-agent-mail-actions', async importOriginal => ({
+  ...await importOriginal<typeof import('../../../../electron/services/inbox-agent-mail-actions')>(), agentSpamVerdicts: h.spamVerdicts,
+}));
 vi.mock('../../../../electron/services/classification-actions', () => ({ changeEmailCategory: h.changeCategory }));
 vi.mock('../../../../electron/shared', () => ({
   getMainWindow: () => h.windowAvailable ? { webContents: h.sender } : null,
+  sendToWindow: (channel: string, ...args: unknown[]) => { if (h.windowAvailable) (h.sender as unknown as { send: (...sent: unknown[]) => void }).send(channel, ...args); return h.windowAvailable; },
   getCurrentAccountId: () => h.current,
   requireStorage: h.requireStorage,
   getStorageFor: (id: string) => h.storages.get(id) ?? null,
@@ -49,6 +54,8 @@ vi.mock('../../../../electron/services/accounts-registry', () => {
     // The shared membership check, read through this mock's (throwing) registry.
     isRegisteredAccountId: (id: string) => readRegistryAccounts().some((a: { id: string }) => a.id === id),
     resolveAccountIdentity: () => ({ aliases: [] }),
+    readOwnAddresses: () => new Set(readRegistryAccounts().map((a: { email?: string }) => a.email ?? '')),
+    savedImapServer: (id: string) => ({ host: `imap.${id}.test` }),
   };
 });
 vi.mock('../../../../electron/services/assistant-attachment-reader', () => ({ readAssistantAttachment: vi.fn() }));
@@ -260,7 +267,7 @@ describe('Inbox Agent trusted IPC and source ownership', () => {
   it('saves an approved read flag through the owning account queue and logs only the matching storage', async () => {
     h.salesStorage.getEmail.mockResolvedValue({ id: ref.emailId, threadId: 'sales-thread', fromAddress: 'news@offers.example', folderId: 'sent', uid: 42, tags: '|Sent|' });
     expect(await h.serviceDeps.mailActions!.setRead('sales-account', [ref.emailId], true)).toEqual({ appliedIds: [], queuedIds: [ref.emailId], failedIds: [] });
-    expect(h.salesEngine.bulkMarkAsRead).toHaveBeenCalledExactlyOnceWith('Sales/Sent', [42]);
+    expect(h.salesEngine.bulkMarkAsRead).toHaveBeenCalledExactlyOnceWith('Sales/Sent', [42], [ref.emailId], { takesBack: true });
     expect(h.setReadFlag).toHaveBeenCalledExactlyOnceWith(h.salesStorage, ref.emailId, true, 'Inbox Agent read action');
     expect(h.logUserAction).toHaveBeenCalledExactlyOnceWith(ref.emailId, 'read', expect.objectContaining({ source: 'agent_approved', threadId: 'sales-thread' }), h.salesStorage);
     expect(h.activeEngine.bulkMarkAsRead).not.toHaveBeenCalled();
@@ -522,7 +529,7 @@ describe('the agent\'s approved mail changes', () => {
     h.salesStorage.getFolder.mockResolvedValue({ path: 'INBOX' });
     h.salesEngine.bulkStar.mockResolvedValue('queued');
     expect(await actions().setStarred('sales-account', [ref.emailId], true)).toEqual({ appliedIds: [], queuedIds: [ref.emailId], failedIds: [] });
-    expect(h.salesEngine.bulkStar).toHaveBeenCalledExactlyOnceWith('INBOX', [42]);
+    expect(h.salesEngine.bulkStar).toHaveBeenCalledExactlyOnceWith('INBOX', [42], [ref.emailId], { takesBack: true });
     expect(h.salesStorage.updateEmail).toHaveBeenCalledExactlyOnceWith(ref.emailId, { tags: '|INBOX|starred|' });
     expect(h.logUserAction).toHaveBeenCalledExactlyOnceWith(ref.emailId, 'star', expect.objectContaining({ source: 'agent_approved' }), h.salesStorage);
     expect(h.activeEngine.bulkStar).not.toHaveBeenCalled();
@@ -553,6 +560,52 @@ describe('the agent\'s approved mail changes', () => {
     expect(h.logUserAction).toHaveBeenCalledExactlyOnceWith(ref.emailId, 'delete', expect.objectContaining({ source: 'agent_approved', actionValue: '{"destination":"Trash"}' }), h.salesStorage);
   });
 
+  // Breaks: Undo on the card cannot name the change it took back, so the Activity list keeps
+  // showing it as done, or lists the undo as one more change made by the agent.
+  it('keeps the log entry of each change, and writes none of its own while undoing', async () => {
+    const folders = [{ id: 'f-inbox', path: 'INBOX', name: 'INBOX', specialUse: '\\Inbox' }, { id: 'f-work', path: 'Work', name: 'Work', specialUse: null }];
+    const row = { ...email };
+    h.salesStorage.getEmail.mockImplementation(async () => ({ ...row }));
+    h.salesStorage.getFolder.mockImplementation(async (id: string) => folders.find(folder => folder.id === id) ?? null);
+    h.salesStorage.getFolders.mockResolvedValue(folders);
+    h.salesStorage.updateEmail.mockImplementation(async (_id: string, patch: object) => { Object.assign(row, patch); });
+    for (const queue of [h.salesEngine.move, h.salesEngine.bulkStar, h.salesEngine.bulkUnstar]) queue.mockResolvedValue('success');
+    h.changeCategory.mockResolvedValue({ syncStatus: 'success' });
+    h.logUserAction.mockImplementation(async (_id: string, type: string) => `act-${type}`);
+    const logged = { [ref.emailId]: expect.any(String) };
+    const mail = actions();
+    const id = [ref.emailId];
+    expect(await mail.setStarred('sales-account', id, true)).toMatchObject({ logged: { [ref.emailId]: 'act-star' } });
+    expect(await mail.setRead('sales-account', id, true)).toMatchObject({ logged });
+    expect(await mail.setCategory('sales-account', id, 'important', true)).toMatchObject({ logged });
+    expect(await mail.move('sales-account', id, { folderId: 'f-work' })).toMatchObject({ logged: { [ref.emailId]: 'act-move' } });
+    h.logUserAction.mockClear();
+    row.tags = '|Work|starred|read|important|';
+    for (const undone of [
+      await mail.setStarred('sales-account', id, false, true), await mail.setRead('sales-account', id, false, true),
+      await mail.setCategory('sales-account', id, 'important', false, true), await mail.move('sales-account', id, { folderId: 'f-inbox' }, true),
+    ]) expect(undone).not.toHaveProperty('logged');
+    Object.assign(row, { folderId: 'f-inbox', tags: '|INBOX|', uid: 42 }); // back in the Inbox, on the server too
+    expect((await mail.move('sales-account', id, { folderId: 'f-work' }, true)).appliedIds).toEqual(id);
+    expect(h.logUserAction).not.toHaveBeenCalled();
+    await mail.noteUndone!('sales-account', [{ emailId: ref.emailId, actionId: 'act-star' }]);
+    expect(h.logActionUndone.mock.calls).toEqual([[ref.emailId, 'act-star', h.salesStorage]]);
+  });
+
+  // Breaks: Undo on a "Report spam" card leaves it in the Activity list as done; or "Not spam"
+  // is listed there as one more spam report.
+  it('keeps the log entry of a spam report, and lists nothing for "Not spam"', async () => {
+    h.spamVerdicts.mockImplementation(async (_target: unknown, _deps: unknown, ids: string[], _verdict: string, onVerdict: (row: object) => Promise<void>) => {
+      for (const id of ids) await onVerdict({ ...email, id });
+      return { appliedIds: ids, queuedIds: [], failedIds: [] };
+    });
+    h.logUserAction.mockResolvedValue('act-spam');
+    expect(await actions().spamVerdict('sales-account', ['bad'], 'spam')).toEqual({ appliedIds: ['bad'], queuedIds: [], failedIds: [], logged: { bad: 'act-spam' } });
+    expect(h.logUserAction).toHaveBeenCalledExactlyOnceWith('bad', 'spam', expect.objectContaining({ source: 'agent_approved' }), h.salesStorage);
+    expect(await actions().spamVerdict('sales-account', ['good'], 'ham')).toEqual({ appliedIds: ['good'], queuedIds: [], failedIds: [] });
+    expect(h.logUserAction).toHaveBeenCalledTimes(1);
+  });
+
   // Breaks: an approved read change is learned as the user's own decision.
   it('records an approved read change as the agent\'s', async () => {
     h.salesStorage.getEmail.mockResolvedValue({ ...email });
@@ -570,7 +623,7 @@ describe('the agent\'s approved mail changes', () => {
     h.salesStorage.updateEmail.mockImplementation(async (_id: string, patch: object) => { Object.assign(row, patch); });
     h.salesEngine.move.mockResolvedValue('success');
     expect(await actions().move('sales-account', [ref.emailId], { folderId: 'f-work' })).toEqual({ appliedIds: [ref.emailId], queuedIds: [], failedIds: [] });
-    expect(h.salesEngine.move).toHaveBeenCalledExactlyOnceWith('INBOX', 42, 'Work', ref.emailId);
+    expect(h.salesEngine.move).toHaveBeenCalledExactlyOnceWith('INBOX', 42, 'Work', ref.emailId, { takesBack: true });
     expect(h.logUserAction).toHaveBeenCalledExactlyOnceWith(ref.emailId, 'move', expect.objectContaining({ source: 'agent_approved', actionValue: '{"destination":"Work"}' }), h.salesStorage);
   });
 
@@ -598,7 +651,7 @@ describe('the agent\'s approved mail changes', () => {
     expect(await actions().setCategory('sales-account', ['queued', 'already', 'broken', 'missing'], 'important', true))
       .toEqual({ appliedIds: [], queuedIds: ['queued'], failedIds: ['broken', 'missing'] });
     expect(h.changeCategory).toHaveBeenCalledTimes(2);
-    expect(h.changeCategory).toHaveBeenCalledWith(h.salesStorage, h.salesEngine, 'queued', 'important', true);
+    expect(h.changeCategory).toHaveBeenCalledWith(h.salesStorage, h.salesEngine, 'queued', 'important', true, { host: 'imap.sales-account.test' });
     expect(h.logUserAction).toHaveBeenCalledExactlyOnceWith('queued', 'important', expect.objectContaining({ source: 'agent_approved' }), h.salesStorage);
     expect(h.sender.send).toHaveBeenCalledWith('emails:tags-updated', expect.objectContaining({ emailId: 'queued', accountId: 'sales-account' }));
   });

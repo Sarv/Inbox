@@ -11,6 +11,8 @@ import { attachmentsOf, mailsFromEmails } from '../../../../../src/components/em
 import { parseAttachments } from '../../../../../src/components/email-detail/utils';
 import { createComposeSlice } from '../../../../../src/store/slices/compose-slice';
 import { needsAttachmentMetadata } from '../../../../../src/utils/attachment-metadata';
+import { loadForwardAttachments } from '../../../../../src/utils/compose-attachments';
+import { toForwardSource } from '../../../../../src/utils/forward-quote';
 
 const smtp = {
   sendWithUndo: vi.fn(async (_payload: SendEmailOptions, _delay: number) => ({ success: true, id: 42, accountId: 'acct-1' })),
@@ -18,16 +20,20 @@ const smtp = {
   cancelSend: vi.fn(async () => ({ success: true, cancelled: true })),
 };
 
+/** The conversation on screen, which these messages answer: only then is the sent row shown in it. */
+const OPEN = { id: 'open-1', messageId: '<open-1@example.test>', threadId: 'thread-1' };
+
 const makeStore = () => createStore<any>((...a) => ({
   ...createComposeSlice(...a),
   imapConfig: { username: 'me@example.test' }, smtpConnected: true,
-  emails: [], threadEmails: [], accounts: [], activeAccountId: 'account-a',
+  emails: [], threadEmails: [OPEN], accounts: [], activeAccountId: 'account-a',
   connectSmtp: vi.fn(async () => {}), syncEmails: vi.fn(async () => {}),
 }));
 
 const options = (extra: Partial<SendEmailOptions> = {}): SendEmailOptions => ({
   to: ['recipient@example.test'], subject: 'Forwarded document',
   body: 'Please see the attached document.', htmlBody: '<p>Please see the attached document.</p>',
+  inReplyTo: OPEN.messageId,
   ...extra,
 });
 
@@ -79,7 +85,7 @@ describe('optimistic Sent attachments during the undo-send window', () => {
     await store.getState().sendEmail(options({ attachments: files }));
 
     const state = store.getState();
-    const sent: EmailRecord = state.threadEmails[0];
+    const sent: EmailRecord = state.threadEmails[1];
     expect(sent.hasAttachments).toBe(true);
     expect(sent.attachmentCount).toBe(4);
     // The classic card and thread accordion use this parser; chat consumes the
@@ -114,14 +120,14 @@ describe('optimistic Sent attachments during the undo-send window', () => {
   ])('counts $bytes decoded bytes for base64 content with padding or whitespace', async ({ content, bytes }) => {
     const store = makeStore();
     await store.getState().sendEmail(options({ attachments: [{ filename: 'file.docx', content, encoding: 'base64' }] }));
-    expect(store.getState().threadEmails[0].attachmentSizes).toBe(JSON.stringify([bytes]));
+    expect(store.getState().threadEmails[1].attachmentSizes).toBe(JSON.stringify([bytes]));
     expect(smtp.commitSend).not.toHaveBeenCalled();
   });
 
   it('records a known attachment-free row without requesting metadata later', async () => {
     const store = makeStore();
     await store.getState().sendEmail(options());
-    const sent = store.getState().threadEmails[0];
+    const sent = store.getState().threadEmails[1];
     expect(sent).toMatchObject({ hasAttachments: false, attachmentCount: 0, attachmentNames: '', attachmentSizes: '[]' });
     expect(parseAttachments(sent.attachmentNames, sent.attachmentSizes)).toEqual([]);
     expect(attachmentsOf(sent)).toEqual([]);
@@ -134,8 +140,8 @@ describe('optimistic Sent attachments during the undo-send window', () => {
     const pgp = { encrypt: true, sign: true };
     await store.getState().sendEmail(options({ attachments: files, pgp }));
     const state = store.getState();
-    expect(state.threadEmails[0]).toMatchObject({ hasAttachments: false, attachmentCount: 0, attachmentNames: '', attachmentSizes: '[]' });
-    expect(attachmentsOf(state.threadEmails[0])).toEqual([]);
+    expect(state.threadEmails[1]).toMatchObject({ hasAttachments: false, attachmentCount: 0, attachmentNames: '', attachmentSizes: '[]' });
+    expect(attachmentsOf(state.threadEmails[1])).toEqual([]);
     expect(state.pendingSend.options).toMatchObject({ attachments: files, pgp });
     expect(smtp.sendWithUndo).toHaveBeenCalledWith(expect.objectContaining({ attachments: files, pgp }), 30_000);
   });
@@ -146,15 +152,36 @@ describe('optimistic Sent attachments during the undo-send window', () => {
       attachments: [{ filename: 'signed.docx', content: 'AQID', encoding: 'base64' }],
       pgp: { encrypt: false, sign: true },
     }));
-    expect(attachmentsOf(store.getState().threadEmails[0])).toEqual([{ filename: 'signed.docx', sizeBytes: 3 }]);
+    expect(attachmentsOf(store.getState().threadEmails[1])).toEqual([{ filename: 'signed.docx', sizeBytes: 3 }]);
+  });
+
+  // Breaks (EXT-P2): a message just sent encrypted is forwarded without its files
+  // and without a word, because its row says that it has none; or one whose
+  // bytes a composer cannot take is left out in silence.
+  it('keeps the files of a message just sent for a forward of it', async () => {
+    const files: SendAttachment[] = [
+      { filename: 'private.docx', content: 'AQID', encoding: 'base64', contentType: 'application/msword' },
+      { filename: 'notes.txt', content: 'café', encoding: 'utf-8' },
+    ];
+    const store = makeStore();
+    const forwardOf = () => loadForwardAttachments(toForwardSource(store.getState().threadEmails.at(-1)));
+    for (const encrypt of [true, false]) {
+      await store.getState().sendEmail(options({ attachments: files, pgp: { encrypt, sign: false } }));
+      expect(await forwardOf()).toEqual([{ ...files[0], size: 3, type: 'attachment' }, { ...files[1], size: 5, type: 'attachment' }]);
+    }
+    await store.getState().sendEmail(options({ pgp: { encrypt: true, sign: false } }));
+    expect(await forwardOf()).toEqual([]);
+    const bytes = new Uint8Array([1]) as unknown as SendAttachment['content'];
+    await store.getState().sendEmail(options({ attachments: [...files, { filename: 'raw.dat', content: bytes }], pgp: { encrypt: true, sign: false } }));
+    await expect(forwardOf()).rejects.toThrow();
   });
 
   it('removes the optimistic attachment row when the held send is undone', async () => {
     const store = makeStore();
     await store.getState().sendEmail(options({ attachments: [{ filename: 'report.docx', content: 'AQID', encoding: 'base64' }] }));
-    expect(attachmentsOf(store.getState().threadEmails[0])).toHaveLength(1);
+    expect(attachmentsOf(store.getState().threadEmails[1])).toHaveLength(1);
     await store.getState().undoSend();
-    expect(store.getState().threadEmails).toEqual([]);
+    expect(store.getState().threadEmails).toEqual([OPEN]);
     expect(store.getState().pendingSend).toBeNull();
     // Changed deliberately: Undo names the account main said holds row 42,
     // not the send-as option (undefined for the active account).

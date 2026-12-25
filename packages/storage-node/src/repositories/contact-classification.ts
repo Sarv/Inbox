@@ -1,5 +1,7 @@
 import type { ContactType, ContactTypeSource } from '@sarvinbox/core';
-import { parseAddresses, PUBLIC_DOMAINS } from '@sarvinbox/core';
+import { isPublicMailDomain, parseAddresses } from '@sarvinbox/core';
+
+import { SHARED } from '../shared-contacts';
 
 export const CONTACT_TYPES: ReadonlySet<string> = new Set([
   'potential_customer', 'existing_customer', 'churned_customer', 'vendor',
@@ -7,11 +9,6 @@ export const CONTACT_TYPES: ReadonlySet<string> = new Set([
 ]);
 
 export const CONTACT_TYPE_SOURCES: ReadonlySet<string> = new Set(['user', 'ai', 'rule', 'behavior', 'unset']);
-
-const PUBLIC_MAIL_DOMAINS = new Set([
-  ...PUBLIC_DOMAINS, 'yandex.com', 'yandex.ru', 'fastmail.com', 'hey.com',
-  'gmx.de', 'tuta.com', 'tutanota.com', 'hotmail.co.uk', 'yahoo.in',
-]);
 
 export interface ContactClassificationRow {
   email: string;
@@ -22,6 +19,25 @@ export interface ContactClassificationRow {
   received_count?: number | null;
   sent_count?: number | null;
 }
+
+/**
+ * A row that is somebody to write to. A company row is made up from a domain
+ * (`company@<domain>`) to hold what a company's people share, so it is not
+ * listed, counted or suggested. Unless mail was exchanged with that very
+ * address: then somebody is really there, and hiding them would lose a contact.
+ */
+const SQL_COMPANY_ONLY = "(COALESCE(kind, 'individual') = 'company' AND COALESCE(email_count, 0) = 0)";
+
+/**
+ * A row that only mail in Spam speaks for: no mailbox counts other mail with
+ * the address, and the user has not done anything with the contact themselves.
+ */
+const SQL_SPAM_ONLY = `(COALESCE(sent_count, 0) + COALESCE(received_count, 0) = 0
+  AND email IN (SELECT email FROM ${SHARED('contact_spam_only')})
+  AND COALESCE(is_favorite, 0) = 0 AND COALESCE(display_name, '') = '' AND COALESCE(notes, '') = ''
+  AND COALESCE(enrichment_source, '') != 'user' AND COALESCE(contact_type_source, '') != 'user')`;
+
+export const SQL_LISTED_CONTACT = `(NOT ${SQL_COMPANY_ONLY} AND NOT ${SQL_SPAM_ONLY})`;
 
 export interface RelationshipEvidence {
   newsletter: boolean;
@@ -44,7 +60,7 @@ export function classificationAddress(value: string): string | null {
 }
 
 export function classificationDomains(addresses: ReadonlySet<string>): Set<string> {
-  return new Set([...addresses].map((email) => email.split('@')[1]).filter((domain) => !PUBLIC_MAIL_DOMAINS.has(domain)));
+  return new Set([...addresses].map((email) => email.split('@')[1]).filter((domain) => !!domain && !isPublicMailDomain(domain)));
 }
 
 /** A role mailbox can be human-operated; only explicit system names imply a bot. */

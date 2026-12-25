@@ -192,8 +192,9 @@ describe('eligibility clauses put the expensive body test last', () => {
     // key/value read, cached per connection) before building an eligibility
     // clause. It is not the query under test, and because it is cached it
     // appears only on the FIRST call of a suite — so filter it out rather than
-    // counting it, which would make the assertion depend on test order.
-    const queries = seen.filter((sql) => !sql.includes('email_body_metrics_state'));
+    // counting it, which would make the assertion depend on test order. The
+    // account's folder list, which names its own Trash and Spam, likewise.
+    const queries = seen.filter((sql) => !sql.includes('email_body_metrics_state') && sql !== 'SELECT * FROM folders');
     expect(queries).toHaveLength(1);
     return queries[0];
   };
@@ -436,6 +437,48 @@ describe('agent eligibility — self-heal of stuck rows', () => {
     repo.healStuckPipelineRows(7 * DAY, NOW);
 
     expect(otherRepo.getStuckPipelineRows(10)).toHaveLength(1);
+  });
+
+  const open = () => db.prepare("SELECT COUNT(*) FROM emails WHERE agent_status = 'pending'").pluck().get() as number;
+
+  // Breaks (LT-072): the first sync of a large mailbox closes every row in one statement,
+  // and nothing else in the app gets a turn for half a second.
+  it('closes a large mailbox in pieces, each one bounded', () => {
+    db.transaction(() => { for (let i = 0; i < 1_100; i += 1) seedEmail(db, { id: `read-${i}`, tags: '|INBOX|read|' }); })();
+    seedEmail(db, { id: 'keep' });
+    const steps = repo.healStuckPipelineRowSteps(7 * DAY, NOW);
+    expect(steps.next().done).toBe(false);
+    expect(open()).toBe(601);
+    expect(steps.next().done).toBe(false);
+    expect(open()).toBe(101);
+    expect(steps.next()).toEqual({ done: true, value: { disqualified: 1_100, abandoned: 0, extractionAbandoned: 0 } });
+    expect(open()).toBe(1);
+  });
+
+  // Breaks: a text that arrives, or mail the user takes out of the Trash, while the pieces
+  // run is closed all the same, and never sorted.
+  it('leaves a row alone that became work between two pieces', () => {
+    db.transaction(() => { for (let i = 0; i < 600; i += 1) seedEmail(db, { id: `junk-${i}`, tags: '|Junk|' }); })();
+    const steps = repo.healStuckPipelineRowSteps(7 * DAY, NOW);
+    steps.next();
+    const saved = db.prepare("SELECT id FROM emails WHERE agent_status = 'pending' LIMIT 1").pluck().get();
+    db.prepare("UPDATE emails SET tags = '|INBOX|' WHERE id = ?").run(saved);
+    expect(steps.next().value).toMatchObject({ disqualified: 599 });
+    expect(idsOf(repo.getEmailsPendingAgent(50))).toEqual([saved]);
+  });
+
+  // Breaks: each piece reads the whole mailbox to find its rows, which costs more than the one statement did.
+  it('finds the rows of a piece by their number', () => {
+    const asked: string[] = [];
+    const real = db.prepare.bind(db);
+    db.prepare = ((sql: string) => { asked.push(sql); return real(sql); }) as typeof db.prepare;
+    repo.healStuckPipelineRows(7 * DAY, NOW);
+    const updates = asked.filter((sql) => sql.trim().startsWith('UPDATE emails'));
+    expect(updates).toHaveLength(3);
+    for (const sql of updates) {
+      const plan = real(`EXPLAIN QUERY PLAN ${sql}`).all({ now: 0, cutoff: 0, rows: '[]' }) as Array<{ detail: string }>;
+      expect(plan.map((step) => step.detail).join(' | ')).toMatch(/SEARCH emails USING INTEGER PRIMARY KEY \(rowid=\?\)/);
+    }
   });
 });
 

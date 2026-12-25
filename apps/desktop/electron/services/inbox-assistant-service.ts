@@ -3,19 +3,22 @@ import { randomUUID } from 'node:crypto';
 import {
   createLogger,
   errorDiagnostic,
+  isUserFacingError,
   UserFacingError,
   waitForAbortableOperation,
   type AIChatRequest,
   type AIChatResult,
 } from '@sarvinbox/core';
 
-import type { InboxAssistantAccount, InboxAssistantActionMode, InboxAssistantActivity, InboxAssistantAIUsage, InboxAssistantAIWorkload, InboxAssistantCancellation, InboxAssistantChat, InboxAssistantChatList, InboxAssistantChatSummary, InboxAssistantDraft, InboxAssistantDraftRequest, InboxAssistantExchange, InboxAssistantProgress, InboxAssistantRequest, InboxAssistantRewind, InboxAssistantRunRecord, InboxAssistantAIPurpose, InboxAssistantRunDiagnostics } from '../../src/types/inbox-assistant';
+import type { InboxAgentWaitingApproval, InboxAssistantAccount, InboxAssistantActionMode, InboxAssistantActivity, InboxAssistantAIUsage, InboxAssistantAIWorkload, InboxAssistantCancellation, InboxAssistantChat, InboxAssistantChatList, InboxAssistantChatSummary, InboxAssistantDraft, InboxAssistantDraftRequest, InboxAssistantExchange, InboxAssistantProgress, InboxAssistantRequest, InboxAssistantRewind, InboxAssistantRunRecord, InboxAssistantAIPurpose, InboxAssistantRunDiagnostics } from '../../src/types/inbox-assistant';
 import type { InboxAgentChangeSetRequest, InboxAgentUndoRequest } from '../../src/types/inbox-assistant-changes';
 import type { LocalCalendarAvailability, LocalCalendarAvailabilityRequest, LocalCalendarPreferences } from '../../src/types/local-calendar';
-import { mailDecisionLabel } from '../../src/utils/inbox-assistant-approval';
+import { mailDecisionLabel, waitingApproval } from '../../src/utils/inbox-assistant-approval';
 import { readInboxAssistantAIWorkload } from '../../src/utils/inbox-assistant-workload';
+import { currentTimeZoneName } from '../../src/utils/time-zone-names';
+import { spreadOver } from '../utils/spread-over';
 
-import { isMeetingDraft, meetingAvailabilityRequests, recheckMeetingAvailability } from './assistant-calendar';
+import { isMeetingDraft, mayOfferTimes, meetingAvailabilityRequests, recheckMeetingAvailability } from './assistant-calendar';
 import { runInboxAgent, type InboxAgentProtocol } from './inbox-assistant-agent';
 import type { InboxAgentChangeContext } from './inbox-assistant-agent-tools';
 import { INBOX_ASSISTANT_OUTPUT_TOKENS, planInboxAssistantSearch } from './inbox-assistant-answer';
@@ -23,7 +26,7 @@ import type { InboxAgentChangeJournal } from './inbox-assistant-change-journal';
 import { applyChangeSet, cancelChangeSet, changeCounts, INBOX_AGENT_CHANGE_LIMITS, openApprovalWindow, undoChangeSet, type HeldChangeSet, type InboxAgentEmailReader, type InboxAgentMailActions } from './inbox-assistant-change-sets';
 import { buildInboxAgentChatHistory, buildInboxAssistantContext } from './inbox-assistant-context';
 import { inboxAssistantDegradedStages, inboxAssistantRunSummary } from './inbox-assistant-diagnostics';
-import { generateInboxAssistantDraft } from './inbox-assistant-draft';
+import { generateInboxAssistantDraft, type OptionalMeetingTimes } from './inbox-assistant-draft';
 import { inboxAgentFailureMessage } from './inbox-assistant-failure';
 import type { InboxAssistantHistoryStore } from './inbox-assistant-history';
 import { researchInboxAssistant, type AssistantResearchDeps } from './inbox-assistant-retrieval';
@@ -83,7 +86,8 @@ function researchTimeZone(deps: InboxAssistantServiceDeps): string {
       const zone = resolve();
       if (typeof zone !== 'string' || !zone.trim()) continue;
       new Intl.DateTimeFormat('en', { timeZone: zone }).format(0);
-      return zone;
+      // The agent names the zone in its answers: by the name people use today.
+      return currentTimeZoneName(zone);
     } catch { /* Try the next host-owned timezone source. */ }
   }
   return 'UTC';
@@ -334,10 +338,24 @@ export class InboxAssistantService {
 
   chats(): InboxAssistantChatList {
     const list = this.deps.history.list();
-    return { ...list, chats: list.chats.map(chat => {
-      const run = this.running.get(chat.id);
-      return { ...chat, ...(run ? { activeRun: structuredClone(run.record) } : {}) };
-    }) };
+    return { ...list, chats: list.chats.map(chat => this.withLiveState(chat)) };
+  }
+
+  /** What is true of the chat now and is not saved with it: its running request and its waiting card. */
+  private withLiveState<T extends InboxAssistantChatSummary>(chat: T): T {
+    const run = this.running.get(chat.id);
+    const waiting = this.waitingApproval(chat.id);
+    return { ...chat, ...(run ? { activeRun: structuredClone(run.record) } : {}), ...(waiting ? { waitingApproval: waiting } : {}) };
+  }
+
+  /** The chat's card that waits for the user, none of an account that was removed. */
+  private waitingApproval(chatId: string): InboxAgentWaitingApproval | undefined {
+    const registered = new Set(this.accounts().map(account => account.id));
+    const own = (entry: { chatId: string; accounts: InboxAssistantAccount[] }) => entry.chatId === chatId && entry.accounts.every(account => registered.has(account.id));
+    return waitingApproval([
+      ...[...this.changeSets.values()].filter(own).map(entry => entry.held.set),
+      ...[...this.settingChanges.values()].filter(own).map(entry => entry.held.change),
+    ].sort((a, b) => a.createdAt - b.createdAt), this.deps.now?.() ?? Date.now());
   }
 
   private recoverChat(chat: InboxAssistantChat): InboxAssistantChat {
@@ -364,8 +382,7 @@ export class InboxAssistantService {
   chat(id: unknown): InboxAssistantChat {
     if (typeof id !== 'string' || !/^[a-zA-Z0-9_-]{1,100}$/.test(id)) throw new UserFacingError('Invalid Inbox Agent chat.');
     const chat = this.recoverChat(this.deps.history.load(id));
-    const live = this.running.get(id);
-    return { ...chat, exchanges: this.visibleExchanges(chat.exchanges), ...(live ? { activeRun: structuredClone(live.record) } : {}) };
+    return this.withLiveState({ ...chat, exchanges: this.visibleExchanges(chat.exchanges) });
   }
 
   createChat(): InboxAssistantChat { return this.deps.history.create(); }
@@ -374,7 +391,7 @@ export class InboxAssistantService {
     const request = value as { chatId?: unknown; title?: unknown } | null;
     if (!request || typeof request.chatId !== 'string' || !/^[a-zA-Z0-9_-]{1,100}$/.test(request.chatId)
       || typeof request.title !== 'string' || !request.title.trim() || request.title.trim().length > 120) throw new UserFacingError('Enter a chat name containing 1 to 120 characters.');
-    return this.deps.history.rename(request.chatId, request.title);
+    return this.withLiveState(this.deps.history.rename(request.chatId, request.title));
   }
 
   updateChat(value: unknown): InboxAssistantChatSummary {
@@ -395,7 +412,7 @@ export class InboxAssistantService {
       if (run.changes) run.changes.mode = 'review';
       if (run.mutating) { run.cancelled = true; run.controller.abort(new UserFacingError('Delegated approval stopped.')); }
     }
-    return result;
+    return this.withLiveState(result);
   }
 
   deleteChat(value: unknown): InboxAssistantChatList {
@@ -550,17 +567,18 @@ export class InboxAssistantService {
     };
     return {
       actions: {
-        setRead: (accountId, ids, read) => { assertAccount(accountId); return mail.setRead(accountId, ids, read); },
-        setStarred: (accountId, ids, starred) => { assertAccount(accountId); return mail.setStarred(accountId, ids, starred); },
-        move: (accountId, ids, to) => { assertAccount(accountId); return mail.move(accountId, ids, to); },
+        setRead: (accountId, ids, ...change) => { assertAccount(accountId); return mail.setRead(accountId, ids, ...change); },
+        setStarred: (accountId, ids, ...change) => { assertAccount(accountId); return mail.setStarred(accountId, ids, ...change); },
+        move: (accountId, ids, ...change) => { assertAccount(accountId); return mail.move(accountId, ids, ...change); },
         restore: (accountId, ids) => { assertAccount(accountId); return mail.restore(accountId, ids); },
-        setCategory: (accountId, ids, slug, on) => { assertAccount(accountId); return mail.setCategory(accountId, ids, slug, on); },
+        setCategory: (accountId, ids, ...change) => { assertAccount(accountId); return mail.setCategory(accountId, ids, ...change); },
         setLabel: (accountId, ids, name, on) => { assertAccount(accountId); return mail.setLabel(accountId, ids, name, on); },
         createLabel: (accountId, name) => { assertAccount(accountId); return mail.createLabel(accountId, name); },
         dropLabel: (accountId, name) => { assertAccount(accountId); return mail.dropLabel(accountId, name); },
         setSnooze: (accountId, ids, until) => { assertAccount(accountId); return mail.setSnooze(accountId, ids, until); },
         spamVerdict: (accountId, ids, verdict) => { assertAccount(accountId); return mail.spamVerdict(accountId, ids, verdict); },
         revertSpamVerdict: (accountId, rows) => { assertAccount(accountId); return mail.revertSpamVerdict(accountId, rows); },
+        noteUndone: (accountId, undone) => { assertAccount(accountId); return mail.noteUndone?.(accountId, undone); },
       },
       readEmail: async (accountId, emailId) => {
         assertAccount(accountId);
@@ -696,6 +714,26 @@ export class InboxAssistantService {
     }
   }
 
+  /** Free times in these windows, from the calendars on this computer. Throws when they cannot be verified. */
+  private async meetingTimes(windows: LocalCalendarAvailabilityRequest[], calendar: NonNullable<InboxAssistantServiceDeps['calendar']>, signal: AbortSignal, report: (progress: InboxAssistantProgress) => void): Promise<LocalCalendarAvailability> {
+    let availability: LocalCalendarAvailability | undefined;
+    report({ stage: 'context', status: 'running', message: 'Checking your local calendar', detail: 'Checking busy events, working hours, buffers and timezone. Other calendar services and recipient availability are not connected yet.' });
+    let withRoom = 0;
+    for (const window of windows) {
+      const result = await waitForAbortableOperation(Promise.resolve(calendar.availability(window)), signal);
+      if (result.status !== 'ready') throw new UserFacingError('Choose at least one calendar that blocks availability in Calendar before preparing meeting times.');
+      if (availability && [...availability.calendarIds].sort().join('\n') !== [...result.calendarIds].sort().join('\n')) throw new UserFacingError('Your calendar selection changed. Please prepare the meeting draft again.');
+      availability = availability ? { ...availability, slots: [...availability.slots, ...result.slots] } : result;
+      // Three afternoons that have room give a choice of days, not three times on the first.
+      if (result.slots.length && ++withRoom >= 3) break;
+    }
+    availability = { ...availability!, startMs: Math.min(...windows.map(window => window.startMs)), endMs: Math.max(...windows.map(window => window.endMs)),
+      slots: [...new Map(availability!.slots.map(slot => [slot.startMs, slot])).values()].sort((a, b) => a.startMs - b.startMs) };
+    availability.slots = spreadOver(availability.slots, 3);
+    report({ stage: 'context', status: 'done', message: `${availability.slots.length} verified meeting ${availability.slots.length === 1 ? 'option' : 'options'}`, detail: `${currentTimeZoneName(availability.timeZone)} · Local calendars only` });
+    return availability;
+  }
+
   async draftEmail(value: unknown, onActivity?: (activity: InboxAssistantActivity) => void): Promise<InboxAssistantDraft> {
     const request = validateDraftRequest(value);
     this.assertIdle(request.chatId, request.requestId);
@@ -730,21 +768,21 @@ export class InboxAssistantService {
     try {
       report({ stage: 'context', status: 'done', message: 'Loaded this conversation for drafting', detail: `${chat.exchanges.length} conversation ${chat.exchanges.length === 1 ? 'message' : 'messages'} included.` });
       let availability: LocalCalendarAvailability | undefined;
-      if (request.meeting && !this.deps.calendar) throw new UserFacingError('The local calendar is unavailable. Open Calendar and try again.');
-      if (this.deps.calendar && (request.meeting || isMeetingDraft(chat, request.instructions ?? ''))) {
-        const windows = meetingAvailabilityRequests(chat, request.instructions ?? '', this.deps.calendar.preferences(), request.meeting);
-        if (windows?.length) {
-          report({ stage: 'context', status: 'running', message: 'Checking your local calendar', detail: 'Checking busy events, working hours, buffers and timezone. Other calendar services and recipient availability are not connected yet.' });
-          for (const window of windows) {
-            const result = await waitForAbortableOperation(Promise.resolve(this.deps.calendar.availability(window)), controller.signal);
-            if (result.status !== 'ready') throw new UserFacingError('Choose at least one calendar that blocks availability in Calendar before preparing meeting times.');
-            if (availability && [...availability.calendarIds].sort().join('\n') !== [...result.calendarIds].sort().join('\n')) throw new UserFacingError('Your calendar selection changed. Please prepare the meeting draft again.');
-            availability = availability ? { ...availability, slots: [...availability.slots, ...result.slots] } : result;
-            if (availability.slots.length >= 3) break;
-          }
-          availability = { ...availability!, startMs: Math.min(...windows.map(window => window.startMs)), endMs: Math.max(...windows.map(window => window.endMs)),
-            slots: [...new Map(availability!.slots.map(slot => [slot.startMs, slot])).values()].sort((a, b) => a.startMs - b.startMs).slice(0, 3) };
-          report({ stage: 'context', status: 'done', message: `${availability.slots.length} verified meeting ${availability.slots.length === 1 ? 'option' : 'options'}`, detail: `${availability.timeZone} · Local calendars only` });
+      const { calendar } = this.deps;
+      const instructions = request.instructions ?? '';
+      if (request.meeting && !calendar) throw new UserFacingError('The local calendar is unavailable. Open Calendar and try again.');
+      const proposal = !!request.meeting || isMeetingDraft(chat, instructions);
+      // After a question about a meeting any draft may still offer a time, whatever words ask for
+      // it; and so may one whose instructions ask for times without the word meeting.
+      const optionalTimes: OptionalMeetingTimes | undefined = calendar && !proposal && mayOfferTimes(chat, instructions) ? {} : undefined;
+      if (calendar && (proposal || optionalTimes)) {
+        try {
+          const windows = meetingAvailabilityRequests(chat, instructions, calendar.preferences(), request.meeting, undefined, !!optionalTimes);
+          if (windows?.length) availability = await this.meetingTimes(windows, calendar, controller.signal, report);
+        } catch (error) {
+          // A thank-you needs no calendar: only a draft that names a time is refused then, with this reason.
+          if (!optionalTimes || controller.signal.aborted) throw error;
+          optionalTimes.problem = isUserFacingError(error) ? error.message : 'Your calendar could not be read, and the AI wrote a time to meet, so this draft was not used. Open Calendar and try again.';
         }
       }
       report({ stage: 'answer', status: 'running', message: 'Preparing email draft', detail: account.email });
@@ -753,12 +791,12 @@ export class InboxAssistantService {
         return this.callRunAI(run, prompt, controller.signal, undefined, undefined, 'draft');
       };
       const draft = await waitForAbortableOperation(
-        generateInboxAssistantDraft(chat, account, request.instructions ?? '', callAI, controller.signal, availability), controller.signal,
+        generateInboxAssistantDraft(chat, account, instructions, callAI, controller.signal, availability, ...(optionalTimes ? [optionalTimes] : [])), controller.signal,
       );
       assertCurrent();
-      if (availability && this.deps.calendar) {
+      if (draft.calendarAvailability && calendar) {
         report({ stage: 'context', status: 'running', message: 'Rechecking the proposed meeting times' });
-        await waitForAbortableOperation(recheckMeetingAvailability(availability, value => this.deps.calendar!.availability(value)), controller.signal);
+        await waitForAbortableOperation(recheckMeetingAvailability(draft.calendarAvailability, value => calendar.availability(value)), controller.signal);
         assertCurrent();
       }
       const current = this.deps.history.load(request.chatId, { select: false });

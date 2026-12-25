@@ -5,7 +5,7 @@
  * through IPC to the renderer process which has the AI service.
  */
 
-import type { ExtensionAIBackend } from '@sarvinbox/core';
+import { UserFacingError, type ExtensionAIBackend } from '@sarvinbox/core';
 import { ipcMain } from 'electron';
 
 import { getMainWindow } from '../shared';
@@ -35,7 +35,7 @@ export function createExtensionAIBackend(): ExtensionAIBackend {
       const mainWindow = getMainWindow();
       // Send IPC to renderer to make AI call
       if (!mainWindow) {
-        throw new Error('Main window not available for AI calls');
+        throw new UserFacingError('Main window not available for AI calls');
       }
 
       return new Promise((resolve, reject) => {
@@ -50,7 +50,7 @@ export function createExtensionAIBackend(): ExtensionAIBackend {
             if (response.success && typeof response.result === 'string') {
               resolve(response.result);
             } else {
-              reject(new Error(response.error || 'AI completion failed'));
+              reject(new UserFacingError(response.error || 'AI completion failed'));
             }
           }
         };
@@ -67,7 +67,7 @@ export function createExtensionAIBackend(): ExtensionAIBackend {
         // retain the closure / fire after shutdown)
         const timeoutHandle = setTimeout(() => {
           ipcMain.removeListener('ai:complete-response', handler);
-          reject(new Error('AI completion timed out'));
+          reject(new UserFacingError('AI completion timed out'));
         }, 60000);
       });
     },

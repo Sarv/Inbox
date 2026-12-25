@@ -12,26 +12,40 @@
 // thread-sql.ts so the new path can never disagree with the old one during the
 // fallback window:
 //   - "LIVE" (flag scope) excludes Trash/Spam/Junk/Deleted copies (and |deleted|),
-//     matching THREAD_STATE_EXCLUDED_FOLDERS / threadTagExists. This is the
-//     CONVERSATION-wide scope, written to `threads`.
-//   - Per-folder rows use the folder-local listing scope (the getExcludeSpecialFolders
+//     matching threadFolderExclusion / threadTagExists: the standard names and the
+//     account's own Trash and Spam. This is the CONVERSATION-wide scope, written
+//     to `threads`.
+//   - Per-folder rows use the folder-local listing scope (the listingExclusion
 //     set), matching getByFolder / the section inner query's per-email WHERE. That
-//     governs their date/priority ORDER *and* their unread flags — see the
-//     per-folder accumulation in deriveRollup.
-//   - `last_message_date` is Unix SECONDS, copied verbatim from emails.date (the
-//     source column) — no unit conversion, so no drift against the legacy path.
+//     governs which folders the thread lists in *and* their unread flags — see
+//     the per-folder accumulation in deriveRollup.
+//   - A snoozed copy lists in no folder but Trash and Spam (core `snoozeHidesIn`),
+//     so a conversation leaves a folder's list and count while everything it has
+//     there is snoozed, and a new reply brings it back.
+//   - Their date and priority, which ORDER the list, are the CONVERSATION's:
+//     the newest date and the highest score of the rows the list loads for it
+//     (all but its Trash and Spam copies; all of them in those two folders),
+//     because that is what the row shows and what the window sorts by (core
+//     `thread-order.ts`). Folder-local values cut a page by one date and showed
+//     it by another: a thread the user had just answered read "5:39 PM" on page 2.
+//     A trashed reply does not count: it kept an old thread on top of the list.
+//   - Every date is Unix SECONDS, emails.date or the moment the mail came back
+//     from a snooze (core `listDateOf`).
 
 // `fnv1a32` is core's shared hash (also the first-email split's source
 // fingerprint). The stored `state_version` values depend on it,
 // so it must stay ONE implementation — a copy that drifted would read every
 // thread as changed and rebuild the mailbox.
-import { createLogger, fnv1a32 } from '@sarvinbox/core';
+import {
+  createLogger, deletedOrJunkPaths, fnv1a32, isDraftRow, isReceivedCopy, isSnoozedCopy, listDateOf, snoozeHidesIn, unreadStateOf,
+  type ConversationFolders, type UnreadState,
+} from '@sarvinbox/core';
 import type Database from 'better-sqlite3';
 
 
 import { prepared } from '../statement-cache';
 
-import { THREAD_STATE_EXCLUDED_FOLDERS, isShadowedInFolder } from './thread-sql';
+import { conversationFoldersIn, isShadowedInFolder, returnedAtOf } from './thread-sql';
 
 const logger = createLogger('thread-rollup');
 
@@ -40,12 +54,8 @@ const TAG_READ = 'read';
 const TAG_STARRED = 'starred';
 const TAG_IMPORTANT = 'important';
 const TAG_DRAFT = 'draft';
-const TAG_DELETED = 'deleted';
 /** Folder-path tokens that mark an unsent draft (draft tag + a Drafts folder). */
 const DRAFTS_FOLDER_PATHS = ['Drafts', '[Gmail]/Drafts'];
-
-/** Copies in these folders don't count toward conversation-wide LIVE state. */
-const LIVE_EXCLUDED = new Set<string>(THREAD_STATE_EXCLUDED_FOLDERS);
 
 /** Row shape read from `emails` for derivation. */
 export interface RollupEmailRow {
@@ -59,6 +69,8 @@ export interface RollupEmailRow {
   from_address: string;
   subject: string | null;
   updated_at: number;      // unix seconds
+  snooze_until?: number | null;         // unix seconds
+  snooze_original_tags?: string | null;
 }
 
 /** Per-(folder,thread) projection — one materialized `thread_folders` row. */
@@ -82,7 +94,7 @@ export interface ThreadRollup {
   subject: string;
   firstMessageId: string;
   lastMessageId: string;
-  lastMessageDate: number;    // unix seconds, LIVE non-draft (fallback: any)
+  lastMessageDate: number;    // unix seconds, its time in the lists: LIVE rows (fallback: any)
   liveMessageCount: number;
   firstSender: string | null;
   lastSender: string | null;
@@ -93,6 +105,12 @@ export interface ThreadRollup {
   hasFlagged: boolean;
   hasAttachment: boolean;
   hasDraft: boolean;
+  /**
+   * Starred and Important leave it out until it is back: all the mail the user
+   * RECEIVED in it is snoozed. A reply they sent since does not wake it; what
+   * they sent decides only where they received nothing.
+   */
+  asleep: boolean;
   categories: string[];       // => has_category = categories.length > 0
   folders: ThreadFolderRollup[];
   stateVersion: number;       // FNV-1a over (id, updated_at, flags) of all rows
@@ -105,6 +123,8 @@ export interface RollupContext {
   /** every defined AI category slug (enabled or not — a disabled-but-tagged
    *  category still renders a badge, so it counts as "labelled"). */
   categorySlugs: Set<string>;
+  /** The account's own Trash, Spam, Drafts and Sent paths. Omitted: the standard names only. */
+  folders?: ConversationFolders;
 }
 
 /** Split a pipe-delimited tags string into its token set. */
@@ -125,22 +145,12 @@ const senderOf = (r: RollupEmailRow): string | null => r.from_name || r.from_add
  * (applied at the hasUnread site below). Getting this wrong hid starred mail that
  * carried a `|deleted|` tag (an un-expunged \Deleted copy).
  */
-function isFolderLive(tokens: Set<string>): boolean {
-  for (const f of LIVE_EXCLUDED) if (tokens.has(f)) return false;
-  return true;
+function isFolderLive(tokens: Set<string>, excluded: readonly string[]): boolean {
+  return !excluded.some((folder) => tokens.has(folder));
 }
 
 /** Folder-local state accumulated across a thread's copies in ONE folder. */
-interface FolderAcc {
-  lastDate: number;
-  maxPriority: number;
-  unread: boolean;
-  importantUnread: boolean;
-}
-
-const emptyFolderAcc = (): FolderAcc => ({
-  lastDate: -1, maxPriority: 0, unread: false, importantUnread: false,
-});
+const emptyFolderAcc = (): UnreadState => ({ unread: false, importantUnread: false });
 
 /** True when this copy is a genuine UNSENT draft (draft tag + a Drafts folder). */
 function isUnsentDraft(tokens: Set<string>): boolean {
@@ -157,7 +167,7 @@ export function deriveRollup(threadId: string, rows: RollupEmailRow[], ctx: Roll
       threadId, hasEmails: false, subject: '', firstMessageId: '', lastMessageId: '',
       lastMessageDate: 0, liveMessageCount: 0, firstSender: null, lastSender: null,
       maxPriorityScore: 0, hasUnread: false, hasImportant: false, hasImportantUnread: false,
-      hasFlagged: false, hasAttachment: false, hasDraft: false, categories: [],
+      hasFlagged: false, hasAttachment: false, hasDraft: false, asleep: false, categories: [],
       folders: [], stateVersion: 0,
     };
   }
@@ -166,10 +176,13 @@ export function deriveRollup(threadId: string, rows: RollupEmailRow[], ctx: Roll
   let hasUnread = false, hasImportant = false, hasImportantUnread = false;
   let hasFlagged = false, hasAttachment = false, hasDraft = false;
   let liveMessageCount = 0;
-  let liveNonDraftLastDate = -1;
+  let anyMessage = false, anyAwake = false, anyReceived = false, receivedAwake = false;
+  // Its place in a list, over the LIVE rows and over all of them.
+  let liveListDate = -Infinity, listDate = -Infinity, liveScore = 0, score = 0;
+  const excluded = deletedOrJunkPaths(ctx.folders);
   const categories = new Set<string>();
   // path -> accumulated folder-local state
-  const folderAcc = new Map<string, FolderAcc>();
+  const folderAcc = new Map<string, UnreadState>();
   // sender bookkeeping over LIVE copies
   let firstSender: string | null = null, lastSender: string | null = null;
   let firstDate = Infinity, lastDate = -Infinity;
@@ -186,8 +199,9 @@ export function deriveRollup(threadId: string, rows: RollupEmailRow[], ctx: Roll
     const important = tokens.has(TAG_IMPORTANT);
     const draft = isUnsentDraft(tokens);
     const attachment = r.has_attachments === 1;
-    const deleted = tokens.has(TAG_DELETED);
-    const live = isFolderLive(tokens);
+    const own = unreadStateOf((tag) => tokens.has(tag));
+    const live = isFolderLive(tokens, excluded);
+    const snoozed = isSnoozedCopy({ tags: r.tags, snoozeUntil: r.snooze_until });
 
     // stateVersion input: id + updated_at + a compact flag mask.
     const mask =
@@ -197,19 +211,29 @@ export function deriveRollup(threadId: string, rows: RollupEmailRow[], ctx: Roll
 
     if (r.date < oldest.date) oldest = r;
     if (r.date > newest.date) newest = r;
+    const shownAt = listDateOf({ date: r.date, returnedAt: returnedAtOf(r) });
+    listDate = Math.max(listDate, shownAt);
+    score = Math.max(score, r.priority_score ?? 0);
 
     if (live) {
       // Unread mirrors liveUnreadSum, which ALSO drops |deleted|; the other flags
       // mirror threadTagExists, which does not.
-      if (!read && !deleted) hasUnread = true;
+      if (own.unread) hasUnread = true;
       if (important) hasImportant = true;
-      if (important && !read) hasImportantUnread = true;
+      if (own.importantUnread) hasImportantUnread = true;
       if (starred) hasFlagged = true;
       if (attachment) hasAttachment = true;
       for (const slug of ctx.categorySlugs) if (tokens.has(slug)) categories.add(slug);
-      if (!draft) {
-        liveMessageCount++;
-        if (r.date > liveNonDraftLastDate) liveNonDraftLastDate = r.date;
+      if (!draft) liveMessageCount++;
+      liveListDate = Math.max(liveListDate, shownAt);
+      liveScore = Math.max(liveScore, r.priority_score ?? 0);
+      // A draft reply neither sleeps nor keeps its conversation awake.
+      if (!isDraftRow(r.tags, ctx.folders)) {
+        const received = isReceivedCopy(r.tags, ctx.folders);
+        anyMessage = true;
+        anyAwake ||= !snoozed;
+        anyReceived ||= received;
+        receivedAwake ||= received && !snoozed;
       }
       if (r.date < firstDate) { firstDate = r.date; firstSender = senderOf(r); }
       if (r.date > lastDate) { lastDate = r.date; lastSender = senderOf(r); }
@@ -217,15 +241,13 @@ export function deriveRollup(threadId: string, rows: RollupEmailRow[], ctx: Roll
     if (draft) hasDraft = true;
 
     // Per-folder projection: for each folder this copy belongs to, if the copy is
-    // "listable in that folder" (not shadowed by another special folder), fold in
-    // its date + priority + unread. Only folders that exist locally are mappable.
+    // "listable in that folder" (not shadowed by another special folder), the
+    // conversation lists there. Only folders that exist locally are mappable.
     for (const token of tokens) {
       if (!ctx.folderPaths.has(token)) continue;           // not a known folder path
-      if (isShadowedInFolder(tokens, token)) continue;     // hidden by another special folder
+      if (isShadowedInFolder(tokens, token, ctx.folders)) continue; // hidden by another special folder
+      if (snoozed && snoozeHidesIn(token, ctx.folders)) continue;   // in no list until its time
       const acc = folderAcc.get(token) ?? emptyFolderAcc();
-      if (r.date > acc.lastDate) acc.lastDate = r.date;
-      const p = r.priority_score ?? 0;
-      if (p > acc.maxPriority) acc.maxPriority = p;
       // Unread is folder-LOCAL, under this same listing scope — NOT the
       // conversation-wide LIVE flag. The LIVE scope drops every Trash/Spam/Junk
       // copy unconditionally, so a thread that lives only in Trash produced
@@ -234,22 +256,26 @@ export function deriveRollup(threadId: string, rows: RollupEmailRow[], ctx: Roll
       // messages as unread. Same flag rule as unreadInFolderPredicate — not read,
       // not \Deleted — so the read-model badge and the tags badge agree by
       // construction rather than by coincidence.
-      if (!read && !deleted) acc.unread = true;
-      // Mirrors the conversation-wide rule above (which ignores |deleted|),
-      // moved to this scope; only the scope changes, not the flag test.
-      if (important && !read) acc.importantUnread = true;
+      if (own.unread) acc.unread = true;
+      // The conversation-wide rule above (which ignores |deleted|), moved to
+      // this scope. The window asks the same of its rows (core `unreadInList`),
+      // and the grouped fallback does (LISTED_IMPORTANT_UNREAD).
+      if (own.importantUnread) acc.importantUnread = true;
       folderAcc.set(token, acc);
     }
   }
 
-  const maxPriorityScore = Math.max(0, ...rows.map((r) => r.priority_score ?? 0));
+  if (liveListDate === -Infinity) { liveListDate = listDate; liveScore = score; } // all of it is in Trash or Spam
 
   const folders: ThreadFolderRollup[] = [];
   for (const [path, acc] of folderAcc) {
     folders.push({
       folderId: ctx.folderPaths.get(path)!,
-      lastMessageDate: acc.lastDate,
-      maxPriorityScore: acc.maxPriority,
+      // The conversation's, not this folder's: the row's own time and score.
+      // Trash and Spam load every copy of it, the other lists all but those two's.
+      ...(excluded.includes(path)
+        ? { lastMessageDate: listDate, maxPriorityScore: score }
+        : { lastMessageDate: liveListDate, maxPriorityScore: liveScore }),
       // Unread is folder-local (see the accumulation above) so a folder's badge
       // can never disagree with its own list. The remaining flags stay
       // conversation-wide LIVE — that is what the sectioned-inbox predicates
@@ -269,12 +295,13 @@ export function deriveRollup(threadId: string, rows: RollupEmailRow[], ctx: Roll
     subject: newest.subject ?? '',
     firstMessageId: oldest.message_id,
     lastMessageId: newest.message_id,
-    lastMessageDate: liveNonDraftLastDate >= 0 ? liveNonDraftLastDate : newest.date,
+    lastMessageDate: liveListDate,
     liveMessageCount,
     firstSender,
     lastSender,
-    maxPriorityScore,
+    maxPriorityScore: liveScore,
     hasUnread, hasImportant, hasImportantUnread, hasFlagged, hasAttachment, hasDraft,
+    asleep: anyMessage && !receivedAwake && (anyReceived || !anyAwake),
     categories: [...categories],
     folders,
     stateVersion: fnv1a32(hashParts.join('\n')),
@@ -295,7 +322,7 @@ export function buildRollupContext(db: Database.Database): RollupContext {
   for (const c of db.prepare('SELECT slug FROM ai_category_definitions').all() as { slug: string }[]) {
     categorySlugs.add(c.slug);
   }
-  return { folderPaths, categorySlugs };
+  return { folderPaths, categorySlugs, folders: conversationFoldersIn(db) };
 }
 
 /** Read a thread's email rows and derive its rollup (no writes). */
@@ -307,7 +334,7 @@ export function computeThreadRollup(db: Database.Database, threadId: string, ctx
   const rows = prepared(
     db,
     `SELECT id, message_id, tags, date, has_attachments, priority_score,
-            from_name, from_address, subject, updated_at
+            from_name, from_address, subject, updated_at, snooze_until, snooze_original_tags
        FROM emails WHERE thread_id = ?`,
   ).all(threadId) as RollupEmailRow[];
   return deriveRollup(threadId, rows, context);
@@ -343,7 +370,9 @@ function makeWriter(db: Database.Database) {
     ON CONFLICT(id) DO UPDATE SET
       -- Own only the read-model columns; subject/message-ids/message_count/
       -- participants stay owned by the thread-building path to avoid two writers
-      -- fighting over the same column.
+      -- fighting over the same column. last_message_date orders All Email, Starred
+      -- and Important: every writer of it uses the same rule (threadLastDateSql).
+      last_message_date = excluded.last_message_date,
       has_unread = excluded.has_unread,
       has_flagged = excluded.has_flagged,
       has_important = excluded.has_important,
@@ -357,6 +386,10 @@ function makeWriter(db: Database.Database) {
       live_message_count = excluded.live_message_count,
       state_version = excluded.state_version
   `);
+  // A conversation with no mail left is no conversation: its row kept the counts
+  // of Starred and Important above their lists. Asked again in the statement,
+  // because deleting a threads row deletes the mail that still points at it.
+  const dropThread = db.prepare('DELETE FROM threads WHERE id = @id AND NOT EXISTS (SELECT 1 FROM emails WHERE thread_id = @id)');
   const clearFolders = db.prepare('DELETE FROM thread_folders WHERE thread_id = ?');
   const clearCategories = db.prepare('DELETE FROM thread_categories WHERE thread_id = ?');
   const insertFolder = db.prepare(`
@@ -378,7 +411,10 @@ function makeWriter(db: Database.Database) {
     // A thread with no rows left (all deleted) — clear its read-model presence.
     clearFolders.run(r.threadId);
     clearCategories.run(r.threadId);
-    if (!r.hasEmails) return;
+    if (!r.hasEmails) {
+      dropThread.run({ id: r.threadId });
+      return;
+    }
 
     upsertThread.run({
       id: r.threadId,
@@ -388,9 +424,9 @@ function makeWriter(db: Database.Database) {
       lastMessageDate: r.lastMessageDate,
       liveMessageCount: r.liveMessageCount,
       hasUnread: b(r.hasUnread),
-      hasFlagged: b(r.hasFlagged),
-      hasImportant: b(r.hasImportant),
-      hasImportantUnread: b(r.hasImportantUnread),
+      hasFlagged: b(r.hasFlagged && !r.asleep),
+      hasImportant: b(r.hasImportant && !r.asleep),
+      hasImportantUnread: b(r.hasImportantUnread && !r.asleep),
       hasAttachment: b(r.hasAttachment),
       hasDraft: b(r.hasDraft),
       hasCategory: b(r.categories.length > 0),

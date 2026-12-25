@@ -37,6 +37,14 @@ export const QUOTA_BACKOFF_CAP_MS = 5 * 60 * 1000;
 // real quota hit, and reset on the next successful connect via clear().
 export const TIMEOUT_BACKOFF_MS = 2 * 60 * 1000;
 export const TIMEOUT_BACKOFF_CAP_MS = 8 * 60 * 1000;
+// Right after a wake or a network change a timeout says nothing about the
+// server: the network is still coming up, and a connect sent into it hangs. The
+// 2-minute park above then held back the very retries that would have got in, so
+// for this long a timeout parks the account only for a moment (enough to stop a
+// burst) and never climbs the ladder. A quota refusal is an answer FROM the
+// server and is parked in full as always.
+export const NETWORK_CHANGE_GRACE_MS = 90 * 1000;
+export const NETWORK_CHANGE_TIMEOUT_PARK_MS = 5 * 1000;
 
 export type ParkReason = 'quota' | 'timeout' | null;
 
@@ -56,6 +64,10 @@ export interface QuotaBackoff {
   parkOnError(accountId: string | null | undefined, error: unknown, now?: number): ParkResult;
   /** Clear the park + escalation after a successful connect (or manual recovery). */
   clear(accountId: string | null | undefined): void;
+  /** Lift this account's park if a TIMEOUT set it, for an attempt the user asked for. A quota park stays. */
+  forgetTimeout(accountId: string | null | undefined): void;
+  /** The computer woke or changed networks: forget every timeout, and hold new ones only briefly for a while. */
+  networkChanged(now?: number): void;
 }
 
 const NOT_PARKED: ParkResult = { reason: null, backoffMs: 0, attempt: 0 };
@@ -77,6 +89,14 @@ export function createQuotaBackoff(): QuotaBackoff {
   // repeat failure of the SAME reason while the account is STILL parked is part
   // of that one burst, not a genuine time-separated retry, so it must NOT escalate.
   const parkedReason = new Map<string, ParkReason>();
+  // Epoch-ms until which a timeout is put down to the network change, not the server.
+  let networkGraceUntil = 0;
+
+  const forgetTimeout = (accountId: string): void => {
+    if (parkedReason.get(accountId) !== 'timeout') return;
+    backoffUntil.delete(accountId);
+    parkedReason.delete(accountId);
+  };
 
   // Shared doubling ladder: nth consecutive failure on a counter waits
   // base * 2^(n-1), clamped to cap. Reused by both the quota and timeout paths.
@@ -138,6 +158,11 @@ export function createQuotaBackoff(): QuotaBackoff {
         parkedReason.set(accountId, 'quota');
         return { reason: 'quota', backoffMs, attempt };
       }
+      if (now < networkGraceUntil) {
+        backoffUntil.set(accountId, now + NETWORK_CHANGE_TIMEOUT_PARK_MS);
+        parkedReason.set(accountId, 'timeout');
+        return { reason: 'timeout', backoffMs: NETWORK_CHANGE_TIMEOUT_PARK_MS, attempt: 1 };
+      }
       // Our withTimeout timeouts AND ImapFlow's own connect/greeting/upgrade
       // timeouts ("Failed to establish connection in required time") both mean the
       // same thing here: a connect that hung, usually the near-saturated-cap
@@ -165,6 +190,16 @@ export function createQuotaBackoff(): QuotaBackoff {
       consecutiveQuota.delete(accountId);
       consecutiveTimeout.delete(accountId);
       parkedReason.delete(accountId);
+    },
+
+    forgetTimeout(accountId) {
+      if (accountId) forgetTimeout(accountId);
+    },
+
+    networkChanged(now = Date.now()) {
+      networkGraceUntil = now + NETWORK_CHANGE_GRACE_MS;
+      for (const accountId of [...parkedReason.keys()]) forgetTimeout(accountId);
+      consecutiveTimeout.clear();
     },
   };
 }

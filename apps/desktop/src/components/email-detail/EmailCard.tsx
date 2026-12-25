@@ -9,26 +9,34 @@ import {
 
 import { isSignatureDetectionEnabled } from '../../services/ai-service';
 import { useEmailStore } from '../../store/email-store';
-import { messageAccountOf, paneAccountOf } from '../../utils/pane-account';
+import { filterFindings } from '../../utils/email-security';
+import { messageAccountOf, namedAccountOf, paneAccountOf } from '../../utils/pane-account';
 import { remoteImageFactsOf } from '../../utils/remote-images';
+import { senderName } from '../../utils/thread-utils';
 import { useEmailSecurity } from '../../utils/use-email-security';
 import { AttachmentChips } from '../attachment-viewer/AttachmentChips';
+import { previewText } from '../email-list/snippet-text';
 import { SandboxedEmailBody } from '../SandboxedEmailBody';
 
+import { BodyMissing, NoTextNotice } from './BodyNotices';
 import { CalendarInviteBanner } from './CalendarInviteBanner';
 import { DuplicateCopiesBadge } from './DuplicateCopiesBadge';
 import { buildEmailMenuHandlers, buildReplyHandlers } from './email-menu-handlers';
 import { EmailHeaderDetails } from './EmailHeaderDetails';
 import { EmailMenu } from './EmailMenu';
+import { withoutLoneDelimiter } from './lone-delimiter';
+import { MessageDate } from './MessageDate';
 import { PgpMessageView } from './PgpMessageView';
 import { clearAfterTrust, PhishingWarningBanner } from './PhishingWarningBanner';
+import { PlainTextBody } from './PlainTextBody';
 import { ReplyActionsBar } from './ReplyActionsBar';
 import { SecurityIndicator } from './SecurityIndicator';
 import { SenderAvatar } from './SenderAvatar';
 import type { EmailDetailContext } from './types';
 import { UnsubscribeButton } from './UnsubscribeButton';
-import { stripSignatureFromHtmlOf, formatRelativeDate, hasLoadedBody } from './utils';
+import { stripSignatureOf, hasLoadedBody, hasNoText, NO_TEXT_NOTICE } from './utils';
 import { VerifiedBadge } from './VerifiedBadge';
+import './message-head.css';
 
 
 
@@ -54,14 +62,17 @@ export function EmailCard({ ctx }: EmailCardProps) {
     failedBodies,
     toggleSignature,
     markAsStarred,
+    retryBody,
   } = ctx;
 
-  const { fetchEmailBody } = useEmailStore();
   // The account this message belongs to (its own in All Inboxes, else the one
   // the open thread was read from): whose trusted senders, allowlist and
   // "Trust this sender" / "Load images" choices count for it.
   const paneAccountId = useEmailStore(paneAccountOf);
   const accountId = messageAccountOf(displayEmail, paneAccountId);
+  // The same account by its id. Only All Inboxes rows carry one themselves, and
+  // an invitation asked for without it could not be answered.
+  const ownAccountId = namedAccountOf(displayEmail, paneAccountId, useEmailStore((s) => s.activeAccountId));
   // Same level the shield and the warning banner show. On dangerous mail an
   // unsubscribe click only tells a phisher this address is read, so it goes.
   const security = useEmailSecurity({
@@ -72,13 +83,14 @@ export function EmailCard({ ctx }: EmailCardProps) {
     authStatus: displayEmail.authStatus,
     spamScore: displayEmail.spamScore,
     spamReasons: displayEmail.spamReasons,
+    spamUserVerdict: displayEmail.spamUserVerdict,
     html: displayEmail.rawBody,
     bodyLoaded: hasLoadedBody(displayEmail),
   });
   const unsubscribe = (
     <UnsubscribeButton
       emailId={displayEmail.id}
-      accountId={(displayEmail as any).accountId}
+      accountId={ownAccountId}
       listUnsubscribe={(displayEmail as any).listUnsubscribe}
       listUnsubscribePost={(displayEmail as any).listUnsubscribePost}
       hidden={security.level === 'danger'}
@@ -103,26 +115,30 @@ export function EmailCard({ ctx }: EmailCardProps) {
           </div>
 
           {/* Sender Info */}
-          <div className="flex-1 min-w-0">
-            <div className="flex items-start justify-between gap-4 mb-1">
+          <div className="message-head flex-1 min-w-0">
+            <div className="message-head-row gap-x-4 mb-1">
               <div
-                className="flex-1 min-w-0 cursor-pointer"
+                className="message-head-sender cursor-pointer"
                 onClick={() => setMainEmailExpanded(!mainEmailExpanded)}
               >
                 <div className="font-semibold text-base text-foreground flex items-center gap-1.5">
-                  <span className="truncate">{displayEmail.fromName || displayEmail.fromAddress}</span>
-                  <VerifiedBadge email={displayEmail.fromAddress} authStatus={displayEmail.authStatus} />
-                  <SecurityIndicator
-                    emailId={displayEmail.id}
-                    accountId={accountId}
-                    fromName={displayEmail.fromName}
-                    fromAddress={displayEmail.fromAddress}
-                    authStatus={displayEmail.authStatus}
-                    spamScore={displayEmail.spamScore}
-                    spamReasons={displayEmail.spamReasons}
-                    html={displayEmail.rawBody}
-                    bodyLoaded={hasLoadedBody(displayEmail)}
-                  />
+                  <span className="truncate">{senderName(displayEmail)}</span>
+                  {/* Signs to look at: a click on one does not close the message. */}
+                  <span className="inline-flex flex-shrink-0 items-center gap-1.5 cursor-default" onClick={(e) => e.stopPropagation()}>
+                    <VerifiedBadge email={displayEmail.fromAddress} authStatus={displayEmail.authStatus} />
+                    <SecurityIndicator
+                      emailId={displayEmail.id}
+                      accountId={accountId}
+                      fromName={displayEmail.fromName}
+                      fromAddress={displayEmail.fromAddress}
+                      authStatus={displayEmail.authStatus}
+                      spamScore={displayEmail.spamScore}
+                      spamReasons={displayEmail.spamReasons}
+                      spamUserVerdict={displayEmail.spamUserVerdict}
+                      html={displayEmail.rawBody}
+                      bodyLoaded={hasLoadedBody(displayEmail)}
+                    />
+                  </span>
                 </div>
                 {/* Sender address, then the way off their list when they
                     published one — Gmail's placement: findable, and it costs
@@ -132,7 +148,7 @@ export function EmailCard({ ctx }: EmailCardProps) {
                   {unsubscribe}
                 </div>
               </div>
-              <div className="flex items-center gap-2 flex-shrink-0">
+              <div className="message-head-facts flex items-center gap-2">
                 <button
                   onClick={(e) => { e.stopPropagation(); markAsStarred(displayEmail.id, !isStarred); }}
                   className="p-1 hover:bg-accent rounded transition-colors cursor-pointer"
@@ -148,12 +164,7 @@ export function EmailCard({ ctx }: EmailCardProps) {
                 {displayEmail.hasAttachments && (
                   <Paperclip className="h-4 w-4 text-muted-foreground" />
                 )}
-                <span
-                  className="text-sm text-muted-foreground cursor-pointer"
-                  onClick={() => setMainEmailExpanded(!mainEmailExpanded)}
-                >
-                  {formatRelativeDate(displayEmail.date)}
-                </span>
+                <MessageDate date={displayEmail.date} className="text-sm text-muted-foreground" />
                 <span
                   className="cursor-pointer"
                   onClick={() => setMainEmailExpanded(!mainEmailExpanded)}
@@ -179,7 +190,7 @@ export function EmailCard({ ctx }: EmailCardProps) {
                 className="text-sm text-muted-foreground truncate mt-1 cursor-pointer"
                 onClick={() => setMainEmailExpanded(!mainEmailExpanded)}
               >
-                {displayEmail.cleanBody?.substring(0, 150) || '(no content)'}
+                {previewText(displayEmail.cleanBody, 150) || (hasNoText(displayEmail) ? NO_TEXT_NOTICE : '(no content)')}
               </div>
             )}
 
@@ -209,15 +220,14 @@ export function EmailCard({ ctx }: EmailCardProps) {
               fromName={displayEmail.fromName}
               fromAddress={displayEmail.fromAddress}
               authStatus={displayEmail.authStatus}
-              spamScore={displayEmail.spamScore}
-              spamReasons={displayEmail.spamReasons}
+              {...filterFindings(displayEmail)}
               html={displayEmail.rawBody}
             />
             {/* Calendar invite card (Gmail-style) — rendered above the body when
                 the message carries a .ics / text/calendar part. */}
             <CalendarInviteBanner
               emailId={displayEmail.id}
-              accountId={(displayEmail as any).accountId}
+              accountId={ownAccountId}
               calendarIcs={displayEmail.calendarIcs}
               calendarAdded={displayEmail.calendarAdded}
             />
@@ -235,37 +245,7 @@ export function EmailCard({ ctx }: EmailCardProps) {
               }
 
               if (!hasBody) {
-                const hasFailed = failedBodies.has(displayEmail.id);
-                return (
-                  <div className="text-center py-8 text-muted-foreground">
-                    {hasFailed ? (
-                      <>
-                        <p className="text-amber-600 dark:text-amber-400">
-                          Unable to load email content
-                        </p>
-                        <p className="text-sm mt-1">
-                          The email body could not be fetched. It may be a temporary issue.
-                        </p>
-                      </>
-                    ) : (
-                      <p>No content available</p>
-                    )}
-                    <button
-                      onClick={() => {
-                        const current = useEmailStore.getState().failedBodies;
-                        if (current.has(displayEmail.id)) {
-                          const updated = new Set(current);
-                          updated.delete(displayEmail.id);
-                          useEmailStore.setState({ failedBodies: updated });
-                        }
-                        fetchEmailBody(displayEmail.id);
-                      }}
-                      className="mt-2 px-3 py-1 text-sm bg-primary/10 hover:bg-primary/20 text-primary rounded transition-colors"
-                    >
-                      Retry loading
-                    </button>
-                  </div>
-                );
+                return <BodyMissing failed={failedBodies.has(displayEmail.id)} onRetry={() => retryBody(displayEmail.id)} />;
               }
 
               const isHtml = displayEmail.contentType === 'html';
@@ -273,23 +253,23 @@ export function EmailCard({ ctx }: EmailCardProps) {
               const showingSig = showSignatures.has(displayEmail.id);
 
               const signatureEnabled = isSignatureDetectionEnabled();
-              const { newContent, hasSignature } = (signatureEnabled && isHtml)
-                ? stripSignatureFromHtmlOf(displayEmail.id, fullBody)
+              const { newContent, hasSignature } = signatureEnabled
+                ? stripSignatureOf(displayEmail.id, fullBody, isHtml)
                 : { newContent: fullBody, hasSignature: false };
 
-              const bodyToShow = (hasSignature && !showingSig) ? newContent : fullBody;
+              const bodyToShow = withoutLoneDelimiter((hasSignature && !showingSig) ? newContent : fullBody, isHtml);
 
               // OpenPGP mail: encrypted bodies are opened on view (the stored one is a
               // placeholder); signed ones keep this body and gain a badge.
               return (
                 <PgpMessageView email={displayEmail} paneAccountId={paneAccountId}>
                   <div className="max-w-none">
-                    {isHtml ? (
+                    {hasNoText(displayEmail) ? (
+                      <NoTextNotice />
+                    ) : isHtml ? (
                       <SandboxedEmailBody key={`${bodyToShow.length}:${bodyToShow.slice(0, 32)}`} html={bodyToShow} remoteImagesFrom={remoteImageFactsOf(displayEmail, paneAccountId)} />
                     ) : (
-                      <div className="whitespace-pre-wrap font-sans text-foreground leading-relaxed">
-                        {bodyToShow}
-                      </div>
+                      <PlainTextBody text={bodyToShow} />
                     )}
                   </div>
                   {hasSignature && (
@@ -311,7 +291,7 @@ export function EmailCard({ ctx }: EmailCardProps) {
             <div className="px-4 pb-4 border-t border-border pt-4">
               <AttachmentChips
                 emailId={displayEmail.id}
-                accountId={(displayEmail as any).accountId}
+                accountId={ownAccountId}
                 attachments={attachments}
               />
             </div>

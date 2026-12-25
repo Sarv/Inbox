@@ -1,19 +1,36 @@
+import type { EmailRecord } from '@sarvinbox/core';
 // Deep-import the SUBPATH, never the '@sarvinbox/core' barrel: the barrel pulls
 // in imapflow/mailparser/nodemailer, which blow up the renderer at runtime with
 // "Dynamic require of 'stream' is not supported". folder-mapping is pure (no
 // imports at all), so the renderer shares the one implementation. Alias is
 // declared in vite.config.ts, vitest.config.ts and tsconfig.json.
-import { conversationFoldersOf, isDraftRow } from '@sarvinbox/core/conversation-membership';
+import { conversationFoldersOf, isDeletedOrJunkCopy, isDraftRow, SNOOZED_TAG, WAS_SNOOZED_TAG } from '@sarvinbox/core/conversation-membership';
 import { errorDiagnostic } from '@sarvinbox/core/error-diagnostic';
-import { classifyFolder, isStarredFolder } from '@sarvinbox/core/folder-mapping';
+import { classifyFolder, isStarredFolder, STANDARD_FOLDER_MAP } from '@sarvinbox/core/folder-mapping';
 import { accountLogLabel } from '@sarvinbox/core/log-labels';
 import { createLogger } from '@sarvinbox/core/logger';
 
+import { tryAgainText } from '../../components/connection-status';
+import { entryEmailId, leftoversOf, mailViewOf } from '../../components/email-list/bulk-selection';
+import { nextConversation } from '../../utils/next-conversation';
+import { restoreRows } from '../../utils/restore-rows';
 import { addTag, removeTag, hasTag } from '../../utils/tags';
-import { buildThreads } from '../../utils/thread-utils';
+import { buildThreads, threadRowCount, threadRowKey } from '../../utils/thread-utils';
 import { reloadTrustedSenders } from '../../utils/trusted-senders';
+import { foldersOfAccount } from '../account-folders';
+import { showActionNotice } from '../action-notice';
 import { requestConfirm } from '../confirm-service';
-import type { EmailActionsSlice, EmailStore, SliceCreator } from '../types';
+import { messagesDeleted } from '../deleted-drafts';
+import { isInboxView, showsInboxSections } from '../inbox-scope';
+import { staysListed } from '../leaves-list';
+import { ownerOfLeavingMail } from '../leaving-mail';
+import { listRowsPatch, rowOfOpenMail } from '../list-rows';
+import { listedFolderOf, NOT_IN_TRASH_ANY_MORE_MESSAGE } from '../listed-folder';
+import { pagedListOf } from '../paged-list';
+import { beginRemoval, pendingRemovalIds } from '../pending-removals';
+import { searchPlaceKey } from '../search-range';
+import type { EmailActionsSlice, EmailStore, PendingDelete, SliceCreator } from '../types';
+import { nextUndoOrder } from '../undo-order';
 
 /**
  * At or above this many messages, a destructive bulk action prompts for
@@ -35,7 +52,7 @@ function serializeImportanceChange(store: object, key: string, run: () => Promis
 }
 
 
-const BULK_CONFIRM_THRESHOLD = 20;
+export const BULK_CONFIRM_THRESHOLD = 20;
 
 const BULK_ACTION_VERB: Record<string, string> = {
   delete: 'delete',
@@ -44,40 +61,73 @@ const BULK_ACTION_VERB: Record<string, string> = {
   notspam: 'move to Inbox',
 };
 
+type SectionData = EmailStore['sectionData'];
+
+type FolderFacts = Array<{ id: string; path: string; specialUse?: string | null }>;
+
+/** What says which folder the list on screen shows. */
+type ListState = { folders: FolderFacts } & Parameters<typeof listedFolderOf>[0];
+
+/** Is the list on screen the Trash folder's (or a search in it)? Exact
+ *  classification (special use, known path, exact last segment), never
+ *  `path.includes('trash')`. */
+function isTrashView(state: ListState): boolean {
+  const listed = listedFolderOf(state);
+  return !!listed && classifyFolder(listed) === 'trash';
+}
+
 /**
- * The single source of truth for "does deleting here mean a permanent expunge?"
- * Decide by the EMAIL's own location (tags) FIRST, then the current folder
- * view — opening a Trash message from an Inbox view leaves selectedFolderId on
- * Inbox, so a folder-only check would wrongly treat it as a recoverable move
- * (the old "immortal draft" bug). Every delete path — single and bulk — must
- * use this so their permanent-vs-move decision (and the guard below) agree.
- * Pass `emailTags = undefined` for bulk actions, which are scoped to the
- * current folder view.
+ * Is this message in Trash, so that deleting it means deleting it forever? The
+ * message's own folder answers: its tags name every folder it is in, and
+ * `folderId` the one it is filed in. Not the view: a Trash message opened from
+ * a search is in Trash while the view is not, and a conversation shown in the
+ * Trash view can hold a message that is still in the Inbox. The view speaks
+ * only for a message nothing is loaded about.
+ *
+ * Every delete, single and bulk, asks here, so what is confirmed as "forever"
+ * is what is deleted forever. Main has the last word: it deletes forever only
+ * from a Trash folder, and only what was confirmed.
  */
-function isInTrashContext(
-  emailTags: string | undefined,
-  folders: Array<{ id: string; path: string; specialUse?: string | null }>,
-  selectedFolderId: string | null,
-): boolean {
-  const tags = emailTags || '';
-  // Does any folder-membership tag classify as Trash? Check every real folder's
-  // path against the tags (exact classification), not a substring — a label named
-  // "Trash Pandas" must NOT count as the Trash folder.
-  if (tags) {
-    for (const f of folders) {
-      if (classifyFolder(f) === 'trash' && tags.includes('|' + f.path + '|')) return true;
-    }
+function isMessageInTrash(get: () => EmailStore, id: string): boolean {
+  const state = get();
+  const row = resolveRowById(get, id);
+  if (!row) return isTrashView(state);
+  // Each real folder's path against the tags, not a substring: a label named
+  // "Trash Pandas" must not count as the Trash folder. The folders are those of
+  // the message's own account: another one's Trash can have any name.
+  return STANDARD_FOLDER_MAP.trash.some((path) => (row.tags || '').includes('|' + path + '|'))
+    || foldersOfAccount(state, state._accountIdFor(id)).some((folder) => classifyFolder(folder) === 'trash'
+    && (folder.id === row.folderId || (row.tags || '').includes('|' + folder.path + '|')));
+}
+
+/**
+ * Which of the chosen messages an action that takes mail away applies to. The
+ * chosen ids are whole conversations, whose messages can be in several folders:
+ * - in Trash, only the messages that are in Trash (the rest of the conversation
+ *   was never thrown away);
+ * - everywhere else, Delete leaves alone what is already in Trash. Sent copies
+ *   are still taken: deleting a conversation deletes your replies with it.
+ * When everything chosen is in Trash (a search that found only such mail), that
+ * mail is what the user means, and so is a live mail that is open over the Trash
+ * list. When nothing chosen is left (mail that has moved out of Trash since the
+ * list was read), the user is told.
+ */
+function idsActionTakes(get: () => any, ids: string[], action: string): string[] {
+  const state = get();
+  const inTrash = (id: string) => isMessageInTrash(get, id);
+  if (isTrashView(state)) {
+    const taken = ids.filter(inTrash);
+    if (taken.length === 0 && ids.includes(state.selectedEmailId)) return ids;
+    if (taken.length === 0 && ids.length > 0) showActionNotice(NOT_IN_TRASH_ANY_MORE_MESSAGE);
+    return taken;
   }
-  if (!selectedFolderId) return false;
-  const folder = folders.find(f => f.id === selectedFolderId);
-  if (!folder) return false;
-  // Exact classification (special-use → known path → exact last-segment name),
-  // never `path.includes('trash')` which mis-classifies custom folders.
-  return classifyFolder(folder) === 'trash';
+  if (action !== 'delete') return ids;
+  const elsewhere = ids.filter((id) => !inTrash(id));
+  return elsewhere.length > 0 ? elsewhere : ids;
 }
 
 /** Resolve an email row (for its tags) by id across every live state slice. */
-function resolveRowById(get: any, id: string): { tags?: string; accountId?: string } | undefined {
+function resolveRowById(get: any, id: string): { tags?: string; accountId?: string; threadId?: string; folderId?: string; messageId?: string | null } | undefined {
   const s = get();
   const inLists = s.emails.find((x: any) => x.id === id)
     || s.threadEmails.find((x: any) => x.id === id)
@@ -89,6 +139,11 @@ function resolveRowById(get: any, id: string): { tags?: string; accountId?: stri
     if (hit) return hit;
   }
   return undefined;
+}
+
+/** The account to open a row with: the one it is stamped with, or null for the active account's own rows. */
+function accountOfRow(get: any, id: string | null): string | null {
+  return (id && resolveRowById(get, id)?.accountId) || null;
 }
 
 /**
@@ -118,17 +173,19 @@ function destructiveConfirmOptions(action: string, count: number, permanent: boo
   };
 }
 
-/** Remove email(s) from sectionData and rebuild threads for affected sections */
+/** Remove email(s) from sectionData and rebuild threads for affected sections. A section counts
+ *  conversations: one that keeps a message is still in it. */
 function removeEmailsFromSectionData(
-  sectionData: Record<string, { emails: any[]; threads: any[]; offset: number; hasMore: boolean; total: number; loading: boolean }>,
-  emailIds: Set<string>,
-): Record<string, { emails: any[]; threads: any[]; offset: number; hasMore: boolean; total: number; loading: boolean }> | null {
+  sectionData: SectionData,
+  emailIds: ReadonlySet<string>,
+): SectionData | null {
   let changed = false;
   const updated = { ...sectionData };
   for (const [sectionId, sd] of Object.entries(updated)) {
     const newEmails = sd.emails.filter((e: any) => !emailIds.has(e.id));
     if (newEmails.length !== sd.emails.length) {
-      updated[sectionId] = { ...sd, emails: newEmails, threads: buildThreads(newEmails), total: sd.total - (sd.emails.length - newEmails.length) };
+      const gone = threadRowCount(sd.emails) - threadRowCount(newEmails);
+      updated[sectionId] = { ...sd, emails: newEmails, threads: buildThreads(newEmails), total: Math.max(0, sd.total - gone) };
       changed = true;
     }
   }
@@ -136,20 +193,8 @@ function removeEmailsFromSectionData(
 }
 
 /**
- * Compute the next email to highlight/select after removing an email from the list.
- * Uses the same index (so the email below slides up), or the last if at end.
- */
-function computeNextId(emails: any[], removedIndex: number): string | null {
-  if (emails.length === 0 || removedIndex < 0) return null;
-  const safeIndex = Math.min(removedIndex, emails.length - 1);
-  return safeIndex >= 0 ? emails[safeIndex].id : null;
-}
-
-/**
  * Get the visible email pool (what the user actually sees in the list).
  * When searching, this is searchResults; otherwise it's the emails array.
- * This ensures next-email navigation after delete/archive stays within the
- * user's current filtered view.
  */
 function getVisiblePool(state: any): any[] {
   if (state.searchQuery) return state.searchResults;
@@ -157,13 +202,77 @@ function getVisiblePool(state: any): any[] {
 }
 
 /**
- * Compute the next email ID from the visible pool after removing an email.
+ * The email to go to once `removed` leave the list the user was on `anchorId` in:
+ * that of the conversation below it on screen, sections and accounts included.
  */
-function computeNextIdFromPool(state: any, emailId: string): string | null {
-  const pool = getVisiblePool(state);
-  const currentIndex = pool.findIndex((e: any) => e.id === emailId);
-  const filtered = pool.filter((e: any) => e.id !== emailId);
-  return computeNextId(filtered, currentIndex);
+function emailAfterRemoval(state: EmailStore, removed: ReadonlySet<string>, anchorId: string): string | null {
+  const next = nextConversation(state.getNavigationThreads(), removed, anchorId);
+  return next && entryEmailId(next, mailViewOf(state));
+}
+
+/** The list and the search results without these messages, their totals included. A list that held none of them stays the same array. */
+function listRowsWithout(state: EmailStore, ids: ReadonlySet<string>): ReturnType<typeof listRowsPatch> {
+  const without = (rows: EmailRecord[]) => (rows.some((e) => ids.has(e.id)) ? rows.filter((e) => !ids.has(e.id)) : rows);
+  return listRowsPatch(state, { emails: without(state.emails), searchResults: without(state.searchResults) });
+}
+
+/**
+ * Take messages off every list at once, before main has answered, and go on to
+ * the next row when the open one was among them. While the open conversation is
+ * still in the list (one message of several was archived) the reader stays in
+ * it; with `stayInThread` as long as any of its messages are left (one bubble of
+ * a chat was deleted).
+ */
+function takeRowsOffScreen(
+  get: () => any,
+  set: (patch: any) => void,
+  ids: ReadonlySet<string>,
+  { stayInThread = false, extra = {} }: { stayInThread?: boolean; extra?: Record<string, unknown> } = {},
+): void {
+  const state = get();
+  const { threadEmails, sectionData, selectedEmailId, highlightedEmailId } = state;
+  const wasSelected = !!selectedEmailId && ids.has(selectedEmailId);
+  const wasHighlighted = !!highlightedEmailId && ids.has(highlightedEmailId);
+  const siblings = threadEmails.filter((e: any) => !ids.has(e.id));
+  const staysOpen = siblings.length > 0 && siblings.length < threadEmails.length
+    && (stayInThread || leftoversOf(threadEmails, ids, mailViewOf(state)).length === 0);
+  const anchor = wasSelected ? selectedEmailId : wasHighlighted ? highlightedEmailId : null;
+  const nextId = !anchor ? null
+    : staysOpen ? siblings[siblings.length - 1].id : emailAfterRemoval(state, ids, anchor);
+
+  const updates: any = {
+    ...extra,
+    ...listRowsWithout(state, ids),
+    selectedEmailId: wasSelected ? nextId : selectedEmailId,
+    // The next row can belong to another account ("All Inboxes"): its actions,
+    // its conversation and its body are read from there.
+    ...(wasSelected && !staysOpen ? { viewAccountId: accountOfRow(get, nextId) } : {}),
+    highlightedEmailId: anchor ? nextId : highlightedEmailId,
+    manuallyMarkedUnreadId: null,
+  };
+  if (siblings.length !== threadEmails.length) updates.threadEmails = siblings;
+  const sections = removeEmailsFromSectionData(sectionData || {}, ids);
+  if (sections) updates.sectionData = sections;
+  set(updates);
+
+  // A conversation we stay in is on screen already: reloading it would flicker.
+  if (!wasSelected || !nextId || staysOpen) return;
+  const next = resolveRowById(get, nextId) as { threadId?: string } | undefined;
+  if (next?.threadId) get().loadThread(next.threadId);
+}
+
+/** Is a message of the SAME list in this one's conversation? All Inboxes can list one thread id for two accounts. */
+function sameRowAs(row: any): (other: any) => boolean {
+  const key = threadRowKey(row);
+  return (other) => other.id === row.id || (!!row.threadId && threadRowKey(other) === key);
+}
+
+/** Which conversation of which account a loaded row is. The rows of the open conversation carry no
+ *  account; they are the account's it was read from. Null for a row without a conversation. */
+function conversationOf(state: EmailStore, row: any): string | null {
+  if (!row?.threadId) return null;
+  const reader = !row.accountId && state.threadEmails.includes(row) ? state.threadAccountId : null;
+  return JSON.stringify([row.accountId ?? reader ?? state.activeAccountId ?? null, row.threadId]);
 }
 
 /**
@@ -182,8 +291,7 @@ function patchTagsWithThreadAggregate(
 ): any[] | null {
   const idx = list.findIndex((e: any) => e.id === emailId);
   if (idx === -1) return null;
-  const threadId = list[idx].threadId;
-  const inThread = (e: any) => e.id === emailId || (threadId && e.threadId === threadId);
+  const inThread = sameRowAs(list[idx]);
   const agg = list.some((e: any) =>
     inThread(e) && ((e.id === emailId ? newTags : e.tags) || '').includes(`|${tag}|`)
   );
@@ -210,8 +318,7 @@ function setStarAcrossThread(
 ): any[] | null {
   const idx = list.findIndex((e: any) => e.id === emailId);
   if (idx === -1) return null;
-  const threadId = list[idx].threadId;
-  const inThread = (e: any) => e.id === emailId || (threadId && e.threadId === threadId);
+  const inThread = sameRowAs(list[idx]);
   return list.map((e: any) => {
     if (starred) {
       // Only the clicked email gets the tag; whole thread reflects aggregate.
@@ -225,9 +332,32 @@ function setStarAcrossThread(
   });
 }
 
+/**
+ * Move a conversation to the inbox section its star puts it in: starring takes
+ * it from "everything else" into "Starred", unstarring back. (Important+unread
+ * threads live in their own section and aren't moved by star changes.) `rowKey`
+ * names its row in the list (`threadRowKey`). Changes `updated` in place; answers whether anything moved.
+ */
+function rebucketStarredThread(updated: SectionData, rowKey: string, starred: boolean, sections: Array<{ id: string; filter: string }>): boolean {
+  const targetFilter = starred ? 'starred' : 'everything_else';
+  const sourceFilter = starred ? 'everything_else' : 'starred';
+  const targetId = sections.find((s) => s.filter === targetFilter)?.id;
+  const sourceId = sections.find((s) => s.filter === sourceFilter)?.id;
+  if (!targetId || !sourceId || !updated[sourceId] || !updated[targetId]) return false;
+  const src = updated[sourceId];
+  const moving = src.emails.filter((e) => threadRowKey(e) === rowKey);
+  if (moving.length === 0) return false;
+  const remaining = src.emails.filter((e) => threadRowKey(e) !== rowKey);
+  const tgt = updated[targetId];
+  const tgtEmails = [...tgt.emails, ...moving];
+  updated[sourceId] = { ...src, emails: remaining, threads: buildThreads(remaining), total: Math.max(0, src.total - 1) };
+  updated[targetId] = { ...tgt, emails: tgtEmails, threads: buildThreads(tgtEmails), total: tgt.total + 1 };
+  return true;
+}
+
 /** Thread-aware star toggle across sectionData buckets (rebuilds threads). */
 function setStarInSectionData(
-  sectionData: Record<string, { emails: any[]; threads: any[]; offset: number; hasMore: boolean; total: number; loading: boolean }>,
+  sectionData: SectionData,
   emailId: string,
   starred: boolean,
   sections: Array<{ id: string; filter: string }>,
@@ -236,11 +366,11 @@ function setStarInSectionData(
   const updated = { ...sectionData };
 
   // 1) Flip the star tag wherever the email currently lives.
-  let threadId: string | undefined;
+  let rowKey: string | undefined;
   for (const [sectionId, sd] of Object.entries(updated)) {
     const rec = sd.emails.find((e: any) => e.id === emailId);
     if (!rec) continue;
-    threadId = rec.threadId;
+    if (rec.threadId) rowKey = threadRowKey(rec);
     const newEmails = setStarAcrossThread(sd.emails, emailId, starred);
     if (newEmails) {
       updated[sectionId] = { ...sd, emails: newEmails, threads: buildThreads(newEmails) };
@@ -248,26 +378,9 @@ function setStarInSectionData(
     }
   }
 
-  // 2) Re-bucket the thread: starring moves it from "everything else" into the
-  // "Starred" section; unstarring moves it back. (Important+unread threads live
-  // in their own section and aren't moved by star changes.) Without this, a
-  // newly-starred mail stays in Everything else until a reload.
-  const targetFilter = starred ? 'starred' : 'everything_else';
-  const sourceFilter = starred ? 'everything_else' : 'starred';
-  const targetId = sections.find((s) => s.filter === targetFilter)?.id;
-  const sourceId = sections.find((s) => s.filter === sourceFilter)?.id;
-  if (threadId && targetId && sourceId && updated[sourceId] && updated[targetId]) {
-    const src = updated[sourceId];
-    const moving = src.emails.filter((e: any) => e.threadId === threadId);
-    if (moving.length > 0) {
-      const remaining = src.emails.filter((e: any) => e.threadId !== threadId);
-      const tgt = updated[targetId];
-      const tgtEmails = [...tgt.emails, ...moving];
-      updated[sourceId] = { ...src, emails: remaining, threads: buildThreads(remaining), total: Math.max(0, src.total - 1) };
-      updated[targetId] = { ...tgt, emails: tgtEmails, threads: buildThreads(tgtEmails), total: tgt.total + 1 };
-      changed = true;
-    }
-  }
+  // 2) Re-bucket the thread. Without this, a newly-starred mail stays in
+  // Everything else until a reload.
+  if (rowKey && rebucketStarredThread(updated, rowKey, starred, sections)) changed = true;
 
   return changed ? updated : null;
 }
@@ -275,12 +388,12 @@ function setStarInSectionData(
 /** Update an email's tags in sectionData and rebuild threads for affected sections.
  * Pass aggField/aggTag for star/important so thread aggregates are recomputed too. */
 function updateEmailInSectionData(
-  sectionData: Record<string, { emails: any[]; threads: any[]; offset: number; hasMore: boolean; total: number; loading: boolean }>,
+  sectionData: SectionData,
   emailId: string,
   newTags: string,
   aggField?: 'threadIsStarred' | 'threadIsImportant',
   aggTag?: 'starred' | 'important',
-): Record<string, { emails: any[]; threads: any[]; offset: number; hasMore: boolean; total: number; loading: boolean }> | null {
+): SectionData | null {
   let changed = false;
   const updated = { ...sectionData };
   for (const [sectionId, sd] of Object.entries(updated)) {
@@ -300,7 +413,38 @@ function updateEmailInSectionData(
   return changed ? updated : null;
 }
 
-type SectionData = Record<string, { emails: any[]; threads: any[]; offset: number; hasMore: boolean; total: number; loading: boolean }>;
+/** The star of every loaded message in the conversations of `ids`, before an action changes them on screen. */
+function starsOfThreads(state: EmailStore, ids: ReadonlySet<string>): Map<string, { conversation: string | null; on: boolean }> {
+  const rows: any[] = [...state.emails, ...state.threadEmails, ...state.searchResults, ...Object.values(state.sectionData ?? {}).flatMap((sd) => sd.emails)];
+  const conversations = new Set(rows.filter((e) => ids.has(e.id)).map((e) => conversationOf(state, e)));
+  return new Map(rows.map((e) => [e, conversationOf(state, e)] as const)
+    .filter(([e, conversation]) => ids.has(e.id) || (conversation && conversations.has(conversation)))
+    .map(([e, conversation]) => [e.id, { conversation, on: hasTag(e.tags || '||', 'starred') }]));
+}
+
+/**
+ * Give messages back the star they had before a bulk star or unstar that main
+ * refused for them: main has put it back in the database, and the list must say
+ * the same. Each conversation's star, and the section it is in, then follow
+ * from what its messages say now.
+ */
+function putStarsBack(get: () => EmailStore, set: (patch: Partial<EmailStore>) => void, stars: ReturnType<typeof starsOfThreads>, starred: boolean): void {
+  const { emails, threadEmails, searchResults, sectionData, inboxSections } = get();
+  const patched = (list: any[]) => [...stars].reduce((rows, [id, { on }]) => {
+    const row = rows.find((e: any) => e.id === id);
+    return row ? patchTagsWithThreadAggregate(rows, id, (on ? addTag : removeTag)(row.tags, 'starred'), 'threadIsStarred', 'starred')! : rows;
+  }, list);
+  const sections: SectionData = Object.fromEntries(Object.entries(sectionData ?? {}).map(([key, sd]) => {
+    const rows = patched(sd.emails);
+    return [key, rows === sd.emails ? sd : { ...sd, emails: rows, threads: buildThreads(rows) }];
+  }));
+  const listed = Object.values(sections).flatMap((sd) => sd.emails);
+  for (const rowKey of new Set(listed.filter((e) => e.threadId && stars.has(e.id)).map(threadRowKey))) {
+    const on = listed.some((e) => threadRowKey(e) === rowKey && hasTag(e.tags || '||', 'starred'));
+    if (on !== starred) rebucketStarredThread(sections, rowKey, on, inboxSections);
+  }
+  set({ emails: patched(emails), threadEmails: patched(threadEmails), searchResults: patched(searchResults), sectionData: sections });
+}
 
 /** `update` applied to the listed emails in ONE array, in a single pass. Returns
  *  the SAME reference when nothing changed, so callers can skip that `set()` key. */
@@ -417,7 +561,7 @@ function applyOptimisticRead(get: any, set: any, ids: string[], read: boolean): 
 function groupIdsByAccount(get: any, emailIds: string[]): Map<string | undefined, string[]> {
   const byAccount = new Map<string | undefined, string[]>();
   for (const id of emailIds) {
-    const acct = get()._accountIdFor(id) ?? get().activeAccountId ?? undefined;
+    const acct = get()._accountIdFor(id);
     const list = byAccount.get(acct) ?? [];
     list.push(id);
     byAccount.set(acct, list);
@@ -425,7 +569,13 @@ function groupIdsByAccount(get: any, emailIds: string[]): Map<string | undefined
   return byAccount;
 }
 
-type BulkActionResult = { processedIds: string[]; failedIds: string[]; queuedIds: string[] };
+type BulkActionResult = {
+  processedIds: string[]; failedIds: string[]; queuedIds: string[];
+  /** Left where they are because the action is not for them (the user's own replies in a spam report). */
+  skippedIds: string[];
+  /** Main's sentences for what failed, each once. */
+  reasons: string[];
+};
 
 /** One IPC per owning account; accept only the ids the backend acknowledged. */
 async function dispatchBulkByAccount(grouped: Map<string | undefined, string[]>, action: string, allowPermanent = false, requestId?: string): Promise<BulkActionResult> {
@@ -436,35 +586,58 @@ async function dispatchBulkByAccount(grouped: Map<string | undefined, string[]>,
         : window.electronAPI.emails.bulkAction(ids, action, acct, allowPermanent)) as {
         success: boolean;
         error?: string;
-        data?: { processedIds: string[]; failedIds: string[]; queuedIds?: string[] };
+        data?: { processedIds: string[]; failedIds: string[]; queuedIds?: string[]; skippedIds?: string[] };
       };
+      const reasons = result.error ? [result.error] : [];
       if (!result.data) {
-        return { processedIds: result.success ? ids : [], failedIds: result.success ? [] : ids, queuedIds: [] };
+        return { processedIds: result.success ? ids : [], failedIds: result.success ? [] : ids, queuedIds: [], skippedIds: [], reasons };
       }
       const failed = new Set(result.data.failedIds);
+      const skipped = new Set(result.data.skippedIds ?? []);
       const accepted = new Set([...result.data.processedIds, ...(result.data.queuedIds ?? [])]);
       return {
         processedIds: ids.filter((id) => accepted.has(id) && !failed.has(id)),
         // An omitted id is unprocessed, not a successful optimistic removal.
-        failedIds: ids.filter((id) => failed.has(id) || !accepted.has(id)),
+        failedIds: ids.filter((id) => failed.has(id) || (!accepted.has(id) && !skipped.has(id))),
         queuedIds: ids.filter((id) => result.data!.queuedIds?.includes(id) && !failed.has(id)),
+        skippedIds: ids.filter((id) => skipped.has(id) && !failed.has(id)),
+        reasons,
       };
     } catch (error) {
-      console.warn('[Store] bulkAction failed for account', accountLogLabel(acct, '(active)'), error);
-      return { processedIds: [], failedIds: ids, queuedIds: [] };
+      log.warn(`bulk action failed for account ${accountLogLabel(acct, '(active)')}:`, errorDiagnostic(error));
+      return { processedIds: [], failedIds: ids, queuedIds: [], skippedIds: [], reasons: [] };
     }
   }));
   return {
     processedIds: results.flatMap((result) => result.processedIds),
     failedIds: results.flatMap((result) => result.failedIds),
     queuedIds: results.flatMap((result) => result.queuedIds),
+    skippedIds: results.flatMap((result) => result.skippedIds),
+    reasons: [...new Set(results.flatMap((result) => result.reasons))],
   };
 }
 
-function reportBulkFailure(action: string, failedCount: number): void {
+/**
+ * Hear from main which rows of one request stand in their new folder: long
+ * before its answer, when the mail server is slow. `requestId` goes along with
+ * the request; call `stop` once it is answered.
+ */
+function followPlacement(action: string, onPlaced: (ids: string[]) => void): { requestId?: string; stop: () => void } {
+  const onProgress = window.electronAPI.emails.onBulkActionProgress;
+  if (!onProgress) return { stop: () => {} };
+  const requestId = crypto.randomUUID();
+  const stop = onProgress((progress) => {
+    if (progress.requestId === requestId && progress.action === action) onPlaced(progress.emailIds);
+  });
+  return { requestId, stop };
+}
+
+/** Say how many messages an action could not be applied to, and why when main said so. */
+function reportBulkFailure(action: string, failedCount: number, reasons: string[], connectionStatus: string): void {
   if (failedCount === 0) return;
   const verb = BULK_ACTION_VERB[action] ?? action;
-  window.alert(`Could not ${verb} ${failedCount} message${failedCount === 1 ? '' : 's'}. Check your connection and try again.`);
+  const why = reasons.length > 0 ? reasons.join(' ') : tryAgainText(connectionStatus);
+  showActionNotice(`Could not ${verb} ${failedCount} message${failedCount === 1 ? '' : 's'}. ${why}`);
 }
 
 /** A failed removal must not insert the old page into a different view. */
@@ -472,13 +645,24 @@ function bulkRemovalViewKey(state: EmailStore): string {
   return JSON.stringify([
     state.activeAccountId, state.selectedFolderId, state.selectedVirtualFolder,
     state.viewingAICategory, state.viewingSection, state.viewingSnoozed,
-    state.searchQuery, state.searchInterpretation, state.activeInboxFilter,
+    state.searchQuery, searchPlaceKey(state), state.searchInterpretation, state.activeInboxFilter,
     state.emailsPage, state.searchPage, state.inboxType,
   ]);
 }
 
 /** Main's answer to one message's delete (emails:delete or emails:moveToTrash). */
-type SingleDeleteAnswer = { success: boolean; error?: string; movedToTrash?: boolean; gone?: boolean };
+type SingleDeleteAnswer = { success: boolean; error?: string; movedToTrash?: boolean; gone?: boolean; undoId?: string };
+
+/**
+ * How long Undo of a delete is on offer. Main holds the server change for the
+ * same time (UNDO_WINDOW_MS in electron/services/held-mail-change.ts); it is
+ * main that decides whether an Undo still comes in time.
+ */
+export const UNDO_DELETE_MS = 5000;
+
+/** What the user is told when an Undo main could not carry out came with no sentence. */
+export const UNDO_DELETE_FAILED_MESSAGE =
+  'Could not undo this. If the email is in Trash, you can move it back from there.';
 
 /**
  * What the user is told when a confirmed "Delete forever" found the message
@@ -492,33 +676,33 @@ export const MOVED_TO_TRASH_INSTEAD_MESSAGE =
 export const SINGLE_DELETE_FAILED_MESSAGE = 'Could not delete the email. Try again.';
 
 /**
- * Put a row a single delete took off the screen back into the flat list (and
- * the search results while a search is showing), and reload sectioned views,
- * which render from sectionData. Undo and a delete main refused share it.
- * `extra` rides along in the same `set`.
+ * Put a row a single delete took off the screen back: into the flat list and
+ * the search results it was taken out of, into Inbox and All Inboxes by reading
+ * them again, and into the open conversation. A result found by a search of all
+ * mail is not a row of the folder behind that search. Undo and a delete main
+ * refused share it; both have the message back in the database.
  */
 function putDeletedRowBack(
   get: () => EmailStore,
   set: (partial: Partial<EmailStore>) => void,
-  email: any,
-  extra: Partial<EmailStore> = {},
+  entry: Pick<PendingDelete, 'email' | 'listed' | 'heldBy'>,
 ): void {
-  const { emails, searchQuery, searchResults } = get();
-  const updates: any = { ...extra };
-  if (!emails.some((e) => e.id === email.id)) {
-    updates.emails = [...emails, email].sort((a, b) => b.date - a.date);
-  }
-  if (searchQuery && !searchResults.some((e) => e.id === email.id)) {
-    updates.searchResults = [...searchResults, email].sort((a, b) => b.date - a.date);
-  }
-  set(updates);
+  const { email } = entry;
+  if (!email) return;
+  if (entry.listed) {
+    const { emails, searchQuery, searchResults } = get();
+    const withRow = (rows: EmailRecord[]) => (rows.some((e) => e.id === email.id) ? rows : [...rows, email].sort((a, b) => b.date - a.date));
+    set(listRowsPatch(get(), {
+      emails: entry.heldBy.emails ? withRow(emails) : emails,
+      searchResults: searchQuery && entry.heldBy.searchResults ? withRow(searchResults) : searchResults,
+    }));
 
-  // The email is still in the DB (the delete was never committed or was
-  // refused), so a sectioned inbox gets it back by reloading its sections.
-  if (Object.keys(get().sectionData).length > 0) {
-    const { selectedFolderId, folders } = get();
-    const folderPath = selectedFolderId ? folders.find(f => f.id === selectedFolderId)?.path : undefined;
-    get().loadAllSections(folderPath).catch(() => {});
+    void get().refreshInboxView().catch(() => {});
+  }
+  // The open conversation lost the bubble too: re-read it from the database, and
+  // quietly, for an answer may be being written below it.
+  if (email.threadId && get().threadEmails.some((e) => e.threadId === email.threadId)) {
+    void get().loadThread(email.threadId, { quiet: true });
   }
 }
 
@@ -532,61 +716,73 @@ function putDeletedRowBack(
 function settleSingleDelete(
   get: () => EmailStore,
   set: (partial: Partial<EmailStore>) => void,
-  pending: { email?: any; viewKey?: string },
+  entry: PendingDelete,
   answer: SingleDeleteAnswer,
 ): void {
   if (answer.success) {
-    if (answer.movedToTrash) window.alert(MOVED_TO_TRASH_INSTEAD_MESSAGE);
+    if (answer.movedToTrash) showActionNotice(MOVED_TO_TRASH_INSTEAD_MESSAGE);
     return;
   }
   if (answer.gone) return;
-  const email = pending.email;
-  if (email && pending.viewKey === bulkRemovalViewKey(get())) {
-    putDeletedRowBack(get, set, email);
-    // The open conversation lost the bubble too: re-read it from the database.
-    if (email.threadId && get().threadEmails.some((e) => e.threadId === email.threadId)) {
-      void get().loadThread(email.threadId);
-    }
-  }
-  window.alert(answer.error || SINGLE_DELETE_FAILED_MESSAGE);
+  if (entry.viewKey === bulkRemovalViewKey(get())) putDeletedRowBack(get, set, entry);
+  showActionNotice(answer.error || SINGLE_DELETE_FAILED_MESSAGE);
+}
+
+/** Whether a section of the sectioned inbox lists this message. */
+function sectionsHold(sectionData: EmailStore['sectionData'] | null | undefined, emailId: string): boolean {
+  return Object.values(sectionData ?? {}).some((section) => section.emails?.some((email) => email.id === emailId));
 }
 
 /** Ask main to delete one message: forever when the user confirmed it (`inTrash`), else to Trash. */
-async function requestSingleDelete(get: () => EmailStore, emailId: string, inTrash: boolean): Promise<SingleDeleteAnswer> {
+async function requestSingleDelete(emailId: string, accountId: string | undefined, inTrash: boolean): Promise<SingleDeleteAnswer> {
   try {
-    // `true`: deleteEmail asked "delete forever" before queueing an inTrash delete.
+    // `true`: deleteEmail asked "delete forever" before an inTrash delete.
     return inTrash
-      ? await window.electronAPI.emails.delete(emailId, get()._accountIdFor(emailId), true)
-      : await window.electronAPI.emails.moveToTrash(emailId, get()._accountIdFor(emailId));
+      ? await window.electronAPI.emails.delete(emailId, accountId, true)
+      : await window.electronAPI.emails.moveToTrash(emailId, accountId);
   } catch (error) {
     log.warn('deleteEmail request failed:', errorDiagnostic(error));
     return { success: false };
   }
 }
 
-// The next page can be deleted while a previous batch is still syncing. Any
-// batch's requery must retain the optimistic removal of every pending batch.
-const pendingBulkRemovals = new WeakMap<object, Map<symbol, Set<string>>>();
-
-function trackBulkRemoval(store: object, ids: Set<string>): () => void {
-  let batches = pendingBulkRemovals.get(store);
-  if (!batches) { batches = new Map(); pendingBulkRemovals.set(store, batches); }
-  const token = Symbol();
-  batches.set(token, ids);
-  return () => {
-    batches.delete(token);
-    if (batches.size === 0) pendingBulkRemovals.delete(store);
-  };
+/**
+ * Read the open list again once main has taken mail out of it. A paged list
+ * always: its page is filled up again from the next one and its total is asked
+ * for, or the last mail could not be reached. An inbox in its sections, which
+ * keep their own numbers, only when what is on screen cannot be right: no rows
+ * at all, or sections read while main was still at it (`beginRemoval`), a row
+ * short or without the rows main refused.
+ */
+async function refreshListAfterRemoval(get: () => EmailStore, readMeanwhile: boolean): Promise<void> {
+  const state = get();
+  if (state.searchQuery) return;
+  if (pagedListOf(state) || (isInboxView(state) && (readMeanwhile || state.emails.length === 0))) await state.refreshInboxView();
 }
 
-function hidePendingBulkRows(store: object, get: () => EmailStore, set: (patch: Partial<EmailStore>) => void): void {
-  const ids = new Set([...(pendingBulkRemovals.get(store)?.values() ?? [])].flatMap((batch) => [...batch]));
+/** Refill the page a message was taken from, as the bulk path does: without it,
+ *  deleting the last row of a category leaves an empty page with no pager. */
+async function refillAfterRemoval(get: () => EmailStore, set: (partial: Partial<EmailStore>) => void, readMeanwhile: boolean): Promise<void> {
+  const category = get().viewingAICategory;
+  if (!category) return refreshListAfterRemoval(get, readMeanwhile);
+  set({ emailsTotal: 0 });
+  await get().goToEmailPage(get().emailsPage);
+  if (get().viewingAICategory === category && get().emails.length === 0 && get().emailsPage > 0) {
+    await get().goToEmailPage(0);
+  }
+  // Another message can still be on its way out: main lists it until it has answered.
+  hidePendingRemovals(get, set);
+}
+
+/** The next page can be deleted while a previous batch is still syncing. Any batch's
+ *  requery must retain the optimistic removal of every one that is still pending. */
+function hidePendingRemovals(get: () => EmailStore, set: (patch: Partial<EmailStore>) => void): void {
+  const ids = pendingRemovalIds(get);
   if (ids.size === 0) return;
   const current = get();
   const sections = removeEmailsFromSectionData(current.sectionData, ids);
   set({
-    emails: current.emails.filter((email) => !ids.has(email.id)),
-    searchResults: current.searchResults.filter((email) => !ids.has(email.id)),
+    ...listRowsWithout(current, ids),
     threadEmails: current.threadEmails.filter((email) => !ids.has(email.id)),
     ...(sections ? { sectionData: sections } : {}),
   });
@@ -645,11 +841,7 @@ async function refillAfterBulkRemoval(
     return;
   }
 
-  const folder = state.folders.find((f) => f.id === state.selectedFolderId);
-  const sectionedInbox = folder?.path === 'INBOX' && state.inboxType !== 'default'
-    && state.inboxSections?.length > 0 && !state.viewingAICategory && !state.viewingSection
-    && !state.selectedVirtualFolder && !state.viewingSnoozed;
-  if (sectionedInbox) {
+  if (showsInboxSections(state)) {
     for (const section of state.inboxSections) {
       const original = originalSections[section.id];
       if (section.filter === 'none' || (!reloadAllSections && !original?.emails.some((email) => processedIds.has(email.id)))) continue;
@@ -660,15 +852,12 @@ async function refillAfterBulkRemoval(
       }
       if (bulkRemovalViewKey(get()) !== viewKey) return;
       if ((get().sectionData[section.id]?.page ?? 0) !== page) continue;
-      const filter = section.filter === 'everything_else' && state.inboxType === 'important_first'
-        ? 'not_important' : section.filter === 'everything_else' && state.inboxType === 'unread_first'
-          ? 'read' : section.filter;
-      if (page === 0) await get().loadSectionEmails(section.id, filter, folder.path);
-      else await get().goToSectionPage(section.id, filter, page, folder.path);
+      if (page === 0) await get().loadSectionEmails(section.id);
+      else await get().goToSectionPage(section.id, page);
       if (bulkRemovalViewKey(get()) !== viewKey) return;
       hidePendingRows();
       if (!hasFailures && get().sectionData[section.id]?.emails.length === 0 && page > 0) {
-        await get().loadSectionEmails(section.id, filter, folder.path);
+        await get().loadSectionEmails(section.id);
         if (bulkRemovalViewKey(get()) === viewKey) hidePendingRows();
       }
     }
@@ -688,120 +877,342 @@ async function refillAfterBulkRemoval(
 function readChangeAffectsView(state: EmailStore): boolean {
   if (typeof state.activeInboxFilter?.isUnread === 'boolean') return true;
   if (state.searchQuery) return typeof state.searchFilter?.isUnread === 'boolean';
-  if (state.viewingSection) return ['unread', 'read', 'important_unread', 'everything_else'].includes(state.viewingSection);
-  const inbox = state.folders.find((folder) => folder.id === state.selectedFolderId)?.path === 'INBOX';
-  return inbox && !state.viewingAICategory && !state.selectedVirtualFolder && !state.viewingSnoozed
-    && state.inboxType !== 'default' && state.inboxSections.some((section) => ['unread', 'read', 'important_unread'].includes(section.filter));
+  const movedByRead = (filter: string) => ['unread', 'read', 'important_unread'].includes(filter);
+  if (state.viewingSection) return movedByRead(state.viewingSection) || state.viewingSection === 'everything_else';
+  return showsInboxSections(state) && state.inboxSections.some((section) => movedByRead(section.filter));
 }
 
-/** Restore only missing failures, retaining refreshed rows and their order. */
-function restoreBulkRows(current: any[], original: any[], failedIds: Set<string>): any[] {
-  const restored = [...current];
-  const present = new Set(current.map((row) => row.id));
-  for (let index = 0; index < original.length; index++) {
-    const row = original[index];
-    if (!failedIds.has(row.id) || present.has(row.id)) continue;
-    const nextId = original.slice(index + 1).find((next) => present.has(next.id))?.id;
-    const priorId = original.slice(0, index).reverse().find((prior) => present.has(prior.id))?.id;
-    const position = nextId
-      ? restored.findIndex((next) => next.id === nextId)
-      : priorId ? restored.findIndex((prior) => prior.id === priorId) + 1 : Math.min(index, restored.length);
-    restored.splice(position, 0, row);
-    present.add(row.id);
-  }
-  return restored.length === current.length ? current : restored;
+/** What the window showed before an action took rows off it, for the rows main could not do it to. */
+interface ViewSnapshot extends Pick<EmailStore,
+  'emails' | 'searchResults' | 'threadEmails' | 'sectionData' | 'selectedEmailId' | 'highlightedEmailId' | 'threadAccountId' | 'viewAccountId'> {
+  viewKey: string;
+}
+
+function snapshotView(state: EmailStore): ViewSnapshot {
+  return {
+    viewKey: bulkRemovalViewKey(state),
+    emails: state.emails, searchResults: state.searchResults, threadEmails: state.threadEmails,
+    sectionData: state.sectionData || {}, selectedEmailId: state.selectedEmailId,
+    highlightedEmailId: state.highlightedEmailId, threadAccountId: state.threadAccountId, viewAccountId: state.viewAccountId,
+  };
 }
 
 /**
- * Shared optimistic core for user Move/Copy to an arbitrary folder (single &
- * bulk). MOVE removes the rows from every view (they left this folder) and
- * reverts on a hard IPC failure; COPY leaves them in place. One IPC call — the
- * single-vs-bulk endpoint is chosen by count. Kept module-level so both the
- * toolbar (one id) and bulk-bar (many) go through identical logic.
+ * Put the rows an action failed for back where they were: only those rows, and
+ * only while the view they came from is still on screen (any other view was read
+ * from the database, which still holds them). `wentTo` is the row the action
+ * moved on to: a user still on it is taken back to the message that stayed.
  */
-async function applyFolderPlacement(
-  get: () => any,
-  set: (patch: any) => void,
-  ids: string[],
-  destFolderId: string,
-  mode: 'move' | 'copy',
-): Promise<void> {
-  if (ids.length === 0 || !destFolderId) return;
-  const api = window.electronAPI.emails as any;
-  const accountId = get()._accountIdFor(ids[0]);
-
-  if (mode === 'copy') {
-    // Copy keeps the originals visible — no optimistic removal. Persist, then
-    // refresh so the destination folder's counts update.
-    try {
-      const res = ids.length === 1
-        ? await api.copyToFolder(ids[0], destFolderId, accountId)
-        : await api.bulkCopyToFolder(ids, destFolderId, accountId);
-      if (!res?.success) { console.error('[Store] copyToFolder failed:', res?.error); return; }
-      get().loadFolders();
-    } catch (error) {
-      console.error('[Store] Failed to copy to folder:', error);
+function putFailedRowsBack(
+  get: () => EmailStore,
+  set: (partial: Partial<EmailStore>) => void,
+  snapshot: ViewSnapshot,
+  failedIds: Set<string>,
+  optimisticSections: EmailStore['sectionData'] | null | undefined,
+  wentTo: string | null = null,
+): void {
+  const current = get();
+  if (failedIds.size === 0 || bulkRemovalViewKey(current) !== snapshot.viewKey) return;
+  const rollback: Partial<EmailStore> = listRowsPatch(current, {
+    emails: restoreRows(current.emails, snapshot.emails, failedIds),
+    searchResults: restoreRows(current.searchResults, snapshot.searchResults, failedIds),
+  });
+  const selectionFailed = !!snapshot.selectedEmailId && failedIds.has(snapshot.selectedEmailId);
+  if (wentTo && selectionFailed && current.selectedEmailId === wentTo) {
+    rollback.threadEmails = snapshot.threadEmails;
+    rollback.threadAccountId = snapshot.threadAccountId;
+    rollback.selectedEmailId = snapshot.selectedEmailId;
+    rollback.highlightedEmailId = snapshot.highlightedEmailId;
+    rollback.viewAccountId = snapshot.viewAccountId;
+  } else if (current.threadAccountId === snapshot.threadAccountId
+    // Do not put the old conversation into a message opened during the IPC.
+    && (current.selectedEmailId == null || current.selectedEmailId === snapshot.selectedEmailId)
+    && (!current.threadEmails.length || current.threadEmails[0]?.threadId === snapshot.threadEmails[0]?.threadId)) {
+    rollback.threadEmails = restoreRows(current.threadEmails, snapshot.threadEmails, failedIds);
+    if (current.selectedEmailId == null && selectionFailed) {
+      rollback.selectedEmailId = snapshot.selectedEmailId;
+      rollback.viewAccountId = snapshot.viewAccountId;
     }
-    return;
+    if (current.highlightedEmailId == null && snapshot.highlightedEmailId && failedIds.has(snapshot.highlightedEmailId)) rollback.highlightedEmailId = snapshot.highlightedEmailId;
   }
+  const sectionData = { ...(current.sectionData || {}) };
+  for (const [key, original] of Object.entries(snapshot.sectionData)) {
+    const section = sectionData[key];
+    if (!section || section.page !== original.page) continue;
+    const restored = restoreRows(section.emails, original.emails, failedIds);
+    if (restored === section.emails) continue;
+    sectionData[key] = {
+      ...section, emails: restored, threads: buildThreads(restored),
+      // A refreshed count already includes failures; only undo our own
+      // optimistic decrement when that section was not reloaded meanwhile.
+      total: section === optimisticSections?.[key]
+        ? section.total + threadRowCount(restored) - threadRowCount(section.emails) : section.total,
+    };
+  }
+  rollback.sectionData = sectionData;
+  set(rollback);
+}
 
-  // MOVE — optimistically drop the rows from every view; snapshot for revert.
-  const idSet = new Set(ids);
-  const { emails, searchResults, threadEmails, sectionData } = get();
-  const snapshot = {
-    emails, searchResults, threadEmails, sectionData,
-    selectedEmailId: get().selectedEmailId, highlightedEmailId: get().highlightedEmailId,
-  };
-  const wasSelected = idSet.has(get().selectedEmailId);
-  const wasHighlighted = idSet.has(get().highlightedEmailId);
-  const anchor = get().selectedEmailId || get().highlightedEmailId;
-  const rawNext = (wasSelected || wasHighlighted) && anchor ? computeNextIdFromPool(get(), anchor) : null;
-  // The computed next row might itself be in the moved set — don't land on a ghost.
-  const nextId = rawNext && !idSet.has(rawNext) ? rawNext : null;
+/** Main's answer to an action that takes one message, or several, out of the view. */
+type RemovalAnswer = { success: boolean; error?: string; gone?: boolean; data?: { failedIds?: string[] } };
 
-  const updates: any = {
-    emails: emails.filter((e: any) => !idSet.has(e.id)),
-    selectedEmailId: wasSelected ? nextId : get().selectedEmailId,
-    highlightedEmailId: (wasSelected || wasHighlighted) ? nextId : get().highlightedEmailId,
-    manuallyMarkedUnreadId: null,
-  };
-  if (searchResults.some((e: any) => idSet.has(e.id))) updates.searchResults = searchResults.filter((e: any) => !idSet.has(e.id));
-  if (threadEmails.some((e: any) => idSet.has(e.id))) updates.threadEmails = threadEmails.filter((e: any) => !idSet.has(e.id));
-  const updatedSD = removeEmailsFromSectionData(sectionData, idSet);
-  if (updatedSD) updates.sectionData = updatedSD;
-  set(updates);
+/**
+ * Take messages out of the view at once, ask main, and settle with its answer:
+ * the rows it could not do come back with its sentence. `request` must already
+ * carry the account: once the rows are off the screen, nothing says whose they
+ * were. With `stays` the list goes on listing them (`staysListed`): it is only
+ * read again. It may say before its answer that rows are `placed`: then the page
+ * is read again without waiting for the mail server. Answers whether anything was
+ * done.
+ */
+async function removeAndAsk(
+  get: () => EmailStore,
+  set: (partial: Partial<EmailStore>) => void,
+  ids: string[],
+  request: (placed: (ids: string[]) => void) => Promise<RemovalAnswer>,
+  failure: string,
+  stays = false,
+): Promise<boolean> {
+  const snapshot = snapshotView(get());
+  const removalAnswered = beginRemoval(get, stays ? [] : ids);
+  if (!stays) takeRowsOffScreen(get, set, new Set(ids));
+  const wentTo = snapshot.selectedEmailId === get().selectedEmailId ? null : get().selectedEmailId;
+  const optimisticSections = get().sectionData;
 
-  try {
-    const res = ids.length === 1
-      ? await api.moveToFolder(ids[0], destFolderId, accountId)
-      : await api.bulkMoveToFolder(ids, destFolderId, accountId);
-    if (!res?.success) {
-      // Permanent failure (folder/email not found) — the handler didn't touch the
-      // DB, so undo the optimistic removal instead of stranding a ghost.
-      console.error('[Store] moveToFolder failed, reverting:', res?.error);
-      set(snapshot);
-      return;
-    }
+  let earlyRefill = Promise.resolve();
+  const onPlaced = (placed: string[]) => {
+    removalAnswered.placed(placed);
     get().loadFolders();
     get().refreshCategoryCounts();
+    earlyRefill = earlyRefill.then(() => (stays ? rereadListInPlace(get, snapshot.viewKey) : refillAfterRemoval(get, set, false)))
+      .catch((error) => log.error('filling the page while the mail server works failed:', errorDiagnostic(error)));
+  };
+
+  let answer: RemovalAnswer;
+  try {
+    answer = await request(onPlaced);
   } catch (error) {
-    console.error('[Store] Failed to move to folder, reverting:', error);
-    set(snapshot);
+    log.warn('the request to take messages out of the view failed:', errorDiagnostic(error));
+    answer = { success: false };
   }
+  await earlyRefill;
+  // A message main no longer holds is gone from the list, as it should be.
+  const failedIds = answer.gone ? [] : answer.data?.failedIds ?? (answer.success ? [] : ids);
+  const readMeanwhile = removalAnswered(failedIds);
+  if (failedIds.length > 0) {
+    putFailedRowsBack(get, set, snapshot, new Set(failedIds), optimisticSections, wentTo);
+    const why = answer.error || failure;
+    showActionNotice(ids.length === 1 ? why : `${failedIds.length} of ${ids.length} messages stayed where they were. ${why}`);
+  }
+  get().loadFolders();
+  // Mail that changed folder also changes the unread-per-category badges.
+  get().refreshCategoryCounts();
+  if (stays) await rereadListInPlace(get, snapshot.viewKey);
+  else await refillAfterRemoval(get, set, readMeanwhile);
+  return failedIds.length < ids.length;
+}
+
+/** Read the page on screen again, a search's too: its rows say which folder they are in. */
+async function rereadListInPlace(get: () => EmailStore, viewKey: string): Promise<void> {
+  const state = get();
+  if (bulkRemovalViewKey(state) !== viewKey) return;
+  if (state.searchQuery) await state.goToSearchPage(state.searchPage);
+  else await state.refreshInboxView();
+}
+
+/** What the user is told when a refused action came without a sentence of main's. */
+const ACTION_FAILED_MESSAGE = {
+  archive: 'Could not archive the email. Try again.',
+  spam: 'Could not report the email as spam. Try again.',
+  notspam: 'Could not move the email out of Spam. Try again.',
+  move: 'Could not move the email to that folder. Try again.',
+  copy: 'Could not copy the email to that folder. Try again.',
+  snooze: 'Could not snooze the email. Try again.',
+  unsnooze: 'Could not unsnooze the email. Try again.',
+};
+
+type SnoozeState = Partial<Pick<EmailRecord, 'tags' | 'snoozeUntil' | 'returnedAt'>>;
+
+/** Give a row the snooze of `from`, and leave everything else of it alone. */
+const withSnoozeOf = (from: SnoozeState) => (row: EmailRecord): EmailRecord => {
+  const tags = [SNOOZED_TAG, WAS_SNOOZED_TAG].reduce(
+    (list, tag) => (hasTag(from.tags, tag) ? addTag(list, tag) : removeTag(list, tag)), row.tags);
+  return { ...row, tags, snoozeUntil: from.snoozeUntil ?? null, returnedAt: from.returnedAt ?? null };
+};
+
+/**
+ * Snooze conversations, or end their snooze: on screen at once, then in the
+ * database of each one's own account. `ids` are the messages of them that are
+ * loaded. Main does the whole conversation of the one it is asked about, also
+ * what a search or a category tab has not loaded. The ones main could not do go
+ * back to what they were, with one message why.
+ */
+async function changeSnooze(
+  get: () => EmailStore,
+  set: (patch: Partial<EmailStore>) => void,
+  ids: string[],
+  { leaves, failure }: { leaves: boolean; failure: string },
+  { becomes, ask }: {
+    becomes: SnoozeState;
+    ask: (emailId: string, accountId: string | undefined) => Promise<{ success: boolean; error?: string; gone?: boolean }>;
+  },
+): Promise<void> {
+  if (ids.length === 0) return;
+  // Read now: once a row is off the screen, nothing says whose it was.
+  const conversations = new Map<string, { accountId: string | undefined; ids: string[] }>();
+  for (const id of ids) {
+    const key = conversationOf(get(), resolveRowById(get, id)) ?? id;
+    const known = conversations.get(key);
+    if (known) known.ids.push(id);
+    else conversations.set(key, { accountId: get()._accountIdFor(id), ids: [id] });
+  }
+  const request = async (): Promise<RemovalAnswer> => {
+    const failedIds: string[] = [];
+    let error: string | undefined;
+    for (const { accountId, ids: loaded } of conversations.values()) {
+      try {
+        let answer: Awaited<ReturnType<typeof ask>> | undefined;
+        // One of them may have been deleted since: the next one stands for it.
+        for (const id of loaded) {
+          answer = await ask(id, accountId);
+          if (!answer.gone) break;
+        }
+        // Mail that is not there any more has left the list as it should.
+        if (answer?.success || (leaves && answer?.gone)) continue;
+        error ??= answer?.error;
+      } catch (thrown) {
+        log.warn('a snooze could not be changed:', errorDiagnostic(thrown));
+      }
+      failedIds.push(...loaded);
+    }
+    return { success: failedIds.length === 0, error, data: { failedIds } };
+  };
+
+  if (leaves) {
+    await removeAndAsk(get, set, ids, request, failure);
+  } else {
+    const before = new Map(ids.map((id) => [id, resolveRowById(get, id) as SnoozeState | undefined]));
+    applyEmailUpdateAcrossState(get, set, new Set(ids), withSnoozeOf(becomes));
+    const answer = await request();
+    const failedIds = answer.data?.failedIds ?? [];
+    for (const id of failedIds) applyEmailUpdateAcrossState(get, set, new Set([id]), withSnoozeOf(before.get(id) ?? {}));
+    if (failedIds.length > 0) {
+      const why = answer.error || failure;
+      showActionNotice(ids.length === 1 ? why : `${failedIds.length} of ${ids.length} messages stayed as they were. ${why}`);
+    }
+    refreshMailCounts(get);
+    if (get().searchQuery) {
+      const failed = new Set(failedIds);
+      const asleep = hasTag(becomes.tags, SNOOZED_TAG);
+      await settleListBehindSearch(get, set, asleep ? [...conversations].filter(([, { ids: loaded }]) => !loaded.some((id) => failed.has(id))).map(([key]) => key) : []);
+    }
+  }
+  // The next conversations of the page, and what the numbers on it say now.
+  await get()._reloadCurrentView();
+}
+
+/**
+ * The list a search was started from is on screen again when the search is
+ * closed, without being read again: `asleep`, the conversations that were
+ * snoozed in the search, must not stand in it any more.
+ */
+async function settleListBehindSearch(get: () => EmailStore, set: (patch: Partial<EmailStore>) => void, asleep: readonly string[]): Promise<void> {
+  const state = get();
+  if (state.viewingSnoozed) {
+    await state.goToEmailPage(state.emailsPage);
+    return;
+  }
+  if (isInboxView(state) && !state.viewingAICategory) {
+    await state.refreshInboxView();
+    return;
+  }
+  const folders = conversationFoldersOf(state.folders);
+  const stays = (row: EmailRecord) => !asleep.includes(conversationOf(state, row) ?? row.id)
+    // Trash, Spam and Drafts go on listing theirs.
+    || isDeletedOrJunkCopy(row.tags, folders) || isDraftRow(row.tags, folders);
+  const emails = state.emails.filter(stays);
+  if (emails.length < state.emails.length) set({ emails });
+}
+
+/** Move and Copy go to ONE folder, and a folder belongs to one account. */
+export const ONE_ACCOUNT_AT_A_TIME_MESSAGE =
+  'The selected messages belong to different accounts. Move or copy the messages of one account at a time.';
+
+/**
+ * Shared optimistic core for user Move/Copy to an arbitrary folder (single &
+ * bulk). MOVE removes the rows from every view (they left this folder); the ones
+ * main could not move come back with its sentence. COPY leaves them in place.
+ * One IPC call — the single-vs-bulk endpoint is chosen by count. Kept
+ * module-level so both the toolbar (one id) and bulk-bar (many) go through
+ * identical logic. The folder is `ids`' own account's: the picker lists that
+ * account's folders, and two accounts can have a folder with the same id.
+ */
+async function applyFolderPlacement(
+  get: () => EmailStore,
+  set: (patch: Partial<EmailStore>) => void,
+  chosen: string[],
+  destFolderId: string,
+  mode: 'move' | 'copy',
+): Promise<boolean> {
+  const ids = idsActionTakes(get, [...new Set(chosen)], mode);
+  if (ids.length === 0 || !destFolderId) return false;
+  const accounts = [...groupIdsByAccount(get, ids).keys()];
+  if (accounts.length > 1) { showActionNotice(ONE_ACCOUNT_AT_A_TIME_MESSAGE); return false; }
+  const [accountId] = accounts;
+  const { emails } = window.electronAPI;
+  /** Of several at once main says first that they stand in the folder, and answers when the mail server has followed. */
+  const askForMany = async (ask: typeof emails.bulkMoveToFolder, onPlaced: (ids: string[]) => void): Promise<RemovalAnswer> => {
+    const { requestId, stop } = followPlacement(mode, onPlaced);
+    try {
+      return await (requestId ? ask(ids, destFolderId, accountId, requestId) : ask(ids, destFolderId, accountId));
+    } finally {
+      stop();
+    }
+  };
+
+  if (mode === 'move') {
+    return removeAndAsk(get, set, ids, (onPlaced) => (ids.length === 1
+      ? emails.moveToFolder(ids[0], destFolderId, accountId)
+      : askForMany(emails.bulkMoveToFolder, onPlaced)), ACTION_FAILED_MESSAGE.move,
+    staysListed(get(), 'move', { folderId: destFolderId, accountId }));
+  }
+
+  let answer: RemovalAnswer;
+  try {
+    answer = ids.length === 1
+      ? await emails.copyToFolder(ids[0], destFolderId, accountId)
+      : await askForMany(emails.bulkCopyToFolder, () => { get().loadFolders(); });
+  } catch (error) {
+    log.warn('copy to a folder failed:', errorDiagnostic(error));
+    answer = { success: false };
+  }
+  const refused = ids.length > 1 ? answer.data?.failedIds?.length ?? 0 : 0;
+  // It can come long after the click: say what was not done, and to how many.
+  if (refused > 0) reportBulkFailure('copy', refused, answer.error ? [answer.error] : [], get().connectionStatus);
+  else if (!answer.success) showActionNotice(answer.error || ACTION_FAILED_MESSAGE.copy);
+  get().loadFolders();
+  return answer.success;
 }
 
 export const createEmailActionsSlice: SliceCreator<EmailActionsSlice> = (set, get, api) => ({
-  // Resolve the owning account for an email id from current state — so actions
-  // on unified "All Inboxes" rows (which can belong to a non-active account)
-  // route to the right DB/engine. undefined for normal single-account views.
+  // The account an email belongs to, so every action names the mailbox it means.
+  // Asked at the click, before the row leaves the screen. A row says so itself in
+  // "All Inboxes"; the open conversation's rows carry no stamp and belong to the
+  // account it was read from; anything else is the active account's.
   _accountIdFor: (id: string): string | undefined => {
     const s = get();
+    const leaving = ownerOfLeavingMail(id);
+    if (leaving) return leaving;
     // An embedded cited thread can belong to a different account whose IDs
     // collide with the still-loaded inbox. The stamped reader owns its actions.
     if (s.selectedEmailId && s.threadAccountId && s.threadEmails.some((row: any) => row.id === s.selectedEmailId)
       && s.threadEmails.some((row: any) => row.id === id)) return s.threadAccountId;
-    const e = resolveRowById(get, id);
-    return e?.accountId ?? s.viewAccountId ?? undefined;
+    const stamped = resolveRowById(get, id)?.accountId;
+    if (stamped) return stamped;
+    const active = s.activeAccountId ?? undefined;
+    if (s.threadEmails.some((row: any) => row.id === id)) return s.threadAccountId ?? s.viewAccountId ?? active;
+    // viewAccountId is the open email's account. For any other row it says nothing.
+    return (id === s.selectedEmailId ? s.viewAccountId : null) ?? active;
   },
 
   pendingDeletes: [],
@@ -844,11 +1255,12 @@ export const createEmailActionsSlice: SliceCreator<EmailActionsSlice> = (set, ge
     // to flip, just persist via the per-account IPC.
     if (!inState) {
       try {
-        await window.electronAPI.emails.markRead(emailId, read, get()._accountIdFor(emailId));
+        const result = await window.electronAPI.emails.markRead(emailId, read, get()._accountIdFor(emailId));
+        return { stored: Promise.resolve(result?.success !== false) };
       } catch (error) {
-        console.error('[Store] markAsRead API error:', error);
+        log.error('marking as read failed:', errorDiagnostic(error));
+        return { stored: Promise.resolve(false) };
       }
-      return;
     }
 
     // The row's owning account (unified "All Inboxes" rows can belong to a
@@ -859,20 +1271,23 @@ export const createEmailActionsSlice: SliceCreator<EmailActionsSlice> = (set, ge
     // Returns false when already in the target state → nothing to do.
     if (!applyOptimisticRead(get, set, [emailId], read)) return;
 
-    setTimeout(async () => {
+    const stored = new Promise<boolean>((resolve) => setTimeout(async () => {
       try {
         const result = await window.electronAPI.emails.markRead(emailId, read, rowAccountId);
+        resolve(result.success);
         if (result.success) {
           refreshMailCounts(get, { unreadSummary: true });
         } else {
-          console.warn('[Store] markAsRead API failed, reverting:', result.error);
+          log.warn('marking as read was refused, putting it back');
           applyOptimisticRead(get, set, [emailId], !read); // revert
         }
       } catch (error) {
-        console.error('[Store] markAsRead network error, reverting:', error);
+        resolve(false);
+        log.error('marking as read failed, putting it back:', errorDiagnostic(error));
         applyOptimisticRead(get, set, [emailId], !read); // revert
       }
-    }, 0);
+    }, 0));
+    return { stored };
   },
 
   bulkMarkRead: (emailIds, read) => {
@@ -908,15 +1323,17 @@ export const createEmailActionsSlice: SliceCreator<EmailActionsSlice> = (set, ge
       if (needsRefill && result.processedIds.length > 0) {
         await refillAfterBulkRemoval(
           get, set, api.subscribe, viewKey, originalSections, new Set(result.processedIds),
-          result.failedIds.length > 0 || pendingBulkRemovals.has(api), () => hidePendingBulkRows(api, get, set), true,
+          result.failedIds.length > 0 || pendingRemovalIds(get).size > 0, () => hidePendingRemovals(get, set), true,
         );
       }
-      reportBulkFailure(read ? 'mark as read' : 'mark as unread', result.failedIds.length);
-    })().catch((error) => console.error('[Store] bulk read-state refresh failed:', error));
+      reportBulkFailure(read ? 'mark as read' : 'mark as unread', result.failedIds.length, result.reasons, get().connectionStatus);
+    })().catch((error) => log.error('bulk read-state refresh failed:', errorDiagnostic(error)));
   },
 
   bulkMarkStarred: (emailIds, starred) => {
     if (emailIds.length === 0) return;
+    const viewKey = bulkRemovalViewKey(get());
+    const starsBefore = starsOfThreads(get(), new Set(emailIds));
     const grouped = groupIdsByAccount(get, emailIds); // route per owning account
     const { emails, threadEmails, searchResults, sectionData, inboxSections } = get();
     // Reuse the existing star helpers (thread-aggregate aware) folded across the
@@ -933,13 +1350,20 @@ export const createEmailActionsSlice: SliceCreator<EmailActionsSlice> = (set, ge
     set(updates);
     (async () => {
       const result = await dispatchBulkByAccount(grouped, starred ? 'star' : 'unstar');
-      reportBulkFailure(starred ? 'star' : 'unstar', result.failedIds.length);
+      if (result.failedIds.length > 0 && bulkRemovalViewKey(get()) === viewKey) {
+        const done = new Set(result.processedIds);
+        const failed = new Set(result.failedIds);
+        const conversations = new Set(result.failedIds.map((id) => starsBefore.get(id)?.conversation));
+        // An unstar takes the star off every message of the conversation on
+        // screen, a star touches only the chosen ones.
+        putStarsBack(get, set, new Map([...starsBefore].filter(([id, star]) => failed.has(id) || (!starred && !done.has(id) && !!star.conversation && conversations.has(star.conversation)))), starred);
+      }
+      reportBulkFailure(starred ? 'star' : 'unstar', result.failedIds.length, result.reasons, get().connectionStatus);
       refreshMailCounts(get, {});
-    })();
+    })().catch((error) => log.error('bulk star refresh failed:', errorDiagnostic(error)));
   },
 
   markAsStarred: async (emailId, starred) => {
-    console.log('[Store] markAsStarred called:', emailId, 'starred:', starred);
     const { emails, threadEmails, searchResults, folders } = get();
 
     const emailIndex = emails.findIndex((e) => e.id === emailId);
@@ -954,12 +1378,11 @@ export const createEmailActionsSlice: SliceCreator<EmailActionsSlice> = (set, ge
     } else if (searchIndex !== -1) {
       originalTags = searchResults[searchIndex].tags || '||';
     } else {
-      console.log('[Store] markAsStarred: email not in local state, calling API directly');
       try {
         await window.electronAPI.emails.markStarred(emailId, starred, get()._accountIdFor(emailId));
         get().loadFolders();
       } catch (error) {
-        console.error('[Store] markAsStarred API error:', error);
+        log.error('markAsStarred failed:', errorDiagnostic(error));
       }
       return;
     }
@@ -972,14 +1395,13 @@ export const createEmailActionsSlice: SliceCreator<EmailActionsSlice> = (set, ge
     const rec = emailIndex !== -1 ? emails[emailIndex]
       : threadIndex !== -1 ? threadEmails[threadIndex]
         : searchResults[searchIndex];
-    const threadId = rec?.threadId;
-    const inThread = (e: any) => !!threadId && e.threadId === threadId;
+    const conversation = conversationOf(get(), rec);
+    const inThread = (e: any) => !!conversation && conversationOf(get(), e) === conversation;
     const copyStarred = (e: any) => (e.id === emailId || inThread(e)) && hasTag(e.tags, 'starred');
     const effectivelyStarred = hasTag(originalTags, 'starred')
       || (rec as any)?.threadIsStarred === true
       || emails.some(copyStarred) || threadEmails.some(copyStarred) || searchResults.some(copyStarred);
     if (effectivelyStarred === starred) {
-      console.log('[Store] markAsStarred: thread already in target state, skipping');
       return;
     }
 
@@ -993,10 +1415,19 @@ export const createEmailActionsSlice: SliceCreator<EmailActionsSlice> = (set, ge
         for (const e of list) if (copyStarred(e)) targetIds.add(e.id);
       }
     }
-    console.log('[Store] markAsStarred: thread', threadId, starred ? 'star' : 'unstar', '→ imap targets', Array.from(targetIds));
+    log.debug(`markAsStarred: ${starred ? 'star' : 'unstar'}, ${targetIds.size} message(s)`);
 
-    // Snapshot for an exact revert if the IMAP op(s) fail.
-    const snapshot = { emails, threadEmails, searchResults, folders, sectionData: get().sectionData };
+    // Whose they are is asked now: the user can be in another account when the request goes out.
+    const targets = [...targetIds].map((id) => [id, get()._accountIdFor(id)] as const);
+
+    // If main refuses: the stars go back, and nothing else. The lists may have been
+    // read again since, or be those of another inbox, whose rows are not these.
+    const viewKey = bulkRemovalViewKey(get());
+    const starsBefore = starsOfThreads(get(), targetIds);
+    const putBack = () => {
+      if (bulkRemovalViewKey(get()) === viewKey) putStarsBack(get, set, starsBefore, starred);
+      void get().loadFolders();
+    };
 
     const updates: any = {};
     const newEmails = setStarAcrossThread(emails, emailId, starred);
@@ -1024,21 +1455,20 @@ export const createEmailActionsSlice: SliceCreator<EmailActionsSlice> = (set, ge
     if (updatedSectionData) updates.sectionData = updatedSectionData;
 
     set(updates);
-    console.log('[Store] markAsStarred: UI updated IMMEDIATELY (before API call)');
 
     setTimeout(async () => {
       try {
         // Queue the flag change for every target through IMAP.
         const results = await Promise.all(
-          Array.from(targetIds).map(id => window.electronAPI.emails.markStarred(id, starred, get()._accountIdFor(id))),
+          targets.map(([id, accountId]) => window.electronAPI.emails.markStarred(id, starred, accountId)),
         );
         if (results.some(r => !r.success)) {
-          console.warn('[Store] markAsStarred: an IMAP op failed, reverting');
-          set(snapshot);
+          log.warn('markAsStarred: main refused, reverting');
+          putBack();
         }
       } catch (error) {
-        console.error('[Store] markAsStarred network error, reverting:', error);
-        set(snapshot);
+        log.error('markAsStarred failed, reverting:', errorDiagnostic(error));
+        putBack();
       }
     }, 0);
   },
@@ -1062,9 +1492,9 @@ export const createEmailActionsSlice: SliceCreator<EmailActionsSlice> = (set, ge
       } else {
         try {
           const result = await window.electronAPI.emails.markImportant(emailId, important, accountId);
-          if (!result.success) log.warn('Unable to change importance', result.error);
+          if (!result.success) log.warn('changing the importance was refused');
         } catch (error) {
-          log.error('Unable to change importance', error);
+          log.error('changing the importance failed:', errorDiagnostic(error));
         }
         return;
       }
@@ -1111,13 +1541,13 @@ export const createEmailActionsSlice: SliceCreator<EmailActionsSlice> = (set, ge
       try {
         const result = await window.electronAPI.emails.markImportant(emailId, important, accountId);
         if (!result.success) {
-          log.warn('Unable to change importance; reverting', result.error);
+          log.warn('changing the importance was refused, putting it back');
           rollback();
         } else {
           get().refreshCategoryCounts();
         }
       } catch (error) {
-        log.error('Unable to change importance; reverting', error);
+        log.error('changing the importance failed, putting it back:', errorDiagnostic(error));
         rollback();
       }
     });
@@ -1140,11 +1570,12 @@ export const createEmailActionsSlice: SliceCreator<EmailActionsSlice> = (set, ge
     else if (searchIndex !== -1) originalTags = searchResults[searchIndex].tags || '||';
     else {
       try { await window.electronAPI.emails.markStarred(emailId, starred, get()._accountIdFor(emailId)); get().loadFolders(); }
-      catch (error) { console.error('[Store] markMessageStarred API error:', error); }
+      catch (error) { log.error('markMessageStarred failed:', errorDiagnostic(error)); }
       return;
     }
 
     if (hasTag(originalTags, 'starred') === starred) return;
+    const accountId = get()._accountIdFor(emailId);
     const newTags = starred ? addTag(originalTags, 'starred') : removeTag(originalTags, 'starred');
 
     const updates: any = {};
@@ -1159,275 +1590,118 @@ export const createEmailActionsSlice: SliceCreator<EmailActionsSlice> = (set, ge
 
     set(updates);
 
+    const putBack = () => {
+      const state = get();
+      const revertUpdates: any = {};
+      const re = patchTagsWithThreadAggregate(state.emails, emailId, originalTags, 'threadIsStarred', 'starred');
+      if (re) revertUpdates.emails = re;
+      const rt = patchTagsWithThreadAggregate(state.threadEmails, emailId, originalTags, 'threadIsStarred', 'starred');
+      if (rt) revertUpdates.threadEmails = rt;
+      const rs = patchTagsWithThreadAggregate(state.searchResults, emailId, originalTags, 'threadIsStarred', 'starred');
+      if (rs) revertUpdates.searchResults = rs;
+      const rsd = updateEmailInSectionData(state.sectionData, emailId, originalTags, 'threadIsStarred', 'starred');
+      if (rsd) revertUpdates.sectionData = rsd;
+      set(revertUpdates);
+    };
+
     setTimeout(async () => {
       try {
-        const result = await window.electronAPI.emails.markStarred(emailId, starred, get()._accountIdFor(emailId));
+        const result = await window.electronAPI.emails.markStarred(emailId, starred, accountId);
         if (!result.success) {
-          console.warn('[Store] markMessageStarred API failed, reverting:', result.error);
-          const state = get();
-          const revertUpdates: any = {};
-          const re = patchTagsWithThreadAggregate(state.emails, emailId, originalTags, 'threadIsStarred', 'starred');
-          if (re) revertUpdates.emails = re;
-          const rt = patchTagsWithThreadAggregate(state.threadEmails, emailId, originalTags, 'threadIsStarred', 'starred');
-          if (rt) revertUpdates.threadEmails = rt;
-          const rs = patchTagsWithThreadAggregate(state.searchResults, emailId, originalTags, 'threadIsStarred', 'starred');
-          if (rs) revertUpdates.searchResults = rs;
-          const rsd = updateEmailInSectionData(state.sectionData, emailId, originalTags, 'threadIsStarred', 'starred');
-          if (rsd) revertUpdates.sectionData = rsd;
-          set(revertUpdates);
+          log.warn('markMessageStarred: main refused, reverting');
+          putBack();
         }
       } catch (error) {
-        console.error('[Store] markMessageStarred network error:', error);
+        log.error('markMessageStarred failed, reverting:', errorDiagnostic(error));
+        putBack();
       }
     }, 0);
   },
 
-  snoozeEmail: async (emailId, snoozeUntil) => {
-    console.log('[Store] snoozeEmail called:', emailId, 'until:', snoozeUntil);
-    const { emails, selectedEmailId } = get();
+  snoozeEmails: async (emailIds, snoozeUntil) => {
+    const ids = [...new Set(emailIds)];
+    const { searchQuery, viewingSnoozed } = get();
+    // A search still finds snoozed mail, and the Snoozed view lists it: there it
+    // stays, with its new time. It leaves every other list until then.
+    await changeSnooze(get, set, ids, { leaves: !searchQuery && !viewingSnoozed, failure: ACTION_FAILED_MESSAGE.snooze }, {
+      becomes: { tags: `|${SNOOZED_TAG}|`, snoozeUntil },
+      ask: (id, accountId) => window.electronAPI.snooze.set(id, snoozeUntil, accountId),
+    });
+  },
 
-    const emailIndex = emails.findIndex((e) => e.id === emailId);
+  unsnoozeEmails: async (emailIds) => {
+    const { searchQuery, viewingSnoozed } = get();
+    await changeSnooze(get, set, [...new Set(emailIds)], { leaves: !searchQuery && viewingSnoozed, failure: ACTION_FAILED_MESSAGE.unsnooze }, {
+      becomes: {},
+      ask: (id, accountId) => window.electronAPI.snooze.remove(id, accountId),
+    });
+  },
 
-    const newEmails = emails.filter((e) => e.id !== emailId);
-
-    let nextEmailId: string | null = selectedEmailId;
-    if (selectedEmailId === emailId && newEmails.length > 0) {
-      if (emailIndex < newEmails.length) {
-        nextEmailId = newEmails[emailIndex].id;
-      } else if (emailIndex > 0) {
-        nextEmailId = newEmails[emailIndex - 1].id;
-      } else {
-        nextEmailId = null;
-      }
-    } else if (selectedEmailId === emailId) {
-      nextEmailId = null;
-    }
-
-    const snoozeUpdates: any = {
-      emails: newEmails,
-      selectedEmailId: nextEmailId,
-      threadEmails: nextEmailId ? get().threadEmails : [],
-    };
-
-    // Also remove from sectionData so the sectioned inbox updates immediately
-    // (removeEmailsFromSectionData rebuilds threads and decrements totals)
-    const updatedSnoozeSD = removeEmailsFromSectionData(get().sectionData, new Set([emailId]));
-    if (updatedSnoozeSD) snoozeUpdates.sectionData = updatedSnoozeSD;
-
-    set(snoozeUpdates);
-
-    if (nextEmailId && nextEmailId !== selectedEmailId) {
-      const nextEmail = newEmails.find((e) => e.id === nextEmailId);
-      if (nextEmail?.threadId) {
-        get().loadThread(nextEmail.threadId);
-      }
-    }
-
-    console.log('[Store] snoozeEmail: UI updated IMMEDIATELY');
-
-    try {
-      const result = await window.electronAPI.snooze.set(emailId, snoozeUntil);
-      if (!result.success) {
-        console.warn('[Store] snoozeEmail API failed:', result.error);
-      }
-      get().loadFolders();
-    } catch (error) {
-      console.error('[Store] snoozeEmail error:', error);
+  noteReturnedMailOpened: (emailIds) => {
+    if (emailIds.length === 0) return;
+    const owners = emailIds.map((id) => [id, get()._accountIdFor(id)] as const);
+    applyTagsAcrossState(get, set, new Set(emailIds), (tags) => removeTag(tags, WAS_SNOOZED_TAG));
+    // Main logs a refusal itself; the mark is back with the next read then.
+    for (const [id, accountId] of owners) {
+      window.electronAPI.snooze.opened(id, accountId).catch((error: unknown) => log.warn('snooze:opened failed:', errorDiagnostic(error)));
     }
   },
 
-  unsnoozeEmail: async (emailId) => {
-    console.log('[Store] unsnoozeEmail called:', emailId);
-    const { emails, threadEmails, searchResults } = get();
-
-    const emailIndex = emails.findIndex((e) => e.id === emailId);
-    const threadIndex = threadEmails.findIndex((e) => e.id === emailId);
-    const searchIndex = searchResults.findIndex((e) => e.id === emailId);
-
-    // Helper to remove |snoozed| tag from tags string
-    const removeSnoozedTag = (tags: string): string => {
-      const tagList = (tags || '||').split('|').filter(t => t.length > 0 && t !== 'snoozed');
-      return tagList.length > 0 ? '|' + tagList.join('|') + '|' : '||';
-    };
-
-    const updates: any = {};
-
-    if (emailIndex !== -1) {
-      const newEmails = [...emails];
-      newEmails[emailIndex] = { ...newEmails[emailIndex], tags: removeSnoozedTag(newEmails[emailIndex].tags) };
-      updates.emails = newEmails;
-    }
-
-    if (threadIndex !== -1) {
-      const newThreadEmails = [...threadEmails];
-      newThreadEmails[threadIndex] = { ...newThreadEmails[threadIndex], tags: removeSnoozedTag(newThreadEmails[threadIndex].tags) };
-      updates.threadEmails = newThreadEmails;
-    }
-
-    if (searchIndex !== -1) {
-      const newSearchResults = [...searchResults];
-      newSearchResults[searchIndex] = { ...newSearchResults[searchIndex], tags: removeSnoozedTag(newSearchResults[searchIndex].tags) };
-      updates.searchResults = newSearchResults;
-    }
-
-    set(updates);
-    console.log('[Store] unsnoozeEmail: UI updated IMMEDIATELY');
-
-    try {
-      const result = await window.electronAPI.snooze.remove(emailId);
-      if (!result.success) {
-        console.warn('[Store] unsnoozeEmail API failed:', result.error);
-      }
-    } catch (error) {
-      console.error('[Store] unsnoozeEmail error:', error);
-    }
-  },
-
+  /**
+   * Delete one message. Main is asked at once and writes the change down before
+   * it answers, so closing the app a second later loses nothing; Undo asks main
+   * to take it back. The timer here only ends the offer of Undo on screen.
+   */
   deleteEmail: async (emailId) => {
-    try {
-      const emails = get().emails;
-      const { searchResults, threadEmails, sectionData } = get();
-      const wasSelected = get().selectedEmailId === emailId;
-      const wasHighlighted = get().highlightedEmailId === emailId;
+    // A second press while the first is still on offer for Undo asks nothing new.
+    if (get().pendingDeletes.some((p) => p.emailId === emailId)) return;
+    // The account and the row are read now: once it is off the screen, nothing
+    // here can tell which mailbox it belongs to.
+    const accountId = get()._accountIdFor(emailId);
+    const email = resolveRowById(get, emailId);
+    const inTrash = isMessageInTrash(get, emailId);
+    // Only a delete forever asks first: a move to Trash can be undone.
+    if (inTrash && !await requestConfirm(destructiveConfirmOptions('delete', 1, true))) return;
 
-      // Save the email snapshot for undo
-      const emailSnapshot = emails.find((e) => e.id === emailId);
+    const listed = getVisiblePool(get()).some((e) => e.id === emailId) || sectionsHold(get().sectionData, emailId);
+    const heldBy = {
+      emails: get().emails.some((e) => e.id === emailId),
+      searchResults: get().searchResults.some((e) => e.id === emailId),
+    };
+    const viewKey = bulkRemovalViewKey(get());
+    const request = requestSingleDelete(emailId, accountId, inTrash);
+    const deletionEnded = messagesDeleted([email?.messageId]);
+    const entry: PendingDelete = { emailId, email, listed, wasOpen: get().selectedEmailId === emailId, heldBy, inTrash, undoOrder: nextUndoOrder(), viewKey, request, deletionEnded };
+    const removalAnswered = beginRemoval(get, [emailId]);
+    takeRowsOffScreen(get, set, new Set([emailId]), {
+      stayInThread: true,
+      extra: { pendingDeletes: [...get().pendingDeletes, entry] },
+    });
 
-      // Resolve permanent-vs-move up front via the SHARED helper so this
-      // (open-mail) path and the bulk path agree, then guard the irreversible
-      // case with the SAME confirm before touching any state. Move-to-trash is
-      // recoverable (5s undo below), so only a permanent purge prompts.
-      const { folders, selectedFolderId } = get();
-      const inTrash = isInTrashContext(emailSnapshot?.tags, folders, selectedFolderId);
-      if (inTrash) {
-        const ok = await requestConfirm(destructiveConfirmOptions('delete', 1, true));
-        if (!ok) return;
-      }
+    const answer = await request;
+    const readMeanwhile = removalAnswered(answer.success || answer.gone ? [] : [emailId]);
+    // Undo has taken the entry over; it waits for this same answer.
+    if (!get().pendingDeletes.includes(entry)) return;
+    const endUndoOffer = () => {
+      set({ pendingDeletes: get().pendingDeletes.filter((p) => p !== entry) });
+      deletionEnded(answer.success || answer.gone === true);
+      // Until now no list showed it, Trash neither: it could come back any moment.
+      if (answer.success && isTrashView(get())) void rereadListInPlace(get, bulkRemovalViewKey(get()));
+    };
+    if (answer.success && answer.undoId) entry.timeoutId = window.setTimeout(endUndoOffer, UNDO_DELETE_MS);
+    else endUndoOffer();
 
-      const newEmails = emails.filter((e) => e.id !== emailId);
-
-      // If the deleted message belongs to the OPEN thread and siblings remain
-      // (e.g. deleting one bubble in the chat view), keep the thread open by
-      // pointing at a sibling instead of jumping to a different thread.
-      const remainingSiblings = threadEmails.filter((e) => e.id !== emailId);
-      const stayInThread = threadEmails.some((e) => e.id === emailId) && remainingSiblings.length > 0;
-      const nextId = (wasSelected || wasHighlighted)
-        ? (stayInThread ? remainingSiblings[remainingSiblings.length - 1].id : computeNextIdFromPool(get(), emailId))
-        : null;
-
-      const updates: any = {
-        emails: newEmails,
-        selectedEmailId: wasSelected ? nextId : get().selectedEmailId,
-        highlightedEmailId: (wasHighlighted || wasSelected) ? nextId : get().highlightedEmailId,
-        manuallyMarkedUnreadId: null,
-      };
-
-      // Also remove from searchResults, threadEmails, and sectionData so UI updates immediately
-      if (searchResults.some(e => e.id === emailId)) {
-        updates.searchResults = searchResults.filter(e => e.id !== emailId);
-      }
-      if (threadEmails.some(e => e.id === emailId)) {
-        updates.threadEmails = threadEmails.filter(e => e.id !== emailId);
-      }
-      const updatedSD = removeEmailsFromSectionData(sectionData, new Set([emailId]));
-      if (updatedSD) updates.sectionData = updatedSD;
-
-      // Set up pending delete with 5s timer (stacked — each manages its own timeout)
-      const timeoutId = window.setTimeout(() => {
-        get().commitDelete(emailId);
-      }, 5000);
-
-      if (emailSnapshot) {
-        const newEntry: import('../types').PendingDelete = {
-          emailId,
-          email: emailSnapshot,
-          folderId: selectedFolderId,
-          timeoutId,
-          inTrash,
-          viewKey: bulkRemovalViewKey(get()),
-        };
-        updates.pendingDeletes = [...get().pendingDeletes, newEntry];
-      }
-
-      set(updates);
-
-      // Only re-load a thread when we actually jumped to a DIFFERENT one. When
-      // staying in the open thread (sibling remains), the sibling is already
-      // rendered in threadEmails — reloading would flicker.
-      if (wasSelected && nextId && !stayInThread) {
-        const nextEmail = newEmails.find((e) => e.id === nextId)
-          || get().searchResults.find((e) => e.id === nextId);
-        if (nextEmail?.threadId) {
-          get().loadThread(nextEmail.threadId);
-        }
-      }
-
-      // If no snapshot (couldn't find email), execute immediately
-      if (!emailSnapshot) {
-        clearTimeout(timeoutId);
-        // No row on screen to put back, but a refusal is still shown.
-        settleSingleDelete(get, set, {}, await requestSingleDelete(get, emailId, inTrash));
-        get().loadFolders();
-      }
-    } catch (error) {
-      console.error('[Store] Failed to delete email:', error);
-    }
+    // A refusal puts the row back and says why; a "delete forever" main turned
+    // into a move to Trash says that.
+    settleSingleDelete(get, set, entry, answer);
+    get().loadFolders();
+    get().refreshCategoryCounts();
+    if (answer.success) await refillAfterRemoval(get, set, readMeanwhile);
   },
 
   archiveEmail: async (emailId) => {
-    try {
-      const emails = get().emails;
-      const wasSelected = get().selectedEmailId === emailId;
-      const wasHighlighted = get().highlightedEmailId === emailId;
-
-      const newEmails = emails.filter((e) => e.id !== emailId);
-
-      // Auto-advance to next email within the visible pool (search results, filtered view, etc.)
-      const nextId = (wasSelected || wasHighlighted) ? computeNextIdFromPool(get(), emailId) : null;
-
-      const updates: any = {
-        emails: newEmails,
-        selectedEmailId: wasSelected ? nextId : get().selectedEmailId,
-        highlightedEmailId: (wasHighlighted || wasSelected) ? nextId : get().highlightedEmailId,
-        manuallyMarkedUnreadId: null,
-      };
-
-      const { searchResults, threadEmails, sectionData: archiveSD } = get();
-      const archiveSnapshot = { emails, searchResults, threadEmails, sectionData: archiveSD, selectedEmailId: get().selectedEmailId, highlightedEmailId: get().highlightedEmailId };
-      if (searchResults.some(e => e.id === emailId)) {
-        updates.searchResults = searchResults.filter(e => e.id !== emailId);
-      }
-      if (threadEmails.some(e => e.id === emailId)) {
-        updates.threadEmails = threadEmails.filter(e => e.id !== emailId);
-      }
-      const updatedArchiveSD = removeEmailsFromSectionData(archiveSD, new Set([emailId]));
-      if (updatedArchiveSD) updates.sectionData = updatedArchiveSD;
-
-      set(updates);
-
-      if (wasSelected && nextId) {
-        const nextEmail = newEmails.find((e) => e.id === nextId)
-          || get().searchResults.find((e) => e.id === nextId);
-        if (nextEmail?.threadId) {
-          get().loadThread(nextEmail.threadId);
-        }
-      }
-
-      const result = await window.electronAPI.emails.archive(emailId, get()._accountIdFor(emailId));
-      if (!result.success) {
-        // Permanent failure (folder/email not found) — the handler didn't touch
-        // the DB, so undo the optimistic removal instead of leaving a ghost.
-        console.error('[Store] archiveEmail failed, reverting:', result.error);
-        set(archiveSnapshot);
-        return;
-      }
-
-      get().loadFolders();
-      // Email left the inbox → refresh unread-per-category badges.
-      get().refreshCategoryCounts();
-    } catch (error) {
-      console.error('[Store] Failed to archive email:', error);
-    }
+    const accountId = get()._accountIdFor(emailId);
+    await removeAndAsk(get, set, [emailId], () => window.electronAPI.emails.archive(emailId, accountId), ACTION_FAILED_MESSAGE.archive, staysListed(get(), 'archive'));
   },
 
   // ── User Move / Copy to an arbitrary folder ────────────────────────────────
@@ -1437,156 +1711,41 @@ export const createEmailActionsSlice: SliceCreator<EmailActionsSlice> = (set, ge
   // reconnect. `ids` covers single (toolbar) and bulk (selection) callers.
   moveEmailToFolder: async (emailId, destFolderId) => { await applyFolderPlacement(get, set, [emailId], destFolderId, 'move'); },
   copyEmailToFolder: async (emailId, destFolderId) => { await applyFolderPlacement(get, set, [emailId], destFolderId, 'copy'); },
-  bulkMoveToFolder: async (emailIds, destFolderId) => { await applyFolderPlacement(get, set, emailIds, destFolderId, 'move'); },
+  bulkMoveToFolder: (emailIds, destFolderId) => applyFolderPlacement(get, set, emailIds, destFolderId, 'move'),
   bulkCopyToFolder: async (emailIds, destFolderId) => { await applyFolderPlacement(get, set, emailIds, destFolderId, 'copy'); },
 
   moveFromSpam: async (emailId) => {
-    try {
-      const emails = get().emails;
-      const wasSelected = get().selectedEmailId === emailId;
-      const wasHighlighted = get().highlightedEmailId === emailId;
-
-      const newEmails = emails.filter((e) => e.id !== emailId);
-
-      // Auto-advance to next email within the visible pool (search results, filtered view, etc.)
-      const nextId = (wasSelected || wasHighlighted) ? computeNextIdFromPool(get(), emailId) : null;
-
-      const updates: any = {
-        emails: newEmails,
-        selectedEmailId: wasSelected ? nextId : get().selectedEmailId,
-        highlightedEmailId: (wasHighlighted || wasSelected) ? nextId : get().highlightedEmailId,
-        manuallyMarkedUnreadId: null,
-      };
-
-      const { searchResults, threadEmails, sectionData: fromSpamSD } = get();
-      const fromSpamSnapshot = { emails, searchResults, threadEmails, sectionData: fromSpamSD, selectedEmailId: get().selectedEmailId, highlightedEmailId: get().highlightedEmailId };
-      if (searchResults.some(e => e.id === emailId)) {
-        updates.searchResults = searchResults.filter(e => e.id !== emailId);
-      }
-      if (threadEmails.some(e => e.id === emailId)) {
-        updates.threadEmails = threadEmails.filter(e => e.id !== emailId);
-      }
-      const updatedFromSpamSD = removeEmailsFromSectionData(fromSpamSD, new Set([emailId]));
-      if (updatedFromSpamSD) updates.sectionData = updatedFromSpamSD;
-
-      set(updates);
-
-      if (wasSelected && nextId) {
-        const nextEmail = newEmails.find((e) => e.id === nextId)
-          || get().searchResults.find((e) => e.id === nextId);
-        if (nextEmail?.threadId) {
-          get().loadThread(nextEmail.threadId);
-        }
-      }
-
-      const result = await window.electronAPI.emails.moveFromSpam(emailId, get()._accountIdFor(emailId));
-      if (!result.success) {
-        console.error('[Store] moveFromSpam failed, reverting:', result.error);
-        set(fromSpamSnapshot);
-        return;
-      }
-
-      get().loadFolders();
-      // Email returned to the inbox → refresh unread-per-category badges.
-      get().refreshCategoryCounts();
-    } catch (error) {
-      console.error('[Store] Failed to move email from spam:', error);
-    }
+    const accountId = get()._accountIdFor(emailId);
+    await removeAndAsk(get, set, [emailId], () => window.electronAPI.emails.moveFromSpam(emailId, accountId), ACTION_FAILED_MESSAGE.notspam);
   },
 
-  moveToSpam: async (emailId) => {
-    try {
-      const emails = get().emails;
-      const wasSelected = get().selectedEmailId === emailId;
-      const wasHighlighted = get().highlightedEmailId === emailId;
-
-      const newEmails = emails.filter((e) => e.id !== emailId);
-
-      // Auto-advance to next email within the visible pool (search results, filtered view, etc.)
-      const nextId = (wasSelected || wasHighlighted) ? computeNextIdFromPool(get(), emailId) : null;
-
-      const updates: any = {
-        emails: newEmails,
-        selectedEmailId: wasSelected ? nextId : get().selectedEmailId,
-        highlightedEmailId: (wasHighlighted || wasSelected) ? nextId : get().highlightedEmailId,
-        manuallyMarkedUnreadId: null,
-      };
-
-      const { searchResults, threadEmails, sectionData: spamSD } = get();
-      const toSpamSnapshot = { emails, searchResults, threadEmails, sectionData: spamSD, selectedEmailId: get().selectedEmailId, highlightedEmailId: get().highlightedEmailId };
-      if (searchResults.some(e => e.id === emailId)) {
-        updates.searchResults = searchResults.filter(e => e.id !== emailId);
-      }
-      if (threadEmails.some(e => e.id === emailId)) {
-        updates.threadEmails = threadEmails.filter(e => e.id !== emailId);
-      }
-      const updatedSpamSD = removeEmailsFromSectionData(spamSD, new Set([emailId]));
-      if (updatedSpamSD) updates.sectionData = updatedSpamSD;
-
-      set(updates);
-
-      if (wasSelected && nextId) {
-        const nextEmail = newEmails.find((e) => e.id === nextId)
-          || get().searchResults.find((e) => e.id === nextId);
-        if (nextEmail?.threadId) {
-          get().loadThread(nextEmail.threadId);
-        }
-      }
-
-      const accountId = get()._accountIdFor(emailId);
-      const result = await window.electronAPI.emails.moveToSpam(emailId, accountId);
-      if (!result.success) {
-        console.error('[Store] moveToSpam failed, reverting:', result.error);
-        set(toSpamSnapshot);
-        return;
-      }
-      // Reporting a sender also withdraws their trust in main
-      // (spam-verdict-actions). Re-read that account's trusted senders, so
-      // their other messages stop counting as trusted — the shield's pass and
-      // 'trusted' remote images — now, not after a restart.
-      void reloadTrustedSenders(accountId);
-
-      get().loadFolders();
-      // Email left the inbox (now spam) → refresh unread-per-category badges.
-      get().refreshCategoryCounts();
-    } catch (error) {
-      console.error('[Store] Failed to move email to spam:', error);
-    }
+  moveToSpam: async (emailId, wholeConversation) => {
+    const accountId = get()._accountIdFor(emailId);
+    const reported = await removeAndAsk(get, set, [emailId], () => (wholeConversation
+      ? window.electronAPI.emails.moveToSpam(emailId, accountId, true)
+      : window.electronAPI.emails.moveToSpam(emailId, accountId)), ACTION_FAILED_MESSAGE.spam);
+    // Reporting a sender also withdraws their trust in main
+    // (spam-verdict-actions). Re-read that account's trusted senders, so
+    // their other messages stop counting as trusted — the shield's pass and
+    // 'trusted' remote images — now, not after a restart.
+    if (reported) void reloadTrustedSenders(accountId);
   },
 
   bulkRemoveEmails: async (emailIds, action) => {
-    if (emailIds.length === 0) return;
-
-    emailIds = [...new Set(emailIds)];
+    emailIds = idsActionTakes(get, [...new Set(emailIds)], action);
+    if (emailIds.length === 0) return false;
     // Confirmation can outlive a background page refresh. Keep ownership and
     // the selected rows now, while every unified row still names its account.
     const grouped = groupIdsByAccount(get, emailIds);
     const initial = get();
     const viewKey = bulkRemovalViewKey(initial);
-    const snapshot = {
-      emails: initial.emails,
-      searchResults: initial.searchResults,
-      threadEmails: initial.threadEmails,
-      sectionData: initial.sectionData || {},
-      selectedEmailId: initial.selectedEmailId,
-      highlightedEmailId: initial.highlightedEmailId,
-      threadAccountId: initial.threadAccountId,
-    };
+    const snapshot = snapshotView(initial);
 
-    // Determine permanent-delete vs move BEFORE mutating anything, so we can
-    // guard first. `delete` is an irreversible expunge ONLY for mail that truly
-    // lives in Trash; elsewhere it's a recoverable move to Trash.
-    const { folders: guardFolders, selectedFolderId: guardFolderId } = get();
-    // Decide from each selected row's OWN tags, not just the current view: a
-    // search / unified "All Inboxes" / section view can surface Trash-resident
-    // rows while the view itself is not Trash. The old view-only check let those
-    // be expunged with NO "Delete forever" confirm (silent unrecoverable loss).
-    const viewIsTrash = isInTrashContext(undefined, guardFolders, guardFolderId);
-    const anyRowInTrash = action === 'delete' && emailIds.some((id) => {
-      const row = resolveRowById(get, id);
-      return row ? isInTrashContext(row.tags, guardFolders, guardFolderId) : false;
-    });
-    const permanent = action === 'delete' && (viewIsTrash || anyRowInTrash);
+    // What is asked about is exactly what is deleted forever: a delete takes
+    // either Trash mail or mail outside Trash, never both (idsActionTakes), and
+    // each message's own folder says which. A search or "All Inboxes" can show
+    // Trash mail while the view itself is not Trash.
+    const permanent = action === 'delete' && isMessageInTrash(get, emailIds[0]);
 
     // Guardrail: irreversible or large destructive bulk actions confirm first, so
     // an accidental select-all can't silently nuke a whole folder. A permanent
@@ -1594,10 +1753,12 @@ export const createEmailActionsSlice: SliceCreator<EmailActionsSlice> = (set, ge
     const needsConfirm = permanent || (emailIds.length >= BULK_CONFIRM_THRESHOLD && action !== 'notspam');
     if (needsConfirm) {
       const ok = await requestConfirm(destructiveConfirmOptions(action, emailIds.length, permanent, grouped.size));
-      if (!ok) return;
+      if (!ok) return false;
     }
 
     const idSet = new Set(emailIds);
+    const deletions = action === 'delete'
+      ? emailIds.map((id) => ({ id, ended: messagesDeleted([resolveRowById(get, id)?.messageId]) })) : [];
     // Use fresh rows for rollback when sync changed their flags while the
     // confirmation was open; keep the original rows if they left that page.
     const updateSnapshotRows = (original: any[], current: any[]) => {
@@ -1614,11 +1775,26 @@ export const createEmailActionsSlice: SliceCreator<EmailActionsSlice> = (set, ge
       ]));
     }
 
+    // Nothing leaves a list of every folder: it is read again once main has filed the mail, and when it has answered.
+    if (staysListed(get(), action)) {
+      let reread = Promise.resolve();
+      const { requestId, stop } = followPlacement(action, () => {
+        get().loadFolders();
+        reread = reread.then(() => rereadListInPlace(get, viewKey))
+          .catch((error) => log.error('reading the list while the mail server works failed:', errorDiagnostic(error)));
+      });
+      const { failedIds, processedIds, reasons } = await dispatchBulkByAccount(grouped, action, false, requestId).finally(stop);
+      await reread;
+      reportBulkFailure(action, failedIds.length, reasons, get().connectionStatus);
+      get().loadFolders();
+      get().refreshCategoryCounts();
+      if (processedIds.length > 0) await rereadListInPlace(get, viewKey);
+      return processedIds.length > 0;
+    }
+
     // 1. Instantly remove all from UI state in one batch
-    const newEmails = emails.filter(e => !idSet.has(e.id));
     const updates: any = {
-      emails: newEmails,
-      searchResults: searchResults.filter(e => !idSet.has(e.id)),
+      ...listRowsWithout(get(), idSet),
       threadEmails: threadEmails.filter(e => !idSet.has(e.id)),
       manuallyMarkedUnreadId: null,
     };
@@ -1631,10 +1807,17 @@ export const createEmailActionsSlice: SliceCreator<EmailActionsSlice> = (set, ge
     if (selectedEmailId && idSet.has(selectedEmailId)) {
       updates.selectedEmailId = null;
     }
+    // The highlight goes to the next conversation, not to nothing: from nothing
+    // the next j or Enter started again at the top of the list.
     const highlightedEmailId = get().highlightedEmailId;
-    if (highlightedEmailId && idSet.has(highlightedEmailId)) {
-      updates.highlightedEmailId = null;
+    const listed = highlightedEmailId ? get().getNavigationThreads() : [];
+    const holdsHighlight = listed.find((t) => t.emails.some((e) => e.id === highlightedEmailId));
+    if (highlightedEmailId && (idSet.has(highlightedEmailId) || holdsHighlight?.emails.some((e) => idSet.has(e.id)))) {
+      updates.highlightedEmailId = emailAfterRemoval(get(), idSet, highlightedEmailId);
     }
+
+    // The open email's account goes with it: the row gone to next has its own.
+    if ('selectedEmailId' in updates) updates.viewAccountId = accountOfRow(get, updates.selectedEmailId);
 
     // Navigating during confirmation must not remove rows from the new view.
     const optimisticSections = updatedBulkSD || bulkSD;
@@ -1647,33 +1830,36 @@ export const createEmailActionsSlice: SliceCreator<EmailActionsSlice> = (set, ge
     // Local Trash placement finishes before IMAP acknowledges the move. Refill
     // at that point so a busy server cannot leave the page empty for a minute.
     const progressedIds = new Set<string>();
-    const releasePending = trackBulkRemoval(api, idSet);
-    const hidePendingRows = () => hidePendingBulkRows(api, get, set);
+    const removalAnswered = beginRemoval(get, idSet);
+    const hidePendingRows = () => hidePendingRemovals(get, set);
     let earlyRefill = Promise.resolve();
-    const onProgress = window.electronAPI.emails.onBulkActionProgress;
-    const requestId = onProgress ? crypto.randomUUID() : undefined;
-    const unsubscribe = onProgress?.((progress) => {
-      if (progress.requestId !== requestId || progress.action !== action) return;
-      const affected = progress.emailIds.filter((id) => idSet.has(id));
+    const { requestId, stop } = followPlacement(action, (placed) => {
+      const affected = placed.filter((id) => idSet.has(id));
       if (affected.length === 0) return;
       for (const id of affected) progressedIds.add(id);
       earlyRefill = earlyRefill.then(async () => {
         await refillAfterBulkRemoval(get, set, api.subscribe, viewKey, snapshot.sectionData, progressedIds, true, hidePendingRows);
-      }).catch((error) => console.error('[Store] bulk action local refill failed:', error));
+      }).catch((error) => log.error('bulk action local refill failed:', errorDiagnostic(error)));
     });
-    let result: BulkActionResult;
+    let result: BulkActionResult | undefined;
+    let readMeanwhile = false;
     try {
       try {
         result = await dispatchBulkByAccount(grouped, action, permanent, requestId);
       } finally {
-        unsubscribe?.();
+        stop();
       }
       await earlyRefill;
     } finally {
-      releasePending();
+      readMeanwhile = removalAnswered(result?.failedIds ?? emailIds);
     }
     const failedIds = new Set(result.failedIds);
     const processedIds = new Set(result.processedIds);
+    // No Undo is offered for a bulk delete: main's answer ends it.
+    for (const deletion of deletions) deletion.ended(processedIds.has(deletion.id));
+    // What main left alone is read back with the page: it belongs to some of the
+    // views these rows were taken off, and not to others.
+    const skippedIds = new Set(result.skippedIds);
     const removeAcknowledgedRows = () => {
       const current = get();
       if (processedIds.size === 0 || bulkRemovalViewKey(current) !== viewKey) return;
@@ -1681,52 +1867,21 @@ export const createEmailActionsSlice: SliceCreator<EmailActionsSlice> = (set, ge
       // optimistic splice. Reapply only acknowledged removals to that fresh
       // page; unrelated arrivals and their updated fields stay intact.
       const acknowledged: any = {
-        emails: current.emails.filter((email: any) => !processedIds.has(email.id)),
-        searchResults: current.searchResults.filter((email: any) => !processedIds.has(email.id)),
+        ...listRowsWithout(current, processedIds),
         threadEmails: current.threadEmails.filter((email: any) => !processedIds.has(email.id)),
       };
       const sections = removeEmailsFromSectionData(current.sectionData || {}, processedIds);
       if (sections) acknowledged.sectionData = sections;
-      if (current.selectedEmailId && processedIds.has(current.selectedEmailId)) acknowledged.selectedEmailId = null;
+      if (current.selectedEmailId && processedIds.has(current.selectedEmailId)) { acknowledged.selectedEmailId = null; acknowledged.viewAccountId = null; }
       if (current.highlightedEmailId && processedIds.has(current.highlightedEmailId)) acknowledged.highlightedEmailId = null;
       set(acknowledged);
     };
-    const rollbackFailures = () => {
-      const current = get();
-      if (failedIds.size === 0 || bulkRemovalViewKey(current) !== viewKey) return;
-      const rollback: any = {
-        emails: restoreBulkRows(current.emails, snapshot.emails, failedIds),
-        searchResults: restoreBulkRows(current.searchResults, snapshot.searchResults, failedIds),
-      };
-      // Do not put the old conversation into a message opened during the IPC.
-      const sameThread = current.threadAccountId === snapshot.threadAccountId
-        && (current.selectedEmailId == null || current.selectedEmailId === snapshot.selectedEmailId)
-        && (!current.threadEmails.length || current.threadEmails[0]?.threadId === snapshot.threadEmails[0]?.threadId);
-      if (sameThread) {
-        rollback.threadEmails = restoreBulkRows(current.threadEmails, snapshot.threadEmails, failedIds);
-        if (current.selectedEmailId == null && snapshot.selectedEmailId && failedIds.has(snapshot.selectedEmailId)) rollback.selectedEmailId = snapshot.selectedEmailId;
-        if (current.highlightedEmailId == null && snapshot.highlightedEmailId && failedIds.has(snapshot.highlightedEmailId)) rollback.highlightedEmailId = snapshot.highlightedEmailId;
-      }
-      const sectionData = { ...(current.sectionData || {}) };
-      for (const [key, original] of Object.entries(snapshot.sectionData) as [string, any][]) {
-        const section = sectionData[key];
-        if (!section || section.page !== original.page) continue;
-        const restored = restoreBulkRows(section.emails, original.emails, failedIds);
-        if (restored === section.emails) continue;
-        sectionData[key] = {
-          ...section, emails: restored, threads: buildThreads(restored),
-          // A refreshed count already includes failures; only undo our own
-          // optimistic decrement when that section was not reloaded meanwhile.
-          total: section === optimisticSections?.[key]
-            ? section.total + restored.length - section.emails.length : section.total,
-        };
-      }
-      rollback.sectionData = sectionData;
-      set(rollback);
-    };
+    const rollbackFailures = () => putFailedRowsBack(get, set, snapshot, failedIds, optimisticSections);
     removeAcknowledgedRows();
     rollbackFailures();
-    reportBulkFailure(action, failedIds.size);
+    reportBulkFailure(action, failedIds.size, result.reasons, get().connectionStatus);
+    // A report also ended the trust in its sender: see moveToSpam.
+    if (action === 'spam' && processedIds.size > 0) for (const accountId of grouped.keys()) void reloadTrustedSenders(accountId);
 
     // A failed badge/count refresh must not prevent the visible page refill.
     const folderRefresh = Promise.resolve().then(() => get().loadFolders());
@@ -1736,22 +1891,26 @@ export const createEmailActionsSlice: SliceCreator<EmailActionsSlice> = (set, ge
       Promise.resolve().then(() => get().refreshUnreadSummary()),
     ]).then((refreshes) => {
       for (const refresh of refreshes) {
-        if (refresh.status === 'rejected') console.error('[Store] bulk action count refresh failed:', refresh.reason);
+        if (refresh.status === 'rejected') log.error('bulk action count refresh failed:', errorDiagnostic(refresh.reason));
       }
     });
     // Folder pagination uses these cached counts. Account-wide unread badges
     // can resolve later and must not hold up this mailbox's page.
     await folderRefresh.catch(() => undefined);
     try {
-      if ((processedIds.size > 0 || progressedIds.size > 0) && bulkRemovalViewKey(get()) === viewKey) {
-        const affectedIds = new Set([...processedIds, ...progressedIds]);
-        await refillAfterBulkRemoval(get, set, api.subscribe, viewKey, snapshot.sectionData, affectedIds, failedIds.size > 0 || pendingBulkRemovals.has(api), hidePendingRows);
-        removeAcknowledgedRows();
+      if ((processedIds.size > 0 || progressedIds.size > 0 || skippedIds.size > 0) && bulkRemovalViewKey(get()) === viewKey) {
+        const affectedIds = new Set([...processedIds, ...progressedIds, ...skippedIds]);
+        // From here on the page is what main says it is: mail that is still in
+        // this list (archived, in one that shows every folder) belongs in it.
+        await refillAfterBulkRemoval(get, set, api.subscribe, viewKey, snapshot.sectionData, affectedIds, failedIds.size > 0 || pendingRemovalIds(get).size > 0, hidePendingRows);
         rollbackFailures();
       }
+      // The rows that came back were not counted by a read that ran meanwhile.
+      if (failedIds.size > 0) await refreshListAfterRemoval(get, readMeanwhile);
     } catch (error) {
-      console.error('[Store] bulk action view refresh failed:', error);
+      log.error('bulk action view refresh failed:', errorDiagnostic(error));
     }
+    return processedIds.size > 0;
   },
 
   restoreFromTrash: async (emailIds) => {
@@ -1763,11 +1922,11 @@ export const createEmailActionsSlice: SliceCreator<EmailActionsSlice> = (set, ge
       try {
         const result = await window.electronAPI.emails.restoreFromTrash(ids, accountId);
         if (!result.success && !result.data) {
-          console.error('[Store] restoreFromTrash failed:', result.error);
+          log.error('restoring from Trash was refused');
         }
         return result.data?.restoredIds ?? [];
       } catch (error) {
-        console.error('[Store] restoreFromTrash failed:', error);
+        log.error('restoring from Trash failed:', errorDiagnostic(error));
         return [];
       }
     }));
@@ -1777,15 +1936,14 @@ export const createEmailActionsSlice: SliceCreator<EmailActionsSlice> = (set, ge
     // The server may accept some members and reject others. Remove only the
     // confirmed rows; failed ones stay visible in Trash for another attempt.
     const restored = new Set(restoredIds);
-    const { emails, searchResults, threadEmails, sectionData } = get();
+    const { threadEmails, sectionData } = get();
     const updates: any = {
-      emails: emails.filter((e: any) => !restored.has(e.id)),
-      searchResults: searchResults.filter((e: any) => !restored.has(e.id)),
+      ...listRowsWithout(get(), restored),
       threadEmails: threadEmails.filter((e: any) => !restored.has(e.id)),
     };
     const selectedId = get().selectedEmailId;
     const highlightedId = get().highlightedEmailId;
-    if (selectedId && restored.has(selectedId)) updates.selectedEmailId = null;
+    if (selectedId && restored.has(selectedId)) { updates.selectedEmailId = null; updates.viewAccountId = null; }
     if (highlightedId && restored.has(highlightedId)) updates.highlightedEmailId = null;
     const updatedSD = removeEmailsFromSectionData(sectionData || {}, restored);
     if (updatedSD) updates.sectionData = updatedSD;
@@ -1802,62 +1960,57 @@ export const createEmailActionsSlice: SliceCreator<EmailActionsSlice> = (set, ge
         if (get().emails.length === 0 && get().emailsPage > 0) await get().goToEmailPage(0);
       }
     } catch (error) {
-      console.error('[Store] restoreFromTrash view refresh failed:', error);
+      log.error('view refresh after a restore from Trash failed:', errorDiagnostic(error));
     }
     return restoredIds;
   },
 
-  undoDelete: (emailId?: string) => {
+  undoDelete: async (emailId?: string) => {
     const { pendingDeletes } = get();
-    if (pendingDeletes.length === 0) return;
+    // Without an id (the keyboard shortcut): the latest delete.
+    const entry = emailId ? pendingDeletes.find((p) => p.emailId === emailId) : pendingDeletes[pendingDeletes.length - 1];
+    if (!entry) return;
+    clearTimeout(entry.timeoutId);
+    set({ pendingDeletes: pendingDeletes.filter((p) => p !== entry) });
 
-    // If no emailId specified, undo the most recent (last in array)
-    const targetId = emailId || pendingDeletes[pendingDeletes.length - 1].emailId;
-    const pending = pendingDeletes.find(p => p.emailId === targetId);
-    if (!pending) return;
-
-    clearTimeout(pending.timeoutId);
-
-    // Restore email to the lists it was taken out of (flat list, search
-    // results, sections), in the same update that drops the pending entry.
-    putDeletedRowBack(get, set, pending.email, {
-      pendingDeletes: pendingDeletes.filter(p => p.emailId !== targetId),
-    });
-
-    // Re-open the restored email
-    get().selectEmail(pending.emailId);
-
-    console.log('[Store] undoDelete: restored email', pending.emailId);
-  },
-
-  commitDelete: async (emailId: string) => {
-    const { pendingDeletes } = get();
-    const pending = pendingDeletes.find(p => p.emailId === emailId);
-    if (!pending) return;
-
-    set({ pendingDeletes: pendingDeletes.filter(p => p.emailId !== emailId) });
-
-    // A refusal puts the row back and says why; a "delete forever" main turned
-    // into a move to Trash says that (it used to vanish, then return on reload).
-    settleSingleDelete(get, set, pending, await requestSingleDelete(get, emailId, pending.inTrash));
-    get().loadFolders();
-    // DB row removed/trashed → refresh unread-per-category badges.
-    get().refreshCategoryCounts();
-    // The single-message path waits for Undo before writing to the DB. Once
-    // committed, refill the current category page just as the bulk path does;
-    // otherwise deleting its last row leaves an empty page with no paginator.
-    const category = get().viewingAICategory;
-    if (category) {
-      set({ emailsTotal: 0 });
-      await get().goToEmailPage(get().emailsPage);
-      if (get().viewingAICategory === category && get().emails.length === 0 && get().emailsPage > 0) {
-        await get().goToEmailPage(0);
+    const deleted = await entry.request;
+    if (deleted.gone) {
+      entry.deletionEnded(false);
+      return;
+    }
+    // A delete main refused changed nothing: there is only the row to bring back.
+    if (deleted.success) {
+      let answer: { success: boolean; error?: string } = { success: false };
+      try {
+        if (deleted.undoId) answer = await window.electronAPI.emails.undoDelete(deleted.undoId);
+      } catch (error) {
+        log.warn('undoDelete request failed:', errorDiagnostic(error));
+      }
+      if (!answer.success) {
+        showActionNotice(answer.error || UNDO_DELETE_FAILED_MESSAGE);
+        entry.deletionEnded(false);
+        get().loadFolders();
+        return;
       }
     }
+
+    if (entry.email && entry.viewKey === bulkRemovalViewKey(get())) {
+      putDeletedRowBack(get, set, entry);
+      // One message of an open conversation comes back into it. A row deleted
+      // from the list only comes back: opening it would mark it as read.
+      if (entry.wasOpen && entry.listed) get().selectEmail(entry.emailId);
+      else if (entry.listed && !get().selectedEmailId) set({ highlightedEmailId: entry.emailId });
+    } else {
+      // Another view or page by now: it reads the message from the database if it belongs there.
+      void get()._reloadCurrentView();
+    }
+    entry.deletionEnded(false);
+    get().loadFolders();
+    get().refreshCategoryCounts();
   },
 
   clearSelectedEmail: () => {
-    set({ selectedEmailId: null, threadEmails: [], manuallyMarkedUnreadId: null });
+    set({ highlightedEmailId: rowOfOpenMail(get()), selectedEmailId: null, viewAccountId: null, threadEmails: [], manuallyMarkedUnreadId: null });
   },
 
   // Remove a discarded draft from EVERY loaded view (flat list, search results,
@@ -1865,11 +2018,10 @@ export const createEmailActionsSlice: SliceCreator<EmailActionsSlice> = (set, ge
   // immediately from whatever view is showing — a plain list refresh misses
   // section/category views. Reuses the same section-data rebuild as delete.
   removeDraftFromViews: (emailId: string) => {
-    const { emails, searchResults, threadEmails, sectionData } = get();
+    const { threadEmails, sectionData } = get();
     const updatedSD = removeEmailsFromSectionData(sectionData, new Set([emailId]));
     set({
-      emails: emails.filter((e) => e.id !== emailId),
-      searchResults: searchResults.filter((e) => e.id !== emailId),
+      ...listRowsWithout(get(), new Set([emailId])),
       threadEmails: threadEmails.filter((e) => e.id !== emailId),
       ...(updatedSD ? { sectionData: updatedSD } : {}),
     });
@@ -1877,15 +2029,10 @@ export const createEmailActionsSlice: SliceCreator<EmailActionsSlice> = (set, ge
 
   // Optimistic draft discard: remove the draft from every view NOW (instant UX),
   // fire the delete on the server/DB in the background, and put the draft back if
-  // the delete fails. Keyed by the draft's unique message-id. This is the draft
-  // instance of the app-wide "act instantly, reconcile in the background" model.
+  // the delete fails. Keyed by the draft's unique message-id; `threadId` only says
+  // whose it is when no view lists it yet. This is the draft instance of the
+  // app-wide "act instantly, reconcile in the background" model.
   discardDraft: async (messageId: string, threadId?: string, accountId?: string) => {
-    // The ONE draft predicate (core `isDraftRow`), with the account's own
-    // Drafts/Sent paths: a sent copy that kept a stale `|draft|` tag
-    // (`|Sent|draft|`, `|INBOX.Sent|draft|`) is the reader's own reply, not a
-    // draft — a hand-rolled tag check took it out of the open thread.
-    const folders = conversationFoldersOf(get().folders);
-    const isThreadDraft = (e: any) => isDraftRow(e?.tags, folders);
     // Snapshot every view BEFORE removal so a failed server delete can restore
     // them all (not just the flat list).
     const before = {
@@ -1898,18 +2045,13 @@ export const createEmailActionsSlice: SliceCreator<EmailActionsSlice> = (set, ge
       before.emails.find((e) => (e as any).messageId === messageId) ||
       before.threadEmails.find((e) => (e as any).messageId === messageId) ||
       before.searchResults.find((e) => (e as any).messageId === messageId);
-    const acct = accountId ?? (single as any)?.accountId ?? get().viewAccountId ?? undefined;
+    // The draft's own account, else the open conversation's (a draft not listed yet).
+    const inThread = single ?? before.threadEmails.find((e) => !!threadId && e.threadId === threadId);
+    const acct = accountId ?? get()._accountIdFor(inThread?.id ?? '');
 
-    // Discard clears the WHOLE thread's drafts (matches the thread-wide DB/IMAP
-    // delete) — so accumulated/racing dupes all vanish at once, not one per click.
-    // Scan every view (incl. searchResults) so nothing is left behind.
-    const removedIds = new Set<string>();
-    if (threadId) {
-      for (const e of [...before.emails, ...before.threadEmails, ...before.searchResults]) {
-        if ((e as any).threadId === threadId && isThreadDraft(e)) removedIds.add(e.id);
-      }
-    }
-    if (single) removedIds.add(single.id);
+    // The draft on screen and nothing else. A discard used to take every draft of
+    // the conversation, also the long answer the user had saved beside this one.
+    const removedIds = new Set<string>(single ? [single.id] : []);
 
     (window.electronAPI as any).drafts?.debug?.('store.discardDraft', {
       messageId, threadId, passedAccountId: accountId, resolvedAcct: acct,
@@ -1920,18 +2062,17 @@ export const createEmailActionsSlice: SliceCreator<EmailActionsSlice> = (set, ge
     if (removedIds.size > 0) {
       const sd = removeEmailsFromSectionData(before.sectionData, removedIds);
       set({
-        emails: before.emails.filter((e) => !removedIds.has(e.id)),
-        searchResults: before.searchResults.filter((e) => !removedIds.has(e.id)),
+        ...listRowsWithout(get(), removedIds),
         threadEmails: before.threadEmails.filter((e) => !removedIds.has(e.id)),
         ...(sd ? { sectionData: sd } : {}),
       });
     }
 
     try {
-      const res: any = await window.electronAPI.drafts.delete({ messageId, threadId, accountId: acct });
+      const res: any = await window.electronAPI.drafts.delete({ messageId, accountId: acct });
       if (res && res.success === false) throw new Error(res.error || 'draft delete failed');
     } catch (err) {
-      console.error('[Drafts] discard failed — restoring draft(s)', err);
+      log.error('discarding a draft failed, putting it back:', errorDiagnostic(err));
       // Rollback: re-insert the removed rows into each view they came from
       // (preserving any rows that arrived meanwhile), and restore section data.
       if (removedIds.size > 0) {
@@ -1941,12 +2082,19 @@ export const createEmailActionsSlice: SliceCreator<EmailActionsSlice> = (set, ge
           return back.length ? [...back, ...cur] : cur;
         };
         set({
-          emails: restore(get().emails, before.emails),
-          searchResults: restore(get().searchResults, before.searchResults),
+          ...listRowsPatch(get(), {
+            emails: restore(get().emails, before.emails),
+            searchResults: restore(get().searchResults, before.searchResults),
+          }),
           threadEmails: restore(get().threadEmails, before.threadEmails),
           sectionData: before.sectionData,
         });
       }
+      return;
     }
+    if (removedIds.size === 0) return;
+    // Outside the try: the draft is gone, and a list that cannot be read again must not bring it back.
+    await refreshListAfterRemoval(get, false)
+      .catch((err) => log.warn('the list could not be read again after a discarded draft:', errorDiagnostic(err)));
   },
 });

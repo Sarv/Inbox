@@ -1,5 +1,7 @@
 // @vitest-environment happy-dom
 // Signature detection parses mail HTML with DOMParser.
+// First: makes happy-dom faithful enough for the real DOMPurify (see the helper).
+import '../../../helpers/dompurify-dom';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import {
@@ -10,7 +12,6 @@ import {
   hydrateAiSecrets,
   loadAIFeatures,
   loadCategorizationPrompts,
-  parseSearchQuery,
   polishText,
   removeSignatureFromBody,
   saveAISettings,
@@ -21,19 +22,18 @@ import {
 } from '../../../../src/services/ai-service';
 
 /**
- * The renderer's AI features — signature detection, polish, AI search, thread
+ * The renderer's AI features — signature detection, polish, thread
  * summaries — send mail and the user's own words to a model and get mail back.
  * The renderer forwards console.log/info/warn/error to app.log in a release
  * build, so none of that text may appear in a log line: not the draft, not the
- * signature HTML the model copies out, not the search query or what the model
- * made of it, not the summary, not a sender or a selector taken from the mail,
+ * signature HTML the model copies out, not the summary, not a sender or a selector taken from the mail,
  * and not an error message that quotes any of them.
  *
- * Every path here is driven with a sentinel in the mail / draft / query / model
+ * Every path here is driven with a sentinel in the mail / draft / model
  * answer, through the REAL forwarder (bootstrap/renderer-logging), and asserts
  * the sentinel never reaches `log.forward` while the result still carries it.
  *
- * What breaks if this file fails: mail text, drafts or search queries are written
+ * What breaks if this file fails: mail text or drafts are written
  * to a release app.log — the file users attach to bug reports.
  */
 
@@ -60,9 +60,9 @@ afterAll(() => {
 });
 
 const PROVIDER_SETTINGS = 'sarvinbox-ai-settings';
-/** A keyless local Custom provider: requests go straight to `fetch`. */
+/** A keyless Custom provider over https: requests go straight to `fetch`. */
 const useCustomProvider = () => localStorage.setItem(PROVIDER_SETTINGS, JSON.stringify({
-  providers: [{ id: 'local', type: 'custom', name: 'Local', apiKey: '', model: 'm', baseUrl: 'http://localhost:11434/v1', isDefault: true }],
+  providers: [{ id: 'local', type: 'custom', name: 'Local', apiKey: '', model: 'm', baseUrl: 'https://models.ours.example/v1', isDefault: true }],
 }));
 /** A Gemini provider with a (legacy, still on disk) key: also a direct `fetch`. */
 const useGeminiProvider = () => localStorage.setItem(PROVIDER_SETTINGS, JSON.stringify({
@@ -161,6 +161,8 @@ describe('signature detection logs what happened, never the mail', () => {
 
   // PERMANENT provider failure. Breaks: the provider's error body (which can
   // quote the request — the mail) is logged through SarvLLMError's message.
+  // Changed deliberately (1.5.5): a code outside the known list is the server's
+  // own text and stops at the request, so the status stands in for it.
   it('logs a provider error by class, code and status only', async () => {
     fetchMock.mockImplementation(async () => new Response(
       JSON.stringify({ error: 'server_error', error_description: `could not process ${SENTINEL}` }),
@@ -168,7 +170,7 @@ describe('signature detection logs what happened, never the mail', () => {
     ));
     const result = await detectSignature(SIGNED_BODY, SENDER);
     expect(result.hasSignature).toBe(false);
-    expect(expectNoMailInLog()).toMatch(/AI detection failed \{"name":"SarvLLMError","code":"server_error","status":500\}/);
+    expect(expectNoMailInLog()).toMatch(/AI detection failed \{"name":"SarvLLMError","code":"500","status":500\}/);
   });
 
   // TRANSIENT failure, retried. Breaks: the 429 retry path logs the throttled
@@ -338,63 +340,8 @@ describe('polish logs what came back, never the draft', () => {
   it('logs a provider failure by class and status, and still throws', async () => {
     useGeminiProvider();
     fetchMock.mockImplementation(async () => new Response(`bad request near "${SENTINEL}"`, { status: 400 }));
-    await expect(polishText(DRAFT, polishContext)).rejects.toThrow(/API request failed: 400/);
+    await expect(polishText(DRAFT, polishContext)).rejects.toThrow('The AI provider rejected the request (HTTP 400). Check your provider settings.'); // a sentence since 1.5.5, never the body
     expect(expectNoMailInLog()).toContain('polish failed {"name":"Error","status":400}');
-  });
-});
-
-// ─────────────────────────────── AI search ──────────────────────────────────
-
-describe('AI search logs the shape of a query, never its words', () => {
-  // Breaks: the typed query, and the model's parse that echoes it back, are
-  // logged; or this path names the parsed fields again, when the search store
-  // already logs them once for every search (`parsed query fields=…`).
-  it('logs the query size and leaves the parsed field names to the search store', async () => {
-    const query = `mentions:${SENTINEL} budget`;
-    answerWith(JSON.stringify({ textQuery: `${SENTINEL} budget`, subject: SENTINEL, isUnread: true, interpretation: `Searching for ${SENTINEL}`, confidence: 0.9 }));
-    const result = await parseSearchQuery(query);
-    expect(result.query).toEqual({ subject: SENTINEL, isUnread: true, textQuery: `${SENTINEL} budget` });
-    expect(result.interpretation).toContain(SENTINEL);
-    const log = expectNoMailInLog();
-    expect(log).toContain(`parsing a query with AI (queryChars=${query.length})`);
-    expect(log).not.toContain('fields=');
-  });
-
-  // Breaks: an answer with no usable field stops returning an empty query (so
-  // the store's line can say "none"), or its interpretation is logged.
-  it('returns an empty query when the model filled no field, logging none of it', async () => {
-    answerWith(JSON.stringify({ interpretation: SENTINEL }));
-    const result = await parseSearchQuery(`mentions:${SENTINEL}`);
-    expect(result.query).toEqual({});
-    expect(result.interpretation).toBe(SENTINEL);
-    expect(expectNoMailInLog()).not.toContain('fields=');
-  });
-
-  // Breaks: a prose answer's parse error (quoting the echoed query) is logged,
-  // or the search stops instead of falling back to the text as typed.
-  it('falls back to the typed text on a prose answer, logging the failure class', async () => {
-    const query = `mentions:${SENTINEL}`;
-    answerWith(`You are looking for ${SENTINEL}.`);
-    const result = await parseSearchQuery(query);
-    expect(result.query).toEqual({ textQuery: query });
-    expect(expectNoMailInLog()).toContain('AI could not parse the query, searching the text as typed {"name":"LLMJsonError","code":"prose"}');
-  });
-
-  // TRANSIENT network failure. Breaks: the network error's message is logged
-  // or the search does not fall back.
-  it('falls back on a network failure, logging its class', async () => {
-    fetchMock.mockImplementation(async () => { throw new TypeError(`fetch failed for ${SENTINEL}`); });
-    const result = await parseSearchQuery(`mentions:${SENTINEL}`);
-    expect(result.confidence).toBe(0.3);
-    expect(expectNoMailInLog()).toContain('{"name":"TypeError"}');
-  });
-
-  // Breaks: the fast path (no AI) starts logging the query.
-  it('logs nothing of a query the fast path parses', async () => {
-    const result = await parseSearchQuery(SENTINEL);
-    expect(result.query.textQuery?.toLowerCase()).toBe(SENTINEL.toLowerCase());
-    expect(fetchMock).not.toHaveBeenCalled();
-    expect(expectNoMailInLog()).toContain('fast path: parsed a simple query without AI');
   });
 });
 

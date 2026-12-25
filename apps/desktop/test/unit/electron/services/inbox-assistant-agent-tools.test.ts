@@ -195,6 +195,16 @@ describe('accounts, folders and categories', () => {
     expect(ctx.coverage.get('secondary')?.status).toBe('unavailable');
   });
 
+  // Breaks: "how many unread?" is answered with the sidebar's number of conversations as if
+  // it were emails, and with another number when the model happens to count the mail.
+  it('says that a folder\'s unread number counts conversations', async () => {
+    await mail('one', { threadId: 'same' });
+    await mail('two', { threadId: 'same' });
+    const ctx = context({ deps: patched((_id, storage) => ({ getFolders: async () => (await storage.getFolders()).map(folder => ({ ...folder, ...(folder.path === 'INBOX' ? { totalCount: 2, unreadCount: 1 } : {}) })) })) });
+    expect(await tool('list_folders').run({ account: 'rc@sarv.example' }, ctx)).toMatch(/INBOX(?: \(inbox\))?: 2 messages, 1 unread conversations/);
+    expect(await tool('count_mail').run({ account: 'rc@sarv.example', unread: true }, ctx)).toContain('Total: 2');
+  });
+
   // Breaks: a mailbox whose category table cannot be read fails the whole question.
   it('lists no categories when they cannot be read', async () => {
     const ctx = context({ deps: patched(id => ({ getCategoryDefinitions: id === 'primary' ? () => { throw new Error('broken'); } : () => [{ slug: 'promo' }] })) });
@@ -252,6 +262,26 @@ describe('reading an email', () => {
     expect(await tool('read_message').run({ id: await seen(ctx) }, ctx)).toContain('Stored after download.');
   });
 
+  // Breaks: a mail that is only a scan is downloaded again each time the agent
+  // reads it, and the user is told that its content is missing.
+  it.each([
+    ['known to have no text', { rawBody: '\n', bodyEmpty: true }, 0],
+    ['found to have none once downloaded', { rawBody: '', hasBody: false }, 1],
+  ])('reads a message %s', async (_case, stored, downloads) => {
+    await mail('scan', { cleanBody: '', attachmentNames: '["scan.pdf"]', hasAttachments: true, attachmentCount: 1, ...stored });
+    const { storage } = await harness.deps.openMailbox('primary');
+    const fetchBody = vi.fn(async (email: EmailRecord) => {
+      await (storage as unknown as { updateEmail(id: string, patch: Partial<EmailRecord>): Promise<unknown> }).updateEmail(email.id, { rawBody: '\n', bodyEmpty: true });
+      return { ...email, rawBody: '\n' };
+    });
+    const ctx = context({ deps: patched(() => ({}), { fetchBody }) });
+    const output = await tool('read_message').run({ id: await seen(ctx) }, ctx);
+    expect(output).toContain('Attachments: scan.pdf');
+    expect(output).not.toContain('original unavailable');
+    expect(ctx.coverage.get('primary')).toMatchObject({ missingBodies: 0 });
+    expect(fetchBody).toHaveBeenCalledTimes(downloads);
+  });
+
   // Breaks: an attachment id is "read" as a message and shows the wrong text.
   it('refuses to read an attachment id as a message', async () => {
     const ctx = context();
@@ -305,6 +335,14 @@ describe('reading attachments', () => {
     await expect(tool('read_attachment').run({ id }, ctx)).rejects.toThrow('"filename" is required.');
     await expect(tool('read_attachment').run({ id, filename: 'logo.png' }, ctx)).rejects.toThrow('not a readable document type');
     expect(reader).not.toHaveBeenCalled();
+  });
+
+  // Breaks: a document's mail is dated in UTC, hours off the time the user sees for it.
+  it('dates a document in the user\'s own zone', async () => {
+    const { ctx, id } = await withAttachments(ready());
+    const output = await tool('read_attachment').run({ id, filename: 'offer.pdf' }, ctx);
+    expect(output).toMatch(/^Local date\/time \(Asia\/Kolkata\): \S+\+05:30$/m);
+    expect(output).not.toMatch(/^Date: /m);
   });
 
   // Breaks: the per-question allowance never runs out, so one question reads every document in the mailbox.
@@ -601,6 +639,14 @@ describe('dates and searches that could not see everything', () => {
     const done = folders(true);
     expect(await tool('search_mail').run({ text: 'zzzz' }, done)).toBe('Total matching: 0.');
     expect(done.coverage.get('primary')?.syncIncomplete).toBeUndefined();
+    // Breaks: the note stays for ever (and costs one more AI call per question), because the
+    // old mail of Trash and Spam is never fetched, so those are never complete.
+    const onlyTrash = context({ deps: patched((_id, storage) => ({
+      getFolders: async () => [...(await storage.getFolders()).map(folder => ({ ...folder, backfillComplete: true })),
+        ...['\\Trash', '\\Junk'].map(specialUse => ({ id: specialUse, name: specialUse, path: specialUse, specialUse, backfillComplete: false }) as never)],
+    })) });
+    expect(await tool('search_mail').run({ text: 'zzzz' }, onlyTrash)).toBe('Total matching: 0.');
+    expect(onlyTrash.coverage.get('primary')?.syncIncomplete).toBeUndefined();
   });
 
   // Breaks: an empty deep search over an incomplete search is reported as a

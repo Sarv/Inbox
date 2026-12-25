@@ -1,6 +1,6 @@
 import { TZDate } from '@date-fns/tz';
 import {
-  classifyFolder, conversationFoldersOf, FLAG_TAG_NAMES, hasTag, isDraftRow, isExcludedFolderCopy, isInboxFolder, isSentCopy, isTrashFolder,
+  categoryNames, classifyFolder, conversationFoldersOf, hasTag, isAppTag, isDraftRow, isExcludedFolderCopy, isInboxFolder, isSentCopy, isTrashFolder, labelNameProblem,
   type EmailRecord, type FolderRecord,
 } from '@sarvinbox/core';
 
@@ -10,6 +10,7 @@ import {
   accountOf, InboxAgentToolError, oneLine, openAccount, optionalBoolean, optionalText, readArgs, roleFolders,
   type InboxAgentChangeContext, type InboxAgentTool, type InboxAgentToolContext,
 } from './inbox-assistant-agent-tools';
+import { asksToChangeMail } from './inbox-assistant-change-request';
 import {
   agentUndoWait, autoApplyWait, changeCounts, createConversationGuard, emailProtection, hidesMail, INBOX_AGENT_CHANGE_LIMITS, isChanged, LOWERING_ACTIONS, stageChangeSet,
   type AgentUndoWait, type AutoApplyWait, type ConversationGuard, type HeldChangeSet, type InboxAgentSpamRevert, type StageTarget,
@@ -31,8 +32,6 @@ const ACTIONS: readonly InboxAgentChangeAction[] = [
   'mark_read', 'mark_unread', 'star', 'unstar', 'archive', 'trash', 'restore', 'move', 'add_category', 'remove_category',
   'add_label', 'remove_label', 'snooze', 'unsnooze', 'spam', 'not_spam',
 ];
-/** Tags the app itself uses: a label of that name would read as the flag or folder. */
-const RESERVED_LABELS = new Set<string>([...FLAG_TAG_NAMES, 'important', 'spam', 'snoozed', 'was_snoozed', 'unread', 'inbox', 'sent', 'trash', 'archive', 'drafts', 'junk']);
 /** Snoozing further ahead than this is not snoozing. */
 const MAX_SNOOZE_MS = 366 * 24 * 60 * 60_000;
 /** A plain move may not stand in for these: Trash has its own action, and Spam, Drafts and Sent are not places to file mail. */
@@ -153,19 +152,6 @@ export function parseSnoozeUntil(value: string, timeZone: string, nowMs: number)
   if (ms > nowMs + MAX_SNOOZE_MS) throw new InboxAgentToolError('Snooze for at most a year.');
   const text = new Intl.DateTimeFormat('en-US', { timeZone, weekday: 'short', month: 'short', day: 'numeric', year: 'numeric', hour: 'numeric', minute: '2-digit' }).format(ms);
   return { until: Math.floor(ms / 1000), text };
-}
-
-/**
- * Why a NEW label cannot have this name, or undefined: it would read as one of
- * the app's own tags, a folder, or a category (labels are tags).
- */
-export function labelNameProblem(name: string, folders: FolderRecord[], categories: string[] = []): string | undefined {
-  const lower = name.toLowerCase();
-  if (name.includes('|') || RESERVED_LABELS.has(lower)) return `"${name}" cannot be a label name. Choose another name.`;
-  if (folders.some(folder => folder.path.toLowerCase() === lower || folder.name.toLowerCase() === lower) || categories.some(slug => slug.toLowerCase() === lower)) {
-    return `"${name}" is already a folder or category. Choose another label name.`;
-  }
-  return undefined;
 }
 
 /** The label a call names, as the account knows it (its own spelling), or null when it does not exist there yet. */
@@ -315,6 +301,7 @@ function result(held: HeldChangeSet, waiting: AutoApplyWait | undefined, notes: 
   } else {
     lines.push(`NOT applied: it waits for the user to approve it on a card below your answer${waiting === 'cap' ? `, because it is more than the ${INBOX_AGENT_CHANGE_LIMITS.autoApplyPerRun} emails that may change without asking in one request`
       : waiting === 'protected' ? ', because every email in it is protected'
+        : waiting === 'unasked' ? ', because the user\'s message did not plainly ask for a change to mail'
         : waiting === 'standing' ? `, because it changes more than these emails (${set.note ?? (set.createsLabelIn?.length ? 'it creates a new label' : 'it teaches the spam filter')}), which always needs the user's approval` : ''}. Do not say it is done; say what you prepared.`);
   }
   if (guarded.length) {
@@ -354,7 +341,8 @@ const changeMail: InboxAgentTool = {
     if ((action === 'add_category' || action === 'remove_category') !== !!category) throw new InboxAgentToolError('"category" goes with add_category and remove_category, and they need it.');
     const labelName = optionalText(args, 'label_name', 60)?.trim();
     if ((action === 'add_label' || action === 'remove_label') !== !!labelName) throw new InboxAgentToolError('"label_name" goes with add_label and remove_label, and they need it.');
-    if (labelName && (labelName.includes('|') || RESERVED_LABELS.has(labelName.toLowerCase()))) throw new InboxAgentToolError(labelNameProblem(labelName, [])!);
+    // Never by a label, whatever labels there are. The other reserved names are for new labels only (below).
+    if (labelName && (labelName.includes('|') || isAppTag(labelName.toLowerCase()))) throw new InboxAgentToolError(labelNameProblem(labelName, [])!);
     const untilText = optionalText(args, 'until', 40);
     if ((action === 'snooze') !== !!untilText) throw new InboxAgentToolError('"until" goes with snooze, and snooze needs it.');
     const snooze = untilText ? parseSnoozeUntil(untilText, context.timeZone, state.nowMs()) : undefined;
@@ -386,7 +374,7 @@ const changeMail: InboxAgentTool = {
         catch { throw new InboxAgentToolError(`The labels of ${account.email} could not be read, so nothing was changed.`); }
         if (!known && action === 'remove_label') throw new InboxAgentToolError(`${account.email} has no label "${labelName}".`);
         // A label must not shadow a folder or a category: its tag would read as one.
-        const problem = known ? undefined : labelNameProblem(labelName, opened.folders, (opened.mailbox.storage.getCategoryDefinitions?.() ?? []).map(definition => definition.slug));
+        const problem = known ? undefined : labelNameProblem(labelName, opened.folders, categoryNames(opened.mailbox.storage.getCategoryDefinitions?.() ?? []));
         if (problem) throw new InboxAgentToolError(problem);
         labelIn.set(account.id, known);
       }
@@ -443,7 +431,7 @@ const changeMail: InboxAgentTool = {
       targets, nowMs: state.nowMs() });
     state.sets.push(held);
     const unprotected = targets.filter(target => !target.protectedReason).length;
-    const waiting = autoApplyWait({ mode: state.mode, standing: held.set.standing, count: unprotected, autoApplied: state.autoApplied });
+    const waiting = autoApplyWait({ mode: state.mode, asked: asksToChangeMail(context.question), standing: held.set.standing, count: unprotected, autoApplied: state.autoApplied });
     if (!waiting) {
       context.progress({ stage: 'action', status: 'running', message: held.set.summary });
       await state.apply(held);
@@ -460,6 +448,7 @@ const changeMail: InboxAgentTool = {
 /** Why the agent's undo of a change set waits for the user, as the model is told. */
 const UNDO_WAITS: Record<AgentUndoWait, string> = {
   approval: 'this chat asks the user before every change',
+  unasked: 'the user\'s message did not plainly ask for it',
   standing: 'undoing it changes more than these emails (the spam filter and the sender lists, or a label it created)',
   approved: 'the user approved it on its card, so undoing it is their decision too',
   hides: 'undoing it would hide mail again (marked read, moved out of the Inbox or back to Trash, Archive or Spam, or snoozed again)',
@@ -507,7 +496,7 @@ const undoChange: InboxAgentTool = {
     if (state.nowMs() > set.undoBy) return `${set.label} can no longer be undone from here.`;
     // One of this run's own sets already has its card, with Undo, under the answer.
     const earlier = !state.sets.includes(held);
-    const wait = agentUndoWait(held, { mode: state.mode, autoApplied: state.autoApplied, accountIds: context.accounts.map(account => account.id) });
+    const wait = agentUndoWait(held, { mode: state.mode, asked: asksToChangeMail(context.question), autoApplied: state.autoApplied, accountIds: context.accounts.map(account => account.id) });
     if (wait) {
       if (earlier) noteUndo(state, { kind: 'change_set', id: set.id, label: set.label, summary: set.summary, outcome: 'waiting' });
       context.progress({ stage: 'action', status: 'done', message: `Asked to undo: ${set.summary}`, detail: 'Waiting for your Undo below the answer.' });

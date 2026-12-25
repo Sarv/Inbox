@@ -24,6 +24,7 @@ type Seed = {
   messageId?: string;
   folderId?: string;
   from?: string;
+  inReplyTo?: string;
 };
 
 /** Folders: the provider's Drafts under INBOX (special-use), a user "Drafting" folder, Trash. */
@@ -66,8 +67,8 @@ async function add(repo: EmailRepository, db: Database.Database, seed: Seed): Pr
     rawBody: seed.raw ?? `<p>${seed.id}</p>`,
     contentType: 'html',
     contentHash: `h-${seed.id}`,
-    inReplyTo: null,
-    references: null,
+    inReplyTo: seed.inReplyTo ?? null,
+    references: seed.inReplyTo ?? null,
     priority: null,
     tags: `|${seed.tags}|`,
     hasAttachments: false,
@@ -180,10 +181,26 @@ describe('EmailRepository conversation members', () => {
     expect(record.cleanBody).toBe('clean full');
   });
 
+  // Breaks: a conversation whose first two mails came in the same second opens
+  // with the reply on top and "Re: …" as its title.
+  it('lists a reply after the mail it answers when both came in the same second', async () => {
+    await add(repo, db, { id: 'a-reply', tags: 'INBOX', date: NOW, inReplyTo: '<b-mail@test>' });
+    await add(repo, db, { id: 'b-mail', tags: 'INBOX', date: NOW });
+    await add(repo, db, { id: 'before', tags: 'INBOX', date: NOW - 1, inReplyTo: '<x@test>' });
+    const order = ['before', 'b-mail', 'a-reply'];
+    expect(ids(await repo.getByThread('t1'))).toEqual(order);
+    expect(ids(repo.getConversationMembers('t1'))).toEqual(order);
+    expect([repo.hasNewerMember('t1', 'b-mail'), repo.hasNewerMember('t1', 'a-reply')]).toEqual([true, false]);
+    // Asked about a mail of another conversation, it reads the same fields of it.
+    await add(repo, db, { id: 'elsewhere', thread: 't2', tags: 'INBOX', date: NOW, inReplyTo: '<y@test>' });
+    expect(repo.hasNewerMember('t1', 'elsewhere')).toBe(false);
+  });
+
   it('light rows carry the membership fields and nothing heavy', async () => {
     await add(repo, db, { id: 'l1', tags: 'INBOX|read', date: NOW, messageId: '<L1@test>', from: 'l1@x.test' });
     expect(repo.getThreadLightRowsSync('t1')).toEqual([{
-      id: 'l1', messageId: '<L1@test>', tags: '|INBOX|read|', date: NOW, fromAddress: 'l1@x.test', fromName: 'Name l1',
+      id: 'l1', messageId: '<L1@test>', tags: '|INBOX|read|', date: NOW, inReplyTo: null, references: null, uid: 1,
+      fromAddress: 'l1@x.test', fromName: 'Name l1',
     }]);
   });
 });
@@ -400,6 +417,78 @@ describe('conversation members across accounts', () => {
     } finally {
       a.close();
       b.close();
+    }
+  });
+});
+
+describe('isGoneSync', () => {
+  // Breaks: Auto-send answers, in the user's name, a mail they deleted or reported as spam
+  // a moment ago; or it answers nothing any more, because a mail still there counts as gone.
+  it('is what is deleted, in Trash or Spam, or judged spam', async () => {
+    const db = newDb();
+    const repo = new EmailRepository(() => db);
+    try {
+      await add(repo, db, { id: 'here', tags: '|INBOX|' });
+      await add(repo, db, { id: 'archived', tags: '|Archive|' });
+      await add(repo, db, { id: 'binned', tags: '|Trash|', folderId: 'f-trash' });
+      await add(repo, db, { id: 'junk', tags: '|Junk|', folderId: 'f-junk' });
+      await add(repo, db, { id: 'flagged', tags: '|INBOX|spam|' });
+      await add(repo, db, { id: 'reported', tags: '|INBOX|' });
+      db.prepare("UPDATE emails SET spam_user_verdict = 'spam' WHERE id = 'reported'").run();
+      const gone = ['here', 'archived', 'binned', 'junk', 'flagged', 'reported', 'never-stored'].filter((id) => repo.isGoneSync(id));
+      expect(gone).toEqual(['binned', 'junk', 'flagged', 'reported', 'never-stored']);
+    } finally {
+      db.close();
+    }
+    // Cannot be read: never "still there".
+    expect(() => repo.isGoneSync('here')).toThrow();
+  });
+});
+
+describe('hasUnsentAnswerSync', () => {
+  // Breaks: Auto-send answers a mail the user has just answered themselves: their answer
+  // still waits in the Outbox (Undo send, Send later, offline), and the other side gets both.
+  it('finds the answer that waits, to the mail itself or in its conversation', async () => {
+    const db = newDb();
+    const repo = new EmailRepository(() => db);
+    const outbox = (payload: object, status = 'pending', accepted = 0) =>
+      db.prepare('INSERT INTO pending_sends (payload, status, smtp_accepted) VALUES (?, ?, ?)').run(JSON.stringify(payload), status, accepted);
+    const waiting = () => {
+      const found = ['m1', 'm2', 'other'].filter((id) => repo.hasUnsentAnswerSync({ id, threadId: id === 'other' ? 't2' : 't1' }));
+      db.exec('DELETE FROM pending_sends');
+      return found;
+    };
+    try {
+      await add(repo, db, { id: 'm1', tags: '|INBOX|' });
+      await add(repo, db, { id: 'm2', tags: '|INBOX|' });
+      await add(repo, db, { id: 'other', thread: 't2', tags: '|INBOX|' });
+      expect(waiting(), 'an empty Outbox').toEqual([]);
+
+      for (const status of ['pending', 'executing', 'handed_over', 'failed']) {
+        outbox({ inReplyTo: '<M1@test>', kind: 'reply' }, status);
+        expect(waiting(), status).toEqual(['m1', 'm2']);
+      }
+      // One queued by an older build does not say what it is: an answer, as everywhere.
+      outbox({ inReplyTo: 'other@test' });
+      expect(waiting()).toEqual(['other']);
+      // Not in a conversation (yet): the mail itself still counts.
+      outbox({ inReplyTo: '<m1@test>' });
+      expect(repo.hasUnsentAnswerSync({ id: 'm1', threadId: null })).toBe(true);
+      db.exec('DELETE FROM pending_sends');
+
+      // No answer to it: a new message, a forward of it, an answer to a mail not stored here,
+      // and one that is out already and only waits for its Sent copy.
+      outbox({ subject: 'new' });
+      outbox({ inReplyTo: '<m1@test>', kind: 'forward' });
+      outbox({ inReplyTo: '<elsewhere@test>' });
+      outbox({ inReplyTo: '<m1@test>' }, 'append_pending', 1);
+      expect(waiting()).toEqual([]);
+
+      // Cannot be read: never "nothing waits".
+      db.prepare("INSERT INTO pending_sends (payload) VALUES ('{cut')").run();
+      expect(() => repo.hasUnsentAnswerSync({ id: 'm1', threadId: 't1' })).toThrow();
+    } finally {
+      db.close();
     }
   });
 });

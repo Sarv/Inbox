@@ -1,5 +1,5 @@
 // @vitest-environment happy-dom
-import { useState, StrictMode } from 'react';
+import { useState, StrictMode, useSyncExternalStore } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { AddAccountModal } from '../../../../../src/components/AddAccountModal';
@@ -11,7 +11,15 @@ import type { EmailStore, StoredAccount } from '../../../../../src/store/types';
 import { act, cleanup, fire, render, settle, toggle, typeInto, type Mounted } from '../../../../helpers/render';
 
 const mocks = vi.hoisted(() => ({ getState: vi.fn(), confirm: vi.fn() }));
-vi.mock('../../../../../src/store/email-store', () => ({ useEmailStore: { getState: mocks.getState } }));
+vi.mock('../../../../../src/store/email-store', () => ({
+  useEmailStore: Object.assign(
+    (selector: (state: unknown) => unknown) => useSyncExternalStore(
+      (changed) => { storeListeners.add(changed); return () => storeListeners.delete(changed); },
+      () => selector(mocks.getState()),
+    ),
+    { getState: mocks.getState },
+  ),
+}));
 vi.mock('../../../../../src/store/confirm-service', () => ({ requestConfirm: mocks.confirm }));
 
 const listProviders = vi.fn();
@@ -27,7 +35,12 @@ const probeCredentials = vi.fn();
 const onClose = vi.fn();
 const onConnected = vi.fn<(result: EmailSetupResult) => void>();
 const onStageChange = vi.fn();
+const keepSmtpDraft = vi.fn();
+const hasPassword = vi.fn();
 let state: EmailStore;
+/** Who follows the store, told by `storeChanged` when a test changes `state`. */
+const storeListeners = new Set<() => void>();
+const storeChanged = (change: () => void) => act(() => { change(); storeListeners.forEach((tell) => tell()); });
 
 function Wizard({ active = true }: { active?: boolean }) {
   const [stage, setStage] = useState<'provider' | 'connection'>('provider');
@@ -68,7 +81,7 @@ beforeEach(() => {
   listAccounts.mockResolvedValue({ success: true, data: [] });
   startFlow.mockResolvedValue(oauthResult());
   state = { accounts: [], activeAccountId: null, connected: false, smtpConnected: false,
-    addAccount, connectSmtp, markSmtpConfigured, selectAccount, connect,
+    addAccount, connectSmtp, markSmtpConfigured, selectAccount, connect, keepSmtpDraft,
   } as unknown as EmailStore;
   mocks.getState.mockImplementation(() => state);
   addAccount.mockImplementation(async (config) => {
@@ -80,11 +93,12 @@ beforeEach(() => {
     state.connected = true;
   });
   connectSmtp.mockResolvedValue(undefined);
+  hasPassword.mockResolvedValue({ success: true, data: false });
   probeCredentials.mockResolvedValue({ success: true });
   mocks.confirm.mockResolvedValue(true);
   connect.mockImplementation(async () => { state.connected = true; });
   selectAccount.mockImplementation(async (id: string) => { state.activeAccountId = id; });
-  window.electronAPI = { oauth: { listProviders, listAccounts, startFlow, cancel }, imap: { probeCredentials } } as unknown as typeof window.electronAPI;
+  window.electronAPI = { oauth: { listProviders, listAccounts, startFlow, cancel }, imap: { probeCredentials }, secureCreds: { hasPassword } } as unknown as typeof window.electronAPI;
 });
 
 afterEach(() => { cleanup(); document.body.innerHTML = ''; vi.restoreAllMocks(); });
@@ -599,8 +613,10 @@ describe('connected mailbox safety', () => {
     expect(view.container.textContent).toBe(''); expect(onConnected).not.toHaveBeenCalled();
   });
   // Regression: a resumed password mailbox with unverified sending must still
-  // offer the pending check rather than accidentally enabling sending.
+  // offer the pending check (its password is saved) rather than accidentally
+  // enabling sending.
   it('resumes a manual mailbox with sending pending and a preset SMTP fallback', async () => {
+    hasPassword.mockImplementation(async (id: string, kind: string) => ({ success: true, data: id === 'saved-manual' && kind === 'smtp' }));
     state.accounts = [{ id: 'saved-manual', email: 'saved@example.com', imapConfig: { host: 'imap.mail.yahoo.com' },
       smtpConfig: null, smtpConfigured: false }];
     state.activeAccountId = 'saved-manual'; state.connected = true;
@@ -609,6 +625,96 @@ describe('connected mailbox safety', () => {
     fire(button(view, 'Retry sending check'), 'click'); await settle();
     expect(connectSmtp).toHaveBeenCalledWith(expect.objectContaining({ host: 'smtp.mail.yahoo.com', authMethod: 'password' }));
     expect(onConnected.mock.lastCall?.[0]).toMatchObject({ authMethod: 'password', sarvConnected: false });
+  });
+
+  // Breaks: after a restart "Retry sending check" is offered with nothing to
+  // check with: the typed server is gone and no password was ever saved, so the
+  // button only ever answered "No sending credentials stored for".
+  it('shows the sending settings typed before a restart, and asks for the password instead of a retry', async () => {
+    localStorage.setItem('sarvinbox-onboarding-pending', 'true');
+    state.accounts = [{ id: 'saved', email: 'saved@example.com', imapConfig: { host: 'imap.private.example', port: 993, secure: true },
+      smtpConfig: null, smtpConfigured: false,
+      smtpDraft: { host: 'smtp.private.example', port: 10377, secure: false, security: 'starttls', username: 'saved@example.com', from: 'saved@example.com' } as never }];
+    state.activeAccountId = 'saved'; state.connected = true;
+    const view = render(<EmailSetupStep active stage="connection" onStageChange={onStageChange} onConnected={onConnected} />);
+    await settle();
+    expect(button(view, 'Retry sending check')).toBeNull();
+    expect(view.container.textContent).toContain('Sending is not set up yet. Choose Change connection and enter your password again.');
+    expect(hasPassword).toHaveBeenCalledWith('saved', 'smtp');
+    fire(button(view, 'Change connection'), 'click');
+    expect((view.byLabel('SMTP server') as HTMLInputElement).value).toBe('smtp.private.example');
+    expect((view.byLabel('SMTP port') as HTMLInputElement).value).toBe('10377');
+    expect((view.byLabel('SMTP security') as HTMLSelectElement).value).toBe('starttls');
+    expect((view.byLabel('Password or app password') as HTMLInputElement).value).toBe('');
+  });
+
+  // Breaks: with no sending server on record the page offers a check of nothing.
+  it('says sending is not set up when there is no sending server to check', async () => {
+    localStorage.setItem('sarvinbox-onboarding-pending', 'true');
+    state.accounts = [{ id: 'saved', email: 'saved@example.com', imapConfig: { host: 'imap.private.example', port: 993, secure: true }, smtpConfig: null, smtpConfigured: false }];
+    state.activeAccountId = 'saved'; state.connected = true;
+    const view = render(<EmailSetupStep active stage="connection" onStageChange={onStageChange} onConnected={onConnected} />);
+    await settle();
+    expect(button(view, 'Retry sending check')).toBeNull();
+    expect(view.container.textContent).toContain('Sending is not set up yet. Choose Change connection.');
+    expect(hasPassword).not.toHaveBeenCalled();
+  });
+
+  // Breaks: the settings being checked are not kept before the check, so a
+  // failure (or a quit while it runs) loses them.
+  it('keeps the typed sending settings before it checks them', async () => {
+    connectSmtp.mockRejectedValueOnce(new Error('The server refused the connection.'));
+    const view = render(<Wizard />); await choose(view, 'Yahoo'); enterManual(view); submit(view); await settle();
+    expect(keepSmtpDraft).toHaveBeenCalledWith('account-1', expect.objectContaining({ host: 'smtp.mail.yahoo.com', port: 465 }));
+    expect(keepSmtpDraft.mock.invocationCallOrder[0]).toBeLessThan(connectSmtp.mock.invocationCallOrder[0]);
+    // The password is still in memory, so here a retry can work.
+    expect(button(view, 'Retry sending check')).not.toBeNull();
+  });
+
+  // Breaks: the page says "currently offline" while the status bar says "Live":
+  // it looked once, before the start-up connection was made.
+  it('follows the open account coming online and going offline', async () => {
+    localStorage.setItem('sarvinbox-onboarding-pending', 'true');
+    state.accounts = [{ id: 'saved', email: 'saved@example.com', imapConfig: { host: 'imap.sarv.com', authMethod: 'oauth2' }, smtpConfig: null, smtpConfigured: true }];
+    state.activeAccountId = 'saved'; state.connected = false;
+    const view = render(<EmailSetupStep active stage="connection" onStageChange={onStageChange} onConnected={onConnected} />);
+    await settle();
+    expect(view.container.textContent).toContain('currently offline');
+    storeChanged(() => { state.connected = true; });
+    expect(view.container.textContent).toContain('Receiving connected');
+    expect(button(view, 'Retry receiving connection')).toBeNull();
+    storeChanged(() => { state.connected = false; });
+    expect(button(view, 'Retry receiving connection')).not.toBeNull();
+    // Another account on screen says nothing about this one: what was last seen stays.
+    storeChanged(() => { state.connected = true; state.activeAccountId = 'other'; });
+    expect(view.container.textContent).toContain('currently offline');
+  });
+
+  // Breaks: a refused password shows its error at the top of the long form, out
+  // of view, and the button seems to do nothing.
+  it('shows a failure right above the button and scrolls it into view', async () => {
+    const scrolled = vi.spyOn(HTMLElement.prototype, 'scrollIntoView').mockImplementation(() => {});
+    addAccount.mockRejectedValueOnce(new Error('The server did not accept the sign-in.'));
+    const view = render(<Wizard />); await choose(view, 'Yahoo'); enterManual(view); submit(view); await settle();
+    const alert = view.find('[role="alert"]')!;
+    expect(alert.textContent).toContain('did not accept the sign-in');
+    expect(alert.nextElementSibling?.contains(button(view, 'Test & connect email'))).toBe(true);
+    expect(scrolled.mock.instances).toEqual([alert]);
+    expect(scrolled).toHaveBeenCalledWith({ block: 'nearest' });
+  });
+
+  // Breaks: choosing another security throws away a port the user typed, and
+  // the next try dials the wrong one.
+  it('keeps a typed port when the security changes, and follows the default otherwise', async () => {
+    const view = render(<Wizard />); await choose(view, 'Other email');
+    typeInto(view.byLabel('IMAP port'), '10143');
+    setSelect(view.byLabel('IMAP security'), 'starttls');
+    expect((view.byLabel('IMAP port') as HTMLInputElement).value).toBe('10143');
+    setSelect(view.byLabel('SMTP security'), 'starttls');
+    expect((view.byLabel('SMTP port') as HTMLInputElement).value).toBe('587');
+    typeInto(view.byLabel('SMTP port'), '10587');
+    setSelect(view.byLabel('SMTP security'), 'ssl');
+    expect((view.byLabel('SMTP port') as HTMLInputElement).value).toBe('10587');
   });
 
   // Regression: a custom-host resume must not be assigned the previous provider's settings.

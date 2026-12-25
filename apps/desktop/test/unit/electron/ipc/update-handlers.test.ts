@@ -18,7 +18,7 @@ const service = vi.hoisted(() => ({
   checkForUpdates: vi.fn(async () => ({ phase: 'up-to-date' })),
   downloadUpdate: vi.fn(() => true),
   setAutoUpdateEnabled: vi.fn((enabled: boolean) => ({ phase: 'idle', autoUpdate: enabled })),
-  installUpdateAndRestart: vi.fn(() => true),
+  installUpdateAndRestart: vi.fn(async (): Promise<string> => 'started'),
   skipCurrentVersion: vi.fn(() => ({ phase: 'idle' })),
   remindAboutUpdateLater: vi.fn(() => ({ phase: 'idle' })),
   dismissUpdateDialog: vi.fn(() => ({ phase: 'idle', prompt: false })),
@@ -115,12 +115,20 @@ describe('registerUpdateHandlers', () => {
   // Same for the restart: quitAndInstall with nothing staged would take the app
   // away and install nothing, so the renderer has to be told it failed.
   it('reports a restart that could not start', async () => {
-    service.installUpdateAndRestart.mockReturnValueOnce(false);
+    service.installUpdateAndRestart.mockResolvedValueOnce('not-ready');
 
     const result = (await invoke('updater:install')) as { success: boolean; error?: string };
 
     expect(result.success).toBe(false);
     expect(result.error).toMatch(/No update is ready/);
+  });
+
+  // The user chose to go on writing: told apart from a failure, or the window
+  // says the update is gone.
+  it('says when the user chose not to restart now', async () => {
+    service.installUpdateAndRestart.mockResolvedValueOnce('cancelled');
+    await expect(invoke('updater:install')).resolves.toMatchObject({ success: false, code: 'CANCELLED' });
+    await expect(invoke('updater:install')).resolves.toEqual({ success: true });
   });
 
   /**

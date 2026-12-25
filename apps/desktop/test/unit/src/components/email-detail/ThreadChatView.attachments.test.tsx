@@ -312,3 +312,27 @@ describe('ThreadChatView attachments', () => {
     );
   });
 });
+
+describe('ThreadChatView: the AI thinks a message is spam', () => {
+  // Regression: the AI's opinion shows in the standard view only. In the chat the mail then
+  // looks like any other, and there is no way to say "Move to Spam" or "Not spam".
+  it('says so under that message alone, for its own account, and takes the answer', async () => {
+    const getAiSpamOpinion = vi.fn(async (id: string) => ({ success: true, data: id === 'plain-1' }));
+    const setUserVerdict = vi.fn(async () => ({ success: true }));
+    (window as unknown as { electronAPI: unknown }).electronAPI = { agent: { getAiSpamOpinion }, spam: { setUserVerdict } };
+    const settle = () => act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+    try {
+      const view = mount(<ThreadChatView ctx={context([WITH_FILES, { ...NO_FILES, accountId: 'acct-b', date: ELEVEN_AM } as never])} />);
+      await settle();
+      const hints = view.all('[role="status"]').filter((el) => el.textContent?.includes('AI thinks this may be spam'));
+      expect(hints.map((el) => el.closest('[data-message-id]')?.getAttribute('data-message-id'))).toEqual(['plain-1']);
+      expect(getAiSpamOpinion).toHaveBeenCalledWith('plain-1', 'acct-b');
+      click([...hints[0]!.querySelectorAll('button')].find((el) => el.textContent?.includes('Not spam'))!);
+      await settle();
+      expect(setUserVerdict).toHaveBeenCalledWith('plain-1', 'ham', 'acct-b');
+      expect(view.container.textContent).not.toContain('AI thinks this may be spam');
+    } finally {
+      delete (window as unknown as { electronAPI?: unknown }).electronAPI;
+    }
+  });
+});

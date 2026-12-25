@@ -49,6 +49,17 @@ describe('a categorization run ending', () => {
     expect(state).toMatchObject({ aiProcessing: false, aiProcessingProgress: null, aiProcessingError: null });
   });
 
+  // Breaks: "Process More" comes back without a word after the provider failed: main's
+  // reason arrives with the run's end and never reaches the dashboard.
+  it('shows why mail stayed unsorted, until a run sorts it', () => {
+    const { handlers, state } = setup();
+    handlers.error({ terminal: false, kind: 'upstream' });
+    handlers.complete({ ok: false, problem: 'The AI provider timed out. Sorting is tried again on its own.' });
+    expect(state.aiProcessingError).toBe('The AI provider timed out. Sorting is tried again on its own.');
+    handlers.complete({ ok: true, problem: null });
+    expect(state.aiProcessingError).toBeNull();
+  });
+
   // Log privacy. Breaks: main's error wording (it can quote the provider's
   // reply about the mail it was sent) is written to app.log by the renderer.
   it('logs a run\'s failure by kind and status, never its wording', () => {

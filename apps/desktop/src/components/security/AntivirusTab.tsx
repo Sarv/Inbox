@@ -87,15 +87,17 @@ export function AntivirusTab() {
         <ProviderIcon id="sarv" />
         <div>
           <h2 className="text-lg font-semibold">Sarv Antivirus</h2>
-          <p className="text-sm text-muted-foreground">Attachments are scanned at {setup?.endpoint || SARV_SCANNER_ORIGIN} before you view, open or save them.</p>
+          <p className="text-sm text-muted-foreground">{!setup ? 'Scanning of attachments before you view, open or save them.' : <>
+            Attachments {signedIn && !unusable ? 'are' : 'can be'} scanned at {setup.endpoint || SARV_SCANNER_ORIGIN} before you view, open or save them{signedIn && !unusable ? '' : ', once scanning is set up'}.
+          </>}</p>
         </div>
       </header>
 
       {setup?.savedCredentialsLocked && <p role="status" aria-label="Saved scanner sign-in" className="rounded-lg border border-amber-500/40 bg-amber-500/10 p-4 text-sm leading-relaxed text-amber-900 dark:text-amber-100">Saved scanner sign-in is locked. Sign in again for this session, or unlock the system keychain. Your saved scanner settings will be kept.</p>}
       {rejected && <p role="status" aria-label="Refused scanner sign-in" className="rounded-lg border border-amber-500/40 bg-amber-500/10 p-4 text-sm leading-relaxed text-amber-900 dark:text-amber-100">The scanner no longer accepts your saved sign-in; it may have expired. Sign in with Sarv again to go on scanning. Until then, attachments from approved mailboxes cannot be scanned and stay blocked.</p>}
       {unusable && <p role="alert" className="rounded-lg border border-amber-500/40 bg-amber-500/10 p-4 text-sm leading-relaxed text-amber-900 dark:text-amber-100">{scanner.granted
-        ? 'The antivirus extension is turned on but could not be loaded, so attachments cannot be scanned. Reinstall it, or turn it off in Settings → Extensions.'
-        : 'The antivirus extension is turned on but does not have permission to scan attachments. Review it in Settings → Extensions.'}</p>}
+        ? 'The antivirus extension is turned on but could not be loaded, so attachments cannot be scanned. Reinstall it, or turn it off, on the Extensions page.'
+        : 'The antivirus extension is turned on but does not have permission to scan attachments. Review it on the Extensions page.'}</p>}
       {sessionOnly && <section role="status" aria-label="Scanner credential storage" className="space-y-2 rounded-lg border border-amber-500/40 bg-amber-500/10 p-4 text-sm text-amber-900 dark:text-amber-100">
         <h3 className="font-semibold">Scanner sign-in lasts for this session</h3>
         <p className="leading-relaxed">Without system-keychain storage, your scanner credential stays only in app memory and is never saved to disk. Sign in again after quitting Inbox.</p>
@@ -103,7 +105,10 @@ export function AntivirusTab() {
 
       {loading && !setup ? (
         <p role="status" className="flex items-center gap-2 text-sm text-muted-foreground"><Loader2 aria-hidden="true" className="h-4 w-4 animate-spin" />Checking antivirus setup…</p>
-      ) : signedIn && setup ? (
+      ) : !setup ? (
+        // Not known is not "off", and not "no mail accounts": what went wrong is said below.
+        <button type="button" onClick={() => { void load(); }} className="rounded-md border border-border px-3 py-2 text-sm hover:bg-muted">Try again</button>
+      ) : signedIn ? (
         <ScanningOn setup={setup} suppressed={suppressed} onChanged={load} onError={setError} />
       ) : (
         <section aria-label="Sign in to Sarv Antivirus" className="space-y-4 rounded-xl border border-border bg-muted/20 p-5">

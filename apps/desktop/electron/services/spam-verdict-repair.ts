@@ -34,23 +34,34 @@
  *
  * The queue only shrinks; nothing but v96 fills it, so a drained queue makes
  * every later launch a single empty SELECT.
+ *
+ * A second repair, `repairSpamReports`, runs once per account beside it. "Report
+ * spam" on a whole conversation used to block everybody in it, the user's own
+ * addresses included, and "Not spam" on several messages left the `spam` tag on,
+ * which alone keeps mail out of every category view, the AI's sorting and the
+ * calendar.
  */
 import {
   failureCause,
-  folderLogLabel,
   accountLogLabel,
   bodyStage,
+  classifyFolder,
   createLogger,
   hasTag,
   isSpamScore,
   recipientDomainsOf,
+  removeTag,
   rescoreContent,
+  type ActionHooks,
   type EmailRecord,
   type FolderRecord,
 } from '@sarvinbox/core';
 
 import { getAllAccountRuntimes } from '../shared';
 
+import { readOwnAddresses } from './accounts-registry';
+import { readMeta, writeMeta } from './core-db';
+import { fileThenSend } from './file-then-send';
 import { unfileFromSpam } from './spam-verdict-actions';
 
 const logger = createLogger('spam-repair');
@@ -76,7 +87,7 @@ export interface RepairStorage {
 /** The server-side move, from the account's OperationQueue. Null when there is none. */
 export interface RepairQueue {
   /** `emailId`: the row, re-filed (UID cleared) before the move is queued. */
-  move(sourcePath: string, uid: number, destPath: string, emailId?: string): Promise<unknown>;
+  move(sourcePath: string, uid: number, destPath: string, emailId?: string, hooks?: ActionHooks): Promise<unknown>;
 }
 
 export interface RepairSummary {
@@ -134,13 +145,14 @@ export async function repairMessage(
     }
   }
 
-  if (Object.keys(update).length > 0) await storage.updateEmail(email.id, update);
-  // Local first, then the server: the source uid names the message until the
-  // move lands, and the queue persists it across a disconnect.
+  const file = async () => { if (Object.keys(update).length > 0) await storage.updateEmail(email.id, update); };
+  // The source uid names the message until the move lands, and the queue keeps
+  // the move across a disconnect.
   if (moved && queue && email.uid > 0) {
-    queue.move(moved.sourcePath, email.uid, moved.destPath, email.id).catch((err: unknown) => {
-      logger.warn(`[SpamRepair] server move failed for uid ${email.uid} in ${folderLogLabel(moved!.sourcePath)}: ${failureCause(err)}`);
-    });
+    const { sourcePath, destPath } = moved;
+    await fileThenSend((hooks) => queue.move(sourcePath, email.uid, destPath, email.id, hooks), file);
+  } else {
+    await file();
   }
   return { rescored: update.spamScore !== undefined, unfiled };
 }
@@ -169,7 +181,7 @@ export async function repairAccount(
         // A message that no longer exists has nothing left to repair.
         done.push(id);
       } catch (e) {
-        logger.warn(`[SpamRepair] ${label}: ${id} left queued: ${(e as Error).message}`);
+        logger.warn(`[SpamRepair] ${label}: ${id} left queued: ${failureCause(e)}`);
       }
     }
     storage.dequeueSpamRepair(done);
@@ -190,6 +202,74 @@ export async function repairAccount(
   return summary;
 }
 
+/** What `repairSpamReports` reads and writes, structural so tests can fake it. */
+export interface ReportRepairStorage {
+  getFolders(): Promise<FolderRecord[]>;
+  isSpammer(email: string): Promise<boolean>;
+  removeSpammer(email: string): Promise<void>;
+  getSpamJudgedEmails(limit: number, suspiciousFrom: number): Array<{
+    id: string; tags: string; folderPath: string; spamUserVerdict: 'spam' | 'ham' | null;
+  }>;
+  updateEmail(id: string, updates: { tags: string }): Promise<void>;
+}
+
+/** Rows read at once to find mail the user said is not spam: all of it. */
+const EVERY_JUDGED_EMAIL = 1_000_000;
+
+/** One account's marker that `repairSpamReports` has finished for it. */
+const reportRepairKey = (accountId: string) => `spam-report-repair:${accountId}`;
+
+/**
+ * Undo, once per account, what the old "Report spam" and "Not spam" left: take
+ * the user's own addresses off the blocked list, and the `spam` tag off mail
+ * they said is not spam and that is not in a Spam folder.
+ *
+ * Everything it decides from is read first and THROWS when it cannot be read (the
+ * accounts' addresses, the folders, the marker): then nothing changes and the
+ * next launch tries again. So does a run one write of which failed.
+ */
+export async function repairSpamReports(
+  storage: ReportRepairStorage, accountId: string, ownAddresses: () => ReadonlySet<string>,
+): Promise<{ unblocked: number; untagged: number } | null> {
+  if (readMeta(reportRepairKey(accountId)) !== null) return null;
+  const own = ownAddresses();
+  const folders = await storage.getFolders();
+  // No folders is an account that has not synced yet, so there is nothing to judge by.
+  if (folders.length === 0) return null;
+  const spamPaths = new Set(folders.filter((folder) => classifyFolder(folder) === 'spam').map((folder) => folder.path));
+  const mistagged = storage.getSpamJudgedEmails(EVERY_JUDGED_EMAIL, Number.POSITIVE_INFINITY)
+    .filter((email) => email.spamUserVerdict === 'ham' && hasTag(email.tags, 'spam') && !spamPaths.has(email.folderPath));
+
+  const label = accountLogLabel(accountId);
+  const done = { unblocked: 0, untagged: 0 };
+  let failed = 0;
+  const attempt = async (write: () => Promise<void>) => {
+    try { await write(); } catch (e) {
+      failed += 1;
+      logger.warn(`[SpamRepair] ${label}: one correction of a spam report failed: ${failureCause(e)}`);
+    }
+  };
+  for (const address of own) {
+    await attempt(async () => {
+      if (!await storage.isSpammer(address)) return;
+      await storage.removeSpammer(address);
+      done.unblocked += 1;
+    });
+  }
+  for (const email of mistagged) {
+    await attempt(async () => {
+      await storage.updateEmail(email.id, { tags: removeTag(email.tags, 'spam') });
+      done.untagged += 1;
+    });
+    if (done.untagged % REPAIR_BATCH_SIZE === 0) await new Promise((resolve) => setImmediate(resolve));
+  }
+  if (failed === 0) writeMeta(reportRepairKey(accountId), '1');
+  if (done.unblocked > 0 || done.untagged > 0) {
+    logger.info(`[SpamRepair] ${label}: ${done.unblocked} own address(es) unblocked, the spam tag taken off ${done.untagged} message(s)`);
+  }
+  return done;
+}
+
 let timer: NodeJS.Timeout | null = null;
 
 async function run(): Promise<void> {
@@ -198,10 +278,16 @@ async function run(): Promise<void> {
     const storage = rt.storage as unknown as RepairStorage | null;
     if (typeof storage?.getSpamRepairQueue !== 'function') continue;
     const queue = (rt.syncEngine as unknown as { operationQueue?: RepairQueue } | null)?.operationQueue ?? null;
-    try {
-      await repairAccount(storage, queue, accountId);
-    } catch (e) {
-      logger.warn(`[SpamRepair] ${accountLogLabel(accountId)}: repair failed (isolated): ${(e as Error).message}`);
+    // The two repairs have nothing to do with each other: one failing leaves the other to run.
+    for (const repair of [
+      () => repairAccount(storage, queue, accountLogLabel(accountId)),
+      () => repairSpamReports(storage as unknown as ReportRepairStorage, accountId, readOwnAddresses),
+    ]) {
+      try {
+        await repair();
+      } catch (e) {
+        logger.warn(`[SpamRepair] ${accountLogLabel(accountId)}: repair failed (isolated): ${failureCause(e)}`);
+      }
     }
   }
 }

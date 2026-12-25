@@ -1,18 +1,39 @@
-import { createLogger } from '@sarvinbox/core/logger';
+import { escapeHtml } from '@sarvinbox/core/html-escape';
 
 import type { AttachmentFile } from '../components/useCompose';
+import { showActionNotice } from '../store/action-notice';
 import type { LocalCalendarAvailability } from '../types/local-calendar';
 
 import { loadEmailAttachments, type AttachmentSource } from './compose-attachments';
+import { openEncryptedMessage } from './encrypted-message';
+import { withStoredNames } from './recipient-text';
+import { sanitizeSignatureHtml } from './signatures';
 
-const logger = createLogger('Draft');
-
-/** Plain text as editor paragraphs, one per line — an empty line keeps its height. */
+/** Plain text as editor paragraphs, one per line — an empty line keeps its
+ *  height. Escaped: `<bob@x.com>` is text, not a tag that vanishes. */
 export const textToParagraphsHtml = (text: string): string =>
   text
-    .split('\n')
-    .map((line) => `<p>${line || '&nbsp;'}</p>`)
+    .split(/\r?\n/)
+    .map((line) => `<p>${escapeHtml(line) || '&nbsp;'}</p>`)
     .join('');
+
+/** Saved draft HTML as the editor may show it. The pictures of a quoted sender stay in it: the editor does not load them (`composer-image.ts`). */
+export const savedDraftHtml = (html: string): string => sanitizeSignatureHtml(html);
+
+/**
+ * A plain draft row's body for the editor. The HTML the user wrote when the row
+ * has it — its text part has lost the formatting, links and lists, and the next
+ * save would write that loss over the good copy. A text draft's raw body can be
+ * the whole message source, so only an HTML row's raw body is ever used as HTML.
+ */
+function plainDraftHtml(draft: SavedDraftRow): string {
+  const { contentType, cleanBody } = draft;
+  const html = draft.rawBody || draft.htmlBody;
+  if (html && contentType && contentType !== 'text') return savedDraftHtml(html);
+  if (cleanBody) return textToParagraphsHtml(cleanBody);
+  // A row from before the type was kept: its HTML is all there is.
+  return html && !contentType ? savedDraftHtml(html) : '';
+}
 
 /** A saved draft row, as the thread view and `drafts.findForThread` hand it over. */
 export interface SavedDraftRow extends AttachmentSource {
@@ -22,8 +43,19 @@ export interface SavedDraftRow extends AttachmentSource {
   cleanBody?: string | null;
   rawBody?: string | null;
   htmlBody?: string | null;
+  /** Which of the two bodies is the draft as written. */
+  contentType?: string | null;
   pgpStatus?: 'encrypted' | 'signed' | null;
 }
+
+type DraftPeople = Partial<Record<'toAddress' | 'toNames' | 'ccAddress' | 'ccNames' | 'bccAddress' | 'bccNames', string | null>>;
+
+/** Whom a saved draft goes to, with the names they were written with (one synced from the server keeps those apart); `otherwiseTo` when it names nobody in To. */
+export const savedDraftRecipients = (draft: DraftPeople, otherwiseTo = ''): { to: string; cc: string; bcc: string } => ({
+  to: withStoredNames(draft.toAddress, draft.toNames) || otherwiseTo,
+  cc: withStoredNames(draft.ccAddress, draft.ccNames),
+  bcc: withStoredNames(draft.bccAddress, draft.bccNames),
+});
 
 /** What a composer reopens a saved draft with. */
 export interface SavedDraftContent {
@@ -36,15 +68,11 @@ export interface SavedDraftContent {
 }
 
 async function openEncryptedDraft(draft: SavedDraftRow): Promise<SavedDraftContent | null> {
-  const opened = await window.electronAPI.pgp.openDraft(draft.id, draft.accountId);
-  if (!opened.ok) {
-    // The code only ('locked' or 'failed'): main already logged the cause.
-    logger.warn('Encrypted draft could not be opened', { code: opened.code });
-    return null;
-  }
+  const opened = await openEncryptedMessage(draft);
+  if (!opened.ok) return null;
   return {
-    htmlContent: opened.contentType === 'html' ? opened.body : textToParagraphsHtml(opened.body),
-    attachments: opened.attachments.map((file) => ({ ...file, type: 'attachment' })),
+    htmlContent: opened.contentType === 'html' ? savedDraftHtml(opened.body) : textToParagraphsHtml(opened.body),
+    attachments: opened.files,
     pgpEncrypted: true,
   };
 }
@@ -67,12 +95,12 @@ export async function savedDraftContent(draft: SavedDraftRow): Promise<SavedDraf
       if (!result?.success) throw new Error('Saved calendar check unavailable');
       calendarAvailability = result.data;
     } catch {
-      window.alert('Could not load this draft’s saved calendar check. The draft was not opened. Please try again.');
+      showActionNotice('Could not load this draft’s saved calendar check. The draft was not opened. Please try again.');
       return null;
     }
   }
   const content = draft.pgpStatus === 'encrypted' ? await openEncryptedDraft(draft) : {
-    htmlContent: draft.cleanBody ? textToParagraphsHtml(draft.cleanBody) : draft.rawBody || draft.htmlBody || '',
+    htmlContent: plainDraftHtml(draft),
     attachments: await loadEmailAttachments(draft),
     pgpEncrypted: false,
   };

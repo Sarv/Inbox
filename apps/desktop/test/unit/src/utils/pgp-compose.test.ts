@@ -23,6 +23,7 @@ const input = (over: Partial<PgpComposeInput> = {}): PgpComposeInput => ({
 });
 
 const none = (email: string) => ({ email, status: 'none' as const });
+const unknown = (email: string) => ({ email, status: 'unknown' as const });
 
 describe('pgpComposeState', () => {
   // Breaks: users with no key see toggles that can only fail, or send a request main must refuse.
@@ -86,6 +87,56 @@ describe('pgpComposeState', () => {
   });
 });
 
+describe('whether Send has to wait for the keys', () => {
+  const unsettled = (over: Partial<PgpComposeInput>) => pgpComposeState(input({ keys: null, ...over })).unsettled;
+
+  // Breaks (gaps-2): Send right after typing the address goes out in the clear
+  // although the recipient has a key and "Encrypt automatically" is on.
+  it('waits while automatic encryption cannot tell yet', () => {
+    expect(unsettled({})).toBe(true);
+    expect(unsettled({ defaults: null, autoEncryptSetting: true })).toBe(true);
+    // Not only the setting: an encrypted conversation, or the user's own choice.
+    expect(unsettled({ defaults: null, replyToEncrypted: true })).toBe(true);
+    expect(unsettled({ defaults: null, encryptOverride: true })).toBe(true);
+  });
+
+  // Breaks: mail with nothing to encrypt waits up to ten seconds, and is then questioned.
+  it('never waits for a message nothing would encrypt, or once it is known', () => {
+    const off = { hasOwnKey: true, signByDefault: false, autoEncrypt: false };
+    expect(unsettled({ defaults: off })).toBe(false);
+    expect(unsettled({ defaults: off, autoEncryptSetting: true })).toBe(false); // main's answer counts
+    expect(unsettled({ defaults: null })).toBe(false);
+    expect(unsettled({ defaults: null, autoEncryptSetting: true, encryptOverride: false })).toBe(false);
+    expect(unsettled({ defaults: { ...off, hasOwnKey: false, autoEncrypt: true } })).toBe(false);
+    expect(unsettled({ encryptOverride: false })).toBe(false);
+    // Encrypted whatever the lookup says: main refuses it if a key is missing.
+    expect(unsettled({ encryptOverride: true })).toBe(false);
+    expect(unsettled({ replyToEncrypted: true })).toBe(false);
+    expect(unsettled({ keys: [none('b@x.org')] })).toBe(false);
+    expect(unsettled({ keys: [] })).toBe(false);
+  });
+
+  // Breaks (gaps-2): offline, or with the key server down, "nobody can say"
+  // counts as "no key" and the message goes out in the clear without a question.
+  it('waits after a lookup that failed, unless somebody is known to have no key', () => {
+    expect(unsettled({ keys: [input().keys![0], unknown('b@x.org')] })).toBe(true);
+    expect(unsettled({ keys: [unknown('b@x.org')], encryptOverride: false })).toBe(false);
+    // One keyless recipient decides it whatever the others turn out to have.
+    expect(unsettled({ keys: [unknown('b@x.org'), none('c@x.org')] })).toBe(false);
+  });
+
+  // Breaks: a plain copy of a message meant to be encrypted is written to the
+  // mail server while the defaults have not loaded.
+  it('says when a message was meant to be encrypted and nothing can confirm it', () => {
+    const meant = (over: Partial<PgpComposeInput>) => pgpComposeState(input(over)).meantEncrypted;
+    expect(meant({ defaults: null, replyToEncrypted: true })).toBe(true);
+    expect(meant({ defaults: null, encryptOverride: true })).toBe(true);
+    expect(meant({ defaults: null, replyToEncrypted: true, encryptOverride: false })).toBe(false);
+    expect(meant({ defaults: null, autoEncryptSetting: true })).toBe(false);
+    expect(meant({ replyToEncrypted: true })).toBe(false);
+  });
+});
+
 describe('toggle wording', () => {
   // Breaks: the user is not told that an encrypted send will be refused, or for whom.
   it('names the recipients without a key', () => {
@@ -95,9 +146,23 @@ describe('toggle wording', () => {
     expect(encryptToggleText(off)).toBe('Encrypt (no key for b@x.org, c@x.org and 1 more)');
   });
 
+  // Breaks: the screen tells a failed lookup from "no key" (CASA answer 4.1.4).
+  it('reads the same for a lookup that failed', () => {
+    for (const encryptOverride of [null, true]) {
+      expect(encryptToggleText(pgpComposeState(input({ encryptOverride, keys: [unknown('b@x.org')] }))))
+        .toBe(encryptToggleText(pgpComposeState(input({ encryptOverride, keys: [none('b@x.org')] }))));
+    }
+  });
+
   // Breaks: the lock's state and its label disagree.
   it('says whether the message is encrypted and signed', () => {
     expect(encryptToggleText(pgpComposeState(input()))).toBe('Encrypted — only the recipients can read it');
+    // Breaks (LT-019): the composer promises that only Bob can read it, although anyone may have made "Bob's" key.
+    const unproven = (email: string) => ({ email, status: 'key' as const, source: 'autocrypt' as const, fingerprint: 'F' });
+    const offered = pgpComposeState(input({ keys: [input().keys![0], unproven('b@x.org')] }));
+    expect(offered).toMatchObject({ encrypt: true, unconfirmed: ['b@x.org'] });
+    expect(encryptToggleText(offered)).toBe('Encrypted, but nothing confirms that the key for b@x.org is theirs — it came with a mail');
+    expect(encryptToggleText(pgpComposeState(input({ keys: [unproven('b@x.org')], encryptOverride: false })))).toBe('Encrypt');
     expect(encryptToggleText(pgpComposeState(input({ encryptOverride: false })))).toBe('Encrypt');
     expect(signToggleText(pgpComposeState(input({ signOverride: true })))).toBe('Signed with your OpenPGP key');
     expect(signToggleText(pgpComposeState(input()))).toBe('Sign with your OpenPGP key');

@@ -40,14 +40,20 @@
  * exactly as ingest does. Those rows are excluded from the spam half of the
  * backlog query for that reason; left in, they would be fetched, declined, and
  * selected again every 1.5 seconds forever.
+ *
+ * Its loop also carries the repair of subjects and names stored from a damaged
+ * ENVELOPE (`header-repair.ts`): one step per tick, for an account whose own
+ * backlog is empty.
  */
 import { unknownAuthStatus } from '@sarv-in/mailguard';
-import { createLogger, headerStage, isOwnMailFolder, type IMAPMessage, type SpamReason } from '@sarvinbox/core';
+import { accountLogLabel, createLogger, errorDiagnostic, failureCause, headerStage, isOwnMailFolder, type IMAPMessage, type SpamReason } from '@sarvinbox/core';
 import { HEADER_STAGE_MAX_ATTEMPTS } from '@sarvinbox/storage-node';
 
 import { getStorage, getSyncEngine, getMainWindow, getAllAccountRuntimes } from '../shared';
+import { groupByFolder } from '../utils/group-by-folder';
 
 import { isConnectionRecentlyUnstable } from './connection-health';
+import { noteHeaderRepairStart, runHeaderRepairStep } from './header-repair';
 import { startSpamVerdictRepair } from './spam-verdict-repair';
 
 const logger = createLogger('header-backfill');
@@ -92,21 +98,7 @@ let lastDrained = false;
 /** Consecutive ticks that wrote nothing while a backlog remained. */
 let noProgressTicks = 0;
 
-/**
- * Group a backlog slice into per-folder UID lists — one FETCH per folder.
- * Pure, so the batching is testable without a socket.
- */
-export function groupByFolder<T extends { folderPath: string }>(
-  rows: readonly T[],
-): Map<string, T[]> {
-  const byFolder = new Map<string, T[]>();
-  for (const row of rows) {
-    const list = byFolder.get(row.folderPath) ?? [];
-    list.push(row);
-    byFolder.set(row.folderPath, list);
-  }
-  return byFolder;
-}
+export { groupByFolder };
 
 /** What one swept message writes back. Nulls are gaps this sweep could not fill. */
 export interface HeaderStageRow {
@@ -220,6 +212,7 @@ function emitProgress(): void {
 export function startHeaderBackfill(): void {
   if (timer) return;
   stopped = false;
+  noteHeaderRepairStart();
   timer = setTimeout(runTick, FIRST_DELAY_MS);
   logger.info(`[HeaderBackfill] scheduled: first tick in ${FIRST_DELAY_MS / 1000}s`);
 }
@@ -250,7 +243,7 @@ function connectedTargets(): Target[] {
   if (active && activeEngine?.isConnected?.()) { targets.push({ storage: active, engine: activeEngine, label: 'active' }); seen.add(active); }
   for (const [accountId, rt] of getAllAccountRuntimes()) {
     if (rt.storage && !seen.has(rt.storage) && (rt.syncEngine as any)?.isConnected?.()) {
-      targets.push({ storage: rt.storage, engine: rt.syncEngine, label: accountId });
+      targets.push({ storage: rt.storage, engine: rt.syncEngine, label: accountLogLabel(accountId) });
       seen.add(rt.storage);
     }
   }
@@ -382,6 +375,9 @@ async function runTick(): Promise<void> {
   let written = 0;
   let missed = 0;
   let sawWork = false;
+  /** When the header repair wants its next step; null when it has nothing to do. */
+  let repairIn: number | null = null;
+  const wasDrained = lastDrained;
   try {
     const targets = connectedTargets();
     if (targets.length === 0) {
@@ -394,6 +390,7 @@ async function runTick(): Promise<void> {
       sawWork = true;
       return;
     }
+    const upToDate: Target[] = [];
     for (const t of targets) {
       try {
         if (isConnectionRecentlyUnstable(t.engine)) {
@@ -407,21 +404,25 @@ async function runTick(): Promise<void> {
         remaining += r.remaining;
         missed += r.missed;
         if (r.remaining > 0) sawWork = true;
+        else upToDate.push(t);
       } catch (e) {
         // One account's failure must never stop the others.
-        logger.warn(`[HeaderBackfill] ${t.label}: tick failed (isolated): ${(e as Error).message}`);
+        logger.warn(`[HeaderBackfill] ${t.label}: tick failed (isolated): ${failureCause(e)}`);
         sawWork = true;
       }
     }
+    if (!stopped) repairIn = await runHeaderRepairStep(upToDate, () => stopped);
   } catch (err) {
-    logger.error('[HeaderBackfill] tick failed:', err);
+    logger.error('[HeaderBackfill] tick failed:', errorDiagnostic(err));
   } finally {
     inFlight = false;
     doneThisSession += written;
     lastRemaining = remaining;
     lastDrained = !sawWork && remaining === 0;
-    if (written > 0 || lastDrained) {
+    if (written > 0 || (lastDrained && !wasDrained)) {
       logger.info(`[HeaderBackfill] wrote ${written} verdict(s); ${remaining} remaining${lastDrained ? ' — drained' : ''}`);
+    }
+    if (written > 0 || lastDrained) {
       noProgressTicks = 0;
     } else if (remaining > 0) {
       // A tick that wrote nothing used to log nothing at all, so a backlog
@@ -438,6 +439,6 @@ async function runTick(): Promise<void> {
       }
     }
     emitProgress();
-    if (!stopped) timer = setTimeout(runTick, lastDrained ? IDLE_INTERVAL_MS : ACTIVE_INTERVAL_MS);
+    if (!stopped) timer = setTimeout(runTick, lastDrained ? Math.min(repairIn ?? IDLE_INTERVAL_MS, IDLE_INTERVAL_MS) : ACTIVE_INTERVAL_MS);
   }
 }

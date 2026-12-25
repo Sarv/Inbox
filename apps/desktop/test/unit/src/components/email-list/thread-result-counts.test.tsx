@@ -15,7 +15,7 @@ vi.mock('../../../../../src/appearance', () => ({ useAppearance: () => ({ hoverA
 vi.mock('../../../../../src/components/SearchBar', () => ({ SearchBar: ({ below }: { below?: ReactNode }) => <div>{below}</div> }));
 vi.mock('../../../../../src/components/email-list/BulkActionBar', () => ({ BulkActionBar: () => null }));
 vi.mock('../../../../../src/components/email-list/CategoryFilterBar', () => ({ CategoryFilterBar: () => null }));
-vi.mock('../../../../../src/components/email-list/CategoryBadges', () => ({ getCachedCategorySlugs: () => [] }));
+vi.mock('../../../../../src/components/email-list/CategoryBadges', () => ({ getCachedCategorySlugs: () => [], useCategoryName: () => null }));
 vi.mock('../../../../../src/components/email-list/CompactThreadRow', () => ({
   CompactThreadRow: ({ thread }: { thread: { threadId: string } }) => <div data-result-thread={thread.threadId} />,
 }));
@@ -55,6 +55,8 @@ beforeEach(() => {
 afterEach(cleanup);
 
 describe('conversation counts in the rendered result list', () => {
+  // The total stands in the two pagers and nowhere else: a second number beside
+  // the search text once disagreed with them (live note 61).
   it('shows 31 total matches on both search pages and counts the last 8 messages as 6 rows', () => {
     expect(matchingMessages).toHaveLength(33);
     Object.assign(store, {
@@ -63,14 +65,14 @@ describe('conversation counts in the rendered result list', () => {
     });
     const mounted = render(<EmailList />);
     expect(mounted.container.querySelectorAll('[data-result-thread]')).toHaveLength(25);
-    expect(mounted.container.textContent).toContain('31 results');
+    expect(mounted.container.textContent).not.toContain('31 results');
     expect(mounted.container.textContent?.match(/1–25 of 31/g)).toHaveLength(2);
 
     Object.assign(store, { searchPage: 1, searchResults: matchingMessages.slice(25), searchHasMore: false });
     mounted.rerender(<EmailList />);
 
     expect(mounted.container.querySelectorAll('[data-result-thread]')).toHaveLength(6);
-    expect(mounted.container.textContent).toContain('31 results');
+    expect(mounted.container.textContent).not.toContain('31 results');
     expect(mounted.container.textContent?.match(/26–31 of 31/g)).toHaveLength(2);
     expect(mounted.container.textContent).not.toContain('26–33');
     expect([...mounted.container.querySelectorAll<HTMLButtonElement>('button[aria-label="Older"]')].every((button) => button.disabled)).toBe(true);
@@ -89,14 +91,16 @@ describe('conversation counts in the rendered result list', () => {
     expect(mounted.container.textContent?.match(/26–31 of 31/g)).toHaveLength(2);
   });
 
-  it('counts All Inboxes pages in account-scoped conversations', () => {
-    Object.assign(store, {
-      selectedFolderId: null, selectedVirtualFolder: 'virtual-unified',
-      emails: matchingMessages.slice(25), emailsPage: 1, emailsTotal: 106,
-    });
+  // Breaks: page 2 says "26–33 of 31" (messages over conversations), or the two
+  // inboxes number the same page differently.
+  it.each([
+    { label: 'Inbox', view: {} },
+    { label: 'All Inboxes', view: { selectedFolderId: null, selectedVirtualFolder: 'virtual-unified' } },
+  ])('counts $label pages in conversations, by the same page size', ({ view }) => {
+    Object.assign(store, { ...view, emails: matchingMessages.slice(25), emailsPage: 1, emailsTotal: 31 });
     const mounted = render(<EmailList />);
     expect(mounted.container.querySelectorAll('[data-result-thread]')).toHaveLength(6);
-    expect(mounted.container.textContent?.match(/101–106 of 106/g)).toHaveLength(2);
+    expect(mounted.container.textContent?.match(/26–31 of 31/g)).toHaveLength(2);
   });
 
   it('keeps a hidden unread conversation out of the current search count and total', () => {
@@ -106,7 +110,7 @@ describe('conversation counts in the rendered result list', () => {
     });
     const mounted = render(<EmailList />);
     expect(mounted.container.querySelectorAll('[data-result-thread]')).toHaveLength(24);
-    expect(mounted.container.textContent).toContain('30 results');
+    expect(mounted.container.textContent).not.toContain('30 results');
     expect(mounted.container.textContent?.match(/1–24 of 30/g)).toHaveLength(2);
   });
 
@@ -118,7 +122,7 @@ describe('conversation counts in the rendered result list', () => {
     const mounted = render(<EmailList />);
     expect(mounted.container.querySelectorAll('[data-result-thread]')).toHaveLength(2);
     expect(mounted.container.textContent?.match(/1–2 of 2/g)).toHaveLength(2);
-    expect(mounted.container.textContent).toContain('2 results');
+    expect(mounted.container.textContent).not.toContain('2 results');
   });
 
   it('counts empty stored thread IDs using each message ID, matching storage fallback', () => {

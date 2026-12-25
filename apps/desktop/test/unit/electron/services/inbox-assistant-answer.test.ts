@@ -342,12 +342,13 @@ describe('Inbox Agent search plans that leave out what the question did not need
 });
 
 describe('Inbox Agent grounded-fact verification', () => {
-  // Breaks: a local-time claim is checked against the UTC header only, so a right local date is rejected or a wrong one kept.
+  // Breaks: a local-time claim is checked against the UTC header, so a right local date is rejected or a wrong one kept.
   it('validates a host-local date and time across the previous UTC day using the exact trusted header', () => {
     const source = makeSource({ date: Date.UTC(2026, 9, 22, 18, 45) / 1000, dateTimeZone: 'Asia/Kolkata',
       text: 'Planning review invitation. Fee INR 12,000. GST 18%.' });
     const local = 'Local date/time (Asia/Kolkata): 2026-10-23T00:15:00+05:30';
-    expect(inboxAssistantEvidenceText(source)).toContain('Date: 2026-10-22T18:45:00.000Z');
+    // The UTC twin is not shown: a model repeated it as local time and it checked out.
+    expect(inboxAssistantEvidenceText(source)).not.toContain('2026-10-22');
     expect(inboxAssistantEvidenceText(source)).toContain(local);
     const result = verify([
       { text: 'The invitation was received on 2026-10-23 at 00:15; the fee is INR 12,000 with GST 18%.', sourceIds: ['S1'], quotes: [
@@ -356,6 +357,7 @@ describe('Inbox Agent grounded-fact verification', () => {
       fact('The invitation was received on 2026-10-24 at 00:15.', 'S1', local),
       fact('The invitation was received on 2026-10-23 at 00:00.', 'S1', local),
       fact('The invitation was received on 2026-10-23 at 00:16.', 'S1', local),
+      fact('The invitation was received on 2026-10-22 at 18:45.', 'S1', local),
       fact('The invitation was received at 2026-10-23T00:15:00+04:30.', 'S1', local),
       { text: 'The invitation was received on 2026-10-23 at 00:15; the fee is INR 12,001.', sourceIds: ['S1'], quotes: [
         { sourceId: 'S1', text: local }, { sourceId: 'S1', text: source.text },

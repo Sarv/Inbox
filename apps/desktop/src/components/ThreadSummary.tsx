@@ -1,4 +1,6 @@
 import type { EmailRecord } from '@sarvinbox/core';
+import { errorDiagnostic } from '@sarvinbox/core/error-diagnostic';
+import { createLogger } from '@sarvinbox/core/logger';
 import { Sparkles, ChevronDown, ChevronUp, Loader2, RefreshCw, CheckCircle, Users } from 'lucide-react';
 import { useState, useEffect } from 'react';
 
@@ -6,8 +8,12 @@ import { generateThreadSummary as generateThreadSummaryFallback, isThreadSummari
 
 import { chatMessagesFromThread, toEpochSeconds } from './email-detail/chat-message-adapter';
 
+const log = createLogger('ThreadSummary');
+
 /** The job this component needs done; any extension may declare it. */
 const CAPABILITY_THREAD_SUMMARIZE = 'thread.summarize';
+
+const SUMMARY_FAILED = 'The summary could not be written. Try again.';
 
 
 interface ThreadSummaryProps {
@@ -22,7 +28,12 @@ interface ThreadSummaryProps {
   accountId?: string | null;
 }
 
-export function ThreadSummary({ threadId, emails, accountId }: ThreadSummaryProps) {
+/** One conversation, one instance: a summary still being written when the reader moves on must not appear on the next conversation. */
+export function ThreadSummary(props: ThreadSummaryProps) {
+  return <ConversationSummary key={`${props.accountId ?? ''}\n${props.threadId}`} {...props} />;
+}
+
+function ConversationSummary({ threadId, emails, accountId }: ThreadSummaryProps) {
   const ownerAccountId = accountId ?? undefined;
   const [summary, setSummary] = useState<ThreadSummaryType | null>(null);
   const [loading, setLoading] = useState(false);
@@ -59,7 +70,7 @@ export function ThreadSummary({ threadId, emails, accountId }: ThreadSummaryProp
           // Stale or missing cache — don't auto-generate, user will click "Summarize"
         }
       } catch (error) {
-        console.error('[ThreadSummary] Failed to load cached summary:', error);
+        log.error('failed to load the cached summary', errorDiagnostic(error));
       }
     };
 
@@ -120,7 +131,7 @@ export function ThreadSummary({ threadId, emails, accountId }: ThreadSummaryProp
           confidence?: number;
         }>(CAPABILITY_THREAD_SUMMARIZE, emailsForSummary);
         if (invoked.success && invoked.data?.served) {
-          console.log(`[ThreadSummary] Summarized by extension '${invoked.data.extensionId}'`);
+          log.info(`summarised by extension '${invoked.data.extensionId}'`);
           const value = invoked.data.value;
           result = {
             summary: value?.summary || '',
@@ -130,12 +141,11 @@ export function ThreadSummary({ threadId, emails, accountId }: ThreadSummaryProp
           };
         }
       } catch (extError) {
-        console.warn('[ThreadSummary] Capability call failed, using fallback:', extError);
+        log.warn('capability call failed, using the built-in summary', errorDiagnostic(extError));
       }
 
       // Fallback to inline implementation if extension didn't work
       if (!result) {
-        console.log('[ThreadSummary] Using fallback summarization');
         result = await generateThreadSummaryFallback(emailsForSummary);
       }
 
@@ -143,7 +153,7 @@ export function ThreadSummary({ threadId, emails, accountId }: ThreadSummaryProp
         setSummary(result);
         setExpanded(true);
 
-        // Cache the summary
+        // Not kept is not failed: the summary is on screen, and asked for again next time.
         const lastEmail = emails[emails.length - 1];
         await window.electronAPI.ai.saveThreadSummary({
           threadId,
@@ -154,13 +164,13 @@ export function ThreadSummary({ threadId, emails, accountId }: ThreadSummaryProp
           emailCount: emails.length,
           processedAt: Math.floor(Date.now() / 1000),
           modelUsed: getDefaultProvider()?.model || 'unknown',
-        }, ownerAccountId);
+        }, ownerAccountId).catch((error: unknown) => log.warn('the summary was not kept', errorDiagnostic(error)));
       } else {
-        setError('Failed to generate summary');
+        setError(SUMMARY_FAILED);
       }
     } catch (error) {
-      console.error('[ThreadSummary] Failed to generate:', error);
-      setError('Failed to generate summary');
+      log.error('failed to generate', errorDiagnostic(error));
+      setError(SUMMARY_FAILED);
     } finally {
       setLoading(false);
     }
@@ -183,7 +193,7 @@ export function ThreadSummary({ threadId, emails, accountId }: ThreadSummaryProp
           Summarize Conversation
         </button>
         {error && (
-          <span className="text-xs text-destructive">{error}</span>
+          <span role="alert" className="text-xs text-destructive">{error}</span>
         )}
       </div>
     );
@@ -247,14 +257,17 @@ export function ThreadSummary({ threadId, emails, accountId }: ThreadSummaryProp
           )}
 
           {/* Refresh button */}
-          <button
-            onClick={generateSummary}
-            disabled={loading}
-            className="text-xs text-muted-foreground hover:text-foreground flex items-center gap-1"
-          >
-            <RefreshCw className={`h-3 w-3 ${loading ? 'animate-spin' : ''}`} />
-            Regenerate
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              onClick={generateSummary}
+              disabled={loading}
+              className="text-xs text-muted-foreground hover:text-foreground flex items-center gap-1"
+            >
+              <RefreshCw className={`h-3 w-3 ${loading ? 'animate-spin' : ''}`} />
+              Regenerate
+            </button>
+            {error && <span role="alert" className="text-xs text-destructive">{error} The summary above is the earlier one.</span>}
+          </div>
         </div>
       )}
     </div>

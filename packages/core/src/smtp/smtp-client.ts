@@ -3,7 +3,7 @@
 import nodemailer from 'nodemailer';
 import type { Transporter } from 'nodemailer';
 
-import type { OutgoingMimeTransform, SMTPConfig, SendEmailOptions, SendResult } from '../types/smtp';
+import type { OutgoingMimeTransform, SMTPConfig, SendEmailOptions, SendHooks, SendResult } from '../types/smtp';
 import {
   PLAINTEXT_NOT_ALLOWED,
   PLAINTEXT_NOT_ALLOWED_MESSAGE,
@@ -11,15 +11,18 @@ import {
   resolveConnectionSecurity,
   starttlsUnavailableMessage,
 } from '../utils/connection-security';
-import { failureCause } from '../utils/error-diagnostic';
+import { errorDiagnostic, failureCause } from '../utils/error-diagnostic';
+import { replyHeaders } from '../utils/id';
+import { messageIdForLog } from '../utils/log-text';
 import { createLogger } from '../utils/logger';
 import { CERTIFICATE_UNTRUSTED, certificateUntrustedMessage, resolveTlsOptions, untrustedCertificateCode } from '../utils/tls';
-import { isValidEmail, extractEmailAddress } from '../utils/validators';
 
 const logger = createLogger('SMTPClient');
 
-import { NO_EXTERNAL_CONTENT, UNSENDABLE_PART_MESSAGE, composeMime, outgoingPartProblem } from './outgoing-mime';
-import { isStarttlsRefusedError, isTransientSendError } from './smtp-errors';
+import { serverSizeListener } from './message-size';
+import { NO_EXTERNAL_CONTENT, UNSENDABLE_PART_MESSAGE, composeMime, outgoingPartProblem, withPicturesAsParts } from './outgoing-mime';
+import { readRecipients, type OutgoingRecipient } from './recipients';
+import { NO_CONNECTION_FAILURE, isNoConnectionError, isStarttlsRefusedError, isTransientSendError } from './smtp-errors';
 
 /**
  * Extract the bare email address from a "Display Name <addr@host>" string (or
@@ -41,13 +44,21 @@ function bareAddress(from: string): string {
   return from.trim();
 }
 
+/** The domain an address belongs to, for the ids of a message sent from it. */
+const domainOf = (address: string): string => bareAddress(address).split('@')[1] || 'sarvinbox.local';
+
+/** An address as nodemailer hands it to the server, and names it when it is refused: the domain in lower case. */
+function asOnTheWire(address: string): string {
+  const at = address.lastIndexOf('@');
+  return address.slice(0, at) + address.slice(at).toLowerCase();
+}
+
 /**
  * Generate a stable RFC-5322 Message-ID we control, so the exact same value
  * lands in the transmitted message AND in the Sent-folder copy we APPEND.
  */
-function generateMessageId(fromAddress: string): string {
-  const domain = bareAddress(fromAddress).split('@')[1] || 'sarvinbox.local';
-  return `<${Date.now()}.${Math.random().toString(36).slice(2, 12)}@${domain}>`;
+export function generateMessageId(fromAddress: string): string {
+  return `<${Date.now()}.${Math.random().toString(36).slice(2, 12)}@${domainOf(fromAddress)}>`;
 }
 
 /**
@@ -86,8 +97,11 @@ function withStarttlsMessage(error: Error, host: string): Error {
  * SMTP client for sending emails
  */
 export class SMTPClient {
+  /** Of the connection {@link connect} verified; a send gets one of its own ({@link transportTo}). */
   private transporter: Transporter | null = null;
+  private transportOptions: Record<string, unknown> | null = null;
   private config: SMTPConfig | null = null;
+  private sizeLimit: number | null = null;
 
   /**
    * Connect to SMTP server
@@ -121,6 +135,7 @@ export class SMTPClient {
     }
 
     this.config = config;
+    this.sizeLimit = null;
 
     const auth = config.authMethod === 'oauth2'
       ? (() => {
@@ -138,7 +153,7 @@ export class SMTPClient {
           pass: config.password,
         };
 
-    this.transporter = nodemailer.createTransport({
+    this.transportOptions = {
       host: config.host,
       port: config.port,
       // Connection security (resolveConnectionSecurity, CASA M-5): implicit TLS
@@ -154,11 +169,8 @@ export class SMTPClient {
       // accepts exactly its approved certificate (see resolveTlsOptions).
       // nodemailer opens a fresh session per send, each with these options.
       tls: tlsOptions,
-      // Never read a file or fetch a URL for a message part (CASA 3.1.4). We
-      // only ever hand it prebuilt bytes, so this is the backstop: nodemailer
-      // forces these onto every message this transport sends.
-      ...NO_EXTERNAL_CONTENT,
-    });
+    };
+    this.transporter = this.transportTo(this.transportOptions);
 
     // Verify connection
     try {
@@ -181,9 +193,28 @@ export class SMTPClient {
           certificateFailure: certificateCode,
         });
       }
-      logger.error('[SMTPClient] Connection failed:', error);
+      logger.error('[SMTPClient] Connection failed:', errorDiagnostic(error));
       throw error;
     }
+  }
+
+  /**
+   * A way to the server `options` name. nodemailer opens a session per send
+   * either way; a transport per send as well is what tells two messages that go
+   * out at the same moment apart when one of them has been handed over.
+   */
+  private transportTo(options: Record<string, unknown>, onHandedOver?: () => void): Transporter {
+    return nodemailer.createTransport({
+      ...options,
+      // Only how large a message this server takes, and that the message is out,
+      // is read from what it says; nothing of the conversation is kept or logged.
+      transactionLog: true,
+      logger: serverSizeListener((bytes) => { this.sizeLimit = bytes; }, onHandedOver),
+      // Never read a file or fetch a URL for a message part (CASA 3.1.4). We
+      // only ever hand it prebuilt bytes, so this is the backstop: nodemailer
+      // forces these onto every message this transport sends.
+      ...NO_EXTERNAL_CONTENT,
+    } as Parameters<typeof nodemailer.createTransport>[0]);
   }
 
   /**
@@ -205,6 +236,11 @@ export class SMTPClient {
     return this.transporter !== null;
   }
 
+  /** The largest message the server takes, in bytes; null when it named no limit (or was not reached yet). */
+  maxMessageBytes(): number | null {
+    return this.sizeLimit;
+  }
+
   /**
    * The config this client last connected with (null until connected). Exposed so
    * the send path can reconnect with a freshly-refreshed OAuth token after a
@@ -218,9 +254,11 @@ export class SMTPClient {
   /**
    * Send an email. `transformMime`, when given, rewrites the built MIME before
    * it is submitted (PGP lives in the main process, so core never loads it).
+   * `senderName` is what recipients see beside the address in From. It comes
+   * from the caller's own settings, never from the message to send.
    */
-  async sendEmail(options: SendEmailOptions, transformMime?: OutgoingMimeTransform): Promise<SendResult> {
-    if (!this.transporter || !this.config) {
+  async sendEmail(options: SendEmailOptions, transformMime?: OutgoingMimeTransform, senderName?: string | null, hooks: SendHooks = {}): Promise<SendResult> {
+    if (!this.transporter || !this.transportOptions || !this.config) {
       // Not connected is transient: the outbox should hold this and retry once
       // the renderer re-establishes the SMTP connection.
       return {
@@ -234,18 +272,10 @@ export class SMTPClient {
     // Validate every recipient address before handing off to nodemailer. A
     // malformed/injected recipient is a permanent (non-transient) error — retrying
     // it in the outbox would just fail forever — so fail fast and clearly.
-    const allRecipients = [
-      ...options.to,
-      ...(options.cc ?? []),
-      ...(options.bcc ?? []),
-    ];
-    if (allRecipients.length === 0) {
-      return { success: false, error: 'No recipients specified', transient: false, failure: 'no-recipients' };
-    }
-    // Validate the ADDRESS part — recipients legitimately carry a display name
-    // ("Accounts Sarv <accounts@sarv.com>"), which nodemailer sends fine but the
-    // bare-email check would otherwise reject as an invalid recipient.
-    const invalid = allRecipients.filter((addr) => !isValidEmail(extractEmailAddress(addr)));
+    const to = readRecipients(options.to);
+    const cc = readRecipients(options.cc ?? []);
+    const bcc = readRecipients(options.bcc ?? []);
+    const invalid = [...to.invalid, ...cc.invalid, ...bcc.invalid];
     if (invalid.length > 0) {
       return {
         success: false,
@@ -253,6 +283,16 @@ export class SMTPClient {
         transient: false,
         failure: 'invalid-recipient',
       };
+    }
+    // Everybody the message goes to, as bare addresses. Only those still
+    // without it, for one the server took for the others before.
+    const onlyTo = options.queued?.onlyTo;
+    const addressesOf = (people: OutgoingRecipient[]) => people.map((person) => person.address).filter((address) => !onlyTo || onlyTo.includes(address));
+    const shown = addressesOf([...to.recipients, ...cc.recipients]);
+    const inBcc = addressesOf(bcc.recipients);
+    const envelopeRecipients = [...shown, ...inBcc];
+    if (envelopeRecipients.length === 0) {
+      return { success: false, error: 'No recipients specified', transient: false, failure: 'no-recipients' };
     }
 
     // Every part must be plain content: a part that names a file or a URL is
@@ -266,6 +306,9 @@ export class SMTPClient {
       return { success: false, error: UNSENDABLE_PART_MESSAGE, transient: false, failure: 'unsendable-part' };
     }
 
+    // Whose session this is, fixed now: a reconnect while the message is built replaces it.
+    const { transportOptions } = this;
+    let handedOver = false;
     try {
       // Counts only: a recipient's display name survives the release log's
       // address redaction, and names the people the user writes to.
@@ -277,8 +320,10 @@ export class SMTPClient {
       const fromHeader = options.from || this.config.from || this.config.username;
       // Stamp our OWN Message-ID so the transmitted message and the Sent-folder
       // copy we later APPEND carry the identical id (dedupe + reconcile depend
-      // on it). MailComposer would otherwise generate one we can't predict.
-      const messageId = generateMessageId(fromHeader);
+      // on it). MailComposer would otherwise generate one we can't predict. A
+      // message from the Outbox has had its own since it was put there, so a
+      // second attempt is the same message.
+      const messageId = options.queued?.messageId || generateMessageId(fromHeader);
 
       // Build the message ONCE with MailComposer, then submit that exact MIME to
       // SMTP and reuse the same bytes for the Sent APPEND — no second build, no
@@ -286,67 +331,95 @@ export class SMTPClient {
       // never be transmitted or saved to Sent); Bcc recipients are delivered via
       // the explicit SMTP envelope below.
       const composerOptions: Record<string, unknown> = {
-        from: fromHeader,
-        to: options.to.join(', '),
+        // The mail library writes the name (quoted or encoded as it needs); the
+        // address alone is used everywhere else, the envelope included.
+        from: senderName ? { name: senderName, address: bareAddress(fromHeader) } : fromHeader,
         subject: options.subject,
         messageId,
-        date: new Date(),
+        date: new Date(options.queued?.dateMs ?? Date.now()),
       };
-      // Read receipt (MDN): ask the recipient's client to notify this sender.
-      if (options.requestReadReceipt) {
-        composerOptions.headers = { 'Disposition-Notification-To': fromHeader };
-      }
-      if (options.cc && options.cc.length > 0) composerOptions.cc = options.cc.join(', ');
-      if (options.htmlBody) composerOptions.html = options.htmlBody;
+      const headers = {
+        // Read receipt (MDN): ask the recipient's client to notify this sender.
+        ...(options.requestReadReceipt ? { 'Disposition-Notification-To': fromHeader } : {}),
+        // RFC 3834: an answer no person sent says so, or the other side's
+        // automatic answers and ours answer each other for ever.
+        ...(options.automatic ? { 'Auto-Submitted': 'auto-replied' } : {}),
+      };
+      if (Object.keys(headers).length > 0) composerOptions.headers = headers;
+      if (to.recipients.length > 0) composerOptions.to = to.recipients;
+      if (cc.recipients.length > 0) composerOptions.cc = cc.recipients;
+      const { html, pictures } = withPicturesAsParts(options.htmlBody ?? '', domainOf(fromHeader));
+      if (html) composerOptions.html = html;
       if (options.body) composerOptions.text = options.body;
-      if (options.inReplyTo) {
-        composerOptions.inReplyTo = options.inReplyTo;
-        composerOptions.references = options.references?.join(' ') || options.inReplyTo;
-      }
-      if (options.attachments && options.attachments.length > 0) {
-        composerOptions.attachments = options.attachments.map((att) => ({
-          filename: att.filename,
-          content: att.content,
-          contentType: att.contentType,
-          encoding: att.encoding as BufferEncoding | undefined,
-        }));
-      }
+      if (options.inReplyTo) Object.assign(composerOptions, replyHeaders(options.inReplyTo, options.references ?? []));
+      const files = (options.attachments ?? []).map((att) => ({
+        filename: att.filename,
+        content: att.content,
+        contentType: att.contentType,
+        encoding: att.encoding as BufferEncoding | undefined,
+      }));
+      if (files.length + pictures.length > 0) composerOptions.attachments = [...pictures, ...files];
 
       const builtMessage = await composeMime(composerOptions as any);
-      const envelopeRecipients = [...options.to, ...(options.cc ?? []), ...(options.bcc ?? [])];
       const rawMessage = transformMime
-        ? await transformMime(builtMessage, { fromHeader, recipients: envelopeRecipients })
+        ? await transformMime(builtMessage, { fromHeader, recipients: envelopeRecipients, hiddenRecipients: inBcc.filter((address) => !shown.includes(address)) })
         : builtMessage;
 
       // Deliver the prebuilt MIME. The explicit envelope carries every recipient
       // (to + cc + bcc) so Bcc still gets the mail even though its header isn't
       // in the message body.
-      const result = await this.transporter.sendMail({
+      const result = await this.transportTo(transportOptions, () => {
+        if (handedOver) return;
+        handedOver = true;
+        try {
+          hooks.onHandedOver?.();
+        } catch (error) {
+          // Thrown into nodemailer's stream it would end the app.
+          logger.warn('[SMTPClient] Could not note that a message was handed over:', errorDiagnostic(error));
+        }
+      }).sendMail({
         envelope: {
           // Envelope sender = the AUTHENTICATED account (not the alias header
           // From) so alias sends pass SPF / server MAIL-FROM checks.
           from: bareAddress(this.config.username || fromHeader),
           to: envelopeRecipients,
+          // Said before the message goes: a server refuses one that is too large
+          // here, not after the whole of it was uploaded.
+          size: rawMessage.length,
         },
         raw: rawMessage,
       });
 
-      logger.info('[SMTPClient] Email sent, messageId:', messageId, '(smtp:', result.messageId, ')');
+      logger.info('[SMTPClient] Email sent, messageId:', messageIdForLog(messageId), '(smtp:', messageIdForLog(result.messageId), ')');
+      // The server may take a message for some recipients and refuse others: a
+      // success for nodemailer, with those left out of it.
+      const turnedAway = new Set((result.rejected ?? []).map((person: string | { address: string }) => asOnTheWire(typeof person === 'string' ? person : person.address)));
+      // As the user wrote them, and each once, however often it is on the message.
+      const refused = envelopeRecipients.filter((address) => turnedAway.delete(asOnTheWire(address)));
+      if (refused.length > 0) logger.warn(`[SMTPClient] The server refused ${refused.length} of ${envelopeRecipients.length} recipient(s)`);
 
       return {
         success: true,
         messageId,
         rawMessage: rawMessage.toString('utf-8'),
+        ...(refused.length > 0 ? { refused } : {}),
       };
     } catch (error) {
-      const transient = isTransientSendError(error);
+      // No connection at all: nothing was sent, so the outbox tries again
+      // without counting this try.
+      const unreached = isNoConnectionError(error);
       const failure = failureCause(error);
       // The kind of failure and the server's reply CODE, never the error: its
       // message (and nodemailer's `response`) quotes the server's reply, which
       // names the rejected recipient.
       const responseCode = (error as { responseCode?: unknown } | null)?.responseCode;
+      const rejected = (error as { rejected?: string[] } | null)?.rejected;
       const reply = typeof responseCode === 'number' && Number.isInteger(responseCode) ? responseCode : 'none';
-      logger.error(`[SMTPClient] Failed to send email (${failure}, reply code ${reply}, transient=${transient})`);
+      // The server has the whole message and never answered: it may deliver it.
+      // Its answer, a refusal with a code, is what says that it did not take it.
+      const maybeSent = handedOver && reply === 'none';
+      const transient = !maybeSent && (unreached || isTransientSendError(error));
+      logger.error(`[SMTPClient] Failed to send email (${failure}, reply code ${reply}, transient=${transient}${maybeSent ? ', the server has the message and did not answer' : ''})`);
       return {
         success: false,
         // nodemailer opens a fresh session per send, so a STARTTLS refusal can
@@ -356,9 +429,11 @@ export class SMTPClient {
           ? starttlsRefusalText(error, this.config.host)
           : (error as Error).message,
         transient,
-        failure,
+        ...(maybeSent ? { maybeSent } : {}),
+        failure: unreached ? NO_CONNECTION_FAILURE : failure,
         // For the caller to word for the user (SendResult.cause): `error` is raw.
         cause: error,
+        ...(rejected?.length ? { refused: rejected } : {}),
       };
     }
   }

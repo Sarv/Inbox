@@ -3,20 +3,21 @@
  * Enables loose coupling between pipeline components
  */
 
+import { isOwnMailFolder } from '../config/folder-mapping';
+import type { EmailRecord } from '../types/models';
 import { logger } from '../utils/logger';
 
 import type { PipelineEvent, EventHandler, Unsubscribe } from './types';
 
 /**
- * Type-safe event bus for pipeline communication
+ * Type-safe event bus for pipeline communication.
+ *
+ * It passes an event on and keeps nothing: `email:synced` carries the whole mail,
+ * and the last 1,000 events used to stay in memory for nobody to read.
  */
 export class EventBus {
   private handlers: Map<string, Set<EventHandler>> = new Map();
   private allHandlers: Set<EventHandler> = new Set();
-  // Circular buffer for event history (avoids O(n) shift() operations)
-  private eventHistory: PipelineEvent[] = [];
-  private historyWriteIndex: number = 0;
-  private maxHistorySize: number = 1000;
   private paused: boolean = false;
   private pendingEvents: PipelineEvent[] = [];
 
@@ -80,9 +81,6 @@ export class EventBus {
       (event as any).timestamp = Date.now();
     }
 
-    // Store in history
-    this.addToHistory(event);
-
     // If paused, queue the event
     if (this.paused) {
       this.pendingEvents.push(event);
@@ -101,9 +99,6 @@ export class EventBus {
     if (!('timestamp' in event)) {
       (event as any).timestamp = Date.now();
     }
-
-    // Store in history
-    this.addToHistory(event);
 
     // If paused, queue the event
     if (this.paused) {
@@ -177,20 +172,6 @@ export class EventBus {
   }
 
   /**
-   * Add event to history using circular buffer (O(1) instead of O(n) shift)
-   */
-  private addToHistory(event: PipelineEvent): void {
-    if (this.eventHistory.length < this.maxHistorySize) {
-      // Still filling the buffer
-      this.eventHistory.push(event);
-    } else {
-      // Buffer is full, overwrite oldest entry
-      this.eventHistory[this.historyWriteIndex] = event;
-    }
-    this.historyWriteIndex = (this.historyWriteIndex + 1) % this.maxHistorySize;
-  }
-
-  /**
    * Pause event emission (events will be queued)
    */
   pause(): void {
@@ -210,47 +191,11 @@ export class EventBus {
   }
 
   /**
-   * Get event history (reads from circular buffer in correct order)
-   * @param eventType Optional filter by event type
-   * @param limit Maximum events to return
-   */
-  getHistory(eventType?: string, limit: number = 100): PipelineEvent[] {
-    // Reconstruct events in chronological order from circular buffer
-    const len = this.eventHistory.length;
-    if (len === 0) return [];
-
-    let events: PipelineEvent[];
-    if (len < this.maxHistorySize) {
-      // Buffer not yet full, events are in order
-      events = [...this.eventHistory];
-    } else {
-      // Buffer is full, need to read from writeIndex onwards (oldest first)
-      events = [
-        ...this.eventHistory.slice(this.historyWriteIndex),
-        ...this.eventHistory.slice(0, this.historyWriteIndex),
-      ];
-    }
-
-    if (eventType) {
-      events = events.filter((e) => e.type === eventType);
-    }
-    return events.slice(-limit);
-  }
-
-  /**
    * Clear all handlers
    */
   clear(): void {
     this.handlers.clear();
     this.allHandlers.clear();
-  }
-
-  /**
-   * Clear event history
-   */
-  clearHistory(): void {
-    this.eventHistory = [];
-    this.historyWriteIndex = 0;
   }
 
   /**
@@ -302,6 +247,15 @@ export const createEvent = {
     email,
     folder,
     isNew,
+    timestamp: Date.now(),
+  }),
+
+  /** See {@link EmailSentCopyEvent}. Headers only, like mail that has just arrived. */
+  emailSentCopy: (email: EmailRecord, folder: string): PipelineEvent => ({
+    type: 'email:sent-copy',
+    email: { ...email, rawBody: '', cleanBody: '' },
+    // An extension tells sent mail by the folder's name, and `Gesendet` is not one it knows.
+    folder: isOwnMailFolder({ path: folder, name: folder }) ? folder : 'Sent',
     timestamp: Date.now(),
   }),
 

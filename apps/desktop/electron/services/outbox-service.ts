@@ -12,7 +12,12 @@
  *  - after a successful smtp:connect / smtp:connectFor (see smtp-handlers)
  *  - on a one-shot timer armed for the EARLIEST due time, so a send scheduled
  *    for 13:08 leaves at 13:08 and not up to a minute later
- *  - on a periodic timer, as a backstop for retries whose backoff has elapsed
+ *  - on a periodic timer, as a backstop for retries whose backoff has elapsed,
+ *    running from start-up on, whether or not a mailbox is open yet
+ *
+ * A send that waits because its server could not be reached is made due again
+ * by a sending connection that opens, by the network coming back, and by the
+ * account's incoming mail coming back ({@link wakeOutboxOf}).
  *
  * The timers serve EVERY open account's outbox, not only the active one's. A
  * reply sent from account B while A is active (All Inboxes) and scheduled for
@@ -27,15 +32,22 @@ import {
   accountLogLabel,
   errorDiagnostic,
   failureCause,
+  gotNoAnswer,
+  isNoConnectionError,
   SendQueue,
   nextDrainDelayMs,
   type SendFn,
   type AppendSentFn,
   type IEmailStorage,
+  type SendEmailOptions,
   createLogger,
 } from '@sarvinbox/core';
+import { net } from 'electron';
 
-import { getStorage, getSmtpClient, getStorageFor, getSmtpClientFor, getMainWindow, getAccountIdForStorage, getAllAccountRuntimes, getCurrentAccountId } from '../shared';
+import { getStorage, getSmtpClient, getStorageFor, getSmtpClientFor, getMainWindow, getAccountIdForStorage, getAllAccountRuntimes, getCurrentAccountId, sendToWindow } from '../shared';
+
+import { notifySendGivenUp, notifySendMaybeSent, notifySendPartlyRefused } from './outbox-notice';
+
 const logger = createLogger('outbox-service');
 
 /**
@@ -48,8 +60,13 @@ const logger = createLogger('outbox-service');
  * renderer and forgets the clock.
  */
 export function notifyOutboxChanged(): void {
-  try { getMainWindow()?.webContents.send('outbox:changed'); } catch { /* window gone */ }
+  tellWindow();
   armOutboxWakeup();
+}
+
+/** The window only: for a send that starts, which moves no due time. */
+function tellWindow(): void {
+  try { getMainWindow()?.webContents.send('outbox:changed'); } catch { /* window gone */ }
 }
 
 const OUTBOX_DRAIN_INTERVAL_MS = 60_000;
@@ -57,6 +74,8 @@ const OUTBOX_DRAIN_INTERVAL_MS = 60_000;
 const CONNECT_RETRY_MAX_MS = 15 * 60_000;
 
 let drainTimer: NodeJS.Timeout | null = null;
+/** The network was down when the periodic drain last looked. */
+let wasOffline = false;
 let wakeupTimer: NodeJS.Timeout | null = null;
 
 /** One open account's outbox: whose it is, and its database. */
@@ -85,6 +104,11 @@ export function openOutboxes(): OpenOutbox[] {
   return list;
 }
 
+/** The window was closed: a message it was still sending is told of through the system from now on. */
+export function noteOutboxWindowGone(): void {
+  for (const { storage } of openOutboxes()) queuesByStorage.get(storage)?.windowGone();
+}
+
 /** Whether `accountId`'s sending connection is up (null: the start-up slot's). */
 export function isSendingConnected(accountId: string | null): boolean {
   return (accountId ? getSmtpClientFor(accountId) : getSmtpClient())?.isConnected() ?? false;
@@ -110,6 +134,17 @@ async function drainInBackground(reason: string): Promise<void> {
   }));
   if (moved.some(Boolean)) notifyOutboxChanged();
   else armOutboxWakeup();
+}
+
+/** The backstop's pass. After the network was down, sends that waited for it go first. */
+async function drainPeriodically(): Promise<void> {
+  // The link's state, a hint only: it decides when waiting sends are tried
+  // early, never that a send is not tried.
+  const offline = net?.isOnline?.() === false; // no such API in a headless run
+  const back = wasOffline && !offline;
+  wasOffline = offline;
+  if (back) await Promise.all(openOutboxes().map((outbox) => outboxQueueFor(outbox.storage).wakeUnreached()));
+  await drainInBackground('Periodic');
 }
 
 /**
@@ -186,9 +221,14 @@ function outboxQueueFor(storage: object): SendQueue {
     };
     q.initialize({
       storage: storage as unknown as IEmailStorage,
-      sendFn: (opts) => sendFnRef!(tag(opts)),
+      sendFn: (opts, hooks) => sendFnRef!(tag(opts), hooks),
       appendSentFn: appendSentFnRef ? (raw, mid, opts) => appendSentFnRef!(raw, mid, tag(opts)) : undefined,
       isConnected: () => isSendingConnected(owner()),
+      onGivenUp: notifySendGivenUp,
+      onPartlyRefused: notifySendPartlyRefused,
+      onMaybeSent: notifySendMaybeSent,
+      onAttemptStarted: tellWindow,
+      newMessageId: nameMessageRef ? (opts) => nameMessageRef!(tag(opts)) : undefined,
     });
   }
   return q;
@@ -212,6 +252,8 @@ export function getOutboxQueue(): SendQueue {
  */
 // The injected send function, given to every account's queue as it is wired.
 let sendFnRef: SendFn | null = null;
+// The injected naming of a message put in the Outbox: its Message-ID, from the address it is sent as.
+let nameMessageRef: ((options: SendEmailOptions) => string) | null = null;
 // The injected durable Sent-folder APPEND (uploads the Sent copy after SMTP
 // accepts a message). Kept alongside sendFn so both the active and per-account
 // queues get it. Resolves its target account from the payload's accountId.
@@ -228,7 +270,13 @@ export type ConnectSendingFn = (accountId: string) => Promise<boolean>;
 let connectSendingRef: ConnectSendingFn | null = null;
 
 /** The background connect of one account's sending: one attempt at a time, and a wait after a failure. */
-interface ConnectState { failures: number; retryAt: number; attempt: Promise<void> | null }
+interface ConnectState {
+  failures: number;
+  retryAt: number;
+  attempt: Promise<void> | null;
+  /** The server gave no answer at the last failure: that wait is for the network, not for a changed password. */
+  silent: boolean;
+}
 // Keyed by the account's database, like its queue: it goes when the database does.
 const connectStates = new WeakMap<object, ConnectState>();
 
@@ -245,10 +293,12 @@ async function hasDueWork(storage: IEmailStorage): Promise<boolean> {
 }
 
 /**
- * Connect the sending server of a NON-active account whose outbox has mail
- * due, so it leaves on time. The active account's sending connection belongs
- * to the window (smtp:connect, with its certificate prompt), so it is never
- * opened from here.
+ * Connect the sending server of an account whose outbox has mail due, so it
+ * leaves on time. Also of the account on screen: the window connects that one
+ * only when the account is opened or its incoming mail comes back, so after one
+ * refused sign-in its mail waited until the app was started again. Nothing is
+ * asked from here: an untrusted certificate stays a question for a connect the
+ * user starts.
  *
  * One attempt per account at a time (a second caller waits on the first). After
  * a failure — a transient blip or a refused sign-in alike — the next attempt
@@ -257,17 +307,23 @@ async function hasDueWork(storage: IEmailStorage): Promise<boolean> {
  * Never throws.
  */
 async function connectSendingIfDue(accountId: string, storage: IEmailStorage, force: boolean): Promise<void> {
-  if (!connectSendingRef || accountId === getCurrentAccountId() || isSendingConnected(accountId)) return;
+  if (!connectSendingRef) return;
   let state = connectStates.get(storage);
+  if (isSendingConnected(accountId)) {
+    // Whoever connected it (a new password in Settings): the failures before that no longer count.
+    if (!state?.attempt) connectStates.delete(storage);
+    return;
+  }
   if (!state) {
-    state = { failures: 0, retryAt: 0, attempt: null };
+    state = { failures: 0, retryAt: 0, attempt: null, silent: false };
     connectStates.set(storage, state);
   }
   if (state.attempt) return state.attempt;
   if (!force && Date.now() < state.retryAt) return;
   const connect = connectSendingRef;
   const tracked = state;
-  const failed = (): number => {
+  const failed = (silent = false): number => {
+    tracked.silent = silent;
     tracked.failures += 1;
     const wait = connectRetryDelayMs(tracked.failures);
     tracked.retryAt = Date.now() + wait;
@@ -287,12 +343,14 @@ async function connectSendingIfDue(accountId: string, storage: IEmailStorage, fo
         tracked.failures = 0;
         tracked.retryAt = 0;
         logger.info(`[Outbox] Connected sending for ${accountLogLabel(accountId)}: it has mail due`);
+        // The window shows whether the account on screen can send.
+        if (accountId === getCurrentAccountId()) sendToWindow('smtp:connected', { accountId });
       } else {
         const wait = failed();
         logger.info(`[Outbox] ${accountLogLabel(accountId)} has mail due but no sending set up; next look in ${Math.round(wait / 1000)}s`);
       }
     } catch (e) {
-      const wait = failed();
+      const wait = failed(isNoConnectionError(e) || gotNoAnswer((e as { code?: string } | null)?.code));
       logger.warn(`[Outbox] Could not connect sending for ${accountLogLabel(accountId)} (${failureCause(e)}); next try in ${Math.round(wait / 1000)}s`);
     }
   })().finally(() => { tracked.attempt = null; });
@@ -304,7 +362,7 @@ const recoveredQueues = new WeakSet<SendQueue>();
 
 /**
  * Drain one open outbox: its crash leftovers recovered once, its account's
- * sending connected first when it is another account's with mail due, then
+ * sending connected first when it has mail due and is not connected, then
  * the queue's own drain, whose lock keeps it to one drain of that outbox at a
  * time — whoever else (a send, a reconnect, the calendar RSVP) is draining it.
  */
@@ -346,40 +404,48 @@ export function rebindOutboxStorage(): void {
   wireOutboxQueue();
 }
 
-export function initOutbox(deps: { sendFn: SendFn; appendSentFn?: AppendSentFn; connectSendingFn?: ConnectSendingFn }): void {
+export function initOutbox(deps: { sendFn: SendFn; appendSentFn?: AppendSentFn; connectSendingFn?: ConnectSendingFn; nameMessageFn?: (options: SendEmailOptions) => string }): void {
   sendFnRef = deps.sendFn;
+  nameMessageRef = deps.nameMessageFn ?? null;
   appendSentFnRef = deps.appendSentFn ?? null;
   connectSendingRef = deps.connectSendingFn ?? null;
-  if (!getStorage()) {
-    logger.warn('[Outbox] initOutbox called before storage was ready — skipping');
-    return;
-  }
 
-  wireOutboxQueue();
-
+  // The timer runs even with no mailbox open yet: on the first run after an
+  // install the first account is added later, and its scheduled mail must leave
+  // on time in that same session. A pass with nothing open does nothing.
   if (drainTimer) clearInterval(drainTimer);
-  drainTimer = setInterval(() => { void drainInBackground('Periodic'); }, OUTBOX_DRAIN_INTERVAL_MS);
+  drainTimer = setInterval(() => { void drainPeriodically(); }, OUTBOX_DRAIN_INTERVAL_MS);
   // Don't keep the process alive just for the drain timer.
   drainTimer.unref?.();
+
+  if (!getStorage()) {
+    logger.info('[Outbox] Initialized with no mailbox open yet; its outbox is wired when it opens');
+    return;
+  }
+  wireOutboxQueue();
   armOutboxWakeup();
 
   logger.info('[Outbox] Initialized');
 }
 
 /**
- * Attempt to send everything currently due. Safe to call repeatedly (the queue
- * guards against overlapping drains and no-ops when disconnected).
+ * Send everything currently due, now that the active account's sending is
+ * connected: the sends that waited for its server are due too. Safe to call
+ * repeatedly (the queue guards against overlapping drains and no-ops when
+ * disconnected).
  */
 export async function drainOutbox(): Promise<{ sent: number; queued: number; failed: number }> {
-  const r = await getOutboxQueue().processQueue();
+  const queue = getOutboxQueue();
+  await queue.wakeUnreached();
+  const r = await queue.processQueue();
   notifyOutboxChanged();
   return r;
 }
 
 /**
  * Drain one account's outbox now because the user asked (Retry in the Outbox):
- * that account's sending is connected first when it is another account's,
- * without the wait a failed background connect imposes.
+ * that account's sending is connected first when it is not, without the wait a
+ * failed background connect imposes.
  */
 export async function retryOutboxOf(outbox: OpenOutbox): Promise<{ sent: number; queued: number; failed: number }> {
   const result = await drainOutboxOf(outbox, true);
@@ -389,7 +455,7 @@ export async function retryOutboxOf(outbox: OpenOutbox): Promise<{ sent: number;
 
 /**
  * Drain EVERY open outbox now — "Retry all" in the Outbox, which lists them
- * all — connecting other accounts' sending as {@link retryOutboxOf} does. One
+ * all — connecting their sending as {@link retryOutboxOf} does. One
  * account's failure is logged and does not stop the others. Tells the window once.
  */
 export async function retryEveryOutbox(): Promise<{ sent: number; queued: number; failed: number }> {
@@ -430,10 +496,33 @@ export async function drainOutboxForAccount(accountId: string): Promise<void> {
   try {
     const q = getOutboxQueueForAccount(accountId);
     await q.loadFromStorage();
+    await q.wakeUnreached();
     await q.processQueue();
     notifyOutboxChanged();
   } catch (e) {
     logger.error(`[Outbox] Per-account drain of ${accountLogLabel(accountId)} failed:`, errorDiagnostic(e));
+  }
+}
+
+/**
+ * An account's incoming mail is connected again, so its outgoing server can most
+ * likely be reached too: send now what waited for it. Those messages used to wait
+ * for their own next try, up to 15 minutes, beside a footer that said "Live".
+ * The wait after a REFUSED sign-in stays: reading works, the password for sending
+ * does not, and trying it at every reconnect locks accounts. Never throws.
+ */
+export async function wakeOutboxOf(accountId: string): Promise<void> {
+  try {
+    const outbox = openOutboxes().find((open) => open.accountId === accountId);
+    if (!outbox) return;
+    const state = connectStates.get(outbox.storage);
+    await state?.attempt; // one begun while the server was away tells first how it ended
+    if (state?.silent) state.retryAt = 0;
+    await outboxQueueFor(outbox.storage).wakeUnreached();
+    await drainOutboxOf(outbox);
+    notifyOutboxChanged();
+  } catch (e) {
+    logger.error(`[Outbox] Drain of ${accountLogLabel(accountId)} after its reconnect failed:`, errorDiagnostic(e));
   }
 }
 

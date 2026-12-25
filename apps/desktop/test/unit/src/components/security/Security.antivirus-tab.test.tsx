@@ -2,7 +2,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { Security } from '../../../../../src/components/security/Security';
-import { cleanup, render, settle, type Mounted } from '../../../../helpers/render';
+import { useConfirmStore } from '../../../../../src/store/confirm-service';
+import { act, cleanup, fire, render, settle, typeInto, type Mounted } from '../../../../helpers/render';
 
 // Security's Antivirus tab exists only while the Sarv scanner extension is on.
 // A regression here is a setup screen offered for an extension that is off (a
@@ -87,5 +88,43 @@ describe('Security → Antivirus', () => {
     view.rerender(<Security initialTab="antivirus" tabRequestId={2} />);
     await settle();
     expect(antivirusShown()).toBe(true);
+  });
+});
+
+describe('Security: from one tab to another', () => {
+  // Breaks: in a narrow window the tab a link has opened is outside the bar, and nothing shows where one is.
+  it('scrolls the open tab into sight, also one that comes late', async () => {
+    const shown: Array<string | null> = [];
+    const original = Element.prototype.scrollIntoView;
+    Element.prototype.scrollIntoView = function (this: Element) { shown.push(this.textContent); };
+    try {
+      getInfo.mockResolvedValue({ success: true, data: { enabled: true } });
+      view = render(<Security initialTab="antivirus" />);
+      await settle(); // the tab is there once the extension has answered
+      expect(shown.at(-1)).toBe('Antivirus');
+      fire(view.all('nav[aria-label="Security sections"] button').find((button) => button.textContent === 'Spam') ?? null, 'click');
+      expect(shown.at(-1)).toBe('Spam');
+      expect(view.all('nav [aria-current="page"]').map((button) => button.textContent)).toEqual(['Spam']);
+    } finally { Element.prototype.scrollIntoView = original; }
+  });
+
+  // Breaks: the sender one was about to block is gone with a click on the next tab, without a word.
+  it('asks before it takes a form with typed text away', async () => {
+    getInfo.mockResolvedValue({ success: true, data: { enabled: false } });
+    view = render(<Security initialTab="senders" />);
+    await settle();
+    const tab = (name: string) => fire(view.all('nav[aria-label="Security sections"] button').find((button) => button.textContent === name) ?? null, 'click');
+    const field = () => view.find('input[type="email"], input[placeholder*="@"]') as HTMLInputElement | null;
+    typeInto(field(), 'spam@bad.example');
+    tab('Spam');
+    expect(useConfirmStore.getState().current?.title).toBe('Discard changes?');
+    await act(async () => useConfirmStore.getState().resolve(false));
+    expect(field()?.value).toBe('spam@bad.example');
+    tab('Spam');
+    await act(async () => useConfirmStore.getState().resolve(true));
+    expect(field()?.value).not.toBe('spam@bad.example');
+    useConfirmStore.setState({ current: null });
+    tab('Overview'); // nothing typed: no question
+    expect(useConfirmStore.getState().current).toBeNull();
   });
 });

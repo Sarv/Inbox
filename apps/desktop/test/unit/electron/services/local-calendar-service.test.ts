@@ -10,7 +10,7 @@ vi.mock('../../../../electron/services/core-db', () => ({ getCoreDb: () => { thr
 import { expandLocalEvent } from '../../../../electron/services/local-calendar-recurrence';
 import { LocalCalendarService } from '../../../../electron/services/local-calendar-service';
 import type { LocalCalendarEventInput, LocalCalendarPreferences } from '../../../../src/types/local-calendar';
-import { wallClockToInstant } from '../../../../src/utils/local-calendar';
+import { CHANGED_MEETINGS_LOST, wallClockToInstant } from '../../../../src/utils/local-calendar';
 
 const at = (text: string) => Date.parse(text.endsWith('Z') ? text : `${text}Z`);
 const range = (start = '2026-01-05T00:00', end = '2026-01-10T00:00') => ({ startMs: at(start), endMs: at(end) });
@@ -150,20 +150,10 @@ describe('local recurrence and exceptions', () => {
     const saved = service.saveEvent(event({ startMs: at('1900-01-01T10:00'), endMs: at('1900-01-06T10:00'), recurrence: { frequency: 'monthly', interval: 1 } }));
     expect(expandLocalEvent(saved, range('2026-01-05T00:00', '2026-01-06T00:00'), false, { remaining: 20 }).map(value => value.startMs)).toEqual([at('2026-01-01T10:00')]);
   });
-  it('keeps exceptions intact when rejecting identity-changing series edits, while allowing safe changes', () => {
+  // Changed deliberately (CAL-D5): each of these used to be refused as soon as one meeting had been changed or deleted.
+  it('keeps the meetings changed one by one when only the details of the series change', () => {
     const series = service.saveEvent(event({ recurrence: { frequency: 'daily', interval: 1, count: 3 } }));
     service.saveEvent(event({ id: series.id, scope: 'occurrence', occurrenceStartMs: at('2026-01-06T10:00'), startMs: at('2026-01-06T12:00'), endMs: at('2026-01-06T13:00') }));
-    const before = service.snapshot(range());
-    for (const change of [
-      { startMs: at('2026-01-05T11:00'), endMs: at('2026-01-05T12:00') },
-      { timeZone: 'Asia/Kolkata' },
-      { allDay: true, startDate: '2026-01-05', endDate: '2026-01-06' },
-      { recurrence: { frequency: 'daily' as const, interval: 2, count: 3 } },
-      { recurrence: undefined },
-    ]) {
-      expect(() => service.saveEvent({ ...series, ...change })).toThrow('edited or deleted occurrences');
-      expect(service.snapshot(range())).toEqual(before);
-    }
     service.saveEvent({ ...series, title: 'Updated series', location: 'New room', endMs: at('2026-01-05T11:30') });
     const after = service.snapshot(range()).occurrences;
     expect(after).toHaveLength(3);
@@ -171,6 +161,138 @@ describe('local recurrence and exceptions', () => {
     expect(after[1]!.startMs).toBe(at('2026-01-06T12:00'));
     expect(after[1]!.endMs).toBe(at('2026-01-06T13:00'));
     expect(after[2]!.endMs).toBe(at('2026-01-07T11:30'));
+  });
+});
+
+describe('a series with meetings changed or deleted one by one', () => {
+  const month = range('2026-01-01T00:00', '2026-02-20T00:00');
+  const shown = () => service.snapshot(month).occurrences.map(item => `${new Date(item.startMs).toISOString().slice(5, 16)} ${item.event.title}`);
+  const starts = () => shown().map(text => text.slice(0, 11));
+  const rows = () => (db.prepare('SELECT count(*) AS n FROM local_calendar_events').get() as { n: number }).n;
+  /** Tuesdays 10:00-11:00 from 6 January. The 13th is deleted, the 20th was moved to 15:00 and renamed, the 27th only renamed. */
+  const weekly = (extra: Partial<LocalCalendarEventInput> = {}) => {
+    const series = service.saveEvent(event({ title: 'Weekly', startMs: at('2026-01-06T10:00'), endMs: at('2026-01-06T11:00'), recurrence: { frequency: 'weekly', interval: 1, weekDays: [2] }, ...extra }));
+    service.deleteEvent({ id: series.id, scope: 'occurrence', occurrenceStartMs: at('2026-01-13T10:00') });
+    service.saveEvent(event({ id: series.id, scope: 'occurrence', title: 'Moved', privateNotes: 'Mine', occurrenceStartMs: at('2026-01-20T10:00'), startMs: at('2026-01-20T15:00'), endMs: at('2026-01-20T16:00') }));
+    service.saveEvent(event({ id: series.id, scope: 'occurrence', title: 'Renamed', occurrenceStartMs: at('2026-01-27T10:00'), startMs: at('2026-01-27T10:00'), endMs: at('2026-01-27T10:30') }));
+    return series;
+  };
+
+  // Breaks: a series can only be stopped by deleting it, with all that was ever in it.
+  it('can be ended, and prolonged again', () => {
+    const series = weekly();
+    service.saveEvent({ ...series, recurrence: { ...series.recurrence!, until: '2026-01-25' } });
+    expect(shown()).toEqual(['01-06T10:00 Weekly', '01-20T15:00 Moved']);
+    // The renamed meeting after the end is gone, not hidden: it does not come back as a stray one.
+    expect(rows()).toBe(2);
+    service.saveEvent({ ...series, recurrence: { ...series.recurrence!, until: '2026-02-04' } });
+    expect(shown()).toEqual(['01-06T10:00 Weekly', '01-20T15:00 Moved', '01-27T10:00 Weekly', '02-03T10:00 Weekly']);
+    service.saveEvent({ ...series, recurrence: { ...series.recurrence!, count: 2 } });
+    expect(shown()).toEqual(['01-06T10:00 Weekly']);
+    service.saveEvent({ ...series, recurrence: undefined });
+    expect(shown()).toEqual(['01-06T10:00 Weekly']);
+    expect(rows()).toBe(1);
+  });
+
+  // Breaks: the deleted meeting is back after the series moves to another hour, or a changed one is lost.
+  it('can move to another hour', () => {
+    const series = weekly();
+    service.saveEvent({ ...series, startMs: at('2026-01-06T11:00'), endMs: at('2026-01-06T12:30') });
+    // Moved by hand: stays where the user put it. Only renamed: goes with the series, with its own length.
+    expect(shown()).toEqual(['01-06T11:00 Weekly', '01-20T15:00 Moved', '01-27T11:00 Renamed', '02-03T11:00 Weekly', '02-10T11:00 Weekly', '02-17T11:00 Weekly']);
+    const [, moved, renamed] = service.snapshot(month).occurrences;
+    expect(moved!.event).toMatchObject({ privateNotes: 'Mine', originalStartMs: at('2026-01-20T11:00') });
+    expect(renamed!.endMs).toBe(at('2026-01-27T11:30'));
+    // And it is still one meeting of the series: deleting it leaves no second copy.
+    service.deleteEvent({ id: series.id, scope: 'occurrence', occurrenceStartMs: at('2026-01-20T11:00') });
+    expect(starts()).toEqual(['01-06T11:00', '01-27T11:00', '02-03T11:00', '02-10T11:00', '02-17T11:00']);
+  });
+
+  // Breaks: the meeting deleted on the 13th is back on the 14th.
+  it('can move to another day', () => {
+    const series = weekly();
+    service.saveEvent({ ...series, startMs: at('2026-01-07T10:00'), endMs: at('2026-01-07T11:00'), recurrence: { frequency: 'weekly', interval: 1, weekDays: [3] } });
+    expect(shown().slice(0, 4)).toEqual(['01-07T10:00 Weekly', '01-20T15:00 Moved', '01-28T10:00 Renamed', '02-04T10:00 Weekly']);
+    // On a day both schedules have, a deleted meeting stays deleted on its date.
+    service.deleteEvent({ id: series.id });
+    const twice = service.saveEvent(event({ title: 'Twice', startMs: at('2026-01-05T10:00'), endMs: at('2026-01-05T11:00'), recurrence: { frequency: 'weekly', interval: 1, weekDays: [1, 3], until: '2026-01-16' } }));
+    service.deleteEvent({ id: twice.id, scope: 'occurrence', occurrenceStartMs: at('2026-01-07T10:00') });
+    service.saveEvent({ ...twice, startMs: at('2026-01-07T10:00'), endMs: at('2026-01-07T11:00'), recurrence: { frequency: 'weekly', interval: 1, weekDays: [3, 5], until: '2026-01-16' } });
+    expect(starts()).toEqual(['01-09T10:00', '01-14T10:00', '01-16T10:00']);
+  });
+
+  // Breaks: a series that starts later loses its changes as if every meeting had moved by weeks.
+  it('can start later or earlier on the same days', () => {
+    const series = weekly();
+    service.saveEvent({ ...series, startMs: at('2026-01-20T10:00'), endMs: at('2026-01-20T11:00') });
+    expect(shown().slice(0, 3)).toEqual(['01-20T15:00 Moved', '01-27T10:00 Renamed', '02-03T10:00 Weekly']);
+    service.saveEvent({ ...series, startMs: at('2026-01-06T10:00'), endMs: at('2026-01-06T11:00') });
+    // The deletion on the 13th went with the days before the start.
+    expect(shown().slice(0, 4)).toEqual(['01-06T10:00 Weekly', '01-13T10:00 Weekly', '01-20T15:00 Moved', '01-27T10:00 Renamed']);
+    // So does a changed meeting: the user cut it off themselves, and is not asked.
+    service.saveEvent({ ...series, startMs: at('2026-01-27T10:00'), endMs: at('2026-01-27T11:00') });
+    expect(shown().slice(0, 2)).toEqual(['01-27T10:00 Renamed', '02-03T10:00 Weekly']);
+  });
+
+  // Breaks: a new time zone brings the deleted meeting back, or changes the wrong day.
+  it('can change its time zone, or become a whole day', () => {
+    const series = weekly();
+    // The same instants on a clock where it is the day before.
+    service.saveEvent({ ...series, timeZone: 'Pacific/Honolulu', recurrence: { frequency: 'weekly', interval: 1, weekDays: [2] } });
+    expect(shown().slice(0, 4)).toEqual(['01-06T10:00 Weekly', '01-20T15:00 Moved', '01-27T10:00 Renamed', '02-03T10:00 Weekly']);
+    service.saveEvent({ ...series, timeZone: 'UTC' });
+    service.saveEvent({ ...series, allDay: true, startDate: '2026-01-06', endDate: '2026-01-07' });
+    expect(service.snapshot(month).occurrences.slice(0, 4).map(item => [item.event.title, item.event.allDay])).toEqual([['Weekly', true], ['Moved', false], ['Renamed', true], ['Weekly', true]]);
+  });
+
+  // Breaks: the time zone moves the date, and the meeting of the day before is the one that stays deleted.
+  it('keeps the same meetings when another time zone puts them on another date', () => {
+    const series = service.saveEvent(event({ startMs: at('2026-01-06T02:00'), endMs: at('2026-01-06T03:00'), recurrence: { frequency: 'daily', interval: 1, count: 5 } }));
+    service.deleteEvent({ id: series.id, scope: 'occurrence', occurrenceStartMs: at('2026-01-08T02:00') });
+    service.saveEvent({ ...series, timeZone: 'America/New_York' });
+    expect(starts()).toEqual(['01-06T02:00', '01-07T02:00', '01-09T02:00', '01-10T02:00']);
+    // In April New York has summer time, so not even the instant is the same: 02:00 on the 10th in India is the afternoon of the 9th there.
+    const long = service.saveEvent(event({ startMs: at('2026-01-05T20:30'), endMs: at('2026-01-05T21:30'), timeZone: 'Asia/Kolkata', recurrence: { frequency: 'daily', interval: 1 } }));
+    service.deleteEvent({ id: long.id, scope: 'occurrence', occurrenceStartMs: at('2026-04-09T20:30') });
+    service.saveEvent({ ...long, timeZone: 'America/New_York' });
+    expect(service.snapshot(range('2026-04-08T00:00', '2026-04-12T00:00')).occurrences.map(item => new Date(item.startMs).toISOString().slice(5, 16))).toEqual(['04-08T19:30', '04-10T19:30', '04-11T19:30']);
+  });
+
+  it('keeps the length of whole days changed one by one', () => {
+    const series = service.saveEvent(event({ allDay: true, startDate: '2026-01-06', endDate: '2026-01-07', recurrence: { frequency: 'weekly', interval: 1, weekDays: [2] } }));
+    service.saveEvent(event({ id: series.id, scope: 'occurrence', occurrenceStartMs: at('2026-01-13T00:00'), allDay: true, startDate: '2026-01-13', endDate: '2026-01-15' }));
+    service.saveEvent(event({ id: series.id, scope: 'occurrence', title: 'Other', occurrenceStartMs: at('2026-01-20T00:00'), allDay: true, startDate: '2026-01-20', endDate: '2026-01-21' }));
+    service.saveEvent({ ...series, startDate: '2026-01-07', endDate: '2026-01-08', recurrence: { frequency: 'weekly', interval: 1, weekDays: [3] } });
+    expect(service.snapshot(month).occurrences.slice(0, 3).map(item => [item.event.startDate, item.event.endDate])).toEqual([['2026-01-07', '2026-01-08'], ['2026-01-14', '2026-01-16'], ['2026-01-21', '2026-01-22']]);
+  });
+
+  // Breaks: a meeting the user moved, and the notes on it, are gone without a word.
+  it('asks before a changed meeting is lost, and changes nothing until then', () => {
+    const series = weekly();
+    const before = service.snapshot(month);
+    const monthly = { ...series, recurrence: { frequency: 'monthly' as const, interval: 1 } };
+    expect(() => service.saveEvent(monthly)).toThrow(expect.objectContaining({ code: CHANGED_MEETINGS_LOST, message: expect.stringContaining('changed one by one') }));
+    expect(() => service.saveEvent({ ...monthly, dropChangedMeetings: 'yes' as unknown as boolean })).toThrow('changed one by one');
+    expect(service.snapshot(month)).toEqual(before);
+    service.saveEvent({ ...monthly, dropChangedMeetings: true });
+    expect(shown()).toEqual(['01-06T10:00 Weekly', '02-06T10:00 Weekly']);
+    expect(rows()).toBe(1);
+  });
+
+  // A deleted meeting has nothing to lose: no question.
+  it('does not ask about deleted meetings', () => {
+    const series = service.saveEvent(event({ recurrence: { frequency: 'daily', interval: 1 } }));
+    service.deleteEvent({ id: series.id, scope: 'occurrence', occurrenceStartMs: at('2026-01-06T10:00') });
+    service.saveEvent({ ...series, recurrence: { frequency: 'daily', interval: 2 } });
+    expect(starts().slice(0, 2)).toEqual(['01-05T10:00', '01-07T10:00']);
+  });
+
+  // Breaks: changed meetings stay in the old calendar when the series moves to another one and another hour at once.
+  it('takes the changed meetings along to another calendar', () => {
+    const series = weekly();
+    const second = service.saveCalendar({ name: 'Second', color: '#111111', visible: true, blocksAvailability: true, isDefault: false });
+    service.saveEvent({ ...series, calendarId: second.id, startMs: at('2026-01-06T11:00'), endMs: at('2026-01-06T12:00') });
+    expect(new Set(service.snapshot(month).occurrences.map(item => item.event.calendarId))).toEqual(new Set([second.id]));
   });
 });
 
@@ -232,7 +354,7 @@ describe('availability uses local data without disclosing private event content'
     service.savePreferences(preferences({ bufferBeforeMinutes: 15, bufferAfterMinutes: 15 }));
     service.saveEvent(event());
     const available = service.availability(range('2026-01-05T09:00', '2026-01-05T13:00'));
-    expect(available.slots.map(value => value.startMs)).toEqual([at('2026-01-05T09:00'), at('2026-01-05T11:30'), at('2026-01-05T12:00')]);
+    expect(available.slots.map(value => value.startMs)).toEqual([at('2026-01-05T09:00'), at('2026-01-05T12:00'), at('2026-01-05T12:30')]);
     expect(JSON.stringify(available)).not.toContain('Private meeting');
     expect(JSON.stringify(available)).not.toContain('Confidential');
     expect(available).toEqual(service.availability(range('2026-01-05T09:00', '2026-01-05T13:00')));
@@ -241,7 +363,19 @@ describe('availability uses local data without disclosing private event content'
     service.saveEvent(event({ startMs: at('2026-01-05T09:00'), endMs: at('2026-01-05T09:30'), status: 'cancelled' }));
     service.saveEvent(event({ startMs: at('2026-01-05T09:30'), endMs: at('2026-01-05T10:00'), busy: false }));
     service.saveEvent(event({ startMs: at('2026-01-05T10:00'), endMs: at('2026-01-05T11:00'), status: 'tentative' }));
-    expect(service.availability(range('2026-01-05T09:00', '2026-01-05T12:00')).slots.map(value => value.startMs)).toEqual([at('2026-01-05T09:00'), at('2026-01-05T09:30'), at('2026-01-05T11:00')]);
+    expect(service.availability(range('2026-01-05T09:00', '2026-01-05T12:00')).slots.map(value => value.startMs)).toEqual([at('2026-01-05T09:00'), at('2026-01-05T11:00'), at('2026-01-05T11:30')]);
+  });
+  // Breaks: a meeting proposal offers 09:00–09:30, 09:15–09:45 and 09:30–10:00, which is one
+  // choice, not three.
+  it('offers times that do not overlap, spread over the day or over the days', () => {
+    service.savePreferences(preferences({ slotIntervalMinutes: 15 }));
+    const starts = (from: string, until: string, limit = 3) => service.availability({ ...range(from, until), limit }).slots.map(value => value.startMs);
+    expect(starts('2026-01-05T09:00', '2026-01-05T12:00')).toEqual([at('2026-01-05T09:00'), at('2026-01-05T10:30'), at('2026-01-05T11:30')]);
+    expect(starts('2026-01-05T00:00', '2026-01-10T00:00').map(start => new Date(start).toISOString().slice(0, 10))).toEqual(['2026-01-05', '2026-01-06', '2026-01-07']);
+    expect(starts('2026-01-05T09:00', '2026-01-05T10:15')).toEqual([at('2026-01-05T09:00'), at('2026-01-05T09:30')]);
+    expect(starts('2026-01-05T09:00', '2026-01-05T12:00', 1)).toEqual([at('2026-01-05T09:00')]);
+    const all = starts('2026-01-05T00:00', '2026-01-10T00:00', 20);
+    expect(all.every((start, index) => index === 0 || start >= all[index - 1]! + 30 * 60_000)).toBe(true);
   });
   it('honors working timezone, days, notice and requested display timezone', () => {
     service.savePreferences(preferences({ timeZone: 'Asia/Kolkata', minimumNoticeMinutes: 60 }));
@@ -335,14 +469,20 @@ describe('calendar ICS import/export', () => {
     expect(() => service.exportIcs({ calendarId })).toThrow('later repeated DST hour');
     expect(service.snapshot(range('2026-11-01T00:00', '2026-11-03T00:00')).occurrences).toHaveLength(2);
   });
-  it.each(['RRULE:FREQ=YEARLY', 'RRULE:FREQ=MONTHLY;BYDAY=1MO', 'RRULE:FREQ=WEEKLY;BYDAY=MO;WKST=SU', 'RDATE:20260106T100000Z'])('rejects unsupported %s atomically', rule => {
-    expect(() => service.importIcs({ calendarId, text: ics([vevent([], 'valid'), vevent([rule], 'invalid')]) })).toThrow();
-    expect(service.snapshot(range()).occurrences).toEqual([]);
+  // Changed deliberately (audit calendar-2): WKST=SU was in this list; it is read now, see local-calendar-week-start.test.ts.
+  it.each(['RRULE:FREQ=YEARLY', 'RRULE:FREQ=MONTHLY;BYDAY=1MO', 'RDATE:20260106T100000Z', 'RRULE:FREQ=WEEKLY;BYEASTER=1', 'RRULE:FREQ=WEEKLY;COUNT=0'])('leaves out unsupported %s and says which event it was', rule => {
+    // Changed deliberately (audit calendar-5): one such event used to refuse the whole file.
+    const result = service.importIcs({ calendarId, text: ics([vevent([], 'valid'), vevent([rule], 'invalid')]) });
+    expect(result).toEqual({ imported: 1, skipped: [{ title: expect.any(String), date: '2026-01-05', reason: expect.any(String) }] });
+    expect(service.snapshot(range()).occurrences).toHaveLength(1);
   });
-  it('rejects unknown timezone, floating timed events and orphan recurrence exceptions', () => {
-    expect(() => service.importIcs({ calendarId, text: ics([vevent().replace('DTSTART:20260105T100000Z', 'DTSTART;TZID=Custom/Unknown:20260105T100000')]) })).toThrow('Unsupported timezone');
-    expect(() => service.importIcs({ calendarId, text: ics([vevent().replace('DTSTART:20260105T100000Z', 'DTSTART:20260105T100000')]) })).toThrow('Floating');
-    expect(() => service.importIcs({ calendarId, text: ics([vevent(['RECURRENCE-ID:20260105T100000Z'])]) })).toThrow('orphan');
+  it('leaves out events in an unknown time zone, without one, and changed meetings without their series', () => {
+    // Changed deliberately (audit calendar-5): these threw for the whole file.
+    const reason = (text: string) => { const result = service.importIcs({ calendarId, text: ics([text]) }); expect(result.imported).toBe(0); return result.skipped![0]!.reason; };
+    // Breaks: the import list tells the reader to choose another time zone, which only the event form can do (LT-126).
+    expect(reason(vevent().replace('DTSTART:20260105T100000Z', 'DTSTART;TZID=Custom/Unknown:20260105T100000'))).toBe('Its time zone is unknown.');
+    expect(reason(vevent().replace('DTSTART:20260105T100000Z', 'DTSTART:20260105T100000'))).toContain('Floating');
+    expect(reason(vevent(['RECURRENCE-ID:20260105T100000Z']))).toContain('a series that is not in the file');
     expect(service.snapshot(range()).occurrences).toEqual([]);
   });
 });
@@ -359,10 +499,13 @@ describe('durable reminders', () => {
     expect(service.dueReminders()).toEqual([]);
     now = at('2026-01-06T09:50'); expect(service.dueReminders()).toHaveLength(1);
   });
-  it('does not notify cancelled, expired or stale catch-up events', () => {
+  // Changed deliberately (audit calendar-11): a missed reminder used to be dropped after half an hour, also when
+  // its event was still ahead. "Stale" means now that the event has started.
+  it('does not notify cancelled or expired events, or a missed one that has started', () => {
     service.saveEvent(event({ reminderMinutes: 15, status: 'cancelled' }));
     service.saveEvent(event({ reminderMinutes: 120 }));
-    now = at('2026-01-05T09:50'); expect(service.dueReminders()).toEqual([]);
+    now = at('2026-01-05T09:50'); expect(service.dueReminders()).toMatchObject([{ late: true }]);
+    now = at('2026-01-05T10:01'); expect(service.dueReminders()).toEqual([]);
     now = at('2026-01-05T12:00'); expect(service.dueReminders()).toEqual([]);
   });
   it('reminds again after an instance is moved, while title changes do not repeat delivered reminders', () => {

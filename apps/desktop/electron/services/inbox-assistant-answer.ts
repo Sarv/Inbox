@@ -331,8 +331,8 @@ export function inboxAssistantEvidenceText(source: InboxAssistantEvidence): stri
     `Subject: ${source.subject}`,
     `From: ${source.from}`,
     `To: ${source.to.join(', ')}`,
-    `Date: ${Number.isFinite(source.date) ? new Date(source.date * 1_000).toISOString() : 'unknown'}`,
-    localEvidenceDate(source),
+    // One date only: beside its UTC twin, a model repeats the wrong one and it checks out.
+    localEvidenceDate(source) ?? `Date: ${Number.isFinite(source.date) ? new Date(source.date * 1_000).toISOString() : 'unknown'}`,
     `Direction: ${source.sent ? 'sent by this account (verified by mailbox identity/folder)' : 'received by this account; From records the outer sender, not proof this account personally sent it'}`,
     source.filename ? `Attachment: ${source.filename}` : '',
     source.location ? `Location: ${source.location}` : '',
@@ -390,20 +390,89 @@ export function quoteComparisonText(value: string): string {
   return normalizeExcerpt(QUOTE_LOOKALIKES.reduce((text, [pattern, plain]) => text.replace(pattern, plain), normalizeExcerpt(value)));
 }
 
+/**
+ * A quote with the numbers at its ends as the source has them: one copied as "250.000 EUR"
+ * out of "1.250.000 EUR" proves the whole amount and nothing less. As it is when the source
+ * has it somewhere with no number cut.
+ */
+function withWholeNumbers(quote: string, source: string): string {
+  let whole: string | undefined;
+  for (let at = source.indexOf(quote); at >= 0; at = source.indexOf(quote, at + 1)) {
+    const end = at + quote.length;
+    const before = /^[.,:']?\d/.test(quote) ? source.slice(Math.max(0, at - 40), at).match(/\d[\d.,:']*$/)?.[0] ?? '' : '';
+    const after = /\d[.,:']?$/.test(quote) ? source.slice(end, end + 40).match(/^[.,:']?\d[\d.,:']*/)?.[0] ?? '' : '';
+    if (!before && !after) return quote;
+    whole ??= `${before}${quote}${after}`;
+  }
+  return whole ?? quote;
+}
+
 function safeFactText(value: unknown): string | null {
   const result = text(value, 1_600);
   // Links and source markers are constructed by the application, never by the model.
   return result && !/(?:https?:\/\/|\[[^\]]*\]\(|\[S\d+\]|<\/?[a-z][^>]*>|<\|[^>]*>|<[^<]*\|>)/i.test(result) ? result : null;
 }
 
-function numbers(value: string): string[] {
-  return (value.match(/\d+(?:[,.]\d+)*/g) ?? []).map((number) => {
-    const normalized = number.replace(/,/g, '').replace(/(?:\.0+|(?<=\.\d*[1-9])0+)$/, '');
-    return normalized.replace(/^0+(?=\d)/, '');
-  });
+/** A number as written: whole, never a part of it. "1.250.000", "1,25,000.50", "49,90", "5'000"; spaces only in {@link SPACED_NUMBER}. */
+const NUMBER = "\\d+(?:(?:[.,]|['\u2019](?=\\d{3}(?!\\d)))\\d+)*";
+/** The same with spaces between the thousands: "12 300", "1 250 000,50". */
+const SPACED_NUMBER = '\\d{1,3}(?:\\s\\d{3})+(?!\\d)(?:[.,]\\d+)?';
+
+/**
+ * What a written number says. `value`: its digits with "." before the decimals, no other
+ * mark and no idle zeros. `mark`: the mark before its decimals. `asDecimal`: "12.300" and
+ * "12,300" are twelve thousand three hundred in one country and twelve point three in the
+ * next. Nothing in the number tells, so `value` is the whole number, the reading most mail
+ * means, and this is the other one, which only the same writing may stand for.
+ */
+interface WrittenNumber { value: string; mark?: string; asDecimal?: string }
+
+const plainNumber = (whole: string[], fraction = ''): string => {
+  const digits = whole.join('').replace(/^0+(?=\d)/, '');
+  const decimals = fraction.replace(/0+$/, '');
+  return decimals ? `${digits}.${decimals}` : digits;
+};
+
+/** Thousands (1.250.000) or, with commas, lakhs and crores (1,25,000). */
+const groupsDigits = (groups: string[], mark: string): boolean => {
+  const [first = '', ...rest] = groups;
+  return (first.length <= 3 && rest.every(group => group.length === 3))
+    || (mark === ',' && first.length <= 2 && rest.at(-1)?.length === 3 && rest.slice(0, -1).every(group => group.length === 2));
+};
+
+/** Read a number by its form, as mail from anywhere writes it; null when the form is none ("14.12.2026", "1,2,3"). */
+function writtenNumber(raw: string): WrittenNumber | null {
+  const text = raw.replace(/\s/g, ' ').replace(/\u2019/g, "'");
+  const groups = text.split(/\D/);
+  const marks = text.replace(/\d/g, '');
+  const mark = marks.at(-1);
+  if (!mark) return { value: plainNumber(groups) };
+  const [first, others] = [marks[0]!, marks.slice(0, -1)];
+  const last = groups.at(-1)!;
+  const decimals = mark === '.' || mark === ',';
+  if (decimals && marks.length === 1) {
+    const whole = groups[0]!;
+    const asDecimal = plainNumber([whole], last);
+    // Commas are also set wrong: "1,25000" may be a lakh and a quarter.
+    const clear = last.length < 3 || whole.startsWith('0') || last.length > 6 || (whole.length > 3 && last.length > 3)
+      || (mark === '.' && (last.length > 3 || whole.length > 3));
+    return clear ? { value: asDecimal, mark } : { value: plainNumber(groups), mark, asDecimal };
+  }
+  // Two different marks: the last one stands before the decimals.
+  if (first !== mark) {
+    return decimals && [...others].every(other => other === first) && groupsDigits(groups.slice(0, -1), first)
+      ? { value: plainNumber(groups.slice(0, -1), last), mark } : null;
+  }
+  if ([...marks].some(other => other !== mark) || !groupsDigits(groups, mark)) return null;
+  return { value: plainNumber(groups) };
 }
 
-interface QuotedAmount { start: number; end: number; value: string | null; currency?: string }
+/** Every number of a text, each as a whole; one of no known form (a date, a version) as it is written. */
+function numbers(value: string): string[] {
+  return (value.match(new RegExp(NUMBER, 'g')) ?? []).map(number => writtenNumber(number)?.value ?? number);
+}
+
+interface QuotedAmount { start: number; end: number; value: string | null; currency?: string; mark?: string; asDecimal?: string }
 
 function amountCurrency(value?: string): string | undefined {
   if (!value) return undefined;
@@ -414,7 +483,7 @@ function amountCurrency(value?: string): string | undefined {
 }
 
 /** Decimal strings avoid rounding large prices or accepting a changed unit. */
-function amountValue(number: string, unit?: string): string | null {
+function amountValue(number: string, unit?: string): Pick<QuotedAmount, 'value' | 'mark' | 'asDecimal'> {
   const scales: Record<string, number> = {
     cr: 7, crore: 7, crores: 7, lakh: 5, lakhs: 5, lac: 5, lacs: 5,
     thousand: 3, k: 3, million: 6, mn: 6, billion: 9, bn: 9,
@@ -424,14 +493,17 @@ function amountValue(number: string, unit?: string): string | null {
     ? 12 : normalizedUnit ? scales[normalizedUnit] : 0;
   // Consume the whole unit expression and fail closed for unsupported products.
   // Otherwise “lakh crore” could be verified incorrectly as only “lakh”.
-  if (unitScale === undefined) return null;
-  const [whole = '', fraction = ''] = number.replace(/,/g, '').split('.');
+  const written = writtenNumber(number);
+  if (unitScale === undefined || !written) return { value: null };
+  if (!unitScale) return written;
+  // The units are English words, and so are the marks beside them: "1.250 million" is 1.25 million.
+  const [whole = '', fraction = ''] = (written.mark === '.' && written.asDecimal ? written.asDecimal : written.value).split('.');
   const scale = unitScale - fraction.length;
   const digits = `${whole}${fraction}`;
   const expanded = scale >= 0 ? digits + '0'.repeat(scale)
     : digits.length + scale > 0 ? `${digits.slice(0, scale)}.${digits.slice(scale)}`
       : `0.${'0'.repeat(-scale - digits.length)}${digits}`;
-  return expanded.replace(/^0+(?=\d)/, '').replace(/\.0+$|(?<=\.\d*[1-9])0+$/g, '');
+  return { value: expanded.replace(/^0+(?=\d)/, '').replace(/\.0+$|(?<=\.\d*[1-9])0+$/g, '') };
 }
 
 const CURRENCY_SYMBOL = '[$€£₹]';
@@ -439,12 +511,14 @@ const CURRENCY_WORD = '(?:INR|Rs\\.?|rupees?|USD|EUR|GBP|JPY|CAD|AUD|AED|CHF|SGD
 const CURRENCY = `(?:${CURRENCY_WORD}|${CURRENCY_SYMBOL})`;
 const ISO_CURRENCY = '(?:INR|USD|EUR|GBP|JPY|CAD|AUD|AED|CHF|SGD)(?![\\p{L}])';
 // Never ends on a comma: in "INR 500, INR 600" the comma belongs to the list, not to 500.
-const AMOUNT_NUMBER = '\\d(?:[\\d,]*\\d)?(?:\\.\\d+)?';
+const AMOUNT_NUMBER = `(?:${SPACED_NUMBER}|${NUMBER})`;
 const AMOUNT_UNIT = '(?:crores?|cr|lakhs?|lacs?|thousand|million|mn|billion|bn|k)(?![\\p{L}])';
 const AMOUNT_UNITS = `${AMOUNT_UNIT}(?:[\\s-]+${AMOUNT_UNIT})*`;
 // U+FFFD stands where a mis-decoded no-break space was ("INR�8406.3" in a bank alert); it is only ever a separator.
 const GAP = '[\\s\\uFFFD]*';
 const NOT_IN_WORD = '(?<![\\p{L}\\p{N}])';
+/** Nor inside a number: "250.000 EUR" is no amount of "1.250.000 EUR". */
+const NOT_IN_NUMBER = "(?<![\\p{L}\\p{N}]|\\d[.,'\u2019])";
 
 type AmountPart = 'currency' | 'number' | 'unit' | 'code';
 /** Each form of a written amount, with the meaning of its capture groups in order. */
@@ -454,9 +528,9 @@ const AMOUNT_FORMS: Array<{ pattern: string; parts: AmountPart[] }> = [
   // INR 1,250 · Rs. 7.25 crore
   { pattern: `${NOT_IN_WORD}(${CURRENCY_WORD})${GAP}(${AMOUNT_NUMBER})(?:\\s*(${AMOUNT_UNITS}))?`, parts: ['currency', 'number', 'unit'] },
   // 2.5 lakh INR · 40 crore
-  { pattern: `${NOT_IN_WORD}(${AMOUNT_NUMBER})\\s*(${AMOUNT_UNITS})(?:\\s*(${CURRENCY}))?`, parts: ['number', 'unit', 'currency'] },
+  { pattern: `${NOT_IN_NUMBER}(${AMOUNT_NUMBER})\\s*(${AMOUNT_UNITS})(?:\\s*(${CURRENCY}))?`, parts: ['number', 'unit', 'currency'] },
   // 18,446 INR
-  { pattern: `${NOT_IN_WORD}(${AMOUNT_NUMBER})\\s*(${CURRENCY})`, parts: ['number', 'currency'] },
+  { pattern: `${NOT_IN_NUMBER}(${AMOUNT_NUMBER})\\s*(${CURRENCY})`, parts: ['number', 'currency'] },
   // Total Amount(INR): 18,446.00 · Support fee (USD) 40: the label names the currency.
   { pattern: `\\(\\s*(${CURRENCY})\\s*\\)\\s*:?\\s*(${AMOUNT_NUMBER})(?:\\s*(${AMOUNT_UNITS}))?`, parts: ['currency', 'number', 'unit'] },
   // Amount in INR: 1,250
@@ -471,7 +545,7 @@ function quotedAmounts(value: string): QuotedAmount[] {
     for (const form of AMOUNT_FORMS) {
       for (const part of form.parts) found[part] ??= match[group++];
     }
-    return { start: match.index!, end: match.index! + match[0].length, value: amountValue(found.number!, found.unit),
+    return { start: match.index!, end: match.index! + match[0].length, ...amountValue(found.number!, found.unit),
       currency: amountCurrency(found.code ?? found.currency) };
   });
 }
@@ -479,6 +553,15 @@ function quotedAmounts(value: string): QuotedAmount[] {
 /** "$" is written for several dollars; an amount stated in one of them still matches it. */
 function sameCurrency(claim: string | undefined, source: string | undefined): boolean {
   return !claim || claim === source || (claim === '$' && /^(?:USD|CAD|AUD|SGD)$/.test(source ?? ''));
+}
+
+/**
+ * Whether a stated amount is the quoted one. "12.300" may stand for 12300 however that is
+ * written, and never for 12.3; "34.125" may also repeat a decimal written just like it.
+ */
+function sameAmount(claim: QuotedAmount, source: QuotedAmount): boolean {
+  return claim.value === source.value
+    || (claim.asDecimal === source.value && claim.mark === source.mark && /\.\d{3}/.test(source.value ?? ''));
 }
 
 /** An XLSX amount may inherit its currency from a visible column/header. */
@@ -490,11 +573,13 @@ function spreadsheetAmounts(value: string): QuotedAmount[] {
   let offset = 0;
   for (const row of value.split('\n')) {
     if (/\b(?:total(?: bid)? value|amount|price|commercial|cost|fee|rate)\b/i.test(row)) {
-      const cells = /(?:^|\|)\s*[A-Z]{1,3}[1-9]\d{0,6}(?:\s*\[[^\]\n]{1,150}\])?\s*:\s*(\d[\d,]*(?:\.\d+)?)(?![\d,.])/g;
-      for (const match of row.matchAll(cells)) result.push({
-        start: offset + match.index!, end: offset + match.index! + match[0].length,
-        value: amountValue(match[1]!), currency: currencies[0],
-      });
+      const cells = new RegExp(`(?:^|\\|)\\s*[A-Z]{1,3}[1-9]\\d{0,6}(?:\\s*\\[[^\\]\\n]{1,150}\\])?\\s*:\\s*(${AMOUNT_NUMBER})(?![\\d,.])`, 'g');
+      for (const match of row.matchAll(cells)) {
+        const cell = amountValue(match[1]!);
+        // The file stores a cell's number with a point before its decimals, whatever the sheet shows.
+        const value = cell.mark === '.' && cell.asDecimal ? cell.asDecimal : cell.value;
+        result.push({ start: offset + match.index!, end: offset + match.index! + match[0].length, value, mark: cell.mark, currency: currencies[0] });
+      }
     }
     offset += row.length + 1;
   }
@@ -521,7 +606,7 @@ function monetaryDisplay(value: string): string {
     if (!amount.currency || amount.value === null) continue;
     const span = value.slice(amount.start, amount.end);
     if (/\b(?:crores?|cr|lakhs?|lacs?|thousand|million|mn|billion|bn|k)\b/i.test(span)) continue;
-    const numeric = span.match(/\d[\d,]*(?:\.\d+)?/);
+    const numeric = span.match(new RegExp(AMOUNT_NUMBER));
     const [whole = '', fraction = ''] = amount.value.split('.');
     if (!numeric || fraction.length <= 2) continue;
     const rounded = BigInt(`${whole}${fraction.slice(0, 2).padEnd(2, '0')}`) + (Number(fraction[2]) >= 5 ? 1n : 0n);
@@ -534,7 +619,10 @@ function monetaryDisplay(value: string): string {
       ? `${integer.slice(0, -3).replace(/\B(?=(\d{2})+(?!\d))/g, ',')},${integer.slice(-3)}`
       : integer.replace(/\B(?=(\d{3})+(?!\d))/g, ',');
     const start = amount.start + numeric.index!;
-    replacements.push({ start, end: start + numeric[0].length, text: `${grouped}.${decimals}` });
+    const written = `${grouped}.${decimals}`;
+    // In the marks it was written with: 1.200,50 stays that way.
+    const text = amount.mark === ',' ? written.replace(/[.,]/g, mark => (mark === ',' ? '.' : ',')) : written;
+    replacements.push({ start, end: start + numeric[0].length, text });
   }
   let result = value;
   for (const item of replacements.reverse()) result = result.slice(0, item.start) + item.text + result.slice(item.end);
@@ -581,46 +669,56 @@ function crossSourceTotals(quotes: Array<{ sourceId: string; text: string }>): A
   return totals;
 }
 
-const CLOCK_PATTERN = /(?<!\d)(?:[01]?\d|2[0-3]):[0-5]\d(?::[0-5]\d)?(?:\s*[ap]m)?\b/gi;
-const CLOCK_RANGE_JOIN = /^\s*(?:[-–—]|to|until|till)\s*$/i;
+/** 15:30 · 3:30pm · 15:30 Uhr | 3.30 pm · 14.30 Uhr | 3pm · 2 p.m. · 14 Uhr */
+const CLOCK_HOUR = '([01]?\\d|2[0-3])';
+const CLOCK_WORD = '(?:([ap])\\.?m|Uhr)\\b';
+const CLOCK_PATTERN = new RegExp(`(?<!\\d|\\d[.:])(?:${CLOCK_HOUR}:([0-5]\\d)(?::([0-5]\\d))?(?:\\s*${CLOCK_WORD}|\\b)`
+  + `|${CLOCK_HOUR}\\.([0-5]\\d)\\s*${CLOCK_WORD}|${CLOCK_HOUR}\\s*${CLOCK_WORD})`, 'gi');
+const CLOCK_RANGE_JOIN = /^\s*(?:[-\u2013\u2014]|to|until|till|bis)\s*$/i;
+/** The first hour of "3 – 4pm" or "von 14 bis 16 Uhr", which its own time does not mark as one. */
+const CLOCK_RANGE_START = /(?<!\d|\d[.,:/-])(\d{1,2})\s*(?:[-\u2013\u2014]|to|until|till|bis)\s*$/i;
 type ClockValue = { hour: number; minute: string; second: string | undefined };
+/** `loose`: written without a colon, so its digits may also have been meant as plain numbers. */
+interface ClockTime { start: number; end: number; value: ClockValue | undefined; loose: boolean }
 
-function clockValue(value: string): ClockValue | undefined {
-  const parsed = value.match(/^(\d{1,2}):(\d{2})(?::(\d{2}))?\s*([ap]m)?$/i);
-  if (!parsed) return undefined;
-  let hour = Number(parsed[1]);
-  if (parsed[4]) {
-    if (hour < 1 || hour > 12) return undefined;
-    hour = hour % 12 + (/pm/i.test(parsed[4]) ? 12 : 0);
-  }
-  return { hour, minute: parsed[2]!, second: parsed[3] };
+/** A half of the day stated for an hour above 12, or for none, is no time. */
+function clockValue(hour: string, minute = '00', second?: string, half?: string): ClockValue | undefined {
+  const written = Number(hour);
+  if (half && (written < 1 || written > 12)) return undefined;
+  return { hour: half ? written % 12 + (/p/i.test(half) ? 12 : 0) : written, minute, second };
 }
 
 /**
- * Every clock time the evidence states. In a range written "3:30 – 3:50pm" (as
+ * Every clock time a text states. In a range written "3:30 – 3:50pm" (as
  * calendars and booking pages write one) the first time shares the second's
  * am/pm, so it stands for 15:30, not 3:30 am; "11:30 – 12:30pm" starts at 11:30 am.
  */
-function evidenceClockValues(evidence: string): ClockValue[] {
-  const matches = [...evidence.matchAll(CLOCK_PATTERN)];
-  const values: ClockValue[] = [];
-  for (const [index, match] of matches.entries()) {
-    const value = clockValue(match[0]);
+function clockTimes(text: string): ClockTime[] {
+  const minutes = (clock: ClockValue) => clock.hour * 60 + Number(clock.minute);
+  const shared = (hour: string, minute: string | undefined, second: string | undefined, half: string, end: ClockValue | undefined) => {
+    const start = clockValue(hour, minute, second, half);
+    return start && end && minutes(start) > minutes(end) ? clockValue(hour, minute, second, /p/i.test(half) ? 'a' : 'p') : start;
+  };
+  const matches = [...text.matchAll(CLOCK_PATTERN)].map(match => {
+    const [written, hour, minute, second, half, dottedHour, dottedMinute, dottedHalf, soleHour, soleHalf] = match;
+    const parts = { hour: (hour ?? dottedHour ?? soleHour)!, minute: minute ?? dottedMinute, second, half: half ?? dottedHalf ?? soleHalf };
+    return { ...parts, start: match.index!, end: match.index! + written.length, loose: hour === undefined, marked: /[a-z]$/i.test(written),
+      value: clockValue(parts.hour, parts.minute, second, parts.half) };
+  });
+  const days = new Set(inboxAssistantWrittenDates(text).map(date => date.day));
+  return matches.flatMap((match, index): ClockTime[] => {
     const next = matches[index + 1];
-    const meridiem = next?.[0].match(/[ap]m$/i)?.[0];
-    if (!next || !meridiem || /[ap]m$/i.test(match[0])
-      || !CLOCK_RANGE_JOIN.test(evidence.slice(match.index! + match[0].length, next.index))) {
-      if (value) values.push(value);
-      continue;
+    if (!match.marked && next?.half && CLOCK_RANGE_JOIN.test(text.slice(match.end, next.start))) {
+      // In the range the first time means only the shared am/pm, never the bare reading.
+      return [{ ...match, value: shared(match.hour, match.minute, match.second, next.half, next.value) }];
     }
-    // In the range the first time means only the shared am/pm, never the bare reading.
-    const end = clockValue(next[0]);
-    let start = clockValue(`${match[0]} ${meridiem}`);
-    const minutes = (clock: ClockValue) => clock.hour * 60 + Number(clock.minute);
-    if (start && end && minutes(start) > minutes(end)) start = clockValue(`${match[0]} ${/pm/i.test(meridiem) ? 'am' : 'pm'}`);
-    if (start) values.push(start);
-  }
-  return values;
+    const before = match.marked ? text.slice(Math.max(0, match.start - 24), match.start).match(CLOCK_RANGE_START) : null;
+    // "December 7 - 4pm" is a day and a time.
+    if (!before || Number(before[1]) > 23 || days.has(Number(before[1]))) return [match];
+    const start = match.start - before[0].length;
+    const value = match.half ? shared(before[1]!, undefined, undefined, match.half, match.value) : clockValue(before[1]!);
+    return [{ start, end: start + before[1]!.length, value, loose: true }, match];
+  });
 }
 
 /**
@@ -665,12 +763,13 @@ function inferredYearSpans(fact: string, quotes: Array<{ sourceId: string; text:
  */
 function unsupportedNumberCheck(fact: string, quotes: Array<{ sourceId: string; text: string }>, sentAt: Map<string, number>): InboxAssistantNumberCheck | undefined {
   const evidence = quotes.map(quote => quote.text).join('\n');
-  const evidenceNumbers = new Set(numbers(evidence));
+  const evidenceNumbers = new Set([...numbers(evidence),
+    ...[...evidence.matchAll(new RegExp(`${NOT_IN_NUMBER}${SPACED_NUMBER}`, 'gu'))].flatMap(match => writtenNumber(match[0])?.value ?? [])]);
   const factAmounts = quotedAmounts(fact);
   const evidenceAmounts = [...quotedAmounts(evidence), ...spreadsheetAmounts(evidence)];
   const totals = TOTAL_WORDS.test(fact) ? crossSourceTotals(quotes) : [];
   if (factAmounts.some(amount => amount.value === null || (!evidenceAmounts.some(source => source.value !== null
-    && (amount.value === source.value || currencyPresentationEqual(amount, source)) && sameCurrency(amount.currency, source.currency))
+    && (sameAmount(amount, source) || currencyPresentationEqual(amount, source)) && sameCurrency(amount.currency, source.currency))
     // A total also needs every amount it adds named in the same fact, so the
     // reader can see what was added: a reminder or a refund counted as a
     // payment is then visible instead of hidden inside one verified figure.
@@ -683,19 +782,21 @@ function unsupportedNumberCheck(fact: string, quotes: Array<{ sourceId: string; 
   for (const date of fact.matchAll(/\b\d{4}-\d{2}-\d{2}(?![T\d])/g)) {
     if (!validDate(date[0]) || !evidence.includes(date[0])) return 'date';
   }
-  const evidenceClocks = evidenceClockValues(evidence);
+  const evidenceClocks = clockTimes(evidence);
+  // "3 pm" for "tomorrow afternoon at 3": the mail names the hour, and no other time with it.
+  const unmarkedNumbers = new Set(numbers(evidence.replace(CLOCK_PATTERN, ' ')));
   // A time the clock check verified may be written another way ("15:30" for
   // "3:30pm"), so its digits are not checked again as bare numbers below.
   const clockSpans: Array<{ start: number; end: number }> = [];
-  for (const match of fact.matchAll(CLOCK_PATTERN)) {
-    if (timestamps.some(span => match.index! >= span.start && match.index! < span.end)) continue;
-    const value = clockValue(match[0]);
-    if (!value || !evidenceClocks.some(original => original.hour === value.hour && original.minute === value.minute
-      && (value.second === undefined || original.second === value.second))) return 'clock';
-    clockSpans.push({ start: match.index!, end: match.index! + match[0].length });
+  for (const { start, end, value, loose } of clockTimes(fact)) {
+    if (timestamps.some(span => start >= span.start && start < span.end)) continue;
+    const stated = !!value && evidenceClocks.some(({ value: original }) => original?.hour === value.hour && original.minute === value.minute
+      && (value.second === undefined || original.second === value.second));
+    if (!stated && !(loose && numbers(fact.slice(start, end)).every(number => unmarkedNumbers.has(number)))) return 'clock';
+    clockSpans.push({ start, end });
   }
   const years = inferredYearSpans(fact, quotes, sentAt);
-  const otherClaims = [...fact.matchAll(/\d+(?:[,.]\d+)*/g)]
+  const otherClaims = [...fact.matchAll(new RegExp(NUMBER, 'g'))]
     .filter(match => !factAmounts.some(amount => match.index! >= amount.start && match.index! < amount.end)
       && !timestamps.some(span => match.index! >= span.start && match.index! < span.end)
       && !clockSpans.some(span => match.index! >= span.start && match.index! < span.end));
@@ -775,7 +876,7 @@ export function verifyInboxAssistantFacts(
     }
     // Numbers are read from the quotes as compared above, so a mark folded
     // there ("5:35\u200bpm") cannot hide a time or an amount here.
-    const check = unsupportedNumberCheck(factText, quotes.map(quote => ({ ...quote, text: quoteComparisonText(quote.text) })), sentAt);
+    const check = unsupportedNumberCheck(factText, quotes.map(quote => ({ ...quote, text: withWholeNumbers(quoteComparisonText(quote.text), comparable(quote.sourceId)!) })), sentAt);
     if (check) {
       rejectedFacts.push({ index: index + 1, reason: 'unsupported_number_or_currency', check });
       continue;

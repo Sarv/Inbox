@@ -47,9 +47,10 @@ export interface IEmailStorage {
   insertEmail(email: EmailRecord): Promise<void>;
 
   /**
-   * Insert multiple emails (batch operation)
+   * Insert multiple emails (batch operation). Answers the ids of those that are
+   * no new mail: another mail program moved them here from another folder.
    */
-  insertEmailBatch(emails: EmailRecord[]): Promise<void>;
+  insertEmailBatch(emails: EmailRecord[]): Promise<string[]>;
 
   /**
    * Update an email
@@ -58,6 +59,12 @@ export interface IEmailStorage {
 
   /** Reconcile provider classification without recording a fake AI verdict. */
   setServerCategories?(emailId: string, categories: string[], gmailImportant?: boolean | null): void;
+  /**
+   * Register whether this mailbox's server keeps categories on the message itself, asked at
+   * every {@link setServerCategories}. An ordinary IMAP server does not: what it leaves out was
+   * never taken off. Until it is registered, the server counts as one that does.
+   */
+  setServerKeepsCategories?(keeps: () => boolean): void;
   setEmailManualImportance?(emailId: string, important: boolean): void;
   /** Persist an explicit user selection (including no categories). */
   setEmailManualCategories?(emailId: string, categories: string[] | null): void;
@@ -101,7 +108,8 @@ export interface IEmailStorage {
 
   /**
    * Emails stored with an incomplete envelope (blank sender/subject or a
-   * synthesized "<missing-...>" Message-ID). Used by the repair pass.
+   * synthesized "<missing-...>" Message-ID, not one it has because another mail
+   * has its own). Used by the repair pass.
    */
   getIncompleteEmails(limit: number): Promise<EmailRecord[]>;
 
@@ -133,6 +141,10 @@ export interface IEmailStorage {
    */
   linkEmailToFolder(emailId: string, folderId: string, uid?: number, flags?: string[]): Promise<void>;
 
+  /** Take one folder's membership (its tag) off an email; the row and its other
+   *  folders stay. Optional. */
+  unlinkEmailFromFolder?(emailId: string, folderId: string): Promise<void>;
+
   /**
    * A batch of messages VANISHED from `folderId` on the server (expunged/moved).
    * For each: if the message still belongs to another folder (its tags carry
@@ -153,6 +165,24 @@ export interface IEmailStorage {
    * back to a plain per-folder wipe when a storage impl omits it.
    */
   invalidateFolderMembership?(folderId: string): Promise<{ unlinked: number; deleted: number; kept?: number }>;
+
+  /**
+   * The server numbered this folder anew (UIDVALIDITY changed): forget the UIDs
+   * of the rows filed in it, and nothing else. Labels, snooze time and verdicts
+   * live on the row alone, so the rows stay and take their new numbers from the
+   * folder's re-sync by Message-ID. Rows that never had a server UID (0) keep
+   * saying so. Safe to repeat while a re-key is under way. Optional: folder-sync
+   * falls back to a plain per-folder wipe when a storage impl omits it.
+   */
+  releaseFolderUids?(folderId: string): Promise<{ released: number }>;
+
+  /**
+   * Rows of a folder released by {@link releaseFolderUids} that have no new UID
+   * yet. An empty answer ends the re-key. For a folder that is not being re-keyed,
+   * only its rows without a UID that carry another folder too: one that is here
+   * alone is a local move in flight, not mail the server dropped.
+   */
+  rowsAwaitingUid?(folderId: string): Promise<Array<{ id: string; messageId: string }>>;
 
   /**
    * Get all folders an email belongs to (with UIDs)
@@ -192,9 +222,10 @@ export interface IEmailStorage {
   ): Promise<number>;
 
   /**
-   * Get emails in a thread
+   * Get emails in a thread. `openFolderPath`: the account's Trash or Spam, when the
+   * thread is opened from there; it is then what that folder holds of it.
    */
-  getEmailsByThread(threadId: string): Promise<EmailRecord[]>;
+  getEmailsByThread(threadId: string, openFolderPath?: string): Promise<EmailRecord[]>;
 
   /**
    * Full-text search
@@ -230,6 +261,15 @@ export interface IEmailStorage {
    * Update folder
    */
   updateFolder(id: string, updates: Partial<FolderRecord>): Promise<void>;
+
+  /**
+   * The server calls this folder by another name now: the folder, the tag on its
+   * mail, the actions that wait for it and the filters that move mail there take
+   * the new name together, or none of them. Its id stays. False, and nothing
+   * changed, when the folder is not known or another one has that name. Optional:
+   * without it a renamed folder is a new folder beside the old one.
+   */
+  renameFolder?(id: string, to: { path: string; name: string }): Promise<boolean>;
 
   /**
    * Delete folder
@@ -274,6 +314,9 @@ export interface IEmailStorage {
    * uses it as the starting floor to page older mail downward.
    */
   getOldestUidInFolder?(folderId: string): Promise<number | null>;
+
+  /** The highest server UID among emails whose PRIMARY folder is `folderId`, or null when there is none. */
+  getHighestUidInFolder?(folderId: string): Promise<number | null>;
 
   /**
    * Lightweight `{id, uid, tags}` for every email whose PRIMARY folder is
@@ -472,6 +515,8 @@ export interface IEmailStorage {
     uidValidity?: number | null;
     messageId?: string | null;
     createdAt?: number;
+    /** See {@link PendingOperationInput.notBefore}; null = may run at once. */
+    notBefore?: number | null;
   }>>;
 
   /**
@@ -483,14 +528,27 @@ export interface IEmailStorage {
    */
   getRowIdentities?(query: RowIdentityQuery): Promise<RowIdentity[]>;
 
+  /** What names an email to the reader, without its text, for the ids that are stored. */
+  getEmailTitles?(ids: string[]): Promise<EmailTitle[]>;
+
   /**
    * Compare-and-set claim before execution: move each listed operation from
    * 'pending' to 'executing' in one transaction and answer the ids that WERE
    * still pending. A row discarded, dead-lettered or replaced since it was
-   * queued in memory is not claimed and must not be executed. Optional — the
-   * queue falls back to plain status writes for a storage without it.
+   * queued in memory is not claimed and must not be executed; neither is one
+   * whose `notBefore` is still ahead of `now` (unix seconds, default the clock).
+   * Claiming ends the hold: a claimed row can no longer be cancelled. Optional —
+   * the queue falls back to plain status writes for a storage without it.
    */
-  claimPendingOperations?(ids: number[]): Promise<number[]>;
+  claimPendingOperations?(ids: number[], now?: number): Promise<number[]>;
+
+  /**
+   * Take back operations that were written with a `notBefore` and that nothing
+   * has started since (the user's Undo), in one transaction. Answers the ids
+   * that were removed: an id missing from the answer has been handed to the
+   * server, or was never held, and must not be reported as undone.
+   */
+  cancelHeldOperations?(ids: number[]): Promise<number[]>;
 
   /**
    * Durable backstop for `getPendingUids`: UIDs in `folderPath` that still have
@@ -501,6 +559,23 @@ export interface IEmailStorage {
    * number names another message. Read-only.
    */
   getPendingOperationUidsByFolder(folderPath: string): Promise<number[]>;
+
+  /**
+   * The Message-IDs of messages with a persisted pending operation, for the time
+   * after a UIDVALIDITY change, when the queued UIDs name nothing any more. With
+   * a folder: those whose operation there still protects the local state (the
+   * rule of {@link getPendingOperationUidsByFolder}). Without one: every message
+   * any operation is waiting for, failed ones included. Optional: without it
+   * nothing is known by Message-ID.
+   */
+  getPendingOperationMessageIds?(folderPath?: string): Promise<string[]>;
+
+  /**
+   * Add fields to the stored data of pending operations: what the queue learnt
+   * while carrying them out and needs again when it has to repeat them, also
+   * after a restart. Optional: without it the queue knows it for this run only.
+   */
+  notePendingOperations?(ids: number[], note: Record<string, unknown>): Promise<void>;
 
   /**
    * Update the status of a pending operation
@@ -672,7 +747,9 @@ export interface IEmailStorage {
   deferAppendPending?(id: number, nextRetryAt: number, attempt: number, lastError: string): Promise<void>;
 
   /**
-   * Reset a send back to 'pending' for an immediate manual retry.
+   * Reset a send back to 'pending' for an immediate manual retry, with no tries
+   * used and its waiting time starting now. A send being transmitted, or already
+   * accepted by the server, is left as it is.
    */
   resetPendingSend(id: number): Promise<void>;
 
@@ -680,6 +757,13 @@ export interface IEmailStorage {
    * Delete a send from the outbox (on success or user discard).
    */
   deletePendingSend(id: number): Promise<void>;
+
+  /**
+   * The user throws a send away: delete it unless it is being transmitted
+   * ('executing'), in one statement. True when it is gone from the outbox, also
+   * when it was not there; false when it is on its way.
+   */
+  discardPendingSend(id: number): Promise<boolean>;
 
   /**
    * Discard every failed send (status='failed'). Returns the count removed.
@@ -746,10 +830,18 @@ export interface PendingOperationInput {
   retryCount: number;
   uidValidity?: number | null;
   messageId?: string | null;
+  /**
+   * Unix seconds before which the server must not be told (stored as
+   * `next_retry_at`): the user's Undo window. Omitted / null = at once.
+   */
+  notBefore?: number | null;
 }
 
-/** See IEmailStorage.getRowIdentities. */
-export type RowIdentityQuery = { ids: string[] } | { messageIds: string[] } | { folderId: string; uids: number[] };
+/** See IEmailStorage.getEmailTitles. */
+export type EmailTitle = Pick<EmailRecord, 'id' | 'subject' | 'fromName' | 'fromAddress'>;
+
+/** See IEmailStorage.getRowIdentities. A folder without `uids`: every row filed in it, those without a UID too. */
+export type RowIdentityQuery = { ids: string[] } | { messageIds: string[] } | { folderId: string; uids?: number[] };
 
 export interface RowIdentity {
   id: string;

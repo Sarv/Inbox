@@ -1,6 +1,7 @@
 import { Pencil } from 'lucide-react';
 import { useState, type KeyboardEvent } from 'react';
 
+import { useUnsavedText } from '../../hooks/useUnsavedText';
 import { Tooltip } from '../Tooltip';
 
 import { contactDisplayName, type ContactProfileSource } from './contact-profile';
@@ -22,6 +23,8 @@ export function ContactNameField({ contact, onSave }: {
   const [draft, setDraft] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [failed, setFailed] = useState(false);
+  const shown = contact.displayName || contact.name || '';
+  useUnsavedText(draft !== null && draft.trim() !== shown.trim());
 
   if (draft === null) {
     return (
@@ -30,7 +33,7 @@ export function ContactNameField({ contact, onSave }: {
         <Tooltip content="Edit name" delayMs={40}>
           <button
             type="button"
-            onClick={() => { setFailed(false); setDraft(contact.displayName || contact.name || ''); }}
+            onClick={() => { setFailed(false); setDraft(shown); }}
             aria-label="Edit name"
             className="p-1 hover:bg-accent rounded"
           >

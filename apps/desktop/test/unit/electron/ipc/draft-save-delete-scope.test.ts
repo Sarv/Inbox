@@ -45,6 +45,7 @@ vi.mock('../../../../electron/services/db-key-store', () => ({ getDbEncryptionKe
 import { newMigratedDb } from '../../../../../../packages/storage-node/src/test-support/test-db';
 import { DRAFT_SERVER_SAVE_FAILED_MESSAGE, deleteDraftsForThread, draftRowsByMessageId, draftRowsForLiveSpace, messageIdOnlyRows, registerDraftHandlers, saveDraftToIMAP } from '../../../../electron/ipc/draft-handlers';
 import { resolveNamedOrActiveAccountTarget } from '../../../../electron/services/account-target';
+import { agentWrote } from '../../../helpers/agent-drafts';
 import { appendClient } from '../../../helpers/append-client';
 
 const DIR = mkdtempSync(join(tmpdir(), 'draft-scope-'));
@@ -80,8 +81,10 @@ function addRow(db: Db, row: { id: string; folder: string; tags: string; uid: nu
 const idsLeft = (db: Db): string[] =>
   (db.prepare('SELECT id FROM emails ORDER BY id').all() as Array<{ id: string }>).map((r) => r.id);
 
-const storageOver = (db: unknown) => ({
+const storageOver = (db: unknown, aiDrafts: string[] = []) => ({
   db,
+  // Which drafts the AI wrote: a conversation-wide delete takes no others.
+  ...agentWrote(...aiDrafts),
   getFolders: async () => [
     { id: 'f-inbox', name: 'INBOX', path: 'INBOX', type: 'inbox' },
     { id: 'f-drafts', name: 'Drafts', path: DRAFTS, specialUse: '\\Drafts', type: 'drafts' },
@@ -97,7 +100,7 @@ function onlineEngine(onServer: Array<[string, number]> = []) {
     fetchMessageIdToUidMap: vi.fn(async () => new Map(onServer)),
     deleteAndExpunge: vi.fn(async (_uids: number[]) => {}),
   };
-  return { conn, engine: { isConnected: () => true, deleteEmail: vi.fn(), getClient: () => conn } };
+  return { conn, engine: { isConnected: () => true, deleteEmail: vi.fn(), onSpareConnection: (work: any) => work(conn) } };
 }
 
 const call = (name: string, ...args: unknown[]) => h.handlers.get(name)!({}, ...args) as Promise<any>;
@@ -120,7 +123,7 @@ describe('drafts:save refuses a part that names a file or a URL', () => {
     const db = mailbox();
     const appendMessage = vi.fn(async () => 11);
     vi.mocked(resolveNamedOrActiveAccountTarget).mockResolvedValue({
-      storage: storageOver(db), syncEngine: { isConnected: () => true, getClient: () => ({ appendMessage }) }, accountId: 'acct-1',
+      storage: storageOver(db), syncEngine: { isConnected: () => true, onSpareConnection: (work: any) => work({ appendMessage }) }, accountId: 'acct-1',
     } as any);
 
     const res = await call('drafts:save', { to: 'a@x.com', subject: 's', accountEmail: 'me@x.com', ...parts });
@@ -136,7 +139,7 @@ describe('drafts:save refuses a part that names a file or a URL', () => {
   it('still saves html with inline images and the composer\'s files', async () => {
     const appendMessage = vi.fn(async () => 11);
     vi.mocked(resolveNamedOrActiveAccountTarget).mockResolvedValue({
-      storage: storageOver(mailbox()), syncEngine: { isConnected: () => true, getClient: () => ({ appendMessage }) }, accountId: 'acct-1',
+      storage: storageOver(mailbox()), syncEngine: { isConnected: () => true, onSpareConnection: (work: any) => work({ appendMessage }) }, accountId: 'acct-1',
     } as any);
 
     const res = await call('drafts:save', {
@@ -156,7 +159,7 @@ describe('drafts:save refuses a part that names a file or a URL', () => {
   it('never reads a file even for a caller past the IPC check', async () => {
     const appendMessage = vi.fn(async () => 11);
     vi.mocked(resolveNamedOrActiveAccountTarget).mockResolvedValue({
-      storage: storageOver(mailbox()), syncEngine: { isConnected: () => true, getClient: () => ({ appendMessage }) }, accountId: 'acct-1',
+      storage: storageOver(mailbox()), syncEngine: { isConnected: () => true, onSpareConnection: (work: any) => work({ appendMessage }) }, accountId: 'acct-1',
     } as any);
 
     await expect(saveDraftToIMAP({ to: 'a@x.com', accountEmail: 'me@x.com', htmlBody: { path: SECRET_FILE } as any }))
@@ -207,7 +210,7 @@ describe('drafts:delete by Message-ID removes drafts only', () => {
     addRow(db, { id: 'inbox', folder: 'f-inbox', tags: '|INBOX|', uid: 7 });
     const deleteEmail = vi.fn(async () => ({ success: true }));
     vi.mocked(resolveNamedOrActiveAccountTarget).mockResolvedValue({
-      storage: storageOver(db), syncEngine: { isConnected: () => false, deleteEmail },
+      storage: storageOver(db, ['draft@x']), syncEngine: { isConnected: () => false, deleteEmail },
     } as any);
 
     await call('drafts:delete', { threadId: 't-1', messageId: '<inbox@x>', accountId: 'acct-1' });
@@ -290,7 +293,7 @@ describe('a draft row filed outside Drafts never lends its UID to the Drafts exp
     addRow(db, { id: 'trashed', folder: 'f-trash', tags: '|Trash|draft|', uid: 3 });
     const deleteEmail = vi.fn(async () => ({ success: true }));
     vi.mocked(resolveNamedOrActiveAccountTarget).mockResolvedValue({
-      storage: storageOver(db), syncEngine: { isConnected: () => false, deleteEmail },
+      storage: storageOver(db, ['draft@x', 'trashed@x']), syncEngine: { isConnected: () => false, deleteEmail },
     } as any);
 
     await call('drafts:delete', { threadId: 't-1', accountId: 'acct-1' });
@@ -308,7 +311,7 @@ describe('a draft row filed outside Drafts never lends its UID to the Drafts exp
     addRow(db, { id: 'draft', folder: 'f-drafts', tags: '|Drafts|draft|', uid: 41 });
     addRow(db, { id: 'trashed', folder: 'f-trash', tags: '|Trash|draft|', uid: 3 });
     const { conn, engine } = onlineEngine();
-    vi.mocked(resolveNamedOrActiveAccountTarget).mockResolvedValue({ storage: storageOver(db), syncEngine: engine } as any);
+    vi.mocked(resolveNamedOrActiveAccountTarget).mockResolvedValue({ storage: storageOver(db, ['draft@x', 'trashed@x']), syncEngine: engine } as any);
 
     await deleteDraftsForThread('acct-1', 't-1');
 
@@ -355,7 +358,7 @@ describe('a draft delete never trusts a Drafts UID from before a reset', () => {
     };
     return {
       conn,
-      engine: { isConnected: () => true, deleteEmail: vi.fn(), getClient: () => conn, connectionPool: { withConnection: async (fn: (c: unknown) => unknown) => fn(conn) } },
+      engine: { isConnected: () => true, deleteEmail: vi.fn(), onSpareConnection: async (work: (c: unknown) => unknown) => work(conn) },
     };
   }
 
@@ -373,7 +376,7 @@ describe('a draft delete never trusts a Drafts UID from before a reset', () => {
   it('the post-send cleanup does the same', async () => {
     const db = resetMailbox();
     const { conn, engine } = engineReporting(2);
-    vi.mocked(resolveNamedOrActiveAccountTarget).mockResolvedValue({ storage: storageOver(db), syncEngine: engine } as any);
+    vi.mocked(resolveNamedOrActiveAccountTarget).mockResolvedValue({ storage: storageOver(db, ['draft@x']), syncEngine: engine } as any);
 
     await deleteDraftsForThread('acct-1', 't-1');
 
@@ -431,7 +434,7 @@ describe('an offline discard of a draft with no Drafts UID', () => {
     addRow(db, { id: 'gm', folder: 'f-all', tags: '|[Gmail]/All Mail|Drafts|draft|', uid: 5120 });
     const deleteEmail = vi.fn(async () => 'queued');
     vi.mocked(resolveNamedOrActiveAccountTarget).mockResolvedValue({
-      storage: storageOver(db), syncEngine: { isConnected: () => false, deleteEmail },
+      storage: storageOver(db, ['gm@x']), syncEngine: { isConnected: () => false, deleteEmail },
     } as any);
 
     const res = await call('drafts:delete', { threadId: 't-1', accountId: 'acct-1' });
@@ -448,7 +451,7 @@ describe('an offline discard of a draft with no Drafts UID', () => {
     const deleteEmail = vi.fn(async () => 'queued');
     vi.mocked(resolveNamedOrActiveAccountTarget).mockResolvedValue({
       storage: storageOver(db),
-      syncEngine: { isConnected: () => true, deleteEmail, getClient: () => ({ selectFolder: async () => { throw new Error('Connection not available'); } }) },
+      syncEngine: { isConnected: () => true, deleteEmail, onSpareConnection: (work: any) => work({ selectFolder: async () => { throw new Error('Connection not available'); } }) },
     } as any);
 
     const res = await call('drafts:delete', { messageId: '<gm@x>', accountId: 'acct-1' });
@@ -464,7 +467,7 @@ describe('an offline discard of a draft with no Drafts UID', () => {
     addRow(db, { id: 'b', folder: 'f-drafts', tags: '|Drafts|draft|', uid: 41 });
     const deleteEmail = vi.fn(async (_p: string, uid: number) => { if (uid === 0) throw new Error('database is locked'); return 'queued'; });
     vi.mocked(resolveNamedOrActiveAccountTarget).mockResolvedValue({
-      storage: storageOver(db), syncEngine: { isConnected: () => false, deleteEmail },
+      storage: storageOver(db, ['a@x', 'b@x']), syncEngine: { isConnected: () => false, deleteEmail },
     } as any);
 
     const res = await call('drafts:delete', { threadId: 't-1', accountId: 'acct-1' });
@@ -509,7 +512,7 @@ describe('draftRowsForLiveSpace', () => {
 describe('drafts:save when the APPEND did not happen', () => {
   const save = (client: unknown, db: Db) => {
     vi.mocked(resolveNamedOrActiveAccountTarget).mockResolvedValue({
-      storage: storageOver(db), syncEngine: { isConnected: () => true, getClient: () => client }, accountId: 'acct-1',
+      storage: storageOver(db), syncEngine: { isConnected: () => true, onSpareConnection: (work: any) => work(client) }, accountId: 'acct-1',
     } as any);
     return call('drafts:save', { to: 'a@x.com', subject: 'Plan', body: 'see', accountEmail: 'me@x.com' });
   };

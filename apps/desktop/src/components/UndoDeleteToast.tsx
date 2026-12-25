@@ -1,34 +1,36 @@
 import { useCallback } from 'react';
 
 import { useEmailStore } from '../store/email-store';
+import { UNDO_DELETE_MS } from '../store/slices/email-actions-slice';
 import type { PendingDelete } from '../store/types';
+import { undoneNext } from '../store/undo-order';
 
 import { UndoToastCard, useCountdownProgress } from './UndoToastCard';
 
-const TOAST_DURATION = 5000;
-
-function SingleDeleteToast({ entry, onUndo }: { entry: PendingDelete; onUndo: (emailId: string) => void }) {
-  const progress = useCountdownProgress(TOAST_DURATION, entry.emailId);
+function SingleDeleteToast({ entry, takesKey, onUndo }: { entry: PendingDelete; takesKey: boolean; onUndo: (emailId: string) => void }) {
+  const progress = useCountdownProgress(UNDO_DELETE_MS, entry.emailId);
 
   return (
-    <UndoToastCard message="Email deleted" progress={progress} onUndo={() => onUndo(entry.emailId)} />
+    <UndoToastCard message="Email deleted" progress={progress} onUndo={() => onUndo(entry.emailId)} takesKey={takesKey} />
   );
 }
 
+/** The Undo button of each delete, the newest on top. Placed by CornerNotices. */
 export function UndoDeleteToast() {
   const pendingDeletes = useEmailStore(s => s.pendingDeletes);
   const undoDelete = useEmailStore(s => s.undoDelete);
+  const isNext = useEmailStore(s => undoneNext(s) === 'delete');
 
   const handleUndo = useCallback((emailId: string) => {
-    undoDelete(emailId);
+    void undoDelete(emailId);
   }, [undoDelete]);
 
   if (pendingDeletes.length === 0) return null;
 
   return (
-    <div className="fixed bottom-6 left-6 z-[200] flex flex-col-reverse gap-2">
+    <div className="flex flex-col-reverse gap-2">
       {pendingDeletes.map(entry => (
-        <SingleDeleteToast key={entry.emailId} entry={entry} onUndo={handleUndo} />
+        <SingleDeleteToast key={entry.emailId} entry={entry} onUndo={handleUndo} takesKey={isNext && entry === pendingDeletes.at(-1)} />
       ))}
     </div>
   );

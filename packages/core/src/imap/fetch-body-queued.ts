@@ -18,13 +18,17 @@
  * share one policy and one place to tune it.
  */
 
+import type { FileFields } from '../utils/empty-body';
 import { withStartGatedTimeout } from '../utils/timeout';
 
 export interface FetchedBody {
   rawBody: string;
   cleanBody: string;
   contentType: string;
+  bodyEmpty?: boolean;
   source: string;
+  /** The files found in the source, as stored: the row a caller holds may still say otherwise. */
+  files?: FileFields;
 }
 
 /** The slice of SyncEngine this helper needs — keeps it trivially fake-able. */

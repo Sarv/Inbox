@@ -1,11 +1,14 @@
 import type { Label } from '@sarvinbox/core';
-import { ChevronRight, ChevronDown, MoreVertical, Plus, Trash2, Pencil, Tag as TagIcon } from 'lucide-react';
-import { useState, useRef, useEffect, type JSX } from 'react';
+import { ChevronRight, ChevronDown, MoreVertical, Plus, Trash2, Pencil, Tag as TagIcon, X } from 'lucide-react';
+import { useRef, useState, type JSX } from 'react';
 
 import { LABEL_COLORS } from '../config/label-colors';
 import { useEmailStore } from '../store/email-store';
+import { askAndDeleteLabel } from '../utils/delete-label';
 import { buildLabelTree, type LabelNode } from '../utils/label-tree';
+import { showWhenAdded } from '../utils/scroll-into-view';
 
+import { AnchoredMenu } from './AnchoredMenu';
 import { useConfirm } from './ConfirmDialog';
 import { NewLabelDialog } from './NewLabelDialog';
 import { Tooltip } from './Tooltip';
@@ -14,7 +17,7 @@ export function SidebarLabels() {
   const { confirm, confirmDialog } = useConfirm();
   const labels = useEmailStore((s) => s.labels);
   const showLabel = useEmailStore((s) => s.showLabel);
-  const loadLabels = useEmailStore((s) => s.loadLabels);
+  const saveLabel = useEmailStore((s) => s.saveLabel);
   const selectedVirtualFolder = useEmailStore((s) => s.selectedVirtualFolder);
 
   const [expanded, setExpanded] = useState(true);
@@ -23,21 +26,15 @@ export function SidebarLabels() {
   const [colorMenu, setColorMenu] = useState(false); // color submenu inside ⋮
   const [editId, setEditId] = useState<string | null>(null);
   const [editName, setEditName] = useState('');
+  /** Why the name in the open editor was refused. */
+  const [refusal, setRefusal] = useState<{ name: string; why: string } | null>(null);
+  /** What the user should know about the last change. */
+  const [notice, setNotice] = useState<string | null>(null);
+  const saving = useRef(false);
+  const editRef = useRef<HTMLInputElement>(null);
   // New-label dialog target: null = closed, '' = top-level, path = sublabel parent.
   const [createParent, setCreateParent] = useState<string | null>(null);
-  const menuRef = useRef<HTMLDivElement>(null);
-
-  useEffect(() => {
-    if (!menuPath) return;
-    const onDoc = (e: MouseEvent) => {
-      if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
-        setMenuPath(null);
-        setColorMenu(false);
-      }
-    };
-    document.addEventListener('mousedown', onDoc);
-    return () => document.removeEventListener('mousedown', onDoc);
-  }, [menuPath]);
+  const closeMenu = () => { setMenuPath(null); setColorMenu(false); };
 
   const tree = buildLabelTree(labels);
 
@@ -49,32 +46,41 @@ export function SidebarLabels() {
     });
 
   const setColor = async (label: Label, color: string) => {
-    await window.electronAPI.labels.update(label.id, { color });
+    closeMenu();
+    setNotice((await saveLabel(label.id, { color })).error ?? null);
+  };
+
+  const startRename = (label: Label, name: string) => {
+    setEditId(label.id);
+    setEditName(name);
+    setRefusal(null);
+    setNotice(null);
     setMenuPath(null);
-    setColorMenu(false);
-    await loadLabels();
   };
 
   const saveRename = async (label: Label) => {
+    if (saving.current) return; // Enter saves, and so does leaving the field.
     const name = editName.trim();
-    setEditId(null);
-    if (!name || name === label.name) return;
     // Preserve the parent path so an inline rename edits only the leaf segment.
     const parent = label.name.includes('/') ? label.name.slice(0, label.name.lastIndexOf('/') + 1) : '';
-    await window.electronAPI.labels.update(label.id, { name: parent + name });
-    await loadLabels();
+    // Left as it was, or left after a refusal: there is nothing to save.
+    if (!name || parent + name === label.name || name === refusal?.name) { setEditId(null); return; }
+    saving.current = true;
+    const answer = await saveLabel(label.id, { name: parent + name });
+    saving.current = false;
+    if (answer.success) {
+      setEditId(null);
+      setNotice(answer.notice ?? null);
+      return;
+    }
+    // The typed name stays, with the reason; the next click elsewhere gives up.
+    setRefusal({ name, why: answer.error ?? '' });
+    editRef.current?.focus();
   };
 
   const remove = async (label: Label) => {
     setMenuPath(null);
-    const ok = await confirm({
-      title: 'Delete label',
-      message: `Delete "${label.name}"? Existing emails keep the tag until re-labeled.`,
-      confirmLabel: 'Delete',
-    });
-    if (!ok) return;
-    await window.electronAPI.labels.delete(label.id);
-    await loadLabels();
+    setNotice(await askAndDeleteLabel(label, confirm));
   };
 
   const renderNode = (node: LabelNode, depth: number): JSX.Element => {
@@ -106,16 +112,19 @@ export function SidebarLabels() {
             <span className="text-sm truncate">{node.name}</span>
           </button>
           {node.label && (
-            <div className="relative pr-1">
-              <button
-                onClick={() => { setMenuPath(menuPath === node.path ? null : node.path); setColorMenu(false); }}
-                className="p-1 rounded text-muted-foreground opacity-0 group-hover:opacity-100 hover:text-foreground hover:bg-muted/50"
-                aria-label="Label options"
-              >
-                <MoreVertical className="h-4 w-4" />
-              </button>
+            <div className="relative flex pr-1">
+              <Tooltip content="Label options" delayMs={40} hidden={menuPath === node.path}>
+                <button
+                  onClick={() => { setMenuPath(menuPath === node.path ? null : node.path); setColorMenu(false); }}
+                  className={`p-1 rounded text-muted-foreground ${menuPath === node.path ? '' : 'opacity-0'} group-hover:opacity-100 focus-visible:opacity-100 hover:text-foreground hover:bg-muted/50`}
+                  aria-label="Label options"
+                  aria-expanded={menuPath === node.path}
+                >
+                  <MoreVertical className="h-4 w-4" />
+                </button>
+              </Tooltip>
               {menuPath === node.path && (
-                <div ref={menuRef} className="absolute right-0 z-50 mt-1 w-48 rounded-md border border-border bg-background shadow-lg p-1 text-sm">
+                <AnchoredMenu label="Label options" onClose={closeMenu} width={192} height={colorMenu ? 220 : 150} className="rounded-md bg-background p-1 text-sm">
                   <button onClick={() => setColorMenu((c) => !c)} className="w-full flex items-center justify-between px-2 py-1.5 rounded hover:bg-muted/50">
                     <span className="flex items-center gap-2"><span className="h-3 w-3 rounded-full" style={{ backgroundColor: node.label.color }} /> Label color</span>
                     <ChevronRight className="h-3.5 w-3.5" />
@@ -129,16 +138,16 @@ export function SidebarLabels() {
                       ))}
                     </div>
                   )}
-                  <button onClick={() => { setEditId(node.label!.id); setEditName(node.name); setMenuPath(null); }} className="w-full flex items-center gap-2 px-2 py-1.5 rounded hover:bg-muted/50">
+                  <button onClick={() => startRename(node.label!, node.name)} className="w-full flex items-center gap-2 px-2 py-1.5 rounded hover:bg-muted/50">
                     <Pencil className="h-3.5 w-3.5" /> Rename
                   </button>
                   <button onClick={() => { setCreateParent(node.path); setMenuPath(null); }} className="w-full flex items-center gap-2 px-2 py-1.5 rounded hover:bg-muted/50">
                     <Plus className="h-3.5 w-3.5" /> Add sublabel
                   </button>
-                  <button onClick={() => remove(node.label!)} className="w-full flex items-center gap-2 px-2 py-1.5 rounded hover:bg-destructive/10 text-destructive">
+                  <button onClick={() => remove(node.label!)} className="w-full flex items-center gap-2 px-2 py-1.5 rounded hover:bg-destructive/10 text-red-600 dark:text-red-400">
                     <Trash2 className="h-3.5 w-3.5" /> Remove label
                   </button>
-                </div>
+                </AnchoredMenu>
               )}
             </div>
           )}
@@ -148,11 +157,13 @@ export function SidebarLabels() {
         {editId === node.label?.id && (
           <div className="py-1" style={{ paddingLeft: `${depth * 12 + 28}px` }}>
             <input
-              autoFocus value={editName} onChange={(e) => setEditName(e.target.value)}
+              ref={editRef} aria-label="Label name" aria-invalid={!!refusal}
+              autoFocus value={editName} onChange={(e) => { setEditName(e.target.value); setRefusal(null); }}
               onKeyDown={(e) => { if (e.key === 'Enter') saveRename(node.label!); if (e.key === 'Escape') setEditId(null); }}
               onBlur={() => saveRename(node.label!)}
               className="w-full px-2 py-1 border border-border rounded-md bg-background text-sm focus:outline-none focus:ring-2 focus:ring-primary/50"
             />
+            {refusal && <p key={refusal.why} ref={showWhenAdded} role="alert" className="mt-1 text-xs text-destructive">{refusal.why}</p>}
           </div>
         )}
 
@@ -186,6 +197,16 @@ export function SidebarLabels() {
 
       {expanded && (
         <div className="mt-1 px-1">
+          {notice && (
+            <div key={notice} ref={showWhenAdded} role="status" className="mx-2 mb-1 flex items-start gap-1 rounded-md border border-border px-2 py-1.5 text-xs text-muted-foreground">
+              <span className="flex-1">{notice}</span>
+              <Tooltip content="Dismiss" delayMs={40}>
+                <button onClick={() => setNotice(null)} className="hover:text-foreground" aria-label="Dismiss">
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </Tooltip>
+            </div>
+          )}
           {tree.length === 0 && (
             <p className="px-3 py-1 text-xs text-muted-foreground normal-case font-normal tracking-normal">No labels yet — click + to add one.</p>
           )}

@@ -573,7 +573,7 @@ export async function createSandboxChannel(target: SandboxTarget): Promise<Exten
     // Budgeted and capped like `ctx.log`. Its console.log / console.info (and
     // console.debug) lines stay out of a release log unless SARV_DEBUG_EXTENSIONS=1:
     // an extension is handed mail, and a summariser that logs its input would
-    // write the thread there. Warnings and errors keep their level.
+    // write the thread there. Of a warning or an error it gets the class and the length.
     const level = event.level === 'error' ? 'error' : event.level === 'warning' ? 'warn' : 'info';
     writeExtensionLog(logger, logBudget, { extensionId, level, message: event.message, source: 'console' });
   });

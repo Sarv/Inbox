@@ -4,7 +4,9 @@ import {
   AGENT_CONFIG_KEY,
   DEFAULT_AGENT_SETTINGS,
   isAIAssistEnabled,
+  isStoredOrderChosen,
   loadAgentSettings,
+  pushAgentSettingsNotReady,
   pushAgentSettingsToBackend,
   pushAgentSettingsToBackendStrict,
   saveAgentSettings,
@@ -40,9 +42,9 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-/** A config written by the settings tab after the v2 migration, as the app stores it. */
+/** A config as this version of the app stores it. */
 const saved = (patch: Record<string, unknown>) => {
-  store.set(VERSION_KEY, '2');
+  store.set(VERSION_KEY, '4');
   store.set(AGENT_CONFIG_KEY, JSON.stringify({ ...DEFAULT_AGENT_SETTINGS, ...patch }));
 };
 
@@ -60,9 +62,39 @@ describe('loadAgentSettings — nothing stored', () => {
   it('keeps an explicitly saved fresh-install off choice disabled on later reads', () => {
     const settings = loadAgentSettings();
     saveAgentSettings({ ...settings, enabled: false });
-    expect(store.get(VERSION_KEY)).toBe('2');
+    expect(store.get(VERSION_KEY)).toBe('4');
     expect(loadAgentSettings().enabled).toBe(false);
     expect(isAIAssistEnabled()).toBe(false);
+  });
+});
+
+describe('the order of the inbox', () => {
+  // Breaks: a new profile that connects AI finds its inbox in score order, with
+  // new mail in the middle of the page and nothing on screen saying why.
+  it('is newest first on a new profile, also once AI Assist is saved as on', () => {
+    saveAgentSettings({ ...loadAgentSettings(), enabled: true });
+    expect(loadAgentSettings().autoPrioritize).toBe(false);
+  });
+
+  // Breaks: people who chose priority order find newest first at the next launch.
+  it('keeps the priority order the user chose', () => {
+    saved({ autoPrioritize: true });
+    expect(isStoredOrderChosen()).toBe(true);
+    expect(loadAgentSettings().autoPrioritize).toBe(true);
+    expect(loadAgentSettings().autoPrioritize).toBe(true);
+  });
+
+  // Breaks: an install from before "Sort by" existed keeps the priority order it
+  // had by default, and new mail is missing from the top of All Inboxes.
+  it.each([[undefined], ['2'], ['3']])('puts an old default back to newest first, once (version %s)', (version) => {
+    if (version) store.set(VERSION_KEY, version);
+    store.set(AGENT_CONFIG_KEY, JSON.stringify({ ...DEFAULT_AGENT_SETTINGS, autoPrioritize: true }));
+    expect(isStoredOrderChosen()).toBe(false);
+    expect(loadAgentSettings().autoPrioritize).toBe(false);
+    expect(store.get(VERSION_KEY)).toBe('4');
+    // From here on it is the user's own.
+    saveAgentSettings({ ...loadAgentSettings(), autoPrioritize: true });
+    expect(loadAgentSettings().autoPrioritize).toBe(true);
   });
 });
 
@@ -75,14 +107,52 @@ describe('loadAgentSettings — a readable choice', () => {
     expect(isAIAssistEnabled()).toBe(true);
   });
 
-  // Breaks: the one-time v2 default-on flip for old installs, which must still
-  // run on a readable pre-v2 config and then honour a later deliberate "off".
-  it('flips a pre-v2 "off" on once, then honours "off"', () => {
+  // Breaks: an "off" the Email Agent tab stored without a version stamp (every build
+  // up to 1.5.4) is taken for an old default and comes back on at the next launch.
+  it.each([[undefined], ['1'], ['2']])('keeps a stored "off" as off, whatever its version stamp (%s)', (version) => {
+    if (version) store.set(VERSION_KEY, version);
     store.set(AGENT_CONFIG_KEY, JSON.stringify({ enabled: false }));
-    expect(isAIAssistEnabled()).toBe(true);
-    expect(store.get(VERSION_KEY)).toBe('2');
-    store.set(AGENT_CONFIG_KEY, JSON.stringify({ ...DEFAULT_AGENT_SETTINGS, enabled: false }));
     expect(isAIAssistEnabled()).toBe(false);
+    expect(isAIAssistEnabled()).toBe(false);
+    expect(JSON.parse(store.get(AGENT_CONFIG_KEY)!).enabled).toBe(false);
+  });
+
+  // Breaks: automatic mark-as-read stays on for the installs that got it by default, or
+  // is switched off again and again after the user turned it on themselves.
+  it('turns automatic mark-as-read off once, then honours the user', () => {
+    store.set(VERSION_KEY, '2');
+    store.set(AGENT_CONFIG_KEY, JSON.stringify({ ...DEFAULT_AGENT_SETTINGS, autoRead: true, autoTriage: true }));
+    expect(loadAgentSettings()).toMatchObject({ autoRead: false, autoTriage: true, enabled: true });
+    expect(store.get(VERSION_KEY)).toBe('4');
+    saveAgentSettings({ ...loadAgentSettings(), autoRead: true });
+    expect(loadAgentSettings().autoRead).toBe(true);
+  });
+
+  // Breaks: the update that ends the old list order also switches off the automatic
+  // mark-as-read the user turned on after its own one-time reset.
+  it('leaves automatic mark-as-read alone when only the order is reset', () => {
+    store.set(VERSION_KEY, '3');
+    store.set(AGENT_CONFIG_KEY, JSON.stringify({ ...DEFAULT_AGENT_SETTINGS, autoRead: true, autoPrioritize: true }));
+    expect(loadAgentSettings()).toMatchObject({ autoRead: true, autoPrioritize: false });
+  });
+
+  // Breaks: the version is stamped although the settings could not be written, and the old
+  // "on" is then taken for the user's choice for good.
+  it('stamps the version only after the settings are stored', () => {
+    store.set(VERSION_KEY, '2');
+    store.set(AGENT_CONFIG_KEY, JSON.stringify({ ...DEFAULT_AGENT_SETTINGS, autoRead: true }));
+    const write = globalThis.localStorage.setItem;
+    globalThis.localStorage.setItem = (key: string, value: string) => {
+      if (key === AGENT_CONFIG_KEY) throw new Error('Storage full');
+      write(key, value);
+    };
+    expect(loadAgentSettings().autoRead).toBe(false);
+    expect(store.get(VERSION_KEY)).toBe('2');
+  });
+
+  // Breaks: a fresh install marks mail as read by itself.
+  it('starts with automatic mark-as-read off', () => {
+    expect(loadAgentSettings().autoRead).toBe(false);
   });
 
   // The removed "Smart Email Categorization" switch was never read by the
@@ -120,9 +190,8 @@ describe('loadAgentSettings — stored but unreadable fails closed', () => {
     expect(isAIAssistEnabled()).toBe(false);
   });
 
-  // Breaks: an unreadable config skips the v2 flip's write-back guard and the
-  // flip turns it into a stored "on".
-  it('does not run the v2 flip on an unreadable config', () => {
+  // Breaks: the one-time migration writes the defaults over a config it could not read.
+  it('does not run the migration on an unreadable config', () => {
     store.set(AGENT_CONFIG_KEY, '{"enabled":fal');
     expect(isAIAssistEnabled()).toBe(false);
     expect(store.has(VERSION_KEY)).toBe(false);
@@ -144,6 +213,27 @@ describe('pushAgentSettingsToBackend', () => {
     saved({ enabled: false, neverAutoReplyTo: 'a@x.test, b@x.test' });
     pushAgentSettingsToBackend();
     expect(setConfig.mock.calls[0][0]).toMatchObject({ enabled: false, neverAutoReplyTo: ['a@x.test', 'b@x.test'] });
+  });
+});
+
+describe('pushAgentSettingsNotReady', () => {
+  // Breaks: while the app starts or reconnects main is told "off" and closes the mail
+  // that arrives meanwhile as "AI is off", so it is never sorted.
+  it('says "wait", never "off", and a later push ends the wait', async () => {
+    saved({ enabled: true });
+    pushAgentSettingsNotReady();
+    expect(setConfig.mock.calls).toEqual([[{ assistReady: false }]]);
+    pushAgentSettingsToBackend();
+    expect(setConfig.mock.calls[1][0]).toMatchObject({ enabled: true, assistReady: true });
+  });
+
+  // Breaks: a missing bridge or a refused message throws inside App's start effect.
+  it('never throws', async () => {
+    setConfig.mockRejectedValueOnce(new Error('IPC disconnected'));
+    expect(() => pushAgentSettingsNotReady()).not.toThrow();
+    await Promise.resolve();
+    (globalThis as any).window = {};
+    expect(() => pushAgentSettingsNotReady()).not.toThrow();
   });
 });
 

@@ -4,7 +4,7 @@ import '../../../helpers/dompurify-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { SignatureEditor } from '../../../../src/components/SignatureEditor';
-import { act, cleanup, fire, render } from '../../../helpers/render';
+import { act, cleanup, fire, render, typeInto } from '../../../helpers/render';
 
 /**
  * The signature editor writes stored HTML straight into a contentEditable in
@@ -137,6 +137,24 @@ describe('SignatureEditor: what it emits', () => {
   });
 });
 
+describe('SignatureEditor: the font at the caret', () => {
+  // THE fault (LT-120). Breaks: the list of fonts shows "-apple-system", a name of
+  // the system's that no user knows, for text without a font of its own.
+  it.each([['-apple-system, sans-serif', 'Default'], ['Georgia, serif', 'Georgia']])('is named so that the user knows it: %s', (fontFamily, name) => {
+    const view = render(<SignatureEditor value={`<p style="font-family: ${fontFamily}">Regards</p>`} onChange={vi.fn()} />);
+    const text = editorOf(view.container).querySelector('p')!.firstChild!;
+    const range = document.createRange();
+    range.setStart(text, 1);
+    range.collapse(true);
+    const selection = window.getSelection()!;
+    selection.removeAllRanges();
+    selection.addRange(range);
+    fire(editorOf(view.container), 'keyup');
+    const fonts = view.byLabel('Font') as HTMLSelectElement;
+    expect(fonts.selectedOptions[0]?.textContent).toBe(name);
+  });
+});
+
 describe('SignatureEditor: inserting an image', () => {
   // A data URL whose MIME part carries a `"` — what an interpolated
   // `<img src="${src}">` turns into a second attribute.
@@ -189,5 +207,77 @@ describe('SignatureEditor: inserting an image', () => {
     expect(img.getAttributeNames().sort()).toEqual(['alt', 'src', 'style']);
     expect(img.getAttribute('src')).toBe(HOSTILE_DATA_URL);
     expect(img.getAttribute('style')).toContain('width:200px');
+  });
+});
+
+describe('SignatureEditor: links', () => {
+  let execCommand: ReturnType<typeof vi.fn>;
+  const original = Object.getOwnPropertyDescriptor(document, 'execCommand');
+  beforeEach(() => {
+    execCommand = vi.fn(() => true);
+    Object.defineProperty(document, 'execCommand', { value: execCommand, configurable: true, writable: true });
+  });
+  afterEach(() => {
+    if (original) Object.defineProperty(document, 'execCommand', original);
+    else delete (document as unknown as Record<string, unknown>).execCommand;
+  });
+
+  /** The editor with the text of `selector` chosen from `start` to `end`, and "Insert link" pressed. */
+  const ask = (value: string, selector: string, start: number, end: number) => {
+    const onChange = vi.fn();
+    const view = render(<SignatureEditor value={value} onChange={onChange} />);
+    const text = editorOf(view.container).querySelector(selector)!.firstChild!;
+    const range = document.createRange();
+    range.setStart(text, start);
+    range.setEnd(text, end);
+    const selection = window.getSelection()!;
+    selection.removeAllRanges();
+    selection.addRange(range);
+    fire(view.byLabel('Insert link'), 'click');
+    const field = view.find('[role="dialog"] input') as HTMLInputElement;
+    const press = (name: string) => fire(view.all('[role="dialog"] button').find((b) => b.textContent === name) ?? null, 'click');
+    return { view, onChange, field, press, dialog: () => view.find('[role="dialog"]') };
+  };
+
+  // THE regression: the button asked with window.prompt, which Electron does not have. Nothing happened.
+  it('puts one on the chosen words, which are chosen again by then', () => {
+    const { field, press, dialog } = ask('<p>Visit our shop</p>', 'p', 6, 14);
+    typeInto(field, 'example.com');
+    window.getSelection()!.removeAllRanges(); // the dialog had the focus
+    press('Add link');
+    expect(execCommand.mock.calls.filter(([command]) => command !== 'styleWithCSS')).toEqual([['createLink', false, 'https://example.com/']]);
+    expect([window.getSelection()!.toString(), dialog()]).toEqual(['our shop', null]);
+  });
+
+  // Breaks: with nothing chosen the button does nothing, or an address with markup in it gets into the signature.
+  it('writes the address where nothing is chosen', () => {
+    const { field, press } = ask('<p>Mail</p>', 'p', 4, 4);
+    typeInto(field, 'https://example.com/?a="><img%20src=x>');
+    press('Add link');
+    const [, , html] = execCommand.mock.calls.find(([command]) => command === 'insertHTML')!;
+    const added = new DOMParser().parseFromString(html as string, 'text/html').body;
+    expect([added.children.length, added.querySelector('a')!.getAttributeNames(), added.querySelector('img')]).toEqual([1, ['href'], null]);
+    expect(added.textContent).toMatch(/^https:\/\/example\.com\//);
+  });
+
+  // Breaks: a wrong address in a signature can only be put right by writing the link anew.
+  it('changes and removes the one the cursor is in', () => {
+    const LINK = '<p>At <a href="https://old.example/">Sarv</a></p>';
+    const one = ask(LINK, 'a', 2, 2);
+    expect(one.field.value).toBe('https://old.example/');
+    typeInto(one.field, 'https://new.example');
+    one.press('Save');
+    expect(one.onChange.mock.lastCall![0]).toContain('href="https://new.example/"');
+    one.view.unmount();
+    const two = ask(LINK, 'a', 2, 2);
+    two.press('Remove link');
+    expect(two.onChange.mock.lastCall![0]).toBe('<p>At Sarv</p>');
+  });
+
+  // Breaks: Cancel changes the signature.
+  it('leaves everything on Cancel', () => {
+    const { onChange, press, dialog } = ask('<p>Mail</p>', 'p', 0, 4);
+    press('Cancel');
+    expect([onChange.mock.calls.length, execCommand.mock.calls.length, dialog()]).toEqual([0, 0, null]);
   });
 });

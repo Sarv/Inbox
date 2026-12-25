@@ -75,7 +75,22 @@ describe('connect', () => {
     await expect(state.connect(imap)).rejects.toThrow();
 
     expectPrivate();
-    expect(logs.containing(`failed (reconnect will retry): ${code}`)).toHaveLength(1);
+    // Of an account that is only being added, so nothing tries it again.
+    expect(logs.containing(`failed: ${code}`)).toHaveLength(1);
+    expect(logs.containing('will retry')).toEqual([]);
+  });
+
+  // Breaks: app.log promises another try after a refusal, where none comes, or
+  // does not say that an outage is tried again.
+  it.each([['AUTH_REFUSED', false], ['CERTIFICATE_UNTRUSTED', false], ['NETWORK_UNREACHABLE', true]])('of a saved account says whether %s is tried again: %s', async (code, isTriedAgain) => {
+    const api = makeApi();
+    api.imap.connect.mockResolvedValue({ success: false, error: SERVER_WORDS, code } as never);
+    const { state } = await loadConnectionSlice({ ...stubs(), accounts: [{ id: 'acct-sentinel', email: ADDRESS, imapConfig: imap, smtpConfig: null, smtpConfigured: false }], activeAccountId: 'acct-sentinel' }, api);
+
+    await expect(state.connect(imap, { accountId: 'acct-sentinel', automatic: true })).rejects.toThrow();
+
+    expectPrivate();
+    expect(logs.containing(`failed${isTriedAgain ? ' (reconnect will retry)' : ''}: ${code}`)).toHaveLength(1);
   });
 
   it('logs a background sync that fails after connecting by its kind', async () => {
@@ -110,7 +125,9 @@ describe('connectSmtp', () => {
     await expect(state.connectSmtp(smtp)).rejects.toThrow();
 
     expectPrivate();
-    expect(logs.containing('SMTP connect failed: Error')).toHaveLength(1);
+    // Changed deliberately: the line named only the class ("Error"), whatever had
+    // happened. It carries main's code for it now.
+    expect(logs.containing('SMTP connect failed: AUTH_REFUSED')).toHaveLength(1);
   });
 });
 

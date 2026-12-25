@@ -103,6 +103,7 @@ vi.mock('../../../../electron/shared', () => {
     getMainWindow: () => window,
     getAICategorizationService: () => h.categorization,
     getSmtpClient: () => null,
+    getSystemSuspended: () => false,
     findStorageForEmail: (emailId: string, hint?: string) => {
       if (hint && holds(byId(hint), emailId)) return byId(hint);
       return h.accounts.find((a) => holds(a.storage, emailId))?.storage ?? null;

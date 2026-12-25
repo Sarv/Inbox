@@ -5,8 +5,7 @@ vi.mock('../../../../../src/components/email-list/CategoryBadges', () => ({
   getCachedCategorySlugs: vi.fn(() => []), warmCategoryDefs: vi.fn(),
 }));
 vi.mock('../../../../../src/services/ai-service', () => ({
-  isAISearchEnabled: () => false, getDefaultProvider: () => null,
-  parseSearchQuery: async (query: string) => ({ query: query === 'budget' ? { textQuery: 'budget' } : { isUnread: true }, interpretation: query }),
+  getDefaultProvider: () => null,
   isSignatureDetectionEnabled: () => false, detectSignature: vi.fn(), getAIHealth: vi.fn(),
   reportAIHealthy: vi.fn(), reportAIUnhealthy: vi.fn(), syncAIProviderToMain: vi.fn(),
 }));
@@ -45,7 +44,7 @@ async function harness({ unified = false, knownTotal = true, threads = 31, extra
     success: true, data: { emails: page(limit, offset), total: knownTotal ? threads : 0, hasMore: offset + limit < threads },
   }));
   const getByCategory = vi.fn(async (_category: string, limit: number, offset: number) => ({ success: true, data: page(limit, offset) }));
-  const serverSearch = vi.fn(async () => ({ success: true, data: { skipped: false, matched: 0, inserted: 0 } }));
+  const serverSearch = vi.fn(async () => ({ success: true, data: { skipped: false, matched: 0, alreadyLocal: 0, inserted: 0, emailIds: [] as string[], more: false } }));
   vi.stubGlobal('window', {
     electronAPI: {
       ai: { search, searchCount, getByCategory, getCategoryCounts: async () => ({ success: true, data: { finance: knownTotal ? threads : 0 } }) },
@@ -126,14 +125,17 @@ describe('search pages use matching conversations', () => {
   });
 
   it('uses the exact unified filter conversation total', async () => {
-    const { get, unifiedInbox, threadRowCount } = await harness({ unified: true });
+    // Changed on purpose: a search of All Inboxes always takes the route that
+    // carries the whole query, whatever it filters on.
+    const { get, unifiedSearch, unifiedInbox, threadRowCount } = await harness({ unified: true });
     await get().search('is:unread');
     expect(get().searchTotal).toBe(31);
     await get().goToSearchPage(1);
 
     expect(threadRowCount(get().searchResults)).toBe(6);
     expect(get()).toMatchObject({ searchTotal: 31, searchHasMore: false });
-    expect(unifiedInbox).toHaveBeenLastCalledWith(expect.objectContaining({ filter: expect.objectContaining({ isUnread: true }), limit: 25, offset: 25 }));
+    expect(unifiedSearch).toHaveBeenLastCalledWith(expect.objectContaining({ searchQuery: expect.objectContaining({ isUnread: true }), limit: 25, offset: 25 }));
+    expect(unifiedInbox).not.toHaveBeenCalled();
   });
 
   it('keeps unified free-text fallback hasMore in conversation units when the total is omitted', async () => {
@@ -162,8 +164,8 @@ describe('search pages use matching conversations', () => {
 
   it('does not let an old server search change the same query in a newer category', async () => {
     const { get, set, messages, search, searchCount, serverSearch } = await harness();
-    const oldResponse = deferred<{ success: boolean; data: { skipped: boolean; matched: number; inserted: number } }>();
-    const newResponse = deferred<{ success: boolean; data: { skipped: boolean; matched: number; inserted: number } }>();
+    const oldResponse = deferred<{ success: boolean; data: { skipped: boolean; matched: number; alreadyLocal: number; inserted: number; emailIds: string[]; more: boolean } }>();
+    const newResponse = deferred<{ success: boolean; data: { skipped: boolean; matched: number; alreadyLocal: number; inserted: number; emailIds: string[]; more: boolean } }>();
     serverSearch.mockReturnValueOnce(oldResponse.promise).mockReturnValueOnce(newResponse.promise);
     set({ viewingAICategory: 'promotions' });
     await get().search('budget', { folderId: 'inbox', aiCategory: 'promotions' });
@@ -178,14 +180,14 @@ describe('search pages use matching conversations', () => {
     await vi.waitFor(() => expect(serverSearch).toHaveBeenCalledTimes(2));
     expect(get()).toMatchObject({ searchTotal: 7, searchingServer: true });
 
-    oldResponse.resolve({ success: true, data: { skipped: false, matched: 1, inserted: 1 } });
+    oldResponse.resolve({ success: true, data: { skipped: false, matched: 1, alreadyLocal: 0, inserted: 1, emailIds: [], more: false } });
     await oldSearch;
 
     expect(get().searchResults).toBe(finance);
     expect(get()).toMatchObject({ viewingAICategory: 'finance', searchQuery: 'budget', searchTotal: 7, searchingServer: true });
     expect(searchCount).toHaveBeenCalledTimes(2);
-    newResponse.resolve({ success: true, data: { skipped: false, matched: 7, inserted: 0 } });
+    newResponse.resolve({ success: true, data: { skipped: false, matched: 7, alreadyLocal: 7, inserted: 0, emailIds: [], more: false } });
     await newSearch;
-    expect(get()).toMatchObject({ searchTotal: 7, searchingServer: false, serverSearchStatus: 'All server matches already downloaded' });
+    expect(get()).toMatchObject({ searchTotal: 7, searchingServer: false, serverSearchStatus: 'Nothing more on the server, in Inbox.' });
   });
 });

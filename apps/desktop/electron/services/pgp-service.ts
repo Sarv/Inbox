@@ -35,6 +35,27 @@ export function readPgpPrefsFromSettings(read: (key: string) => string | null = 
   return readPgpPrefs(raw === null ? null : JSON.parse(raw));
 }
 
+/** Key changes this close together are announced once: a first sync can teach hundreds of keys. */
+export const KEYS_CHANGED_DELAY_MS = 300;
+
+/** Gathers key changes into one call of `announce`, KEYS_CHANGED_DELAY_MS after the first of them. */
+export function gatherKeyChanges(announce: () => void): () => void {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  return () => {
+    timer ??= setTimeout(() => {
+      timer = undefined;
+      announce();
+    }, KEYS_CHANGED_DELAY_MS);
+  };
+}
+
+let keysChangedListener: (() => void) | null = null;
+
+/** Who is told that a key was added, changed or removed (the window, see registerPgpHandlers). */
+export function onPgpKeysChanged(listener: () => void): void {
+  keysChangedListener = listener;
+}
+
 let keyring: PgpKeyring | null = null;
 
 export function getPgpKeyring(): PgpKeyring {
@@ -45,6 +66,7 @@ export function getPgpKeyring(): PgpKeyring {
     lookup: (email, policy) => lookupPublicKey(email, policy, fetch),
     prefs: () => readPgpPrefsFromSettings(),
     now: () => Date.now(),
+    onKeysChanged: gatherKeyChanges(() => keysChangedListener?.()),
   });
   return keyring;
 }

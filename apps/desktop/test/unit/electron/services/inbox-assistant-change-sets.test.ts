@@ -2,6 +2,7 @@ import type { EmailRecord, FolderRecord } from '@sarvinbox/core';
 import { describe, expect, it, vi } from 'vitest';
 
 import type { AssistantReadReceipt } from '../../../../electron/services/assistant-mail-actions';
+import { createInboxAgentChangeJournal } from '../../../../electron/services/inbox-assistant-change-journal';
 import {
   agentUndoWait, aiActionKindOfChange, applyChangeSet, ATTACHMENTS_UNCHECKED, autoApplyWait, cancelChangeSet, changeCounts, changeProtection, changeSummary, createConversationGuard, emailProtection, hidesMail,
   INBOX_AGENT_CHANGE_LIMITS, NOT_DOWNLOADED, openApprovalWindow, stageChangeSet, undoChangeSet, undoHides, type HeldChangeSet, type InboxAgentMailActions,
@@ -201,6 +202,10 @@ describe('staging a change set', () => {
     expect(emailProtection({ ...plain, hasAttachments: true }, 'Please find attached')).toBe(ATTACHMENTS_UNCHECKED);
     expect(emailProtection({ ...plain, hasAttachments: false, attachmentNames: '["October.pdf"]' }, 'Please find attached')).toBe(ATTACHMENTS_UNCHECKED);
     expect(emailProtection({ ...plain, hasAttachments: false, attachmentNames: '[]' }, 'Please find attached')).toBeUndefined();
+    // Read and without text (a scan, a bare photo): the file is the reason, not a
+    // download that has already happened; with no file there is nothing unread in it.
+    expect(emailProtection({ ...plain, rawBody: '\n', bodyEmpty: true, hasAttachments: true }, '')).toBe(ATTACHMENTS_UNCHECKED);
+    expect(emailProtection({ ...plain, rawBody: '\n', bodyEmpty: true }, '')).toBeUndefined();
     // Bringing mail back or flagging it hides nothing: never held.
     for (const action of ['mark_unread', 'unsnooze', 'restore', 'star'] as const) {
       expect(changeProtection(action, { ...plain, hasBody: false, hasAttachments: true }, '')).toBeUndefined();
@@ -382,6 +387,27 @@ describe('applying a change set', () => {
     expect(box.calls).toEqual([{ op: 'move', accountId: 'a1', ids: ['m4'], arg: 'trash' }]);
   });
 
+  // Breaks (AI82-9): another device deletes a message in the second between the check and the
+  // change, the card says "2 emails changed" with Done on both, and only Undo tells otherwise.
+  it('counts no message that was deleted elsewhere while it was being changed', async () => {
+    const box = mailbox([{ id: 'm1' }, { id: 'm2' }, { id: 'm3' }]);
+    const held = stage(box, 'mark_read', ['m1', 'm2', 'm3']);
+    const recorded = vi.fn(async () => {});
+    box.actions.recordAiActions = recorded;
+    const setRead = box.actions.setRead;
+    box.actions.setRead = async (...args) => { const receipt = await setRead(...args); box.rows.delete('a1:m2'); return receipt; };
+    let reads = 0;
+    box.readEmail.mockImplementation(async (account, id) => {
+      // Not to be read is not to be gone: that one was changed, as far as anybody knows.
+      if (id === 'm3' && ++reads > 1) throw new Error('locked');
+      return box.rows.get(`${account}:${id}`) ?? null;
+    });
+    await applyChangeSet(held, options(box));
+    expect(held.set.items.map(item => [item.status, item.detail])).toEqual([['applied', undefined], ['skipped', 'It no longer exists.'], ['applied', undefined]]);
+    expect(held.set.status).toBe('applied');
+    expect(recorded).toHaveBeenCalledWith('a1', ['m1', 'm3'], expect.anything(), false);
+  });
+
   // Breaks: the card counts a message as changed when it already was as asked (and Undo would then change it).
   it('reports rows already as asked as unchanged, for flags and for moves', async () => {
     const box = mailbox([{ id: 'm1', tags: '|INBOX|read|' }, { id: 'm2', folderId: 'f-work', tags: '|Work|' }]);
@@ -556,6 +582,46 @@ describe('undo', () => {
     expect(box.row('m2').folderId).toBe('f-trash');
   });
 
+  // Breaks: the agent trashed or reported snoozed mail, and Undo puts it into
+  // the Inbox today instead of back to sleep; or it says nothing when it could not.
+  it('snoozes mail again that was snoozed before, each until its own time', async () => {
+    const asleep = (id: string, account: string, snoozeUntil: number) => ({ id, account, snoozeUntil, tags: '|INBOX|snoozed|' });
+    const box = mailbox([asleep('m1', 'a1', 1_900_000_000), asleep('m2', 'a2', 1_900_000_600), { id: 'm3' }]);
+    // Trash ends a snooze in the database.
+    const move = box.actions.move;
+    box.actions.move = async (accountId, ids, to) => {
+      const receipt = await move(accountId, ids, to);
+      for (const id of ids) { const row = box.row(id, accountId); row.snoozeUntil = null; row.tags = row.tags.replace('snoozed|', ''); }
+      return receipt;
+    };
+    const rows: Array<[string, string]> = [['a1', 'm1'], ['a2', 'm2'], ['a1', 'm3']];
+    const trashed = stage(box, 'trash', rows);
+    await applyChangeSet(trashed, options(box));
+    await undoChangeSet(trashed, options(box));
+    expect(box.calls.filter(({ op }) => op === 'snooze').map(({ accountId, ids, arg }) => [accountId, ids, arg]))
+      .toEqual([['a1', ['m1'], 1_900_000_000], ['a2', ['m2'], 1_900_000_600]]);
+    expect(trashed.set.items.map(({ status, detail }) => [status, detail])).toEqual([['undone', undefined], ['undone', undefined], ['undone', undefined]]);
+
+    // One that cannot be snoozed is back all the same, and its row says so.
+    const again = stage(box, 'trash', rows);
+    await applyChangeSet(again, options(box));
+    const { setSnooze } = box.actions;
+    box.actions.setSnooze = async (accountId, ids, until) => {
+      if (accountId === 'a1') throw new Error('account gone');
+      return { ...await setSnooze(accountId, ids, until), failedIds: ids };
+    };
+    await undoChangeSet(again, options(box));
+    const awake = 'It is back, but not snoozed any more.';
+    expect(again.set.items.map(({ status, detail }) => [status, detail])).toEqual([['undone', awake], ['undone', awake], ['undone', undefined]]);
+
+    // Report spam: its own way back carries the time.
+    const reported = stage(box, 'spam', [['a1', 'm3']]);
+    reported.items.values().next().value!.before.snoozeUntil = 1_900_000_000;
+    await applyChangeSet(reported, options(box));
+    await undoChangeSet(reported, options(box));
+    expect(box.calls.at(-1)).toMatchObject({ op: 'revert', arg: [{ emailId: 'm3', snoozeUntil: 1_900_000_000 }] });
+  });
+
   // Breaks: Undo overwrites what the user did after the agent's change.
   it('leaves a row the user changed since, and says so', async () => {
     const box = mailbox([{ id: 'm1' }, { id: 'm2' }]);
@@ -566,6 +632,36 @@ describe('undo', () => {
     expect(held.set.items.map(item => [item.status, item.detail])).toEqual([['applied', 'Changed since; left as it is now.'], ['undone', undefined]]);
     expect(box.row('m1').folderId).toBe('f-work');
     expect(held.set.status).toBe('applied');
+  });
+
+  // Breaks: a change undone on its card still stands as done in the Activity list; or a row that
+  // was left alone is called undone there, or the undo is noted as one more change of the agent.
+  it.each([['star', 'setStarred'], ['archive', 'move'], ['trash', 'move'], ['mark_read', 'setRead'], ['add_category', 'setCategory']] as const)('says which logged %s it took back, once', async (action, method) => {
+    const box = mailbox([{ id: 'e1' }, { id: 'e2' }, { id: 'e3' }, { id: 'e4', account: 'a2' }]);
+    const plain = box.actions[method] as (...args: unknown[]) => Promise<AssistantReadReceipt>;
+    const undoing: unknown[] = [];
+    Object.assign(box.actions, { [method]: async (...args: unknown[]) => {
+      undoing.push(args.at(-1) === true && args.length > (method === 'setCategory' ? 4 : 3));
+      const receipt = await plain(...args);
+      // e3 could not be written to the log.
+      return undoing.at(-1) ? receipt : { ...receipt, logged: Object.fromEntries(receipt.appliedIds.filter(id => id !== 'e3').map(id => [id, `log-${id}`])) };
+    } });
+    const noteUndone = vi.fn();
+    box.actions.noteUndone = noteUndone;
+    const held = stage(box, action, ['e1', 'e2', 'e3', ['a2', 'e4']], { category: 'invoice' });
+    await applyChangeSet(held, options(box));
+    // The set survives a restart of the app in between.
+    const journal = { text: null as string | null };
+    const store = createInboxAgentChangeJournal({ read: () => journal.text, write: text => { journal.text = text; } });
+    store.save({ sets: [{ chatId: 'c', exchangeId: 'x', accounts: [], held }], settings: [] }, T0 + 2_000);
+    const again = store.load(T0 + 2_000).sets[0]!.held;
+    // The user changed e2 meanwhile.
+    Object.assign(box.row('e2'), { folderId: 'f-spam', tags: '|Spam|' });
+    await undoChangeSet(again, options(box));
+    expect(again.set.items.map(item => item.status)).toEqual(['undone', 'applied', 'undone', 'undone']);
+    expect(noteUndone.mock.calls).toEqual([['a1', [{ emailId: 'e1', actionId: 'log-e1' }]], ['a2', [{ emailId: 'e4', actionId: 'log-e4' }]]]);
+    expect(undoing.slice(0, 2)).toEqual([false, false]);
+    expect(undoing.slice(2).every(Boolean)).toBe(true);
   });
 
   // Breaks: a failed undo is reported as undone (the user thinks mail is back when it is not).
@@ -777,7 +873,7 @@ describe('approval rules for the agent', () => {
     if (over.userApproved) held.userApproved = true;
     return held;
   }
-  const approveForMe = { mode: 'approve_for_me' as const, autoApplied: 0, accountIds: ['a1'] };
+  const approveForMe = { mode: 'approve_for_me' as const, asked: true, autoApplied: 0, accountIds: ['a1'] };
   const applied = (held: HeldChangeSet): HeldChangeSet => {
     for (const item of held.set.items) item.status = 'applied';
     held.set.status = 'applied';
@@ -798,13 +894,16 @@ describe('approval rules for the agent', () => {
 
   // Breaks: change_mail and undo_change disagree about when "Approve for me" may act.
   it.each([
-    [{ mode: 'review', count: 5, autoApplied: 0 }, 'approval'],
-    [{ mode: 'review', standing: true, count: 0, autoApplied: 0 }, 'approval'],
-    [{ mode: 'approve_for_me', standing: true, count: 5, autoApplied: 0 }, 'standing'],
-    [{ mode: 'approve_for_me', count: 0, autoApplied: 0 }, 'protected'],
-    [{ mode: 'approve_for_me', count: 60, autoApplied: 150 }, 'cap'],
-    [{ mode: 'approve_for_me', count: 50, autoApplied: 150 }, undefined],
-    [{ mode: 'approve_for_me', count: 1, autoApplied: 0 }, undefined],
+    [{ mode: 'review', asked: true, count: 5, autoApplied: 0 }, 'approval'],
+    [{ mode: 'review', asked: true, standing: true, count: 0, autoApplied: 0 }, 'approval'],
+    [{ mode: 'approve_for_me', asked: true, standing: true, count: 5, autoApplied: 0 }, 'standing'],
+    [{ mode: 'approve_for_me', asked: true, count: 0, autoApplied: 0 }, 'protected'],
+    [{ mode: 'approve_for_me', asked: true, count: 60, autoApplied: 150 }, 'cap'],
+    [{ mode: 'approve_for_me', asked: true, count: 50, autoApplied: 150 }, undefined],
+    [{ mode: 'approve_for_me', asked: true, count: 1, autoApplied: 0 }, undefined],
+    // A hostile mail talked the model into it after a question: whatever else holds, it waits.
+    [{ mode: 'approve_for_me', asked: false, count: 1, autoApplied: 0 }, 'unasked'],
+    [{ mode: 'approve_for_me', asked: false, count: 0, autoApplied: 0 }, 'unasked'],
   ] as const)('one rule for applying without a card (%#)', (input, expected) => {
     expect(autoApplyWait(input)).toBe(expected);
   });
@@ -812,6 +911,7 @@ describe('approval rules for the agent', () => {
   // Breaks: the model reverts a change, a setting or a spam verdict without the user, or past the per-request cap.
   it.each([
     ['in Ask for approval', appliedSet('star'), { ...approveForMe, mode: 'review' as const }, 'approval'],
+    ['after a message that asks for no change', appliedSet('star'), { ...approveForMe, asked: false }, 'unasked'],
     ['a spam verdict, even under Approve for me', appliedSet('spam', { autoApplied: false }), approveForMe, 'standing'],
     ['a not-spam verdict', appliedSet('not_spam', { autoApplied: false }), approveForMe, 'standing'],
     ['a set that created a label', appliedSet('add_label', { autoApplied: false, createsLabelIn: ['a1'] }), approveForMe, 'standing'],

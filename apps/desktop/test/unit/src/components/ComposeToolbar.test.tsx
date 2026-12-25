@@ -2,7 +2,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { ComposeToolbar } from '../../../../src/components/ComposeToolbar';
-import { fire, render, typeInto } from '../../../helpers/render';
+import { fire, render, settle, typeInto } from '../../../helpers/render';
 
 // What breaks if this suite goes red: the Send-later pick a composer is holding.
 // The menu unmounts on any click outside it, so the draft has to live out here
@@ -13,7 +13,7 @@ const props = {
   sending: false,
   hasAIProvider: false,
   plainBody: 'hello',
-  hasRecipients: true,
+  sendProblem: null,
   onSend: vi.fn(),
   onSendLater: vi.fn(),
   onAttach: vi.fn(),
@@ -75,6 +75,26 @@ describe('ComposeToolbar send later', () => {
     toggleMenu(view);
     expect((labelled(view, 'Delivery date') as HTMLInputElement).value).toBe('2026-09-28');
     expect((labelled(view, 'Delivery time') as HTMLInputElement).value).toBe('18:30');
+    view.unmount();
+  });
+
+  // Breaks (W22): Escape on the open "Send later" menu also closes the message
+  // behind it, or does nothing to the menu.
+  it('closes with Escape, and keeps that key from the message behind it', () => {
+    const behind = vi.fn();
+    document.addEventListener('keydown', behind);
+    const escape = () => fire(document.body, 'keydown', { key: 'Escape' });
+    const view = render(<ComposeToolbar {...props} />);
+    toggleMenu(view);
+    openCustom(view);
+    escape();
+    expect(labelled(view, 'Delivery date')).toBeNull();
+    expect(labelled(view, 'Send later')?.getAttribute('aria-expanded')).toBe('false');
+    expect(behind).not.toHaveBeenCalled();
+    // With the menu closed the key is the message's own.
+    escape();
+    expect(behind).toHaveBeenCalledOnce();
+    document.removeEventListener('keydown', behind);
     view.unmount();
   });
 
@@ -174,6 +194,76 @@ describe('ComposeToolbar follow-up bell', () => {
     expect(button(view, 'Don')).toBeNull();
     clickAway();
     expect(button(view, 'In 1 day')).toBeNull();
+    view.unmount();
+  });
+});
+
+// What breaks if this goes red (W12, W30): the Send button is grey and nobody
+// says why, or its buttons have no name for a screen reader.
+describe('ComposeToolbar names and reasons', () => {
+  const NOBODY = { text: 'Add a recipient', field: 'to', wrong: false } as const;
+  const WRONG = { text: '“abc” is not an email address', field: 'to', wrong: true } as const;
+  const send = (view: ReturnType<typeof render>) => within(view, 'button').find((one) => one.textContent === 'Send') as HTMLButtonElement;
+  const hover = (element: HTMLElement) => {
+    fire(element.parentElement, 'pointerover');
+    fire(element.parentElement, 'mouseover');
+  };
+
+  it('turns Send off for a missing part, and leaves it on to name a wrong one', () => {
+    const view = render(<ComposeToolbar {...props} sendProblem={NOBODY} />);
+    expect(send(view).disabled).toBe(true);
+    expect((labelled(view, 'Send later') as HTMLButtonElement).disabled).toBe(true);
+    // The pointer goes to the tooltip around the button that is off.
+    expect(send(view).className).toContain('disabled:pointer-events-none');
+    expect(within(view, '[role="alert"]')).toHaveLength(0);
+
+    view.rerender(<ComposeToolbar {...props} sendProblem={WRONG} />);
+    expect(send(view).disabled).toBe(false);
+    view.rerender(<ComposeToolbar {...props} sendProblem={WRONG} showSendProblem />);
+    expect(within(view, '[role="alert"]')[0].textContent).toBe(WRONG.text);
+    view.rerender(<ComposeToolbar {...props} sendBlocked />);
+    expect(send(view).disabled).toBe(true);
+    view.unmount();
+  });
+
+  it('says the reason where the pointer rests', async () => {
+    vi.useRealTimers();
+    const view = render(<ComposeToolbar {...props} sendProblem={NOBODY} />);
+    hover(send(view));
+    await new Promise((resolve) => setTimeout(resolve, 700));
+    await settle();
+    expect(document.body.textContent).toContain('Add a recipient');
+    view.unmount();
+  });
+
+  // Breaks (LT-071): the pointer that pressed Send still rests on it, and its tooltip lies
+  // on the first words of the line that says which address is wrong.
+  it('keeps the tooltips of Send and Send later off the line with the reason', async () => {
+    vi.useRealTimers();
+    const view = render(<ComposeToolbar {...props} sendProblem={WRONG} />);
+    const tooltips = () => [...document.querySelectorAll('.fixed.pointer-events-none')].map((tip) => tip.textContent);
+    hover(send(view));
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    await settle();
+    expect(tooltips()).toHaveLength(1);
+
+    view.rerender(<ComposeToolbar {...props} sendProblem={WRONG} showSendProblem />);
+    hover(labelled(view, 'Send later')!);
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    await settle();
+    expect(tooltips()).toEqual([]);
+    expect(within(view, '[role="alert"]')[0].textContent).toBe(WRONG.text);
+    view.unmount();
+  });
+
+  it('has a name on every button, and one bell only', () => {
+    const view = render(<ComposeToolbar {...props} hasAIProvider onToggleReadReceipt={vi.fn()} readReceipt onFollowUpChange={vi.fn()} />);
+    for (const button of within(view, 'button')) expect(button.getAttribute('aria-label') || button.textContent).toBeTruthy();
+    for (const name of ['Attach files', 'Discard message', 'Read receipt requested', 'Polish with AI']) expect(labelled(view, name)).not.toBeNull();
+    expect(labelled(view, 'Read receipt requested')?.getAttribute('aria-pressed')).toBe('true');
+    expect(within(view, 'svg[class*="lucide-bell"]')).toHaveLength(1);
+    view.rerender(<ComposeToolbar {...props} discarding />);
+    expect((labelled(view, 'Discarding…') as HTMLButtonElement).disabled).toBe(true);
     view.unmount();
   });
 });

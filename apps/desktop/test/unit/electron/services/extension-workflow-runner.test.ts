@@ -21,6 +21,8 @@ const h = vi.hoisted(() => ({
   storageByEmail: new Map<string, any>(),
   syncEngine: null as any,
   yields: 0,
+  /** The account each storage belongs to; 'account-1' for one not named here. */
+  accounts: new Map<unknown, string | null>(),
 }));
 
 // The real planner, imported from core SRC: it is pure, and it is the whole
@@ -33,6 +35,7 @@ vi.mock('@sarvinbox/core', async () => {
     '../../../../../../packages/core/src/extensions/runtime/log-budget'
   );
   return {
+    ...(await import('../../../helpers/core-log-helpers')),
     planWorkflowEffects: effects.planWorkflowEffects,
     // The real switch (SARV_DEBUG_EXTENSIONS), unset here: tracing stays off.
     extensionDebugEnabled: logBudget.extensionDebugEnabled,
@@ -61,7 +64,7 @@ vi.mock('../../../../electron/shared', () => ({
   getExtensionManager: () => h.manager,
   findStorageForEmail: (emailId: string) => h.storageByEmail.get(emailId) ?? null,
   getSyncEngineForStorage: () => h.syncEngine,
-  getAccountIdForStorage: () => 'account-1',
+  getAccountIdForStorage: (storage: unknown) => (h.accounts.has(storage) ? h.accounts.get(storage) : 'account-1'),
 }));
 
 import {
@@ -154,6 +157,7 @@ beforeEach(() => {
   h.storageByEmail.clear();
   h.syncEngine = null;
   h.yields = 0;
+  h.accounts.clear();
 });
 
 afterEach(() => {
@@ -333,8 +337,54 @@ describe('startExtensionWorkflowRunner - applying results', () => {
     await settle();
 
     expect(storage.updateEmail).toHaveBeenCalledWith('e1', { tags: '|starred|' });
-    expect(h.syncEngine.markAsStarred).toHaveBeenCalledWith('INBOX', 42, true);
+    expect(h.syncEngine.markAsStarred).toHaveBeenCalledWith('INBOX', 42, true, 'e1');
     expect(h.syncEngine.markAsRead).not.toHaveBeenCalled();
+  });
+
+  it('tells the extension which account each message is in', async () => {
+    // Regression: a stored message does not say which mailbox it is in, so a card for mail
+    // that came to another account named none, and "Open the message" opened nothing.
+    const seen: Array<[string, string | undefined]> = [];
+    installManager(
+      [{ workflowId: 'w1', extensionId: 'otp', permissions: ['email:read'], result: () => null }],
+      async (email: any) => { seen.push([email.id, email.accountId]); return new Map(); }
+    );
+    // As a database returns them: without an account.
+    const work = makeStorage({ e1: makeEmail('e1', { accountId: undefined }) });
+    const home = makeStorage({ e2: makeEmail('e2', { accountId: undefined }) });
+    h.storageByEmail.set('e1', work);
+    h.storageByEmail.set('e2', home);
+    h.accounts.set(work, 'work');
+    h.accounts.set(home, 'home');
+
+    startExtensionWorkflowRunner();
+    emitSynced(makeEmail('e1'));
+    emitSynced(makeEmail('e2'));
+    await settle();
+    emitBodyReady('e2');
+    await settle();
+
+    expect(seen).toEqual([['e1', 'work'], ['e2', 'home'], ['e2', 'home']]);
+  });
+
+  it('applies labels on top of what the extension changed on the message', async () => {
+    // Regression: the host writes an extension's changes onto the message it was handed. A
+    // copy made for the account and then dropped would lose them before the labels are planned.
+    installManager(
+      [{ workflowId: 'w1', extensionId: 'vip', permissions: ['email:label'], result: labelResult('vip') }],
+      async (email: any) => {
+        email.tags = '|changed|';
+        return new Map([['w1', { success: true, labelsToAdd: ['vip'] }]]);
+      }
+    );
+    const storage = makeStorage({ e1: makeEmail('e1') });
+    h.storageByEmail.set('e1', storage);
+
+    startExtensionWorkflowRunner();
+    emitSynced(makeEmail('e1'));
+    await settle();
+
+    expect(storage.updateEmail).toHaveBeenCalledWith('e1', { tags: '|changed|vip|' });
   });
 
   it('keeps going when the server rejects a flag', async () => {
@@ -492,6 +542,8 @@ describe('startExtensionWorkflowRunner - resilience', () => {
     expect(seen).toEqual(['e1', 'e2']);
     expect(storage.updateEmail).toHaveBeenCalledWith('e2', { tags: '|vip|' });
     expect(h.logs.some((line) => line.includes('Extension workflows failed for e1'))).toBe(true);
+    // Its message is the extension's or a database's text: it can quote the mail.
+    expect(h.logs.join('\n')).not.toContain('extension blew up');
   });
 
   it('runs one message at a time and yields between them', async () => {

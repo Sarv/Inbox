@@ -20,6 +20,7 @@ import { ipcMain, systemPreferences } from 'electron';
 
 import { hasVerifiedAccount } from '../services/account-add-proof';
 import { readRegistryAccounts, type RegistryAccount } from '../services/accounts-registry';
+import { backupCoreDbSoon } from '../services/core-db';
 import {
   setAccountSecrets,
   getAccountSecrets,
@@ -53,6 +54,10 @@ function mayChangeVaultEntry(accountId: unknown): accountId is string {
   return registeredAccount(accountId) !== null || hasVerifiedAccount(accountId);
 }
 
+/** Whether `secrets` hold a password that `saved` does not. The window sends the one it has at every connect. */
+const isNewPassword = (secrets: AccountSecrets | null | undefined, saved: AccountSecrets | null): boolean =>
+  (['imap', 'smtp'] as const).some((kind) => !!secrets?.[kind]?.password && secrets[kind].password !== saved?.[kind]?.password);
+
 /**
  * The Touch ID reason for revealing `kind`'s password of `account`: macOS
  * shows "Sarv Inbox is trying to <reason>". Names the address (and the server,
@@ -74,7 +79,11 @@ export function registerSecureCredentialsHandlers(): void {
         // is gone" from "try again next launch".
         return { success: false, error: 'The password could not be saved for this account.', code: FAILURE_CODES.ACCOUNT_UNAVAILABLE };
       }
+      const saved = await getAccountSecrets(accountId);
       await setAccountSecrets(accountId, secrets);
+      // The backup of the core DB brings the account back with the password it has:
+      // none for sending while that is being set up, or one the server refuses.
+      if (isNewPassword(secrets, saved)) backupCoreDbSoon();
       return { success: true, encrypted: isSecureStorageAvailable() };
     } catch (error) {
       return ipcFailure('secureCreds:set', error, 'The password could not be saved.');

@@ -1,6 +1,8 @@
+import { folderLogLabel, getLogLevel, setLogLevel, setLogSink } from '@sarvinbox/core';
 import type Database from 'better-sqlite3';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { captureLogs } from '../../../../core/src/test-support/log-capture';
 import { BaseRepository, type DatabaseAccessor } from '../../../src/repositories/base-repository';
 import { setSlowQueryReporter, type SlowQueryEvent } from '../../../src/slow-query-reporter';
 import { newMigratedDb, openTestDb } from '../../../src/test-support/test-db';
@@ -413,6 +415,29 @@ describe('timed()', () => {
       totalEmails: 1,
       meta: { folderPath: 'INBOX' },
     });
+  });
+
+  // Breaks: the name of a folder the user made (a client, a person) is written to
+  // app.log and sent with the slow-query telemetry.
+  it.each(['folder', 'folderPath'])('names a user folder (%s) by its label, in the log and in the event', (key) => {
+    const logs = captureLogs({ setLogSink, setLogLevel, getLogLevel });
+    try {
+      const probe = new Probe(() => db);
+      vi.useFakeTimers();
+      const meta = { [key]: 'Clients/Sentinel Acme', filter: 'all' };
+      probe.measure('slowFolder', () => { vi.advanceTimersByTime(45); return []; }, meta);
+      probe.measure('slowInbox', () => { vi.advanceTimersByTime(45); return []; }, { [key]: 'INBOX' });
+
+      const label = folderLogLabel('Clients/Sentinel Acme');
+      expect(JSON.stringify(events)).not.toContain('Sentinel');
+      expect(events.map((event) => event.meta)).toEqual([{ [key]: label, filter: 'all' }, { [key]: 'INBOX' }]);
+      expect(logs.containing('Sentinel')).toEqual([]);
+      expect(logs.containing(label)).toHaveLength(1);
+      // The caller's own object is not changed under it.
+      expect(meta[key]).toBe('Clients/Sentinel Acme');
+    } finally {
+      logs.stop();
+    }
   });
 
   it('leaves rows undefined for a non-array result and tolerates meta being omitted', () => {

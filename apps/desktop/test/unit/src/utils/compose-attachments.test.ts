@@ -1,7 +1,7 @@
 // @vitest-environment happy-dom
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { attachmentsKey, loadEmailAttachments, toDraftAttachments } from '../../../../src/utils/compose-attachments';
+import { attachmentsKey, freeName, loadEmailAttachments, loadForwardAttachments, pictureAttachment, toDraftAttachments } from '../../../../src/utils/compose-attachments';
 
 // What breaks if this file fails: attachments fall out of drafts and forwards —
 // saved without them, reopened without them, or loaded from the wrong mailbox.
@@ -61,6 +61,15 @@ describe('loadEmailAttachments', () => {
     expect(files[0]).toMatchObject({ content: 'JVBERg==', encoding: 'base64', size: 4 });
   });
 
+  // Breaks (W25): every forwarded or reopened PDF arrives as unknown data, so the
+  // reader's mail app offers no preview of it. The mail takes the type from the name.
+  it('gives no type for one it does not know', async () => {
+    stubFetch(() => ({ success: true, base64: 'JVBERg==' }));
+    const [file] = await loadEmailAttachments({ id: 'e1', attachmentNames: '["invoice.pdf"]' });
+    expect(file.contentType).toBeUndefined();
+    expect(toDraftAttachments([file])).toEqual([{ filename: 'invoice.pdf', content: 'JVBERg==' }]);
+  });
+
   // MULTI-ACCOUNT. Breaks: from All Inboxes the files are looked up in the
   // ACTIVE account's mailbox, find nothing, and the forward goes out without them.
   it('asks the owning account for the files', async () => {
@@ -109,5 +118,36 @@ describe('loadEmailAttachments', () => {
     const fetch = stubFetch(() => ({ success: true, base64: '' }));
     expect(await loadEmailAttachments({ id: 'e1', attachmentNames: null })).toEqual([]);
     expect(fetch).not.toHaveBeenCalled();
+  });
+});
+
+describe('a pasted picture', () => {
+  // Breaks: the picture arrives empty, or without a name to open it by.
+  it('becomes a file with its bytes', async () => {
+    expect(await pictureAttachment(new File(['abc'], 'image.png', { type: 'image/png' }))).toEqual({
+      filename: 'image.png', content: btoa('abc'), contentType: 'image/png', encoding: 'base64', size: 3, type: 'attachment',
+    });
+    expect((await pictureAttachment(new File(['abc'], '', { type: 'image/png' }))).filename).toBe('picture.png');
+  });
+
+  // Breaks: the second screenshot replaces the first, or both have one name.
+  it('gets a name of its own', () => {
+    const files = ['image.png', 'image-2.png', 'LICENSE', '.env'].map((filename) => ({ filename, size: 1, type: 'attachment' as const }));
+    expect(['image.png', 'other.png', 'LICENSE', '.env'].map((name) => freeName(name, files))).toEqual(['image-3.png', 'other.png', 'LICENSE-2', '.env-2']);
+  });
+});
+
+describe('the files of a forward', () => {
+  // Breaks (EXT-P2): the sealed part is passed on, which nobody else can open, or
+  // the forward goes without its files when the message does not open.
+  it('come out of an encrypted original, or the forward has to wait', async () => {
+    const openDraft = vi.fn().mockResolvedValue({ ok: true, body: 'x', attachments: [{ filename: 'plan.pdf', content: 'JVBERg==', size: 4 }] });
+    const getAttachmentBase64 = vi.fn();
+    (window as any).electronAPI = { emails: { getAttachmentBase64 }, pgp: { openDraft } };
+    const sealed = { id: 'e1', accountId: 'acct-2', pgpStatus: 'encrypted', attachmentNames: '["encrypted.asc"]' };
+    expect(await loadForwardAttachments(sealed)).toEqual([expect.objectContaining({ filename: 'plan.pdf', content: 'JVBERg==' })]);
+    expect(getAttachmentBase64).not.toHaveBeenCalled();
+    openDraft.mockResolvedValue({ ok: false, code: 'locked' });
+    await expect(loadForwardAttachments(sealed)).rejects.toThrow('could not be opened');
   });
 });

@@ -1,10 +1,17 @@
 // @vitest-environment happy-dom
+// First: makes happy-dom faithful enough for the real DOMPurify (see the helper).
+import '../../../../helpers/dompurify-dom';
+
 import type { EmailRecord } from '@sarvinbox/core';
+import { getLogLevel, setLogLevel, setLogSink } from '@sarvinbox/core/logger';
 import { useState } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { captureLogs } from '../../../../../../../packages/core/src/test-support/log-capture';
 import type { EmailReaderOptions } from '../../../../../src/components/email-detail/reader-options';
 import type { EmailDetailContext } from '../../../../../src/components/email-detail/types';
+import { endWalk, noteOpened, pickMail, readOn } from '../../../../../src/store/reader-walk';
+import { answerForPopupDrafts } from '../../../../../src/utils/popup-draft';
 import { act, render, settle, typeInto, type Mounted } from '../../../../helpers/render';
 
 import { ELEVEN_AM, email, TEN_AM } from './email-fixture';
@@ -124,8 +131,8 @@ const baseState = () => ({
   fetchEmailBody: vi.fn(),
   loadingBodies: new Set<string>(),
   failedBodies: new Set<string>(),
-  snoozeEmail: vi.fn(),
-  unsnoozeEmail: vi.fn(),
+  snoozeEmails: vi.fn(),
+  unsnoozeEmails: vi.fn(),
   markAsStarred: vi.fn(),
   setEmailLabel: vi.fn(),
   restoreDraft: null as Restore | null,
@@ -133,7 +140,6 @@ const baseState = () => ({
   pendingSend: [],
   viewAccountId: null as string | null,
   getNavigationThreads: () => [],
-  getNavigationTotalCount: () => 0,
   _accountIdFor: () => undefined,
 });
 let state = baseState();
@@ -150,6 +156,7 @@ vi.mock('../../../../../src/store/email-store', () => ({
   ),
 }));
 
+const { clearActionNotice, useActionNoticeStore } = await import('../../../../../src/store/action-notice');
 const { useEmailDetail } = await import(
   '../../../../../src/components/email-detail/hooks/useEmailDetail'
 );
@@ -184,6 +191,13 @@ function Harness({ options }: { options?: EmailReaderOptions } = {}) {
 }
 const ctx = () => latest!;
 
+/** `id` is open because the user clicked it in the list, or because Delete, Older or Newer went on to it. */
+const opened = (id: string, how: 'picked' | 'went on') => {
+  const open = () => noteOpened({ ...state, selectedEmailId: id } as never, { selectedEmailId: how === 'picked' ? null : 'before' }, () => null);
+  if (how === 'picked') pickMail(open); else readOn(open);
+  state.selectedEmailId = id;
+};
+
 let mounted: Mounted | undefined;
 const mount = async () => {
   mounted = render(<Harness />);
@@ -217,6 +231,7 @@ beforeEach(() => {
   mountSavedEditor = false;
 });
 afterEach(() => {
+  endWalk();
   mounted?.unmount();
   mounted = undefined;
   vi.clearAllTimers();
@@ -283,6 +298,29 @@ describe('useEmailDetail — dashboard Reply all intent', () => {
     expect(ctx().inlineReplyDraft?.draftMessageId).toBe('<saved@example.test>');
   });
 
+  // Breaks (compose-5): a reopened reply is addressed to the last sender instead
+  // of the people the user chose, its Bcc people are gone, and its formatting too.
+  it('reopens a found draft with its own people and its formatting', async () => {
+    bridge.storedDraft = { messageId: '<saved@example.test>', toAddress: 'chosen@acme.example', ccAddress: '', bccAddress: 'boss@acme.example', fromAddress: 'sales@acme.example',
+      subject: '', contentType: 'html', rawBody: '<p>Hi <b>Bob</b></p>', cleanBody: 'Hi Bob' };
+    await open();
+    expect(ctx().inlineReplyDraft).toMatchObject({ to: 'chosen@acme.example', bcc: 'boss@acme.example', from: 'sales@acme.example', htmlContent: '<p>Hi <b>Bob</b></p>', subject: 'Re: Q3' });
+  });
+
+  // Breaks: as above, for a draft already loaded with its conversation, and for
+  // one that stands alone and opens in the popup.
+  it.each([['in its conversation', [A, B]], ['on its own', []]])('reopens a loaded draft %s with its Bcc people', async (_where, thread) => {
+    const saved = email({ ...B, id: 'draft', messageId: '<draft@example.test>', tags: '|draft|', date: ELEVEN_AM + 60, toAddress: 'chosen@acme.example',
+      bccAddress: 'boss@acme.example', fromAddress: 'sales@acme.example', contentType: 'html', rawBody: '<p>Hi <b>Bob</b></p>', cleanBody: 'Hi Bob' });
+    state.threadEmails = [...thread, saved];
+    state.emails = state.threadEmails;
+    state.selectedEmailId = thread.length ? 'b' : 'draft';
+    mounted = render(<Harness />);
+    for (let i = 0; i < 5; i++) await settle();
+    const reopened = thread.length ? ctx().inlineReplyDraft : state.editDraftInComposer.mock.calls[0]?.[0];
+    expect(reopened).toMatchObject({ to: 'chosen@acme.example', bcc: 'boss@acme.example', from: 'sales@acme.example', htmlContent: '<p>Hi <b>Bob</b></p>', draftMessageId: '<draft@example.test>' });
+  });
+
   it('waits for a delayed saved draft lookup rather than showing an empty composer that is later replaced', async () => {
     let finish!: (value: unknown) => void;
     mountSavedEditor = true;
@@ -344,6 +382,88 @@ describe('useEmailDetail — dashboard Reply all intent', () => {
   });
 });
 
+describe('useEmailDetail — a saved draft beside another composer', () => {
+  const SAVED = { messageId: '<saved@example.test>', toAddress: 'bob@acme.example', subject: 'Re: Q3', rawBody: '<p>Half a reply</p>', cleanBody: 'Half a reply' };
+  type Compose = { isOpen: boolean; mode: string; replyToEmail?: EmailRecord | null; draft?: { threadId: string } };
+  const withCompose = (compose: Compose) => { state = Object.assign(baseState(), { compose }); };
+
+  // Breaks (W3): THE regression. The reply written in the popup is autosaved,
+  // found again and opened a second time in the conversation, where it is sent
+  // a second time or takes the keys.
+  it.each([
+    ['answers a message of it', { isOpen: true, mode: 'reply', replyToEmail: A }],
+    ['edits a draft of it', { isOpen: true, mode: 'new', draft: { threadId: 't1' } }],
+  ])('does not open while the popup %s', async (_what, compose) => {
+    withCompose(compose);
+    bridge.storedDraft = SAVED;
+    await mount();
+    expect(ctx().showInlineReply).toBe(false);
+  });
+
+  // Breaks: a popup on something else keeps a saved reply from ever showing.
+  it.each([
+    ['is closed', { isOpen: false, mode: 'reply', replyToEmail: A }],
+    ['writes a new message', { isOpen: true, mode: 'new', replyToEmail: null }],
+    ['answers another conversation', { isOpen: true, mode: 'reply', replyToEmail: OTHER }],
+  ])('opens while the popup %s', async (_what, compose) => {
+    withCompose(compose);
+    bridge.storedDraft = SAVED;
+    await mount();
+    expect(ctx().inlineReplyDraft?.htmlContent).toContain('Half a reply');
+  });
+
+  // Breaks (W6): the reply box opens over the forward and takes the cursor: the
+  // address typed for the forward lands in the reply. The reply must come back after.
+  it('waits for a forward of the conversation and opens once that is closed', async () => {
+    bridge.storedDraft = SAVED;
+    await mount();
+    expect(ctx().showInlineReply).toBe(true);
+    await run(() => ctx().handleInlineForward(B));
+    for (let i = 0; i < 5; i++) await settle();
+    expect(ctx()).toMatchObject({ showInlineForward: true, showInlineReply: false });
+
+    await run(() => ctx().handleCloseInlineForward());
+    for (let i = 0; i < 5; i++) await settle();
+    expect(ctx()).toMatchObject({ showInlineForward: false, showInlineReply: true });
+    expect(ctx().inlineReplyDraft?.htmlContent).toContain('Half a reply');
+  });
+
+  // Breaks: a lookup that was under way when the forward opened still opens the box.
+  it('does not open for a lookup that answers after the forward opened', async () => {
+    let answer!: (value: unknown) => void;
+    window.electronAPI.drafts.findForThread = vi.fn(() => new Promise((resolve) => { answer = resolve; })) as typeof window.electronAPI.drafts.findForThread;
+    await mount();
+    await run(() => ctx().handleInlineForward(B));
+    await act(async () => answer({ success: true, data: SAVED }));
+    for (let i = 0; i < 5; i++) await settle();
+    expect(ctx()).toMatchObject({ showInlineForward: true, showInlineReply: false });
+  });
+
+  // Breaks: the reply just sent from the popup opens again under itself, from
+  // its own draft: before the undo window is over, and in the minutes after it.
+  it.each([
+    ['while it is held for Undo', { pendingSend: { draftCleanup: { threadId: 't1' } } }],
+    ['after it has gone', { sentThreadKeys: ['t1'] }],
+  ])('does not bring back a reply sent %s', async (_when, over) => {
+    state = Object.assign(baseState(), over);
+    bridge.storedDraft = SAVED;
+    await mount();
+    expect(ctx().showInlineReply).toBe(false);
+  });
+
+  it('does not look for one because the message just sent has arrived', async () => {
+    const own = email({ ...B, id: 'sent-1798050558438-abc123xyz', messageId: '<pending-1@local>', date: ELEVEN_AM + 60 });
+    state.threadEmails = [A, B, own];
+    state.emails = state.threadEmails;
+    state.selectedEmailId = own.id;
+    const find = vi.fn(async () => ({ success: true, data: SAVED }));
+    window.electronAPI.drafts.findForThread = find as unknown as typeof window.electronAPI.drafts.findForThread;
+    await mount();
+    expect(find).not.toHaveBeenCalled();
+    expect(ctx().showInlineReply).toBe(false);
+  });
+});
+
 describe('useEmailDetail — the forward composer\'s seed', () => {
   it('opens the popup forward with the chosen original message\'s files and owning account', async () => {
     const original = email({
@@ -385,6 +505,58 @@ describe('useEmailDetail — the forward composer\'s seed', () => {
     state = { ...baseState(), restoreDraft: restored('reply', A) };
     await mount();
     expect(ctx().inlineReplyDraft).not.toHaveProperty('pgpUnlock');
+  });
+
+  // Breaks: Undo reopens a reply without the Bcc people it was going to, or as
+  // a different message, whose next save leaves a second draft beside the first.
+  it('hands an undone message its Bcc people, its subject and its own identity', async () => {
+    state.restoreDraft = { ...restored('reply', A), bcc: 'boss@acme.example', subject: 'My own subject', composeId: 'c-1', from: 'sales@acme.example' } as Restore;
+    await mount();
+    expect(ctx().inlineReplyDraft).toMatchObject({ bcc: 'boss@acme.example', subject: 'My own subject', composeId: 'c-1', from: 'sales@acme.example' });
+    mounted!.unmount();
+    state = { ...baseState(), restoreDraft: { ...restored('forward', A), composeId: 'c-2' } as Restore };
+    await mount();
+    expect(ctx().inlineForwardDraft).toMatchObject({ composeId: 'c-2' });
+  });
+
+  // Breaks: an encrypted message brought back after a quit opens with
+  // encryption off, and goes out readable; or its reminder is forgotten.
+  it.each(['reply', 'forward'] as const)('hands a restored %s its encryption and its reminder', async (mode) => {
+    state.restoreDraft = { ...restored(mode, A), pgpEncrypted: true, followUp: { afterSeconds: 60 } } as Restore;
+    await mount();
+    expect(mode === 'reply' ? ctx().inlineReplyDraft : ctx().inlineForwardDraft).toMatchObject({ pgpEncrypted: true, followUp: { afterSeconds: 60 } });
+  });
+
+  // THE regression of W-2: Undo send brought the message back without its
+  // encryption and signature, and sent again it went out readable. "Not chosen"
+  // stays "not chosen": that is not the user's "send it unencrypted".
+  it.each(['reply', 'forward'] as const)('hands an undone %s what was chosen about encrypting and signing', async (mode) => {
+    const seed = () => (mode === 'reply' ? ctx().inlineReplyDraft : ctx().inlineForwardDraft);
+    state.restoreDraft = { ...restored(mode, A), pgpChoice: { encrypt: true, sign: true }, followUp: { afterSeconds: 60 } } as Restore;
+    await mount();
+    expect(seed()).toMatchObject({ pgpChoice: { encrypt: true, sign: true }, followUp: { afterSeconds: 60 } });
+    mounted!.unmount();
+    state = { ...baseState(), restoreDraft: restored(mode, A) };
+    await mount();
+    expect(seed()).not.toHaveProperty('pgpChoice');
+  });
+
+  // Breaks: Undo pressed after the user went on to another conversation: that one swallowed the
+  // message without showing it, and the text was in no box, not in Drafts and not in Sent.
+  it.each(['reply', 'forward'] as const)('leaves an undone %s of another conversation for its own', async (mode) => {
+    opened('other', 'picked');
+    Object.assign(state, { threadEmails: [OTHER], restoreDraft: restored(mode, A) });
+    await mount();
+    expect(state.clearRestoreDraft).not.toHaveBeenCalled();
+    expect([ctx().showInlineReply, ctx().showInlineForward]).toEqual([false, false]);
+    // Its own is opened, and its messages come a moment later.
+    opened('a', 'picked');
+    state = { ...state, threadEmails: [], loadingThread: true } as typeof state;
+    await rerender();
+    expect(state.clearRestoreDraft).toHaveBeenCalled();
+    expect([ctx().showInlineReply, ctx().showInlineForward]).toEqual([mode === 'reply', mode === 'forward']);
+    const box = mode === 'reply' ? ctx().inlineReplyDraft : ctx().inlineForwardDraft;
+    expect(box).toMatchObject({ htmlContent: '<p>What I had written</p>', draftMessageId: '<restored@acme.example>' });
   });
 
   // THE regression: closing the forward left its draft behind, and the next
@@ -579,6 +751,24 @@ describe('useEmailDetail — the auto-opened draft', () => {
     expect(ctx().inlineReplyDraft?.agentDecisionId).toBe('decision-1');
   });
 
+  // An AI reply not saved to Drafts yet opened addressed to the sender, a no-reply
+  // box for a shop or a ticket system, while the saved one goes to the Reply-To.
+  it.each([
+    ['desk@shop.example', 'desk@shop.example'],
+    // The user's own send-as address is no one to answer.
+    ['sales@example.test', 'Bob Ray <no-reply@shop.example>'],
+    [null, 'Bob Ray <no-reply@shop.example>'],
+  ])('addresses an unsaved AI reply by the Reply-To (%s) of the message', async (replyTo, to) => {
+    bridge.proposals = [{ id: 'decision-1', emailId: 'b', proposedAction: 'reply', draftBody: 'Sounds good.' }];
+    const asked = { ...B, fromAddress: 'no-reply@shop.example', replyTo } as EmailRecord;
+    Object.assign(state, {
+      accounts: [{ id: 'work', email: 'me@example.test', identities: ['me@example.test', 'sales@example.test'] }],
+      emails: [A, asked, OTHER], threadEmails: [A, asked],
+    });
+    await mount();
+    expect(ctx().inlineReplyDraft).toMatchObject({ to, isAIDraft: true, agentDecisionId: 'decision-1' });
+  });
+
   // And it never follows the reply to an older message.
   it('never hands the thread draft to a reply on an older message', async () => {
     bridge.storedDraft = storedAIDraft();
@@ -618,6 +808,23 @@ describe('useEmailDetail — editing a selected draft during autosave', () => {
     expect(ctx()?.replyingToEmail?.id).toBe(B.id);
   };
 
+  // Breaks: opening a draft writes the user's mail domain, which its Message-ID
+  // ends in, to app.log.
+  it.each([
+    ['in its conversation', [A, B, draft], 'draft inline (editing)'],
+    ['that stands alone', [draft], 'in the full composer (editing)'],
+  ])('names an opened draft %s in the log without its domain', async (_where, threadEmails, line) => {
+    const logs = captureLogs({ setLogSink, setLogLevel, getLogLevel });
+    try {
+      state = { ...state, selectedEmailId: draft.id, emails: [draft], threadEmails };
+      await mount();
+      expect(logs.containing('draft: opened')).toEqual([expect.stringContaining(line)]);
+      expect(logs.containing('acme.example')).toEqual([]);
+    } finally {
+      logs.stop();
+    }
+  });
+
   it('resolves the selected draft from raw thread rows when a list refresh omits it', async () => {
     state = { ...state, selectedEmailId: draft.id, emails: [], threadEmails: [A, B, draft] };
     await mount();
@@ -653,7 +860,7 @@ describe('useEmailDetail — editing a selected draft during autosave', () => {
     // snapshot that was just sent to drafts.save.
     typeInto(editor, 'Kept typing during upload');
     await act(async () => { finishUpload(); });
-    expect(remove).toHaveBeenCalledWith({ messageId: draft.messageId, accountId: 'work' });
+    expect(remove).toHaveBeenCalledWith({ messageId: draft.messageId, accountId: 'work', replacedBy: '<saved-1@acme.example>' });
     expect(ctx()).not.toBeNull();
     expect(ctx()?.showInlineReply).toBe(true);
     expect(ctx()?.inlineReplyDraft).toBe(seed);
@@ -666,7 +873,7 @@ describe('useEmailDetail — editing a selected draft during autosave', () => {
     await act(async () => { await vi.advanceTimersByTimeAsync(10_000); });
     expect(save).toHaveBeenCalledTimes(2);
     expect(save.mock.calls[1][0]).toMatchObject({ body: 'Kept typing after autosave' });
-    expect(remove).toHaveBeenLastCalledWith({ messageId: '<saved-1@acme.example>', accountId: 'work' });
+    expect(remove).toHaveBeenLastCalledWith({ messageId: '<saved-1@acme.example>', accountId: 'work', replacedBy: '<saved-2@acme.example>' });
     expect(mounted!.byLabel('Draft editor')).toBe(editor);
   });
 
@@ -701,6 +908,363 @@ describe('useEmailDetail — editing a selected draft during autosave', () => {
       expect(ctx()?.selectedEmailId).toBe(OTHER.id);
     } else {
       expect(ctx()).toBeNull();
+    }
+  });
+});
+
+describe('useEmailDetail — the row of the draft that is open in the popup', () => {
+  const alone = email({ id: 'alone', threadId: 't-alone', messageId: '<alone@acme.example>', tags: '|Drafts|draft|', date: ELEVEN_AM, cleanBody: 'Stored', rawBody: '<p>Stored</p>' });
+  let letGo = () => {};
+  afterEach(() => letGo());
+
+  // THE regression: the click opened the stored copy over the window, without the words
+  // typed since the last save. The window comes forward as it is, back on the list.
+  it('leaves the popup as it is and goes back to the list', async () => {
+    const claim = vi.fn((messageId: string) => messageId === alone.messageId);
+    letGo = answerForPopupDrafts(claim);
+    state = { ...state, emails: [alone], threadEmails: [alone] };
+    opened(alone.id, 'picked');
+    await mount();
+    expect(claim).toHaveBeenCalledWith(alone.messageId, true);
+    expect(state.editDraftInComposer).not.toHaveBeenCalled();
+    expect(state.clearSelectedEmail).toHaveBeenCalledOnce();
+  });
+
+  // Breaks: any other draft can no longer be opened while the popup is up.
+  it('opens a draft that the popup does not hold', async () => {
+    letGo = answerForPopupDrafts(() => false);
+    state = { ...state, selectedEmailId: alone.id, emails: [alone], threadEmails: [alone] };
+    await mount();
+    expect(state.editDraftInComposer).toHaveBeenCalledWith(expect.objectContaining({ draftMessageId: alone.messageId }), expect.anything());
+  });
+
+  // Breaks: Delete goes on to a draft that stands alone, its window takes the
+  // cursor, and the u that was to take the delete back is typed into it.
+  it.each([['picked', false], ['went on', true]] as const)('gives the cursor to a draft the user %s to open: %s', async (how, openedItself) => {
+    state = { ...state, emails: [alone], threadEmails: [alone] };
+    opened(alone.id, how);
+    await mount();
+    expect(state.editDraftInComposer).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ draftMessageId: alone.messageId }), { openedItself });
+  });
+
+  const answer = email({ id: 'answer', messageId: '<answer@acme.example>', tags: '|Drafts|draft|', date: ELEVEN_AM + 60, rawBody: '<p>x</p>' });
+  const claims = () => {
+    const claim = vi.fn((messageId: string, _takesCursor: boolean) => messageId === answer.messageId);
+    letGo = answerForPopupDrafts(claim);
+    state = { ...state, threadEmails: [A, B, answer], emails: [A, B, answer], compose: { isOpen: true, mode: 'reply', replyToEmail: B } } as typeof state;
+    return claim;
+  };
+
+  // Breaks: opening a conversation whose answer is in the popup throws the reader
+  // out of it, or brings a window forward that the user has put away.
+  it('keeps a conversation open whose answer is in the popup, and leaves the popup alone', async () => {
+    const claim = claims();
+    opened('b', 'picked');
+    await mount();
+    expect(state.clearSelectedEmail).not.toHaveBeenCalled();
+    expect(claim).not.toHaveBeenCalled();
+    expect(ctx().showInlineReply).toBe(false);
+  });
+
+  // THE regression (KEYS-R4): the row of an answer whose popup is minimized opened
+  // the conversation only. The words typed stayed in the bar at the bottom, and
+  // nothing on screen said so.
+  it('brings the popup forward when the row of its answer is clicked, once, with the conversation behind it', async () => {
+    const claim = claims();
+    opened(answer.id, 'picked');
+    await mount();
+    expect(claim).toHaveBeenCalledExactlyOnceWith(answer.messageId, true);
+    expect(state.clearSelectedEmail).not.toHaveBeenCalled();
+    expect(ctx().displayEmail.id).toBe('a');
+    expect(ctx().showInlineReply).toBe(false);
+
+    // Minimized again to read the conversation: new mail in it must not bring it back.
+    state = { ...state, threadEmails: [A, B, answer, email({ ...B, id: 'later', messageId: '<later@acme.example>', date: ELEVEN_AM + 120 })] };
+    await rerender();
+    expect(claim).toHaveBeenCalledOnce();
+
+    // Back to the list, and the row is clicked once more.
+    state.selectedEmailId = null;
+    await rerender();
+    opened(answer.id, 'picked');
+    await rerender();
+    expect(claim).toHaveBeenCalledTimes(2);
+  });
+
+  // Breaks: Older and Newer through Drafts throw the window over the conversation.
+  it('leaves the popup minimized when the reader only comes by its answer', async () => {
+    const claim = claims();
+    opened(answer.id, 'went on');
+    await mount();
+    expect(claim).not.toHaveBeenCalled();
+  });
+});
+
+describe('useEmailDetail — a saved answer that opens with its conversation', () => {
+  const stored = { messageId: '<stored@acme.example>', toAddress: 'bob@acme.example', ccAddress: 'team@acme.example', subject: 'Re: Q3', rawBody: '<p>Half an answer</p>' };
+  const inThread = email({ id: 'answer', messageId: '<answer@acme.example>', tags: '|Drafts|draft|', date: ELEVEN_AM + 60, rawBody: '<p>x</p>' });
+  const goOnWriting = (mode = 'reply') => run(() => { document.dispatchEvent(new CustomEvent('sarvinbox:inline-reply', { detail: { mode, goesOnWriting: true } })); });
+
+  // THE regression (KEYS-R2): after Delete the next conversation's unsent answer
+  // opened and took the cursor, and the u that was to take the delete back was
+  // typed into it.
+  it.each<[string, () => void]>([
+    ['found in the store', () => { bridge.storedDraft = stored; }],
+    ['loaded with the conversation', () => { state.threadEmails = [A, B, inThread]; }],
+    ['suggested by the AI', () => { bridge.proposals = [{ id: 'p', emailId: 'b', proposedAction: 'reply', draftBody: 'Yes' }]; }],
+  ])('says that nobody asked for it (%s)', async (_what, arrange) => {
+    arrange();
+    opened('b', 'went on');
+    await mount();
+    expect(ctx().showInlineReply).toBe(true);
+    expect(ctx().inlineReplyOpenedItself).toBe(true);
+  });
+
+  // Breaks: a click on a draft in Drafts leaves the user typing into nothing.
+  it.each([['picked', false], ['went on', true]] as const)('counts as asked for when its own row was clicked (%s)', async (how, openedItself) => {
+    state = { ...state, threadEmails: [A, B, inThread], emails: [A, B, inThread] };
+    opened(inThread.id, how);
+    await mount();
+    expect(ctx().showInlineReply).toBe(true);
+    expect(ctx().inlineReplyOpenedItself).toBe(openedItself);
+  });
+
+  // Breaks: r, now the way into the box, rewrites whom the saved answer goes to:
+  // with "reply to the sender only" the people in Cc are dropped without a word.
+  it('r puts the cursor into it and leaves its people alone; Reply addresses it anew', async () => {
+    bridge.storedDraft = stored;
+    await mount();
+    goOnWriting();
+    expect(ctx().inlineReplyOpenedItself).toBe(false);
+    expect(ctx().inlineReplyMode).toBe('replyAll');
+    expect(ctx().inlineReplyDraft).toMatchObject({ cc: 'team@acme.example', draftMessageId: stored.messageId });
+    // Asked for by now, so r answers as chosen in Settings, as it always did.
+    goOnWriting();
+    expect(ctx().inlineReplyMode).toBe('reply');
+  });
+
+  it.each(['reply', 'replyAll'] as const)('the buttons and their keys do what they say (%s)', async (mode) => {
+    bridge.storedDraft = stored;
+    await mount();
+    run(() => { document.dispatchEvent(new CustomEvent('sarvinbox:inline-reply', { detail: { mode, goesOnWriting: false } })); });
+    expect(ctx().inlineReplyMode).toBe(mode);
+    expect(ctx().inlineReplyOpenedItself).toBe(false);
+  });
+
+  // Breaks: r in a conversation without a saved answer opens nothing.
+  it('r opens a new reply where there is none', async () => {
+    await mount();
+    goOnWriting();
+    expect(ctx().showInlineReply).toBe(true);
+    expect(ctx().inlineReplyMode).toBe('reply');
+    expect(ctx().inlineReplyOpenedItself).toBe(false);
+  });
+
+  // Breaks: Undo send brings the message back, and the next words go nowhere.
+  it('a reply that Undo send reopened was asked for', async () => {
+    bridge.storedDraft = stored;
+    await mount();
+    state.restoreDraft = restored('reply', B);
+    await rerender();
+    expect(ctx().showInlineReply).toBe(true);
+    expect(ctx().inlineReplyOpenedItself).toBe(false);
+  });
+});
+
+describe('useEmailDetail — several drafts in one conversation', () => {
+  const draftRow = (id: string, minutes: number) => email({ id, messageId: `<${id}@acme.example>`, tags: '|Drafts|draft|', date: ELEVEN_AM + minutes * 60, rawBody: `<p>Text of ${id}</p>`, cleanBody: `Text of ${id}` });
+  const OLDER = draftRow('older', 1);
+  const NEWER = draftRow('newer', 2);
+  const hold = (...drafts: EmailRecord[]) => { state = { ...state, threadEmails: [A, B, ...drafts], emails: [A, B, OTHER, ...drafts] }; };
+  const letItLook = async () => { await rerender(); for (let i = 0; i < 5; i++) await settle(); };
+  /** The reader goes to another mail and back, the hook staying as it does beside the list. */
+  const goAwayAndTo = async (id: string, ...drafts: EmailRecord[]) => {
+    for (const [next, load] of [[OTHER.id, () => { state.threadEmails = [OTHER]; }], [id, () => hold(...drafts)]] as const) {
+      state = { ...state, loadingThread: true };
+      opened(next, 'picked');
+      await rerender();
+      load();
+      state = { ...state, loadingThread: false };
+      await letItLook();
+    }
+  };
+  const boxText = () => (ctx().showInlineReply ? ctx().inlineReplyDraft?.htmlContent : null);
+  /** `row` is what the composer of this message has saved. */
+  const wroteDraft = (composeId: string, row: EmailRecord) => {
+    const Composer = () => { useDraftAutosave({ composeId, to: '', subject: '', body: '', htmlBody: '', initialDraftMessageId: row.messageId }); return null; };
+    render(<Composer />).unmount();
+  };
+
+  // THE regression of W-3: once a message had gone out in a conversation, a draft
+  // written there afterwards did not open from Drafts until the app was started
+  // again. The reader showed the conversation and not a word about the text.
+  it('opens the draft the user clicked, although a message was sent there', async () => {
+    Object.assign(state, { sentThreadKeys: ['t1'] });
+    hold(OLDER);
+    opened(OLDER.id, 'picked');
+    await mount();
+    expect(boxText()).toContain('Text of older');
+    expect(ctx().inlineReplyDraft?.draftMessageId).toBe(OLDER.messageId);
+  });
+
+  // Breaks: Delete goes on to the draft of an answer that is on its way, and its
+  // box takes the keys, or it is sent twice. Only a click asks for it.
+  it('does not open one the reader only went on to in a conversation just answered', async () => {
+    Object.assign(state, { sentThreadKeys: ['t1'] });
+    hold(OLDER);
+    opened(OLDER.id, 'went on');
+    await mount();
+    expect(ctx().showInlineReply).toBe(false);
+  });
+
+  // THE regression of WX-2: with two drafts in one conversation a click on either
+  // opened the newer one, and nothing on screen said that the older one exists.
+  it('opens the very draft that was clicked, and the newest with the conversation', async () => {
+    hold(OLDER, NEWER);
+    opened(OLDER.id, 'picked');
+    await mount();
+    expect(boxText()).toContain('Text of older');
+    await goAwayAndTo(B.id, OLDER, NEWER);
+    expect(boxText()).toContain('Text of newer');
+  });
+
+  // Breaks (WX-2): the newer draft is sent or thrown away, and the older one, now
+  // the row in Drafts, does not open any more: its text cannot be reached.
+  it('opens the older one from its row once the newer one is thrown away', async () => {
+    hold(OLDER, NEWER);
+    opened(NEWER.id, 'picked');
+    await mount();
+    expect(boxText()).toContain('Text of newer');
+    run(() => ctx().handleCloseInlineReply({ dismissed: true }));
+    await goAwayAndTo(OLDER.id, OLDER);
+    expect(boxText()).toContain('Text of older');
+  });
+
+  // THE regression of W-3 beside the list: "Save draft" was taken for "never show
+  // this again", so the text just put aside did not open, neither from its row nor
+  // with the conversation, although nothing was ever sent.
+  it('keeps the box shut after "Save draft" while the user is there, and offers the draft on the next visit', async () => {
+    hold(OLDER);
+    await mount();
+    expect(boxText()).toContain('Text of older');
+    run(() => ctx().handleCloseInlineReply({ kept: true }));
+    expect(ctx().showInlineReply).toBe(false);
+    // The saved text comes back as a new row: no reason to open it under their hands.
+    hold(NEWER);
+    await letItLook();
+    expect(ctx().showInlineReply).toBe(false);
+    await goAwayAndTo(B.id, NEWER);
+    expect(boxText()).toContain('Text of newer');
+  });
+
+  // Breaks: closed from its row in Drafts, the box opens again at once on the
+  // message the reader goes back to.
+  it('stays shut on the message the reader falls back to', async () => {
+    hold(OLDER);
+    opened(OLDER.id, 'picked');
+    await mount();
+    run(() => ctx().handleCloseInlineReply({ kept: true }));
+    expect(state.selectEmail).toHaveBeenCalledWith(B.id);
+    hold(NEWER);
+    state = { ...state, selectedEmailId: B.id };
+    await letItLook();
+    expect(ctx().showInlineReply).toBe(false);
+  });
+
+  // Breaks: a draft thrown away opens again by itself, from a row that a sync
+  // brought back.
+  it('does not offer a draft again that was thrown away, until something new is written there', async () => {
+    hold(OLDER);
+    await mount();
+    run(() => ctx().handleCloseInlineReply({ dismissed: true }));
+    await goAwayAndTo(B.id, OLDER);
+    expect(ctx().showInlineReply).toBe(false);
+    run(() => ctx().handleReply(B, false));
+    run(() => ctx().handleCloseInlineReply({ kept: true }));
+    await goAwayAndTo(B.id, NEWER);
+    expect(boxText()).toContain('Text of newer');
+  });
+
+  // Breaks: the draft of a message that is on its way opens at a click, or in the
+  // place of the one saved after it, and the same message is sent twice.
+  it('never opens the draft of the message being sent, also not at a click', async () => {
+    wroteDraft('c-sent', NEWER);
+    Object.assign(state, { sentComposeIds: ['c-sent'] });
+    hold(OLDER, NEWER);
+    opened(NEWER.id, 'picked');
+    await mount();
+    expect(ctx().showInlineReply).toBe(false);
+    await goAwayAndTo(B.id, OLDER, NEWER);
+    expect(boxText()).toContain('Text of older');
+  });
+
+  // Breaks: as above, for a draft that is found in the store and not in the
+  // conversation's own rows.
+  it('never opens the draft of the message being sent when the store finds it', async () => {
+    wroteDraft('c-stored', NEWER);
+    Object.assign(state, { sentComposeIds: ['c-stored'] });
+    bridge.storedDraft = { messageId: NEWER.messageId, toAddress: 'bob@acme.example', subject: 'Re: Q3', rawBody: '<p>Sent</p>' };
+    await mount();
+    expect(ctx().showInlineReply).toBe(false);
+  });
+});
+
+describe('useEmailDetail — an answer the AI has sent by itself', () => {
+  let say: (data: { emailId: string; sent?: boolean }) => void;
+  const loadThread = vi.fn(async () => {});
+  beforeEach(() => {
+    loadThread.mockClear();
+    Object.assign(state, { loadThread });
+    Object.assign(window.electronAPI.agent, { onDraftReady: (callback: typeof say) => { say = callback; return () => {}; } });
+  });
+
+  // THE regression of AI82-4: the open conversation did not show that it had been
+  // answered, and the user answered a second time. Read quietly: the spinner takes
+  // an open reply box, with what is typed in it, off the page.
+  it('is shown in the open conversation, also while a reply is being written', async () => {
+    clearActionNotice();
+    const said = () => useActionNoticeStore.getState().notice?.text;
+    await mount();
+    act(() => say({ emailId: 'a', sent: true }));
+    expect(loadThread).toHaveBeenCalledExactlyOnceWith('t1', { quiet: true });
+    expect(said()).toBeUndefined();
+    run(() => ctx().handleReply(B, false));
+    act(() => say({ emailId: 'b', sent: true }));
+    expect(loadThread).toHaveBeenCalledTimes(2);
+    expect(ctx()).toMatchObject({ showInlineReply: true, replyingToEmail: { id: 'b' } });
+    // The answer can stand below the box, out of sight: a sentence says it.
+    expect(said()).toBe('Auto-send has just answered this conversation. Your own reply was not sent.');
+    clearActionNotice();
+  });
+
+  // Breaks: every automatic answer anywhere reads the open conversation again, or
+  // a draft, which is not a message, does.
+  it('changes nothing for another conversation, nor when it is only a draft', async () => {
+    await mount();
+    act(() => { say({ emailId: 'other', sent: true }); say({ emailId: 'b' }); });
+    expect(loadThread).not.toHaveBeenCalled();
+  });
+
+  // Breaks: the answer that comes in pulls the page away from under the words
+  // being typed. Without a composer, the new message is brought into view.
+  it.each([[true, 0], [false, 1]])('comes into view only when nothing is being written (writing: %s)', async (writing, times) => {
+    const card = document.createElement('div');
+    card.id = 'thread-answer';
+    card.scrollIntoView = vi.fn();
+    const composer = document.createElement('div');
+    composer.setAttribute('data-composer', '');
+    composer.innerHTML = '<input>';
+    document.body.append(card, composer);
+    try {
+      await mount();
+      if (writing) composer.querySelector('input')!.focus();
+      state.threadEmails = [A, B, email({ ...B, id: 'answer', messageId: '<auto@acme.example>', tags: '|Sent|read|', date: ELEVEN_AM + 60 })];
+      await rerender();
+      act(() => { vi.advanceTimersByTime(200); });
+      expect(card.scrollIntoView).toHaveBeenCalledTimes(times);
+    } finally {
+      card.remove();
+      composer.remove();
     }
   });
 });

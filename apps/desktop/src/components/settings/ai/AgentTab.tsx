@@ -3,17 +3,20 @@ import {
   Bot, Shield, Brain, AlertTriangle, Globe, Key, FileText, RotateCcw,
   Save, Check, Eye, Zap, PenLine, FlaskConical, LayoutDashboard,
 } from 'lucide-react';
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
 
+import { useHasNoAccount } from '../../../hooks/useHasNoAccount';
+import { useUnsavedText } from '../../../hooks/useUnsavedText';
 // Storage contract, defaults, load + main-process push all live in the shared
 // agent-settings service so the app-boot restore path and this tab stay in
 // lockstep (one source of truth). Aliased to the names used throughout the tab.
 import {
-  AGENT_CONFIG_KEY,
   loadAgentSettings as loadStoredSettings,
   pushAgentSettingsToBackend as pushToBackend,
+  saveAgentSettings,
   type AgentSettings,
 } from '../../../services/agent-settings';
+import { isWebSearchKeySaved, removeWebSearchKey, saveWebSearchKey } from '../../../services/web-search-key';
 
 // ========== Prompt template support (DB-persisted via ai:* IPC) ==========
 
@@ -57,10 +60,11 @@ const PROMPT_VARIABLES: Record<string, Array<{ name: string; desc: string }>> = 
 
 // ========== Shared bits ==========
 
-function Toggle({ checked, onChange, disabled }: { checked: boolean; onChange: () => void; disabled?: boolean }) {
+/** `label`: the row's own title, which stands beside the switch and not inside its label element. */
+function Toggle({ label, checked, onChange, disabled }: { label: string; checked: boolean; onChange: () => void; disabled?: boolean }) {
   return (
     <label className="relative inline-flex items-center cursor-pointer flex-shrink-0">
-      <input type="checkbox" checked={checked} onChange={onChange} className="sr-only peer" disabled={disabled} />
+      <input type="checkbox" aria-label={label} checked={checked} onChange={onChange} className="sr-only peer" disabled={disabled} />
       <div className="w-11 h-6 bg-muted peer-focus:outline-none peer-focus:ring-2 peer-focus:ring-ring rounded-full peer peer-checked:after:translate-x-full rtl:peer-checked:after:-translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:start-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-primary"></div>
     </label>
   );
@@ -78,7 +82,7 @@ function ToggleRow({ label, description, checked, onChange, badge, disabled }: {
         </div>
         <div className="text-xs text-muted-foreground mt-0.5">{description}</div>
       </div>
-      <Toggle checked={checked} onChange={onChange} disabled={disabled} />
+      <Toggle label={label} checked={checked} onChange={onChange} disabled={disabled} />
     </div>
   );
 }
@@ -94,7 +98,7 @@ function SliderRow({ label, hint, value, display, min, max, step, onChange }: {
         <span className="text-muted-foreground tabular-nums">{display}</span>
       </label>
       <input
-        type="range" min={min} max={max} step={step} value={value}
+        type="range" aria-label={label} aria-valuetext={display} min={min} max={max} step={step} value={value}
         onChange={e => onChange(parseFloat(e.target.value))}
         className="w-full h-2 bg-muted rounded-lg appearance-none cursor-pointer accent-primary"
       />
@@ -121,8 +125,16 @@ interface AgentTabProps { aiProviders: any[] }
 
 export function AgentTab({ aiProviders }: AgentTabProps) {
   const [settings, setSettings] = useState<AgentSettings>(loadStoredSettings);
+  // What the last change left, for one that was waiting for main when it was made.
+  const latest = useRef(settings);
   const [showKeyInput, setShowKeyInput] = useState(false);
   const [keyDraft, setKeyDraft] = useState('');
+  // Main holds the web search key; the window knows only THAT one is saved (null: not
+  // known). `tavilyApiKey` is a key from an older version that main could not store.
+  const [keySaved, setKeySaved] = useState<boolean | null>(null);
+  const [keyBusy, setKeyBusy] = useState(false);
+  const [keyError, setKeyError] = useState<string | null>(null);
+  const hasKey = keySaved === true || !!settings.tavilyApiKey;
 
   // Prompt template state (DB-backed, independent of localStorage settings)
   const [prompts, setPrompts] = useState<PromptTemplate[]>([]);
@@ -133,50 +145,74 @@ export function AgentTab({ aiProviders }: AgentTabProps) {
 
   const hasProvider = aiProviders.length > 0;
 
-  const loadPrompts = useCallback(async () => {
+  const loadPrompts = useCallback(async (changed?: string) => {
     try {
       const result = await window.electronAPI.ai.listPromptTemplates();
       if (result?.success && Array.isArray(result.data)) {
         setPrompts(result.data);
-        const drafts: Record<string, string> = {};
-        for (const p of result.data) drafts[p.id] = p.content;
-        setPromptDrafts(drafts);
+        const stored = Object.fromEntries((result.data as PromptTemplate[]).map((p) => [p.id, p.content]));
+        // After a save or a reset of one: what is typed in the others stays.
+        setPromptDrafts((drafts) => (changed === undefined ? stored : { ...stored, ...drafts, [changed]: stored[changed] ?? '' }));
       }
     } catch { /* prompts section simply stays hidden */ }
   }, []);
 
+  // Opening the page only reads. App sends the saved settings to main at launch
+  // and after every reconnect, and main keeps its own copy; a push from here wrote
+  // the settings again each time the page was opened.
+  // The prompts are in the mailbox: without an account there are none.
+  const hasNoAccount = useHasNoAccount();
+  useEffect(() => { if (!hasNoAccount) void loadPrompts(); }, [loadPrompts, hasNoAccount]);
   useEffect(() => {
-    // Re-sync the saved config to the main process on mount. The pipeline
-    // starts with enabled:false after every app launch (main.ts) and only
-    // hears about user settings via agent:setConfig — without this push the
-    // saved config wouldn't apply until the user flips a toggle.
-    pushToBackend(loadStoredSettings());
-    loadPrompts();
-  }, [loadPrompts]);
+    let open = true;
+    void isWebSearchKeySaved().then((saved) => { if (open) setKeySaved(saved); });
+    return () => { open = false; };
+  }, []);
+
+  useUnsavedText(!!keyDraft.trim() || prompts.some((p) => promptDrafts[p.id] !== p.content));
 
   const updateMany = (patch: Partial<AgentSettings>) => {
-    const next = { ...settings, ...patch };
+    const next = { ...latest.current, ...patch };
+    latest.current = next;
     setSettings(next);
-    localStorage.setItem(AGENT_CONFIG_KEY, JSON.stringify(next));
+    // The one writer: it stamps the settings version (without which a stored "off"
+    // could be read as an old default) and tells the rest of the window.
+    saveAgentSettings(next);
+    // Carries the AI Assist switch too, so main needs no second message for it.
     pushToBackend(next);
-    if ('enabled' in patch) {
-      window.electronAPI.agent.setEnabled(!!patch.enabled).catch(() => {});
-    }
   };
 
   const update = <K extends keyof AgentSettings>(key: K, value: AgentSettings[K]) =>
     updateMany({ [key]: value } as Partial<AgentSettings>);
 
+  const askForKey = () => {
+    setShowKeyInput(true);
+    setKeyDraft('');
+    setKeyError(null);
+  };
+
   const handleWebSearchToggle = () => {
     if (settings.searchWebEnabled) {
       update('searchWebEnabled', false);
       setShowKeyInput(false);
-    } else if (settings.tavilyApiKey) {
+    } else if (hasKey) {
       update('searchWebEnabled', true);
     } else {
-      setShowKeyInput(true);
-      setKeyDraft('');
+      askForKey();
     }
+  };
+
+  /** Web search goes on only with a key that really was stored, and the key is gone only once it was removed. */
+  const changeKey = async (change: () => ReturnType<typeof saveWebSearchKey>, saved: boolean) => {
+    setKeyBusy(true);
+    setKeyError(null);
+    const result = await change();
+    setKeyBusy(false);
+    if (!result.ok) { setKeyError(result.error); return; }
+    setKeySaved(saved);
+    setShowKeyInput(false);
+    setKeyDraft('');
+    updateMany({ tavilyApiKey: '', searchWebEnabled: saved });
   };
 
   const savePrompt = async (id: string) => {
@@ -188,7 +224,7 @@ export function AgentTab({ aiProviders }: AgentTabProps) {
       if (result?.success) {
         setPromptSaved(s => ({ ...s, [id]: true }));
         setTimeout(() => setPromptSaved(s => ({ ...s, [id]: false })), 2000);
-        await loadPrompts();
+        await loadPrompts(id);
       }
     } finally {
       setPromptSaving(s => ({ ...s, [id]: false }));
@@ -197,7 +233,7 @@ export function AgentTab({ aiProviders }: AgentTabProps) {
 
   const resetPrompt = async (id: string) => {
     const result = await window.electronAPI.ai.resetPromptTemplate(id);
-    if (result?.success) await loadPrompts();
+    if (result?.success) await loadPrompts(id);
   };
 
   return (
@@ -215,12 +251,14 @@ export function AgentTab({ aiProviders }: AgentTabProps) {
                 )}
               </div>
               <div className="text-sm text-muted-foreground">
-                Master switch for AI categorization and the email agent. When off, no LLM
-                calls are made — local priority scoring and behavior learning keep running.
+                The one switch for everything AI does by itself: sorting new mail, drafting
+                replies, chat view preparation and contact details. When off, none of your mail
+                is sent to the AI in the background. What you start yourself still works: the
+                Inbox Agent, Polish and summaries.
               </div>
             </div>
           </div>
-          <Toggle checked={settings.enabled} onChange={() => update('enabled', !settings.enabled)} disabled={!hasProvider} />
+          <Toggle label="AI Assist" checked={settings.enabled} onChange={() => update('enabled', !settings.enabled)} disabled={!hasProvider} />
         </div>
       </div>
 
@@ -265,17 +303,17 @@ export function AgentTab({ aiProviders }: AgentTabProps) {
           <Section
             icon={<Zap className="h-4 w-4 text-violet-500" />}
             title="Autonomy"
-            caption="What the agent may do on its own once a pattern is proven (5+ samples, consistent action). Everything it does is logged and undoable."
+            caption="What the agent may do on its own once a pattern is proven (at least 5 different emails, handled the same way). It never deletes mail or reports it as spam by itself, and never touches starred, important or conversation mail. Everything it does is logged and undoable."
           >
             <ToggleRow
               label="Auto-mark as read"
-              description="Mark noise and newsletter-style emails as read when you'd clearly never open them"
+              description="Mark emails as read in categories you always archive or delete without opening. Reading an email yourself never teaches it this. Off by default; the AI dashboard lists what was marked"
               checked={settings.autoRead}
               onChange={() => update('autoRead', !settings.autoRead)}
             />
             <ToggleRow
               label="Auto-triage"
-              description="Archive (or spam-flag) emails that match a strong learned pattern of you doing the same"
+              description="Archive emails that match a strong learned pattern of you doing the same"
               checked={settings.autoTriage}
               onChange={() => update('autoTriage', !settings.autoTriage)}
             />
@@ -311,7 +349,7 @@ export function AgentTab({ aiProviders }: AgentTabProps) {
             />
             <ToggleRow
               label="Auto-send confident replies"
-              description="Actually sends the reply on your behalf when confidence is at least the act-without-asking threshold. Replies below it are saved as drafts instead. Off = everything stays a draft (recommended)"
+              description="Actually sends the reply on your behalf when confidence is at least the act-without-asking threshold, only to the sender, and only if you have written to them before; forwarding mail to them does not count. Only mail that arrives from now on is answered; older mail, and mail that is more than a day old when it reaches this app, gets a draft at most. Someone you never wrote to, a reply to everybody, a reply that would go to another address than the sender's, and a reply for which the AI looked up other mail always get a draft for you to check. Mail that failed sender authentication is never answered this way, and normally gets no draft either: answer it yourself. Off = everything stays a draft (recommended)"
               checked={settings.autoReply}
               onChange={() => update('autoReply', !settings.autoReply)}
               disabled={!settings.draftReplies}
@@ -339,10 +377,17 @@ export function AgentTab({ aiProviders }: AgentTabProps) {
                     Lets the drafter look up product or company facts via Tavily instead of guessing. Off by default.
                   </div>
                 </div>
-                <Toggle checked={settings.searchWebEnabled} onChange={handleWebSearchToggle} />
+                <Toggle label="Web search while drafting" checked={settings.searchWebEnabled} onChange={handleWebSearchToggle} />
               </div>
 
-              {showKeyInput && !settings.tavilyApiKey && (
+              {settings.searchWebEnabled && !hasKey && keySaved === false && !showKeyInput && (
+                <div className="pt-2 border-t border-border flex items-center justify-between gap-3 text-xs">
+                  <span className="text-amber-700 dark:text-amber-400">No Tavily key is saved on this computer, so replies are written without web search.</span>
+                  <button type="button" onClick={askForKey} className="flex-shrink-0 text-primary hover:underline">Enter a key</button>
+                </div>
+              )}
+
+              {showKeyInput && !hasKey && (
                 <div className="pt-2 border-t border-border space-y-2">
                   <div className="flex items-center gap-2 text-xs text-muted-foreground">
                     <Key className="h-3 w-3" />
@@ -357,6 +402,7 @@ export function AgentTab({ aiProviders }: AgentTabProps) {
                   <div className="flex gap-2">
                     <input
                       type="password"
+                      aria-label="Tavily key"
                       value={keyDraft}
                       onChange={e => setKeyDraft(e.target.value)}
                       placeholder="tvly-..."
@@ -364,20 +410,14 @@ export function AgentTab({ aiProviders }: AgentTabProps) {
                       autoFocus
                     />
                     <button
-                      onClick={() => {
-                        const trimmed = keyDraft.trim();
-                        if (!trimmed) return;
-                        updateMany({ tavilyApiKey: trimmed, searchWebEnabled: true });
-                        setShowKeyInput(false);
-                        setKeyDraft('');
-                      }}
-                      disabled={!keyDraft.trim()}
+                      onClick={() => void changeKey(() => saveWebSearchKey(keyDraft.trim()), true)}
+                      disabled={!keyDraft.trim() || keyBusy}
                       className="px-3 py-2 text-sm bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 disabled:opacity-50 disabled:cursor-not-allowed"
                     >
                       Save & enable
                     </button>
                     <button
-                      onClick={() => { setShowKeyInput(false); setKeyDraft(''); }}
+                      onClick={() => { setShowKeyInput(false); setKeyDraft(''); setKeyError(null); }}
                       className="px-3 py-2 text-sm border border-input rounded-lg hover:bg-accent"
                     >
                       Cancel
@@ -386,20 +426,26 @@ export function AgentTab({ aiProviders }: AgentTabProps) {
                 </div>
               )}
 
-              {settings.tavilyApiKey && (
-                <div className="pt-2 border-t border-border flex items-center justify-between text-xs">
+              {hasKey && (
+                <div className="pt-2 border-t border-border flex items-center justify-between gap-3 text-xs">
                   <div className="flex items-center gap-2 text-muted-foreground">
-                    <Key className="h-3 w-3" />
-                    <span>Tavily key: <span className="font-mono">{settings.tavilyApiKey.slice(0, 6)}…{settings.tavilyApiKey.slice(-4)}</span></span>
+                    <Key className="h-3 w-3 flex-shrink-0" />
+                    <span>
+                      {settings.tavilyApiKey
+                        ? 'Your Tavily key is saved in the app settings without protection, because this computer\'s secure storage could not take it. It is moved there as soon as it can.'
+                        : 'Your Tavily key is saved.'}
+                    </span>
                   </div>
                   <button
-                    onClick={() => updateMany({ tavilyApiKey: '', searchWebEnabled: false })}
-                    className="text-red-500 hover:text-red-600 hover:underline"
+                    onClick={() => void changeKey(async () => (keySaved === false ? { ok: true } : removeWebSearchKey()), false)}
+                    disabled={keyBusy}
+                    className="flex-shrink-0 text-red-500 hover:text-red-600 hover:underline disabled:opacity-50"
                   >
                     Remove key
                   </button>
                 </div>
               )}
+              {keyError && <p role="alert" className="text-xs text-destructive">{keyError}</p>}
             </div>
           </Section>
 
@@ -410,9 +456,10 @@ export function AgentTab({ aiProviders }: AgentTabProps) {
             caption="Hard guardrails that apply no matter how confident the agent is."
           >
             <div className="p-3 rounded-lg border border-border space-y-1.5">
-              <label className="block text-sm">Never auto-delete or spam-flag from</label>
+              <label className="block text-sm">Never mark read or archive mail from</label>
               <input
                 type="text"
+                aria-label="Never mark read or archive mail from"
                 value={settings.neverAutoDeleteFrom}
                 onChange={e => update('neverAutoDeleteFrom', e.target.value)}
                 placeholder="boss@company.com, important-client.com"
@@ -424,6 +471,7 @@ export function AgentTab({ aiProviders }: AgentTabProps) {
               <label className="block text-sm">Never draft replies to</label>
               <input
                 type="text"
+                aria-label="Never draft replies to"
                 value={settings.neverAutoReplyTo}
                 onChange={e => update('neverAutoReplyTo', e.target.value)}
                 placeholder="noreply@, support@, billing@"
@@ -455,7 +503,7 @@ export function AgentTab({ aiProviders }: AgentTabProps) {
                     Agent actions update the local database only — nothing is synced to your IMAP server, so you can try the agent risk-free.
                   </div>
                 </div>
-                <Toggle checked={settings.testMode} onChange={() => update('testMode', !settings.testMode)} />
+                <Toggle label="Test mode" checked={settings.testMode} onChange={() => update('testMode', !settings.testMode)} />
               </div>
             </div>
           </Section>

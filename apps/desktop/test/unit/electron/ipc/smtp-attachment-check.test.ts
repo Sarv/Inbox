@@ -21,6 +21,9 @@ const h = vi.hoisted(() => ({
   showOpenDialog: vi.fn(async (): Promise<{ canceled: boolean; filePaths: string[] }> => ({ canceled: true, filePaths: [] })),
   showMessageBox: vi.fn(async (..._args: unknown[]) => ({ response: 0, checkboxChecked: false })),
   window: { id: 'main-window' },
+  /** What each account's mail server said it takes (RFC 1870), null when it named no limit. */
+  sizeLimit: null as number | null,
+  otherLimit: null as number | null,
 }));
 
 vi.mock('electron', () => ({
@@ -39,8 +42,8 @@ vi.mock('../../../../electron/shared', () => ({
   getStorageFor: vi.fn(),
   getSyncEngine: vi.fn(() => null),
   getSyncEngineFor: vi.fn(),
-  getSmtpClient: () => ({ getConfig: () => ({ username: 'me@example.org' }) }),
-  getSmtpClientFor: () => null,
+  getSmtpClient: () => ({ getConfig: () => ({ username: 'me@example.org' }), maxMessageBytes: () => h.sizeLimit }),
+  getSmtpClientFor: () => (h.otherLimit === null ? null : { getConfig: () => ({ username: 'other@example.org' }), maxMessageBytes: () => h.otherLimit }),
   setSmtpClient: vi.fn(),
   setSmtpClientFor: vi.fn(),
   getMainWindow: () => h.window,
@@ -83,6 +86,8 @@ let dir: string;
 beforeEach(() => {
   vi.clearAllMocks();
   h.handlers.clear();
+  h.sizeLimit = null;
+  h.otherLimit = null;
   h.showMessageBox.mockResolvedValue({ response: 0, checkboxChecked: false });
   dir = mkdtempSync(join(tmpdir(), 'sarv-pick-'));
   registerSmtpHandlers();
@@ -234,5 +239,36 @@ describe('dialog:pickFiles', () => {
     const result = await h.handlers.get('dialog:pickFiles')!();
     expect(result).toEqual({ success: false, error: 'Could not attach the files.' });
     expect(JSON.stringify(result)).not.toContain('sentinel-user');
+  });
+});
+
+describe('a message larger than its mail server takes', () => {
+  const MB = 1024 * 1024;
+  const heavy = (over: object = {}) => ({ ...mail([{ filename: 'film.bin', content: 'A'.repeat(4 * MB), encoding: 'base64' }]), ...over });
+  const refusal = { success: false, code: 'attachment', error: 'This message is larger than the 3 MB your mail server accepts. Remove or shrink some files and send it again.' };
+
+  // Breaks (W16): the composer closes with "Sent", and hours later the Outbox
+  // says that the message was never accepted.
+  it('is refused before it is queued, naming the limit', async () => {
+    h.sizeLimit = 3 * MB;
+    for (const [channel, extra] of [['smtp:sendWithUndo', 5000], ['smtp:scheduleSend', 1_800_000_000]] as const) {
+      expect(await h.handlers.get(channel)!(null, heavy(), extra)).toEqual(refusal);
+    }
+    expect(h.enqueueAndSend).not.toHaveBeenCalled();
+    expect(h.enqueueHeld).not.toHaveBeenCalled();
+    expect(h.scheduleSend).not.toHaveBeenCalled();
+    expect(h.showMessageBox).not.toHaveBeenCalled();
+  });
+
+  // Breaks: a server that names no limit, or was not reached yet, stops every
+  // send; or one account's limit is held against another's mail.
+  it('goes out when its own server names no limit or a larger one', async () => {
+    expect(await h.handlers.get('smtp:sendWithUndo')!(null, heavy(), 5000)).toMatchObject({ success: true });
+    h.sizeLimit = 3 * MB;
+    h.otherLimit = 40 * MB;
+    expect(await h.handlers.get('smtp:sendWithUndo')!(null, heavy({ accountId: 'acct-2' }), 5000)).toMatchObject({ success: true });
+    h.sizeLimit = 40 * MB;
+    h.otherLimit = 3 * MB;
+    expect(await h.handlers.get('smtp:sendWithUndo')!(null, heavy({ accountId: 'acct-2' }), 5000)).toEqual(refusal);
   });
 });

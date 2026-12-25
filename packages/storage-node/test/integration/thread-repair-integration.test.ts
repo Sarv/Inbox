@@ -22,20 +22,23 @@ const DAY = 86400;
 
 function newDb(): Database.Database {
   const db = new Database(':memory:');
+  db.pragma('foreign_keys = ON');
   db.exec(`
     CREATE TABLE emails (
       id TEXT PRIMARY KEY,
       message_id TEXT,
       in_reply_to TEXT,
       "references" TEXT,
-      thread_id TEXT NOT NULL,
+      -- Enforced, as in production.
+      thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
       subject TEXT,
       from_address TEXT,
       to_address TEXT,
       cc_address TEXT,
       date INTEGER,
       created_at INTEGER NOT NULL DEFAULT (unixepoch()),
-      tags TEXT NOT NULL DEFAULT '||'
+      tags TEXT NOT NULL DEFAULT '||',
+      snooze_until INTEGER, snooze_original_tags TEXT
     );
     CREATE INDEX idx_emails_thread_from ON emails(thread_id, from_address, date ASC);
     CREATE TABLE email_thread_keys (
@@ -68,6 +71,8 @@ function add(db: Database.Database, e: {
   createdAt?: number;
 }): string {
   const id = `e${++seq}`;
+  // As every insert path does: mail never exists without its conversation's row.
+  db.prepare('INSERT OR IGNORE INTO threads (id, subject) VALUES (?, ?)').run(e.thread ?? `t-${id}`, e.subject);
   db.prepare(
     'INSERT INTO emails (id, message_id, in_reply_to, "references", thread_id, subject, from_address, to_address, cc_address, date, created_at, tags) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)',
   ).run(
@@ -145,6 +150,7 @@ describe('repairThreading — collapses a realistic fragmented multi-party threa
         fromAddress: `p${seq}@sarv.com`, toAddress: `${OWNER}, advik@sarv.com`, ccAddress: null,
         date: day * DAY, inReplyTo: null, references: null,
       }, { selfAddresses: self });
+      db.prepare('INSERT OR IGNORE INTO threads (id, subject) VALUES (?, ?)').run(r.threadId, SUBJ);
       db.prepare(
         'INSERT INTO emails (id, message_id, in_reply_to, "references", thread_id, subject, from_address, to_address, cc_address, date, tags) VALUES (?,?,?,?,?,?,?,?,?,?,?)',
       ).run(id, `<${id}>`, null, null, r.threadId, `Re: ${SUBJ}`, `p${seq}@sarv.com`, `${OWNER}, advik@sarv.com`, null, day * DAY, '|INBOX|');
@@ -289,8 +295,11 @@ describe('repairThreading — incremental re-run (sinceCreatedAt)', () => {
  * synchronous call that no `await` in the consuming loop can interrupt: measured
  * on a production mailbox as `Post-backfill thread repair: 0 email(s) retargeted,
  * 9940→9940 threads, 1 iter, 20360ms` against `main process blocked for 19342ms`
- * — 20 seconds of frozen UI to retarget nothing. `.iterate()` spreads the same
- * read across the loop's yields.
+ * — 20 seconds of frozen UI to retarget nothing. A page at a time spreads the
+ * same read across the loop's yields.
+ *
+ * An open `.iterate()` spread it too, and that was a second bug: better-sqlite3
+ * refuses every write on the connection until the iterator is closed.
  *
  * The incremental pass stays buffered on purpose: it re-sorts by date in JS (see
  * the convergence test above) and its window is small.
@@ -300,8 +309,9 @@ describe('repairThreading — how it reads the mailbox', () => {
   beforeEach(() => { db = newDb(); seq = 0; });
 
   /** Record which cursor method each SELECT of the repair rows used. */
-  function spyOnReads(target: Database.Database): { used: string[] } {
+  function spyOnReads(target: Database.Database, onRows?: (rows: Array<{ id: string }>) => void): { used: string[]; rows: number[] } {
     const used: string[] = [];
+    const rows: number[] = [];
     const realPrepare = target.prepare.bind(target);
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     (target as any).prepare = (sql: string) => {
@@ -314,11 +324,17 @@ describe('repairThreading — how it reads the mailbox', () => {
       const wrapped = stmt as any;
       const realAll = wrapped.all.bind(wrapped);
       const realIterate = wrapped.iterate.bind(wrapped);
-      wrapped.all = (...args: unknown[]) => { used.push('all'); return realAll(...args); };
+      wrapped.all = (...args: unknown[]) => {
+        used.push('all');
+        const read = realAll(...args);
+        rows.push(read.length);
+        onRows?.(read);
+        return read;
+      };
       wrapped.iterate = (...args: unknown[]) => { used.push('iterate'); return realIterate(...args); };
       return wrapped;
     };
-    return { used };
+    return { used, rows };
   }
 
   const seed = (target: Database.Database) => [1, 2, 3].map((n) => add(target, {
@@ -327,19 +343,108 @@ describe('repairThreading — how it reads the mailbox', () => {
     date: n * DAY, createdAt: 5_000,
   }));
 
-  // Regression: an `.all()` here is a whole-mailbox read the yielding loop cannot
-  // break up — the 19-second beachball above.
-  it('STREAMS the full pass instead of materialising the whole mailbox', async () => {
+  // Regression: one read of the whole mailbox cannot be broken up by the yielding
+  // loop — the 19-second beachball above. Changed deliberately from "uses
+  // iterate": pages, so that the mailbox can be written between them.
+  it('reads the full pass in pages, and never through an open cursor', async () => {
     const ids = seed(db);
+    for (let i = 0; i < 230; i++) add(db, { subject: `Note ${i}`, from: 'n@x.com', to: OWNER, date: (10 + i) * DAY });
     const spy = spyOnReads(db);
 
     const result = await repairThreading(db, { dryRun: false, selfAddresses: new Set([OWNER]) });
 
-    expect(spy.used).toContain('iterate');
-    expect(spy.used).not.toContain('all');
-    // Streaming must not change the outcome — same merge as the buffered read.
+    // 233 rows are three pages, read once to change something and once to find nothing more.
+    expect(spy.used).toEqual(Array(6).fill('all'));
+    expect(spy.rows.every((count) => count <= 100)).toBe(true);
+    // The pages must not change the outcome — same merge as the buffered read.
     expect(distinctThreads(db, ids)).toBe(1);
-    expect(result.totalEmails).toBe(3);
+    expect(result.totalEmails).toBe(233);
+  });
+
+  // Regression (storage-3): while the pass ran, the database refused every write,
+  // so a star, a read mark or newly synced mail was lost with an error.
+  it('saves a star that is set between two pages', async () => {
+    seed(db);
+    for (let i = 0; i < 230; i++) add(db, { subject: `Note ${i}`, from: 'n@x.com', to: OWNER, date: (10 + i) * DAY });
+    const spy = spyOnReads(db);
+    const pass = repairThreading(db, { dryRun: false, selfAddresses: new Set([OWNER]) });
+    await Promise.resolve();
+    // The first of three pages is read, and the pass is at its first rows.
+    expect(spy.used).toHaveLength(1);
+    db.prepare("UPDATE emails SET tags = '|starred|' WHERE id = 'e1'").run();
+    await pass;
+
+    expect(db.prepare("SELECT tags FROM emails WHERE id = 'e1'").get()).toEqual({ tags: '|starred|' });
+  });
+
+  // Regression: mail with the same date is skipped (or read for ever) where two
+  // pages meet, and its conversation stays split.
+  it('reads every message once when many share one date', async () => {
+    const same = Array.from({ length: 250 }, (_, i) => add(db, { subject: `Batch ${i}`, from: 'n@x.com', to: OWNER, date: DAY }));
+    const seen: string[] = [];
+    const spy = spyOnReads(db, (rows) => seen.push(...rows.map((row) => row.id)));
+    await repairThreading(db, { dryRun: true });
+    expect(spy.used).toHaveLength(3);
+    expect([...seen].sort()).toEqual([...same].sort());
+  });
+
+  // Regression: the app is stuck, or its database refuses writes, for as long as
+  // a repair of a large mailbox takes.
+  it('lets other work run between any two pages', async () => {
+    for (let i = 0; i < 650; i++) add(db, { subject: `Note ${i}`, from: 'n@x.com', to: OWNER, date: (10 + i) * DAY });
+    let ran = 0;
+    const ranBefore: number[] = [];
+    spyOnReads(db, () => { ranBefore.push(ran); setImmediate(() => { ran++; }); });
+    await repairThreading(db, { dryRun: true });
+    expect(ranBefore).toEqual([0, 1, 2, 3, 4, 5, 6]);
+  });
+
+  // Regression: the conversation a message was to join is deleted while the plan
+  // is made (its other mail moved on), and the database refuses the whole repair;
+  // or the message is put in it all the same and is deleted with it.
+  it('goes on without a conversation that is gone since it was read', async () => {
+    const [first, second, third] = seed(db);
+    db.prepare("INSERT INTO threads (id) VALUES ('moved')").run();
+    let calls = 0;
+    spyOnReads(db, () => {
+      if (++calls === 1) setImmediate(() => {
+        db.prepare("UPDATE emails SET thread_id = 'moved' WHERE id = ?").run(first);
+        db.prepare('DELETE FROM threads WHERE id = ?').run(`t-${first}`);
+      });
+    });
+    for (let i = 0; i < 100; i++) add(db, { subject: `Note ${i}`, from: 'n@x.com', to: OWNER, date: (10 + i) * DAY });
+    await repairThreading(db, { dryRun: false, selfAddresses: new Set([OWNER]) });
+    expect(db.prepare('SELECT DISTINCT thread_id FROM emails WHERE id IN (?, ?, ?)').pluck().all(first, second, third)).toEqual(['moved']);
+  });
+
+  // Regression: a message that sync moved to another conversation while the plan
+  // was made is dragged back.
+  it('leaves a message alone that changed its conversation since it was read', async () => {
+    const [first, second] = seed(db);
+    let calls = 0;
+    spyOnReads(db, () => {
+      if (++calls === 1) setImmediate(() => {
+        db.prepare("UPDATE emails SET thread_id = 'moved' WHERE id = ?").run(second);
+        db.prepare('DELETE FROM threads WHERE id = ?').run(`t-${second}`);
+      });
+    });
+    // The first page is full, so the pass pauses between reading and writing.
+    for (let i = 0; i < 100; i++) add(db, { subject: `Note ${i}`, from: 'n@x.com', to: OWNER, date: (10 + i) * DAY });
+    db.prepare("INSERT INTO threads (id) VALUES ('moved')").run();
+    await repairThreading(db, { dryRun: false, selfAddresses: new Set([OWNER]) });
+    // It converges on the conversation as it is now, with nothing left behind.
+    expect(distinctThreads(db, [first, second])).toBe(1);
+    expect(db.prepare("SELECT COUNT(*) c FROM threads WHERE id NOT IN (SELECT thread_id FROM emails)").get()).toEqual({ c: 0 });
+  });
+
+  // Regression: a reply that a filter or the user put in Trash dates its
+  // conversation in All Email after a repair, above mail that is newer.
+  it('dates the conversations it touched by the mail their lists show', async () => {
+    const ids = seed(db);
+    db.prepare("UPDATE emails SET tags = '|Trash|' WHERE id = ?").run(ids[2]);
+    await repairThreading(db, { dryRun: false, selfAddresses: new Set([OWNER]) });
+    const { thread_id } = db.prepare('SELECT thread_id FROM emails WHERE id = ?').get(ids[0]) as { thread_id: string };
+    expect(db.prepare('SELECT last_message_date d, message_count c FROM threads WHERE id = ?').get(thread_id)).toEqual({ d: 2 * DAY, c: 3 });
   });
 
   // Regression: the incremental pass must KEEP buffering — it sorts the window by

@@ -7,11 +7,17 @@
 import {
   CONVERSATION_EXCLUDED_FOLDERS,
   DRAFT_MARKER_TAG,
+  LISTING_EXCLUDED_FOLDERS as CORE_LISTING_EXCLUDED_FOLDERS,
   SENT_FOLDER_TAGS,
+  SNOOZED_TAG,
   STANDARD_DRAFT_FOLDERS,
   conversationFoldersOf,
   createLogger,
+  deletedOrJunkPaths,
   errorDiagnostic,
+  isShadowedIn,
+  listingExcludedPaths,
+  snoozeHidesIn,
   type ConversationFolders,
 } from '@sarvinbox/core';
 import type Database from 'better-sqlite3';
@@ -34,7 +40,7 @@ export const THREAD_STATE_EXCLUDED_FOLDERS: readonly string[] = CONVERSATION_EXC
 const NO_FOLDERS_TABLE = /no such table: folders\b/;
 
 /**
- * This database's Drafts and Sent folder paths (core `conversationFoldersOf`,
+ * This database's Drafts, Sent, Trash and Spam folder paths (core `conversationFoldersOf`,
  * the classifier the thread view uses). Read per call: the folders table is a
  * few dozen rows, and a cached answer would go stale the moment a sync adds
  * the provider's Drafts folder.
@@ -89,14 +95,88 @@ export function sqlStringLiteral(value: string): string {
   return `'${value.replace(/'/g, "''")}'`;
 }
 
-/** `instr(<alias>.tags, '|<name>|')` with the name safely quoted. */
-const tagInstr = (alias: string, name: string): string => `instr(${alias}.tags, ${sqlStringLiteral(`|${name}|`)})`;
+/** `instr(<col>, '|<name>|')` with the name safely quoted. */
+const tagIn = (col: string, name: string): string => `instr(${col}, ${sqlStringLiteral(`|${name}|`)})`;
+const tagInstr = (alias: string, name: string): string => tagIn(`${alias}.tags`, name);
+
+/** Another column of the row whose tags are `tagsCol`: `e.tags` → `e.snooze_until`. */
+const besideTags = (tagsCol: string, name: string): string => tagsCol.replace(/tags$/, name);
+
+/**
+ * Per-row SQL: true unless the mail on `col` is snoozed right now — the SQL
+ * twin of core's `isSnoozedCopy` (the tag AND a time; never the clock, which
+ * would move a mail between two queries of one screen).
+ */
+export function notSnoozedSql(col = 'tags'): string {
+  return `NOT (${tagIn(col, SNOOZED_TAG)} > 0 AND ${besideTags(col, 'snooze_until')} IS NOT NULL)`;
+}
+
+/** The columns a snooze lives in, as `emails` stores them. */
+export interface SnoozeColumns {
+  tags?: string | null;
+  snooze_until?: number | null;
+  snooze_original_tags?: string | null;
+}
+
+/**
+ * When mail came back from its last snooze (Unix seconds); null while it is
+ * snoozed or if it never was. The wake-up leaves that moment in `snooze_until`
+ * and clears `snooze_original_tags`, which only a pending snooze has: a time
+ * left behind by anything else that took the tag away is not a return.
+ */
+export function returnedAtOf(row: SnoozeColumns): number | null {
+  if (row.snooze_until == null || row.snooze_original_tags != null) return null;
+  return row.tags?.includes(`|${SNOOZED_TAG}|`) ? null : row.snooze_until;
+}
+
+/** SQL twin of {@link returnedAtOf}. */
+const returnedAtSql = (alias: string): string =>
+  `CASE WHEN ${alias}.snooze_until IS NOT NULL AND ${alias}.snooze_original_tags IS NULL
+    AND ${tagInstr(alias, SNOOZED_TAG)} = 0 THEN ${alias}.snooze_until END`;
+
+/** Per-row SQL twin of core's `listDateOf`: the time the message holds in a list. */
+export const listDateSql = (alias: string): string => `MAX(${alias}.date, COALESCE(${returnedAtSql(alias)}, 0))`;
+
+/**
+ * A conversation's time in every list: the newest {@link listDateSql} of its
+ * mail outside Trash and Spam, or of all of it when there is no other. The one
+ * SQL form of the rule the read model derives in JS (thread-rollup), for the
+ * writers of `threads.last_message_date` and the lists read without the model.
+ */
+export function threadLastDateSql(threadId: string, folders?: ConversationFolders | null): string {
+  return `COALESCE(
+    (SELECT MAX(${listDateSql('tld')}) FROM emails tld WHERE tld.thread_id = ${threadId} ${threadFolderExclusion('tld', folders)}),
+    (SELECT MAX(${listDateSql('tla')}) FROM emails tla WHERE tla.thread_id = ${threadId}))`;
+}
 
 /** Folder paths that can be spliced as literals: non-empty, NUL-free, deduplicated. */
 function quotablePaths(...lists: ReadonlyArray<readonly string[]>): string[] {
   // A path that could not be quoted (NUL) is skipped rather than failing the
   // whole list query; core's folder-role builders never produce one.
   return [...new Set(lists.flat().filter((path) => !!path && !path.includes('\0')))];
+}
+
+/** `tag not on the row`, for every Sent folder of the account. */
+const inNoSentFolder = (alias: string, folders?: ConversationFolders | null): string =>
+  quotablePaths(SENT_FOLDER_TAGS, folders?.sentPaths ?? []).map((folder) => `${tagInstr(alias, folder)} = 0`).join(' AND ');
+
+/** Per-row SQL twin of core's `isReceivedCopy`: in the Inbox, or in no Sent folder. */
+const receivedRowSql = (alias: string, folders?: ConversationFolders | null): string =>
+  `(${tagInstr(alias, 'INBOX')} > 0 OR (${inNoSentFolder(alias, folders)}))`;
+
+/**
+ * Over the live rows of one conversation (`GROUP BY` thread): it is NOT asleep,
+ * so Starred and Important list it. The twin of `asleep` in thread-rollup,
+ * which has the rule.
+ */
+export function awakeConversationSql(alias: string, folders?: ConversationFolders | null): string {
+  const some = (...conditions: string[]): string =>
+    `SUM(CASE WHEN ${[`NOT ${draftRowSql(alias, folders)}`, ...conditions].join(' AND ')} THEN 1 ELSE 0 END) > 0`;
+  const received = receivedRowSql(alias, folders);
+  const awake = notSnoozedSql(`${alias}.tags`);
+  return `(${some(received, awake)}
+    OR (${some(awake)} AND NOT ${some(received)})
+    OR NOT ${some()})`;
 }
 
 /**
@@ -114,11 +194,9 @@ function quotablePaths(...lists: ReadonlyArray<readonly string[]>): string[] {
  * Trash does not un-draft a row: a discarded draft is still not a message.
  */
 export function draftRowSql(alias: string, folders?: ConversationFolders | null): string {
-  const sent = quotablePaths(SENT_FOLDER_TAGS, folders?.sentPaths ?? []);
-  const notSent = sent.map((folder) => `${tagInstr(alias, folder)} = 0`).join(' AND ');
   const markers = [DRAFT_MARKER_TAG, ...quotablePaths(folders?.draftPaths ?? [], STANDARD_DRAFT_FOLDERS)];
   const isDraft = markers.map((name) => `${tagInstr(alias, name)} > 0`).join(' OR ');
-  return `(${notSent} AND (${isDraft}))`;
+  return `(${inNoSentFolder(alias, folders)} AND (${isDraft}))`;
 }
 
 /**
@@ -157,9 +235,9 @@ export function draftExclusion(alias: string, folders?: ConversationFolders | nu
  * (a spam reply, a trashed message) is NOT shown as unread in the inbox — which
  * matched Gmail's own behavior and was inflating the "All Inboxes" badge.
  */
-export function liveUnreadSum(col = 'tags'): string {
-  const excl = [...THREAD_STATE_EXCLUDED_FOLDERS.map((f) => `|${f}|`), '|deleted|']
-    .map((t) => `instr(${col}, '${t}') = 0`)
+export function liveUnreadSum(col = 'tags', folders?: ConversationFolders | null): string {
+  const excl = [...quotablePaths(deletedOrJunkPaths(folders)), 'deleted']
+    .map((t) => `${tagIn(col, t)} = 0`)
     .join(' AND ');
   return `SUM(CASE WHEN instr(${col}, '|read|') = 0 AND ${excl} THEN 1 ELSE 0 END)`;
 }
@@ -169,71 +247,90 @@ export function liveUnreadSum(col = 'tags'): string {
  * (e.g. `emails`, `tmc`). Produces `AND instr(<alias>.tags, '|Trash|') = 0 ...`.
  * The single source for this exclusion — used by every thread-scoped subquery
  * and by getByThread — so they share one definition of "trashed/junked".
+ * `folders` ({@link conversationFoldersIn}) adds the account's own Trash and
+ * Spam: without it, mail deleted on iCloud ("Deleted Messages") or in
+ * "Papierkorb" still counts as part of its conversation.
  */
-export function threadFolderExclusion(alias: string): string {
-  return THREAD_STATE_EXCLUDED_FOLDERS
-    .map(f => `AND instr(${alias}.tags, '|${f}|') = 0`)
+export function threadFolderExclusion(alias: string, folders?: ConversationFolders | null): string {
+  return quotablePaths(deletedOrJunkPaths(folders))
+    .map((f) => `AND ${tagInstr(alias, f)} = 0`)
     .join(' ');
 }
 
 /**
- * Special folders that HIDE a copy from every OTHER folder's listing. When
- * listing (or counting for) folder F, a copy is a member only if it carries F
- * and none of these — so a Sent copy of a reply doesn't leak into INBOX, and a
- * message that also sits in Trash/Junk is not an INBOX message any more.
+ * Special folders that HIDE a copy from every OTHER folder's listing: core's
+ * list, which the window's sections ask too (`unreadInList`).
  *
  * The single source for this scope: the per-folder list queries
- * (getExcludeSpecialFolders), the read-model's per-folder rows (thread-rollup)
+ * ({@link listingExclusion}), the read-model's per-folder rows (thread-rollup)
  * and the sidebar badge (folder-repository unread_count) all derive from it, so
  * a folder's badge can never count a thread its own filtered list won't show.
+ * (Bound in this order by unreadByTagParams; every consumer reads this one array.)
  */
-export const LISTING_EXCLUDED_FOLDERS: readonly string[] = [
-  // Built from core's conversation-membership lists — the deleted/junk
-  // folders, the Sent names and the standard Drafts names — so a name added to
-  // one of them reaches the listing scope and the sidebar badge too, instead
-  // of the two lists silently diverging. (Bound in this order by
-  // unreadByTagParams; every consumer reads this one array.)
-  ...CONVERSATION_EXCLUDED_FOLDERS,
-  ...SENT_FOLDER_TAGS,
-  ...STANDARD_DRAFT_FOLDERS,
-];
+export const LISTING_EXCLUDED_FOLDERS: readonly string[] = CORE_LISTING_EXCLUDED_FOLDERS;
 
 /**
- * SQL fragment applying {@link LISTING_EXCLUDED_FOLDERS} to column `col` for a
- * listing of `currentFolderPath` (which is itself never excluded — Trash lists
- * Trash). Produces `AND instr(tags, '|Trash|') = 0 ...`.
+ * SQL fragment leaving out copies that are in ANOTHER special folder than
+ * `currentFolderPath`, on column `col`: {@link LISTING_EXCLUDED_FOLDERS} and the
+ * account's own from `folders`; the folder itself is never excluded — Trash
+ * lists Trash. Produces `AND instr(tags, '|Trash|') = 0 ...`. What a SEARCH
+ * covers; a list leaves out snoozed mail too ({@link listingExclusion}).
  */
-export function listingExclusion(currentFolderPath?: string, col = 'tags'): string {
-  return LISTING_EXCLUDED_FOLDERS
+export function otherSpecialFoldersExclusion(
+  currentFolderPath?: string, col = 'tags', folders?: ConversationFolders | null,
+): string {
+  return quotablePaths(listingExcludedPaths(folders))
     .filter((f) => f !== currentFolderPath)
-    .map((f) => `AND instr(${col}, '|${f}|') = 0`)
+    .map((f) => `AND ${tagIn(col, f)} = 0`)
     .join(' ');
 }
 
+/** SQL fragment for "this copy lists in `currentFolderPath`": {@link otherSpecialFoldersExclusion}, and not snoozed. */
+export function listingExclusion(currentFolderPath?: string, col = 'tags', folders?: ConversationFolders | null): string {
+  const inFolder = otherSpecialFoldersExclusion(currentFolderPath, col, folders);
+  return snoozeHidesIn(currentFolderPath ?? null, folders) ? `${inFolder} AND ${notSnoozedSql(col)}` : inFolder;
+}
+
 /**
- * JS twin of {@link listingExclusion} for code that already has a row's tag
- * tokens in hand: true when the copy is hidden from `folderPath`'s listing by
- * ANOTHER special folder it also belongs to.
+ * SQL fragment leaving out what is NOT "all mail" by this ACCOUNT's own folder
+ * names, beside the standard ones every caller has in its fixed list: its Trash,
+ * Spam and Drafts, and mail that is only in its Sent folder (`INBOX.Sent`). Mail
+ * that is in INBOX too stays: the user sent it to themselves.
  */
-export function isShadowedInFolder(tokens: ReadonlySet<string> | readonly string[], folderPath: string): boolean {
-  const has = tokens instanceof Set
-    ? (t: string) => (tokens as ReadonlySet<string>).has(t)
-    : (t: string) => (tokens as readonly string[]).includes(t);
-  for (const special of LISTING_EXCLUDED_FOLDERS) {
-    if (special !== folderPath && has(special)) return true;
-  }
-  return false;
+export function ownFoldersExclusion(col: string, folders?: ConversationFolders | null): string {
+  const own = quotablePaths(listingExcludedPaths(folders)).filter((path) => !LISTING_EXCLUDED_FOLDERS.includes(path));
+  const sent = quotablePaths(folders?.sentPaths ?? []).filter((path) => !LISTING_EXCLUDED_FOLDERS.includes(path));
+  return [
+    ...own.map((path) => `AND ${tagIn(col, path)} = 0`),
+    ...sent.map((path) => `AND (${tagIn(col, path)} = 0 OR ${tagIn(col, 'INBOX')} > 0)`),
+  ].join(' ');
+}
+
+/**
+ * JS twin of {@link listingExclusion}'s folder half for code that already has
+ * a row's tag tokens in hand: true when the copy is hidden from `folderPath`'s
+ * listing by ANOTHER special folder it also belongs to. (A snoozed copy needs
+ * its time as well: core's `isSnoozedCopy` with `snoozeHidesIn`.)
+ */
+export function isShadowedInFolder(
+  tokens: ReadonlySet<string> | readonly string[],
+  folderPath: string,
+  folders?: ConversationFolders | null,
+): boolean {
+  return isShadowedIn(tokens instanceof Set
+    ? (tag) => (tokens as ReadonlySet<string>).has(tag)
+    : (tag) => (tokens as readonly string[]).includes(tag), folderPath, folders);
 }
 
 /**
  * Per-row SQL: true when the copy on `col` is an UNREAD message that LISTS in
- * `folderPath` — not read, not flagged \Deleted, and not shadowed by another
- * special folder. This is the sidebar badge's definition of "unread in F"; it
+ * `folderPath` — not read, not flagged \Deleted, not snoozed, and not shadowed
+ * by another special folder. This is the sidebar badge's definition of "unread in F"; it
  * deliberately matches what F's Unread quick-filter can show (liveUnreadSum's
  * read/deleted rule + the folder's listing scope), so badge and list agree.
  */
-export function unreadInFolderPredicate(folderPath: string, col = 'tags'): string {
-  return `${unreadCandidatePredicate(col)} ${listingExclusion(folderPath, col)}`;
+export function unreadInFolderPredicate(folderPath: string, col = 'tags', folders?: ConversationFolders | null): string {
+  return `${unreadCandidatePredicate(col)} ${listingExclusion(folderPath, col, folders)}`;
 }
 
 /**
@@ -254,8 +351,9 @@ export function unreadCandidatePredicate(col = 'tags'): string {
 /**
  * Unread-thread counts for MANY folders in ONE query: rows of `{ tag, c }`
  * mapping a folder path to its distinct unread threads. Binds `folderPaths`,
- * then {@link NOT_UNREAD_TAGS}, then {@link LISTING_EXCLUDED_FOLDERS} — see
- * {@link unreadByTagParams}. A folder with nothing unread yields NO row, so
+ * then {@link NOT_UNREAD_TAGS}, then the folders that hide a copy from the
+ * others, then the ones a snooze does not hide mail in — see
+ * {@link unreadByTagParams}, which takes the same `folders`. A folder with nothing unread yields NO row, so
  * callers must default a missing tag to 0.
  *
  * The same rule as {@link unreadInFolderPredicate}, asked for every folder at
@@ -275,10 +373,11 @@ export function unreadCandidatePredicate(col = 'tags'): string {
  * but reading `emails.tags`, 7 ms as written. All three agree exactly with the
  * hand-rolled JS full-table tally this replaced (83 ms warm, 415 ms cold).
  */
-export function unreadByTagSql(folderCount: number): string {
-  const tags = new Array(folderCount).fill('?').join(', ');
-  const notUnread = NOT_UNREAD_TAGS.map(() => '?').join(', ');
-  const excluded = LISTING_EXCLUDED_FOLDERS.map(() => '?').join(', ');
+export function unreadByTagSql(folderCount: number, folders?: ConversationFolders | null): string {
+  const slots = (list: readonly unknown[]): string => list.map(() => '?').join(', ');
+  const tags = slots(new Array(folderCount).fill(null));
+  const notUnread = slots(NOT_UNREAD_TAGS);
+  const excluded = slots(listingExcludedPaths(folders));
   return `SELECT t.tag AS tag, COUNT(DISTINCT e.thread_id) AS c
             FROM ${EMAIL_TAGS_TABLE} t
             JOIN emails e ON e.id = t.email_id
@@ -288,13 +387,15 @@ export function unreadByTagSql(folderCount: number): string {
                    SELECT 1 FROM ${EMAIL_TAGS_TABLE} x
                     WHERE x.email_id = t.email_id
                       AND (x.tag IN (${notUnread})
-                           OR (x.tag <> t.tag AND x.tag IN (${excluded}))))
+                           OR (x.tag <> t.tag AND x.tag IN (${excluded}))
+                           OR (x.tag = '${SNOOZED_TAG}' AND e.snooze_until IS NOT NULL
+                               AND t.tag NOT IN (${slots(deletedOrJunkPaths(folders))}))))
            GROUP BY t.tag`;
 }
 
 /** Bound parameters for {@link unreadByTagSql}, in the order its `?`s appear. */
-export function unreadByTagParams(folderPaths: readonly string[]): string[] {
-  return [...folderPaths, ...NOT_UNREAD_TAGS, ...LISTING_EXCLUDED_FOLDERS];
+export function unreadByTagParams(folderPaths: readonly string[], folders?: ConversationFolders | null): string[] {
+  return [...folderPaths, ...NOT_UNREAD_TAGS, ...listingExcludedPaths(folders), ...deletedOrJunkPaths(folders)];
 }
 
 /**
@@ -309,8 +410,8 @@ export function unreadByTagParams(folderPaths: readonly string[]): string[] {
  * section query (synchronous better-sqlite3 -> main-process beachball on every
  * sync's section reload). Plain `=` uses the index: ~31s -> ~0.03s.
  */
-export function threadTagExists(alias: string, cond: string): string {
-  return `EXISTS(SELECT 1 FROM emails ${alias} WHERE ${alias}.thread_id = emails.thread_id AND ${cond} ${threadFolderExclusion(alias)})`;
+export function threadTagExists(alias: string, cond: string, folders?: ConversationFolders | null): string {
+  return `EXISTS(SELECT 1 FROM emails ${alias} WHERE ${alias}.thread_id = emails.thread_id AND ${cond} ${threadFolderExclusion(alias, folders)})`;
 }
 
 /**
@@ -341,17 +442,21 @@ export function threadTagExists(alias: string, cond: string): string {
 export function threadMessageCountSql(folders?: ConversationFolders | null): string {
   const notDraft = (alias: string): string => draftExclusion(alias, folders);
   return `COALESCE(
-    NULLIF((SELECT COUNT(*) FROM emails tmc WHERE tmc.thread_id = emails.thread_id ${threadFolderExclusion('tmc')} ${notDraft('tmc')}), 0),
+    NULLIF((SELECT COUNT(*) FROM emails tmc WHERE tmc.thread_id = emails.thread_id ${threadFolderExclusion('tmc', folders)} ${notDraft('tmc')}), 0),
     NULLIF((SELECT COUNT(*) FROM emails tmd WHERE tmd.thread_id = emails.thread_id ${notDraft('tmd')}), 0),
     (SELECT COUNT(*) FROM emails tmcAll WHERE tmcAll.thread_id = emails.thread_id)
   )`;
 }
 
 /** Oldest sender name across the conversation (Trash/Spam/Junk excluded). */
-export const THREAD_FIRST_SENDER_SQL = `(SELECT COALESCE(tfs.from_name, tfs.from_address) FROM emails tfs WHERE tfs.thread_id = emails.thread_id ${threadFolderExclusion('tfs')} ORDER BY tfs.date ASC LIMIT 1)`;
+const threadFirstSenderSql = (folders?: ConversationFolders | null): string =>
+  `(SELECT COALESCE(tfs.from_name, tfs.from_address) FROM emails tfs WHERE tfs.thread_id = emails.thread_id ${threadFolderExclusion('tfs', folders)} ORDER BY tfs.date ASC LIMIT 1)`;
+export const THREAD_FIRST_SENDER_SQL = threadFirstSenderSql();
 
 /** Newest sender name across the conversation (Trash/Spam/Junk excluded). */
-export const THREAD_LAST_SENDER_SQL = `(SELECT COALESCE(tls.from_name, tls.from_address) FROM emails tls WHERE tls.thread_id = emails.thread_id ${threadFolderExclusion('tls')} ORDER BY tls.date DESC LIMIT 1)`;
+const threadLastSenderSql = (folders?: ConversationFolders | null): string =>
+  `(SELECT COALESCE(tls.from_name, tls.from_address) FROM emails tls WHERE tls.thread_id = emails.thread_id ${threadFolderExclusion('tls', folders)} ORDER BY tls.date DESC LIMIT 1)`;
+export const THREAD_LAST_SENDER_SQL = threadLastSenderSql();
 
 /**
  * The conversation-wide flags a list row shows, whichever copy carries them:
@@ -368,9 +473,9 @@ export const THREAD_LAST_SENDER_SQL = `(SELECT COALESCE(tls.from_name, tls.from_
  */
 function threadListFlagsSql(folders?: ConversationFolders | null): string {
   return `
-  ${threadTagExists('e5', `instr(e5.tags, '|starred|') > 0`)} as thread_is_starred,
-  ${threadTagExists('e6', `instr(e6.tags, '|important|') > 0`)} as thread_is_important,
-  ${threadTagExists('e7', draftRowSql('e7', folders))} as thread_has_draft
+  ${threadTagExists('e5', `instr(e5.tags, '|starred|') > 0`, folders)} as thread_is_starred,
+  ${threadTagExists('e6', `instr(e6.tags, '|important|') > 0`, folders)} as thread_is_important,
+  ${threadTagExists('e7', draftRowSql('e7', folders), folders)} as thread_has_draft
 `;
 }
 
@@ -384,12 +489,17 @@ function threadListFlagsSql(folders?: ConversationFolders | null): string {
  * A function of the account's Drafts and Sent folders (see
  * {@link threadMessageCountSql}); callers build it per query from
  * {@link conversationFoldersIn} on their own database.
+ *
+ * A list of Trash or Spam (`folderPath`) gets the flags only: its rows hold the
+ * deleted copies, and a count and senders of the living conversation beside them
+ * named somebody who did not write the mail in the row.
  */
-export function threadMetaSharedSql(folders?: ConversationFolders | null): string {
+export function threadMetaSharedSql(folders?: ConversationFolders | null, folderPath?: string): string {
+  if (folderPath && deletedOrJunkPaths(folders).includes(folderPath)) return threadListFlagsSql(folders);
   return `
   ${threadMessageCountSql(folders)} as thread_message_count,
-  ${THREAD_FIRST_SENDER_SQL} as thread_first_sender,
-  ${THREAD_LAST_SENDER_SQL} as thread_last_sender,
+  ${threadFirstSenderSql(folders)} as thread_first_sender,
+  ${threadLastSenderSql(folders)} as thread_last_sender,
   ${threadListFlagsSql(folders)}`;
 }
 

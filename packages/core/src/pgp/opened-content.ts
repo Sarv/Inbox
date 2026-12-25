@@ -7,7 +7,7 @@
  * place a PGP message is opened for viewing, whatever its shape — PGP/MIME
  * encrypted or signed, or inline ("traditional") PGP inside a text part.
  */
-import { parseMail } from '../utils/parse-mail';
+import { messageFiles, parseMail } from '../utils/parse-mail';
 
 import { detectPgpMime } from './mime-structure';
 import { openInlinePgp, openPgpMime, type PgpOpenKeys } from './pgp-mime';
@@ -38,15 +38,13 @@ export async function openStoredPgp(raw: Buffer, keys: PgpOpenKeys): Promise<Pgp
 export async function readOpenedContent(content: PgpOpenedContent): Promise<OpenedMessage> {
   if (content.type === 'text') return { contentType: 'text', body: content.text, attachments: [] };
   const parsed = await parseMail(content.bytes);
-  const attachments = (parsed.attachments ?? [])
-    // As at ingest: cid images and related parts are the body's own.
-    .filter((part) => part.contentDisposition !== 'inline' && !part.related)
-    .map((part) => ({
-      name: part.filename || 'attachment',
-      contentType: part.contentType || 'application/octet-stream',
-      size: part.content.length,
-      content: part.content,
-    }));
+  // As at ingest: only what the page draws is left out.
+  const attachments = messageFiles(parsed).map(({ part, name, contentType }) => ({
+    name,
+    contentType,
+    size: part.content.length,
+    content: part.content,
+  }));
   if (parsed.html) return { contentType: 'html', body: parsed.html, attachments };
   return { contentType: 'text', body: parsed.text ?? '', attachments };
 }

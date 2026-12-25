@@ -153,6 +153,15 @@ const STORES: Record<AuditedSecretStore, { logger: string; openTwice: (env: Env)
       return deps.readConfiguration('scanner-two');
     },
   },
+  'journal of unsent encrypted messages': {
+    logger: 'compose-journal',
+    openTwice: async () => {
+      const journal = await import('../../../../electron/services/compose-journal');
+      journal.keepUnsentMessage({ composeId: 'c-1', rev: 1, mode: 'new', to: 'me@example.org', htmlBody: '<p>letter-SENTINEL</p>', encrypt: true });
+      journal.openUnsentMessage('c-1');
+      return journal.openUnsentMessage('c-1');
+    },
+  },
   'background AI provider config': {
     logger: 'pipeline-ai-config-store',
     openTwice: async ({ db, sealJson }) => {

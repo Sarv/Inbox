@@ -230,3 +230,32 @@ describe('the reading typography', () => {
     expect(serif).not.toContain(MAIL_SANS_STACK);
   });
 });
+
+describe('a table wider than the message', () => {
+  // Breaks: a table of ten columns is squeezed until its words break inside
+  // ("Cus/tom/er", "20/26-/11-/02") instead of scrolling. The library lets words
+  // break in the step before it scrolls, so this rule must follow the library's
+  // (same weight, the later one wins) and must hold for the text inside a cell
+  // too. Measured in Chromium, which happy-dom cannot do: 54 broken words before,
+  // none after, at a message width of 460px.
+  it('keeps words whole in rows of three cells or more, after the library lets them break', () => {
+    for (const css of [standard(), darkStandard(), tintedBubble()]) {
+      const breaks = css.indexOf('word-break:break-word;}');
+      const whole = css.indexOf('.sec-table-reflow tr:has(> :nth-child(3)) > *,.sec-table-reflow tr:has(> :nth-child(3)) > * *{word-break:normal;overflow-wrap:normal;}');
+      expect(breaks).toBeGreaterThan(-1);
+      expect(whole).toBeGreaterThan(breaks);
+    }
+    // The chat's restructured page lays tables out by itself.
+    expect(normalizedBubble()).not.toContain('sec-table-reflow');
+  });
+});
+
+describe('a message that wants to be as tall as its window', () => {
+  // Breaks: the frame is as tall as the message, so such a mail either keeps
+  // the height it was given first or grows for as long as it is open.
+  it('is as tall as its content, on every page', () => {
+    for (const css of [standard(), darkStandard(), tintedBubble(), normalizedBubble()]) {
+      expect(css).toContain('html { height: auto !important; min-height: 0 !important; }');
+    }
+  });
+});

@@ -1,8 +1,12 @@
 // @vitest-environment happy-dom
+import { useState } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { Calendar } from '../../../../../src/components/calendar/Calendar';
+import { holdsUnsavedText } from '../../../../../src/hooks/useUnsavedText';
 import type { CalendarResult, LocalCalendar, LocalCalendarAPI, LocalCalendarEvent, LocalCalendarOccurrence, LocalCalendarOpenEvent, LocalCalendarPreferences, LocalCalendarSnapshot } from '../../../../../src/types/local-calendar';
+import { clockTime } from '../../../../../src/utils/clock';
+import { clock } from '../../../../helpers/clock';
 import { act, cleanup, fire, render, toggle, typeInto } from '../../../../helpers/render';
 
 const confirm = vi.hoisted(() => vi.fn(async () => true));
@@ -41,6 +45,8 @@ const api = {
 async function settle() { await act(async () => { for (let i = 0; i < 12; i++) await Promise.resolve(); }); }
 async function mount(props = {}) { const view = render(<Calendar {...props} />); await settle(); return view; }
 function button(view: ReturnType<typeof render>, text: string) { return view.all('button').find(item => item.textContent?.trim() === text) ?? null; }
+/** Opens an event and goes on to edit it: a click alone shows it (changed deliberately, audit calendar-9). */
+function edit(view: ReturnType<typeof render>, label: string) { fire(view.byLabel(label), 'click'); fire(button(view, 'Edit'), 'click'); }
 function select(view: ReturnType<typeof render>, label: string, value: string) {
   if (label === 'Calendar view') { fire(view.byLabel(label)?.querySelector(`button[title^="${value[0]!.toUpperCase()}${value.slice(1)} view"]`) ?? null, 'click'); return; }
   const field = view.byLabel(label) as HTMLSelectElement; act(() => { field.value = value; field.dispatchEvent(new Event('change', { bubbles: true })); });
@@ -56,6 +62,20 @@ beforeEach(() => {
 afterEach(() => { cleanup(); vi.useRealTimers(); });
 
 describe('local Calendar page', () => {
+  // Breaks: an answer discarded or sent from the Outbox leaves the open calendar as it was; or every sent email reloads it.
+  it('reads the calendar again when an answer leaves the Outbox, and only then', async () => {
+    const outbox = new Set<() => void>();
+    Object.assign(window.electronAPI, { outbox: { onChanged: (listener: () => void) => { outbox.add(listener); return () => outbox.delete(listener); } } });
+    const view = await mount(); expect(outbox.size).toBe(0);
+    const source = { accountId: 'a', emailId: 'm', organizer: 'olga@example.com', response: 'needs-action' as const, unsentResponse: { response: 'accepted' as const, state: 'waiting' as const } };
+    api.snapshot.mockResolvedValue(ok({ calendars, preferences, occurrences, sources: { planning: source } }));
+    act(() => { for (const listener of changed) listener(); }); await settle();
+    expect(outbox.size).toBe(1); api.snapshot.mockClear();
+    act(() => { for (const listener of outbox) listener(); }); await settle();
+    expect(api.snapshot).toHaveBeenCalledOnce();
+    view.unmount(); expect(outbox.size).toBe(0);
+  });
+
   it('switches views with shortcuts without intercepting typing or an open event editor', async () => {
     const view = await mount();
     const key = (target: Element, value: string) => act(() => { target.dispatchEvent(new KeyboardEvent('keydown', { key: value, bubbles: true, cancelable: true })); });
@@ -89,7 +109,7 @@ describe('local Calendar page', () => {
 
   it('starts a new event at the clicked time and creates an all-day event from its own row', async () => {
     const view = await mount(); select(view, 'Calendar view', 'week'); await settle();
-    fire(view.byLabel('Create event on 2026-10-21 at 11:30'), 'click');
+    fire(view.byLabel(`Create event on 2026-10-21 at ${clock('11:30')}`), 'click');
     expect((view.byLabel('Event start') as HTMLInputElement).value).toBe('2026-10-21T11:30');
     expect((view.byLabel('Event end') as HTMLInputElement).value).toBe('2026-10-21T12:30');
     typeInto(view.byLabel('Event title'), 'Time grid meeting'); fire(button(view, 'Save event'), 'click'); await settle();
@@ -99,6 +119,16 @@ describe('local Calendar page', () => {
     expect((view.byLabel('Event start') as HTMLInputElement).value).toBe('2026-10-21');
     typeInto(view.byLabel('Event title'), 'Day away'); fire(button(view, 'Save event'), 'click'); await settle();
     expect(api.saveEvent).toHaveBeenLastCalledWith(expect.objectContaining({ allDay: true, startDate: '2026-10-21', endDate: '2026-10-22' }));
+  });
+
+  // Breaks: "New event" at 13:37 proposes 09:00, already past, or a time that is taken.
+  it('starts a new event at the next free half hour, by button, keyboard and day cell', async () => {
+    vi.setSystemTime(NOW + 7 * 60_000); // 10:07, and 10:00 to 11:00 is taken.
+    const view = await mount(); const start = () => (view.byLabel('Event start') as HTMLInputElement).value;
+    const close = () => fire(view.byLabel('Close event details'), 'click');
+    fire(button(view, 'New event'), 'click'); expect(start()).toBe('2026-10-21T11:00'); close();
+    act(() => { document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'n', bubbles: true, cancelable: true })); }); expect(start()).toBe('2026-10-21T11:00'); close();
+    fire(view.byLabel('Create event on 2026-10-23'), 'click'); expect(start()).toBe('2026-10-23T09:00');
   });
 
   it('uses the full available page, exposes local-only scope, and switches all four views with bounded date ranges', async () => {
@@ -150,7 +180,7 @@ describe('local Calendar page', () => {
   it('edits one recurring occurrence using its original locator while series editing preserves the original series date', async () => {
     const repeating = { ...seedEvent, startMs: NOW - 7 * 86_400_000, endMs: NOW - 7 * 86_400_000 + 3_600_000, recurrence: { frequency: 'weekly' as const, interval: 1, weekDays: [3] } };
     occurrences = [occurrence(repeating, NOW)];
-    const view = await mount(); fire(view.byLabel('Open event: Planning meeting (Personal)'), 'click');
+    const view = await mount(); edit(view, 'Open event: Planning meeting (Personal)');
     expect((view.byLabel('Event edit scope') as HTMLSelectElement).value).toBe('occurrence');
     select(view, 'Event edit scope', 'series'); expect((view.byLabel('Event start') as HTMLInputElement).value).toBe('2026-10-14T10:00');
     select(view, 'Event edit scope', 'occurrence'); expect((view.byLabel('Event start') as HTMLInputElement).value).toBe('2026-10-21T10:00');
@@ -159,7 +189,7 @@ describe('local Calendar page', () => {
     expect(api.saveEvent).toHaveBeenCalledWith(expect.objectContaining({ id: 'planning', scope: 'occurrence', occurrenceStartMs: NOW, startMs: NOW, endMs: NOW + 3_600_000, title: 'Rescheduled planning' }));
     expect(api.saveEvent.mock.calls.at(-1)![0].recurrence).toBeUndefined();
     occurrences = [occurrence(repeating, NOW)]; act(() => { for (const listener of changed) listener(); }); await settle();
-    fire(view.byLabel('Open event: Planning meeting (Personal)'), 'click'); select(view, 'Event edit scope', 'series');
+    edit(view, 'Open event: Planning meeting (Personal)'); select(view, 'Event edit scope', 'series');
     expect((view.byLabel('Event start') as HTMLInputElement).value).toBe('2026-10-14T10:00');
     fire(button(view, 'Delete event'), 'click'); await settle();
     expect(api.deleteEvent).toHaveBeenCalledExactlyOnceWith({ id: 'planning', scope: 'series' });
@@ -169,7 +199,7 @@ describe('local Calendar page', () => {
     const startMs = Date.parse('2026-10-21T00:00Z');
     const repeating = { ...seedEvent, title: 'Weekly all-day', allDay: true, startDate: '2026-10-14', endDate: '2026-10-16', startMs: Date.parse('2026-10-14T00:00Z'), endMs: Date.parse('2026-10-16T00:00Z'), recurrence: { frequency: 'weekly' as const, interval: 1 } };
     occurrences = [occurrence(repeating, startMs)];
-    const view = await mount(); fire(view.byLabel('Open event: Weekly all-day (Personal)'), 'click');
+    const view = await mount(); edit(view, 'Open event: Weekly all-day (Personal)');
     select(view, 'Event edit scope', 'series'); expect((view.byLabel('Event start') as HTMLInputElement).value).toBe('2026-10-14');
     expect((view.byLabel('Event end') as HTMLInputElement).value).toBe('2026-10-15');
     select(view, 'Event edit scope', 'occurrence'); expect((view.byLabel('Event start') as HTMLInputElement).value).toBe('2026-10-21');
@@ -180,7 +210,7 @@ describe('local Calendar page', () => {
 
   it('keeps a moved recurring override bound to its master and original occurrence', async () => {
     occurrences = [occurrence({ ...seedEvent, id: 'override', title: 'Moved planning', startMs: NOW + 86_400_000, endMs: NOW + 86_400_000 + 3_600_000, parentEventId: 'planning', originalStartMs: NOW })];
-    const view = await mount(); fire(view.byLabel('Open event: Moved planning (Personal)'), 'click');
+    const view = await mount(); edit(view, 'Open event: Moved planning (Personal)');
     expect([...(view.byLabel('Event edit scope') as HTMLSelectElement).options].map(option => option.value)).toEqual(['occurrence']);
     typeInto(view.byLabel('Event title'), 'Updated moved planning'); fire(button(view, 'Save event'), 'click'); await settle();
     expect(api.saveEvent).toHaveBeenCalledWith(expect.objectContaining({ id: 'planning', scope: 'occurrence', occurrenceStartMs: NOW, startMs: NOW + 86_400_000 }));
@@ -212,7 +242,7 @@ describe('local Calendar page', () => {
     fire(button(view, 'Save preferences'), 'click'); await settle();
     expect(api.savePreferences).toHaveBeenCalledWith(expect.objectContaining({ timeZone: 'Asia/Kolkata', workingStart: '10:00', bufferBeforeMinutes: 10 }));
     select(view, 'Calendar view', 'day'); await settle();
-    const time = new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit', timeZone: 'Asia/Kolkata' }).format(NOW);
+    const time = clockTime(NOW + 3_600_000, 'Asia/Kolkata');
     expect(view.byLabel('Open event: Planning meeting (Personal)')?.textContent).toContain(time);
   });
 
@@ -226,9 +256,10 @@ describe('local Calendar page', () => {
     expect((view.byLabel('Calendar export text') as HTMLTextAreaElement).value).toBe('BEGIN:VCALENDAR\r\nEND:VCALENDAR');
   });
 
+  // The limit is 1 MiB everywhere since audit calendar-5 (it was 1,000,000 bytes here).
   it('rejects oversized UTF-8 calendar imports before invoking the main process', async () => {
     const view = await mount(); fire(button(view, 'Import / export .ics'), 'click');
-    typeInto(view.byLabel('Calendar import text'), '😀'.repeat(250_001)); fire(button(view, 'Import events'), 'click'); await settle();
+    typeInto(view.byLabel('Calendar import text'), '😀'.repeat(262_145)); fire(button(view, 'Import events'), 'click'); await settle();
     expect(api.importIcs).not.toHaveBeenCalled();
     expect(view.find('[role="alert"]')?.textContent).toContain('smaller than 1 MB');
   });
@@ -242,21 +273,27 @@ describe('local Calendar page', () => {
     expect((view.byLabel('Event title') as HTMLInputElement).value).toBe('Spring transition');
   });
 
+  // Changed deliberately (audit calendar-6): the start is shown on the user's own clock (UTC here), not New York's.
   it('preserves a second-fold instant when only the title of an imported event changes', async () => {
     const startMs = Date.parse('2026-11-01T06:30:00Z'); const endMs = Date.parse('2026-11-01T07:30:00Z');
     occurrences = [occurrence({ ...seedEvent, startMs, endMs, timeZone: 'America/New_York' })];
-    const view = await mount(); fire(view.byLabel('Open event: Planning meeting (Personal)'), 'click');
-    expect((view.byLabel('Event start') as HTMLInputElement).value).toBe('2026-11-01T01:30');
+    const view = await mount(); edit(view, 'Open event: Planning meeting (Personal)');
+    expect((view.byLabel('Event start') as HTMLInputElement).value).toBe('2026-11-01T06:30');
     typeInto(view.byLabel('Event title'), 'Retitled imported meeting'); fire(button(view, 'Save event'), 'click'); await settle();
     expect(api.saveEvent).toHaveBeenCalledWith(expect.objectContaining({ startMs, endMs, timeZone: 'America/New_York' }));
   });
 
-  it('preserves untouched endpoint seconds independently when changing the other event time', async () => {
-    const endMs = NOW + 30 * 60_000 + 54_321;
-    occurrences = [occurrence({ ...seedEvent, startMs: NOW + 12_345, endMs })];
-    const view = await mount(); fire(view.byLabel('Open event: Planning meeting (Personal)'), 'click');
+  // Changed deliberately (audit calendar-21): the end moves with the start, by exactly the event's length; it used to stay.
+  it('keeps the exact length when the start changes, and the exact start when the end changes', async () => {
+    const startMs = NOW + 12_345; const endMs = NOW + 30 * 60_000 + 54_321;
+    occurrences = [occurrence({ ...seedEvent, startMs, endMs })];
+    const view = await mount(); edit(view, 'Open event: Planning meeting (Personal)');
     typeInto(view.byLabel('Event start'), '2026-10-21T10:15'); fire(button(view, 'Save event'), 'click'); await settle();
-    expect(api.saveEvent).toHaveBeenCalledWith(expect.objectContaining({ startMs: NOW + 15 * 60_000, endMs }));
+    expect(api.saveEvent).toHaveBeenCalledWith(expect.objectContaining({ startMs: NOW + 15 * 60_000, endMs: NOW + 15 * 60_000 + endMs - startMs }));
+    occurrences = [occurrence({ ...seedEvent, startMs, endMs })]; act(() => { for (const listener of changed) listener(); }); await settle();
+    edit(view, 'Open event: Planning meeting (Personal)');
+    typeInto(view.byLabel('Event end'), '2026-10-21T11:00'); fire(button(view, 'Save event'), 'click'); await settle();
+    expect(api.saveEvent).toHaveBeenLastCalledWith(expect.objectContaining({ startMs, endMs: NOW + 3_600_000 }));
   });
 
   it('renders midnight-gap dates and saves all-day events using their first valid instant', async () => {
@@ -273,8 +310,118 @@ describe('local Calendar page', () => {
     const view = await mount(); fire(button(view, 'New event'), 'click'); typeInto(view.byLabel('Event title'), 'Keyboard review');
     const save = button(view, 'Save event')!; act(() => save.focus()); fire(save, 'keydown', { key: 'Tab' });
     expect(document.activeElement).toBe(view.byLabel('Close event details'));
-    fire(view.byLabel('Event title'), 'keydown', { key: 'Escape' });
+    // Changed deliberately (audit CAL-D21): Escape used to throw away what was typed without asking.
+    fire(view.byLabel('Event title'), 'keydown', { key: 'Escape' }); await settle();
+    expect(confirm).toHaveBeenCalledWith(expect.objectContaining({ title: 'Close without saving' }));
     expect(view.byLabel('Event title')).toBeNull(); expect(api.saveEvent).not.toHaveBeenCalled();
+  });
+
+  // Breaks: the keys named on the buttons (T, D, W, M, N) do nothing until something in the calendar was clicked (audit CAL-D13).
+  it('has the focus from the start, unless the user is writing elsewhere', async () => {
+    const bar = document.body.appendChild(document.createElement('button')); bar.focus();
+    let view = await mount();
+    expect(document.activeElement).toBe(view.byLabel('Calendar'));
+    fire(document.activeElement!, 'keydown', { key: 'd' });
+    expect(view.byLabel('Day view')).not.toBeNull();
+    view.unmount();
+    const draft = document.body.appendChild(document.createElement('textarea')); draft.focus();
+    view = await mount();
+    expect(document.activeElement).toBe(draft);
+    bar.remove(); draft.remove();
+  });
+
+  describe('leaving an open event', () => {
+    const backdrop = (view: ReturnType<typeof render>) => view.all('[role="dialog"]').at(-1)!.parentElement!; // the one on top
+    const pressBeside = async (view: ReturnType<typeof render>) => { const kept = fire(backdrop(view), 'mousedown'); fire(backdrop(view), 'click'); await settle(); return kept; };
+
+    // Breaks: a click beside an event does nothing, and Escape stops working after it (audit CAL-D21).
+    it('closes with a press beside it, and with Escape wherever the focus is', async () => {
+      const view = await mount(); const open = () => fire(view.byLabel('Open event: Planning meeting (Personal)'), 'click');
+      open(); await pressBeside(view);
+      expect(view.find('[role="dialog"]')).toBeNull(); expect(confirm).not.toHaveBeenCalled();
+      const outside = document.body.appendChild(document.createElement('button')); const behind = vi.fn(); document.addEventListener('keydown', behind);
+      for (const place of [document.body, outside, view.byLabel('Calendar')!]) {
+        open(); expect(view.find('[role="dialog"]')).not.toBeNull();
+        fire(place, 'keydown', { key: 'a' }); expect(view.find('[role="dialog"]')).not.toBeNull();
+        behind.mockClear(); fire(place, 'keydown', { key: 'Escape' });
+        expect(view.find('[role="dialog"]')).toBeNull();
+        // The page behind does not hear the same press.
+        expect(behind).not.toHaveBeenCalled();
+      }
+      document.removeEventListener('keydown', behind); outside.remove();
+    });
+
+    // Breaks: Escape in a message being written beside it, or in a question over it, closes the event instead.
+    it('leaves Escape to a field or a question elsewhere', async () => {
+      const view = await mount(); fire(view.byLabel('Open event: Planning meeting (Personal)'), 'click');
+      const draft = document.body.appendChild(document.createElement('textarea')); fire(draft, 'keydown', { key: 'Escape' });
+      expect(view.find('[role="dialog"]')).not.toBeNull(); draft.remove();
+      const question = document.body.appendChild(document.createElement('div')); question.setAttribute('role', 'alertdialog'); question.setAttribute('aria-modal', 'true');
+      fire(document.body, 'keydown', { key: 'Escape' });
+      expect(view.find('[role="dialog"]')).not.toBeNull(); question.remove();
+    });
+
+    // Breaks: selecting text in the panel and letting go beside it closes the event.
+    it('stays when the press began in the panel', async () => {
+      const view = await mount(); fire(view.byLabel('Open event: Planning meeting (Personal)'), 'click');
+      fire(view.find('[role="dialog"]')!, 'mousedown'); fire(backdrop(view), 'click'); await settle();
+      expect(view.find('[role="dialog"]')).not.toBeNull();
+    });
+
+    // Breaks: one click beside the editor throws away everything typed; or it asks although nothing was changed.
+    it('asks before it drops what was typed in the editor', async () => {
+      const view = await mount(); fire(button(view, 'New event'), 'click'); await pressBeside(view);
+      expect(view.byLabel('Event title')).toBeNull(); expect(confirm).not.toHaveBeenCalled();
+      fire(button(view, 'New event'), 'click'); typeInto(view.byLabel('Event title'), 'Draft');
+      confirm.mockResolvedValueOnce(false); await pressBeside(view);
+      expect((view.byLabel('Event title') as HTMLInputElement).value).toBe('Draft');
+      confirm.mockResolvedValueOnce(false); fire(view.byLabel('Close event details'), 'click'); await settle();
+      expect(view.byLabel('Event title')).not.toBeNull();
+      await pressBeside(view); expect(view.byLabel('Event title')).toBeNull(); expect(confirm).toHaveBeenCalledTimes(3);
+      // Cancel is no slip.
+      fire(button(view, 'New event'), 'click'); typeInto(view.byLabel('Event title'), 'Draft'); fire(button(view, 'Cancel'), 'click');
+      expect(view.byLabel('Event title')).toBeNull(); expect(confirm).toHaveBeenCalledTimes(3);
+    });
+
+    // Breaks: choosing "Entire series" counts as a change the user would lose.
+    it('does not ask because only the scope was switched', async () => {
+      occurrences = [occurrence({ ...seedEvent, startMs: NOW - 7 * 86_400_000, endMs: NOW - 7 * 86_400_000 + 3_600_000, recurrence: { frequency: 'weekly', interval: 1, weekDays: [3] } }, NOW)];
+      const view = await mount(); edit(view, 'Open event: Planning meeting (Personal)');
+      select(view, 'Event edit scope', 'series'); expect(holdsUnsavedText()).toBe(false); await pressBeside(view);
+      expect(confirm).not.toHaveBeenCalled(); expect(view.byLabel('Event edit scope')).toBeNull();
+    });
+
+    // Breaks: a click beside it closes the event in the middle of a save.
+    it('waits for a save', async () => {
+      const view = await mount(); fire(button(view, 'New event'), 'click'); typeInto(view.byLabel('Event title'), 'Draft');
+      let done!: (value: CalendarResult<LocalCalendarEvent>) => void;
+      api.saveEvent.mockReturnValueOnce(new Promise(resolve => { done = resolve; })); fire(button(view, 'Save event'), 'click'); await settle();
+      await pressBeside(view); fire(document.body, 'keydown', { key: 'Escape' }); await settle();
+      expect(view.byLabel('Event title')).not.toBeNull(); expect(confirm).not.toHaveBeenCalled();
+      await act(async () => { done({ success: false, error: 'No.' }); }); await settle();
+      expect(view.byLabel('Event title')).not.toBeNull();
+    });
+
+    // Breaks: a second calendar called like the first is saved without a word, and the two cannot be told apart (audit CAL-D23).
+    it('says that a calendar with the same name exists, but not of itself', async () => {
+      const view = await mount(); const said = () => view.container.textContent!.includes('You already have a calendar with this name.');
+      fire(view.byLabel('Create local calendar'), 'click'); expect(said()).toBe(false);
+      typeInto(view.byLabel('Calendar name'), ' personal '); expect(said()).toBe(true);
+      expect(button(view, 'Save calendar')!.hasAttribute('disabled')).toBe(false);
+      typeInto(view.byLabel('Calendar name'), 'Personal 2'); expect(said()).toBe(false);
+      fire(button(view, 'Cancel'), 'click');
+      fire(view.byLabel('Manage calendar: Personal'), 'click'); expect((view.byLabel('Calendar name') as HTMLInputElement).value).toBe('Personal'); expect(said()).toBe(false);
+    });
+
+    // Breaks: after a click beside the calendar settings, Escape no longer closes them.
+    it('keeps Escape working in the calendar settings', async () => {
+      const view = await mount(); fire(view.byLabel('Create local calendar'), 'click');
+      const settings = view.byLabel('Calendar name')!.closest('[role="dialog"]')!.parentElement!;
+      const press = new MouseEvent('mousedown', { bubbles: true, cancelable: true }); act(() => { settings.dispatchEvent(press); });
+      expect(press.defaultPrevented).toBe(true); // the focus stays where it is
+      fire(settings, 'click'); expect(view.byLabel('Calendar name')).not.toBeNull();
+      fire(document.body, 'keydown', { key: 'Escape' }); expect(view.byLabel('Calendar name')).toBeNull();
+    });
   });
 
   it('retains an event draft when saving fails and reports snapshot errors with retry', async () => {
@@ -291,10 +438,25 @@ describe('local Calendar page', () => {
   it('opens reminder events from a pending global id and removes listeners when leaving', async () => {
     const payload = { eventId: 'planning', startMs: NOW, occurrenceId: occurrence().occurrenceId };
     const onEventOpened = vi.fn(); const view = await mount({ initialEvent: payload, onEventOpened });
-    expect((view.byLabel('Event title') as HTMLInputElement).value).toBe('Planning meeting');
+    expect(view.find('[role="dialog"] h3')?.textContent).toBe('Planning meeting');
     expect(onEventOpened).toHaveBeenCalledWith(payload);
     expect(changed.size).toBe(1); expect(opened.size).toBe(1);
     view.unmount(); expect(changed.size).toBe(0); expect(opened.size).toBe(0);
+  });
+
+  // Breaks: a click on a reminder, or the Inbox Agent opening an event, takes a half-written event away without a word.
+  // Leaving the calendar asks too, by the same mark (App).
+  it('asks before an event opened from outside takes the place of a form with text in it', async () => {
+    const payload = { eventId: 'planning', startMs: NOW, occurrenceId: occurrence().occurrenceId };
+    const onEventOpened = vi.fn(); const view = await mount({ onEventOpened });
+    const remind = async () => { act(() => opened.forEach(listener => listener(payload))); await settle(); };
+    fire(button(view, 'New event'), 'click'); expect(holdsUnsavedText()).toBe(false);
+    typeInto(view.byLabel('Event title'), 'Draft'); expect(holdsUnsavedText()).toBe(true);
+    confirm.mockResolvedValueOnce(false); await remind();
+    expect((view.byLabel('Event title') as HTMLInputElement).value).toBe('Draft'); expect(onEventOpened).toHaveBeenCalledExactlyOnceWith(payload);
+    await remind();
+    expect(view.byLabel('Event title')).toBeNull(); expect(view.find('[role="dialog"] h3')?.textContent).toBe('Planning meeting');
+    expect(confirm).toHaveBeenCalledTimes(2); expect(holdsUnsavedText()).toBe(false);
   });
 
   it('navigates a reminder to its exact recurring occurrence date instead of choosing the nearest occurrence to Today', async () => {
@@ -305,6 +467,7 @@ describe('local Calendar page', () => {
     const payload = { eventId: 'planning', startMs: later, occurrenceId: expected.occurrenceId };
     const onEventOpened = vi.fn(); const view = await mount({ initialEvent: payload, onEventOpened });
     expect((view.byLabel('Calendar date') as HTMLInputElement).value).toBe('2026-12-31');
+    fire(button(view, 'Edit'), 'click');
     expect((view.byLabel('Event start') as HTMLInputElement).value).toBe('2026-12-31T10:00');
     expect(onEventOpened).toHaveBeenCalledWith(payload);
   });
@@ -312,9 +475,40 @@ describe('local Calendar page', () => {
   it('does not open a different series occurrence when a reminder points to a missing one', async () => {
     const payload = { eventId: 'planning', startMs: NOW + 86_400_000, occurrenceId: 'missing-occurrence' };
     const view = await mount({ initialEvent: payload });
-    expect(view.byLabel('Event title')).toBeNull();
+    expect(view.find('[role="dialog"]')).toBeNull();
     expect(view.container.textContent).toContain('This event is no longer available.');
     expect(view.byLabel('Month view')).not.toBeNull();
+  });
+
+  // Breaks: a click on a meeting opens a form, where its time can be changed by accident.
+  it('shows an event to read first, edits it on request, and comes back to it on Cancel', async () => {
+    const view = await mount(); const item = view.byLabel('Open event: Planning meeting (Personal)')!;
+    act(() => item.focus()); fire(item, 'click');
+    const card = view.find('[role="dialog"]')!;
+    expect(card.textContent).toContain('Planning meeting'); expect(card.textContent).toContain('Meeting room'); expect(card.textContent).toContain('15 min before');
+    expect(view.all('form')).toHaveLength(0); expect(document.activeElement).toBe(card);
+    fire(document.body, 'keydown', { key: 'w' }); expect(view.byLabel('Month view')).not.toBeNull();
+    const editButton = button(view, 'Edit')!; act(() => editButton.focus()); fire(editButton, 'click');
+    expect((view.byLabel('Event title') as HTMLInputElement).value).toBe('Planning meeting');
+    expect(card.parentElement!.hidden).toBe(true);
+    fire(button(view, 'Cancel'), 'click');
+    expect(view.byLabel('Event title')).toBeNull(); expect(card.parentElement!.hidden).toBe(false); expect(document.activeElement).toBe(editButton);
+    fire(card, 'keydown', { key: 'Escape' });
+    expect(view.find('[role="dialog"]')).toBeNull(); expect(document.activeElement).toBe(item);
+  });
+
+  // Breaks: the user reads or edits a meeting at a time it no longer has.
+  it('follows an event that changes while it is open, and says when it is gone', async () => {
+    const view = await mount(); fire(view.byLabel('Open event: Planning meeting (Personal)'), 'click');
+    const refresh = async () => { act(() => { for (const listener of changed) listener(); }); await settle(); };
+    occurrences = [occurrence({ ...seedEvent, startMs: NOW + 7_200_000, endMs: NOW + 10_800_000, location: 'Room 9' })]; await refresh();
+    expect(view.find('[role="dialog"]')?.textContent).toContain('Room 9'); expect(view.find('[role="note"]')).toBeNull();
+    fire(button(view, 'Edit'), 'click'); expect((view.byLabel('Event start') as HTMLInputElement).value).toBe('2026-10-21T12:00'); fire(button(view, 'Cancel'), 'click');
+    occurrences = []; await refresh();
+    expect(view.find('[role="note"]')?.textContent).toContain('has changed or was removed');
+    expect((button(view, 'Edit') as HTMLButtonElement).disabled).toBe(true);
+    act(() => { for (const listener of opened) listener({ eventId: 'planning', startMs: NOW }); }); await settle();
+    expect(view.find('[role="dialog"]')).toBeNull();
   });
 
   it('shows loading until a snapshot is ready and ignores responses after unmount', async () => {
@@ -352,5 +546,25 @@ describe('local Calendar page', () => {
     expect(view.byLabel('Day view')).not.toBeNull();
     expect(view.byLabel('Show calendar: Personal')).not.toBeNull();
     expect(view.container.textContent).not.toContain('Stale calendar');
+  });
+
+  // Breaks: "Open calendar preferences" in Settings shows an empty form over what the
+  // user chose (saving it would lose their hours), or opens again and again.
+  it('opens its preferences when Settings asks, once they are loaded', async () => {
+    let answer!: () => void;
+    api.snapshot.mockImplementationOnce(() => new Promise(resolve => { answer = () => resolve(ok({ calendars, preferences: { ...preferences, workingStart: '07:30' }, occurrences })); }));
+    const onPreferencesOpened = vi.fn();
+    // As App does it: the wish is over once it was granted.
+    const Asked = () => { const [asked, setAsked] = useState(true); return <Calendar openPreferences={asked} onPreferencesOpened={() => { onPreferencesOpened(); setAsked(false); }} />; };
+    const view = render(<Asked />); await settle();
+    expect(view.find('#calendar-settings-heading')).toBeNull();
+    expect(onPreferencesOpened).not.toHaveBeenCalled();
+    answer(); await settle();
+    expect(view.find('#calendar-settings-heading')?.textContent).toBe('Calendar preferences');
+    expect((view.byLabel('Working hours start') as HTMLInputElement).value).toBe('07:30');
+    expect(onPreferencesOpened).toHaveBeenCalledOnce();
+    fire(view.byLabel('Close calendar settings'), 'click');
+    act(() => { for (const listener of changed) listener(); }); await settle();
+    expect(view.find('#calendar-settings-heading')).toBeNull();
   });
 });

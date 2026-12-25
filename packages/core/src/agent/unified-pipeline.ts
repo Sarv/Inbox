@@ -20,9 +20,11 @@ import type {
   ContactType,
 } from '../types/agent';
 import type { EmailRecord } from '../types/models';
-import { addressTokens } from '../utils/address-tokens';
+import { isAddressedTo, isAutomatedSender } from '../utils/automated-sender';
 import { automaticCategorizationDeferred, existingCategoryClassification } from '../utils/category-authority';
+import { errorDiagnostic } from '../utils/error-diagnostic';
 import { logger } from '../utils/logger';
+import { atSameCompany } from '../utils/same-company';
 import { isSpamProtectedEmail, type SpamFolderMetadata } from '../utils/spam-protection';
 import { removeTag } from '../utils/tags';
 
@@ -41,9 +43,39 @@ import {
 
 // ========== Types ==========
 
+/** What the user usually does with one category's mail, and how many different emails say so. */
+export interface LearnedHabit { action: string; rate: number; samples: number }
+
+/** An action learned from fewer different emails than this is a coincidence, never a reason to act. */
+export const MIN_LEARNED_EMAILS = 5;
+
+/**
+ * Everything the background agent may do to mail by itself. Deleting and reporting
+ * spam are the user's: they never reached the server from here, and both are
+ * offered as a suggestion instead (the AI's spam opinion, above the email).
+ */
+const AUTOMATIC_ACTIONS: ReadonlySet<string> = new Set(['read', 'archive'] satisfies UserActionType[]);
+
+/** Whether a habit with this action can lead to anything: done by itself, or a drafted reply. */
+export function isLearnableAction(action: string): boolean {
+  return AUTOMATIC_ACTIONS.has(action) || action === 'reply' || action === 'reply_all';
+}
+
+/** Categories that say the mail matters: habit never marks it read or archives it. */
+const NEVER_BY_HABIT: ReadonlySet<string> = new Set(['important', 'needs_response', 'reminders']);
+
 export interface UnifiedPipelineDeps {
-  agentStorage: IAgentStorage;
-  userEmail: string;
+  /** Decisions are saved with the email they are about, in that email's own account. */
+  agentStorage: Pick<IAgentStorage, 'saveDecision'>;
+  /**
+   * Who the user is in the account of the email being processed: address, name, and
+   * the other addresses they receive that account's mail at. Read for every email (the
+   * desktop passes getters), because one pipeline sorts the mail of every account. An
+   * empty address means "not known": nothing is then decided from it.
+   */
+  readonly userEmail: string;
+  readonly userName?: string;
+  readonly userAliases?: readonly string[];
   callAI: (systemPrompt: string, userMessage: string) => Promise<string>;
   getEmail: (id: string) => Promise<EmailRecord | null>;
   /** Folder metadata recognizes provider Spam/Junk even when the mailbox uses a localized name. */
@@ -62,11 +94,16 @@ export interface UnifiedPipelineDeps {
     processedAt: number;
     confidence: number;
   }>) => number;
-  executeAction: (emailId: string, action: UserActionType, value?: string) => Promise<void>;
+  /**
+   * Carry out an automatic action the way the user's own would be. Resolves true only
+   * when the email really changed: a missing email, a protected one, or a change that
+   * could not be queued is false, and is never recorded as done.
+   */
+  executeAction: (emailId: string, action: UserActionType, value?: string) => Promise<boolean>;
   getContactType: (email: string) => ContactType;
   getImportanceScore: (emailId: string) => number;
-  /** What the user usually does with mail in these categories (only these are read). */
-  getCategoryCorrelations: (slugs: readonly string[]) => Record<string, { action: string; rate: number }>;
+  /** What the user usually does with mail in these categories, most frequent first (only these are read). */
+  getCategoryCorrelations: (slugs: readonly string[]) => Record<string, readonly LearnedHabit[]>;
   /** Save extracted contact notes */
   saveNotes?: (notes: Array<{ email: string; note: string; category: string; sourceEmailId?: string }>) => number;
   /** Get existing notes for a sender (for LLM prompt) */
@@ -94,6 +131,8 @@ export interface PipelineResult {
   emailId: string;
   categories: string[];
   isSpam: boolean;
+  /** The security filter called it spam, so it was tagged; without this, `isSpam` is only the model's opinion. */
+  spamByFilter?: boolean;
   categorizationConfidence: number;
   reasoning: string;
   predictedAction: UserActionType | null;
@@ -117,6 +156,11 @@ export interface PipelineResult {
    * failures pending for retry indefinitely.
    */
   categorizationParseFailed?: boolean;
+  /**
+   * What the provider call threw. The caller tells a provider that is down or refuses
+   * everything (no strike, wait) from one email it rejects. May quote mail: never log it.
+   */
+  categorizationError?: unknown;
   /** Existing provider/user classification; no categorizer call or AI verdict was made. */
   classificationSource?: 'provider' | 'user';
   /** Provider discovery must be retried before considering this email unclassified. */
@@ -126,6 +170,13 @@ export interface PipelineResult {
 export interface UnifiedPipelineConfig extends AgentConfig {
   batchSize: number;
   interBatchDelayMs: number;
+  /**
+   * `false` while the app window is starting or reconnecting and has not settled
+   * its AI settings yet: "not ready", which is not "off". Nothing is sent to the
+   * AI and no mail is closed as "AI is off"; it waits. Absent means ready, so a
+   * window that never says anything changes nothing. Never stored.
+   */
+  assistReady?: boolean;
 }
 
 /** Enrichment inputs fetched once per chunk and shared across its emails. */
@@ -139,12 +190,12 @@ const DEFAULT_CONFIG: UnifiedPipelineConfig = {
   // Default ON: the agent categorizes, prioritizes, and drafts replies out
   // of the box. This is the passive/safe surface — autonomous ACTIONS
   // (auto-triage, auto-read, auto-SEND) stay individually opt-in below and
-  // default off, so enabling the agent never sends or deletes anything.
+  // default off, so enabling the agent never changes or sends any mail.
   enabled: true,
   autoActThreshold: 0.85,
   suggestThreshold: 0.5,
   autoTriage: false,
-  autoRead: true,
+  autoRead: false,
   draftReplies: true,
   autoReply: false,
   autoStar: false,
@@ -211,6 +262,7 @@ export class UnifiedPipeline {
       // email) vs a thrown transient/terminal error. Only the former is safe to
       // give up on after a retry cap; transient errors must stay pending.
       let catParseFailed = false;
+      let catError: unknown;
 
       try {
         const results = await this.categorize([enriched]);
@@ -224,7 +276,9 @@ export class UnifiedPipeline {
         }
       } catch (error) {
         catFailed = true;
-        logger.error(`[Pipeline] Categorize failed for ${email.id}:`, error);
+        catError = error;
+        // Never the error itself: it can quote the provider's answer, and that the mail.
+        logger.error(`[Pipeline] Categorize failed for ${email.id}:`, errorDiagnostic(error));
       }
 
       // Sync/manual edits can arrive while the provider request is outstanding.
@@ -233,13 +287,13 @@ export class UnifiedPipeline {
       const changed = latest ? await this.existingClassificationResult(latest, ownSpam) : null;
       if (changed) return changed;
       const prediction = this.predictFromCategories(email, catResult);
-      const execution = await this.executeOrPropose(email, prediction, ownSpam);
+      const execution = await this.executeOrPropose(email, prediction);
       if (execution.spam) return execution.spam;
 
       return {
         emailId: email.id,
         categories: catResult?.categories || [],
-        isSpam: catResult?.isSpam || false,
+        isSpam: catResult?.isSpam || false, spamByFilter: catResult?.spamByFilter,
         categorizationConfidence: catResult?.confidence || 0,
         reasoning: catResult?.reasoning || '',
         predictedAction: prediction?.action || null,
@@ -249,6 +303,7 @@ export class UnifiedPipeline {
         decisionId: execution.decisionId,
         categorizationFailed: catFailed,
         categorizationParseFailed: catParseFailed,
+        categorizationError: catError,
       };
     } finally {
       this.processingSet.delete(email.id);
@@ -274,7 +329,7 @@ export class UnifiedPipeline {
         const context = this.buildEnrichmentContext(unclassified);
         const enriched = unclassified.map(e => this.enrichWithContext(e, context));
         let catResults: CategorizationResult[] = [];
-        try { if (enriched.length > 0) catResults = await this.categorize(enriched); } catch (e) { logger.error('[Pipeline] Batch categorize failed:', e); }
+        try { if (enriched.length > 0) catResults = await this.categorize(enriched); } catch (e) { logger.error('[Pipeline] Batch categorize failed:', errorDiagnostic(e)); }
         const catMap = new Map(catResults.map(r => [r.emailId, r]));
 
         for (const email of chunk) {
@@ -284,12 +339,12 @@ export class UnifiedPipeline {
           const existing = await this.existingClassificationResult(latest ?? email, ownSpam);
           if (existing) { results.push(existing); continue; }
           const prediction = this.predictFromCategories(email, catResult);
-          const execution = await this.executeOrPropose(email, prediction, ownSpam);
+          const execution = await this.executeOrPropose(email, prediction);
           if (execution.spam) { results.push(execution.spam); continue; }
           results.push({
             emailId: email.id,
             categories: catResult?.categories || [],
-            isSpam: catResult?.isSpam || false,
+            isSpam: catResult?.isSpam || false, spamByFilter: catResult?.spamByFilter,
             categorizationConfidence: catResult?.confidence || 0,
             reasoning: catResult?.reasoning || '',
             predictedAction: prediction?.action || null,
@@ -365,29 +420,30 @@ export class UnifiedPipeline {
     };
   }
 
+  /** Every address that is the user in the current email's account, own address first; empty when not known. */
+  private ownAddresses(): string[] {
+    const { userEmail, userAliases = [] } = this.deps;
+    return userEmail ? [...new Set([userEmail, ...userAliases].map((address) => address.trim().toLowerCase()).filter(Boolean))] : [];
+  }
+
   private enrichEmail(email: EmailRecord): EnrichedEmail {
     return this.enrichWithContext(email, this.buildEnrichmentContext([email]));
   }
 
   private enrichWithContext(email: EmailRecord, context: EnrichmentContext): EnrichedEmail {
     const fromAddr = (email.fromAddress || '').toLowerCase();
-    const userDomain = this.deps.userEmail?.split('@')[1]?.toLowerCase() || '';
+    const own = this.ownAddresses();
     const senderDomain = fromAddr.split('@')[1] || '';
 
     const { senderContextMap, threadDepthMap, repetitionStats } = context;
     const ctx = senderContextMap[fromAddr];
     const body = email.cleanBody || email.rawBody || '';
 
-    const origin = userDomain && senderDomain === userDomain
+    const origin = atSameCompany(fromAddr, own[0])
       ? 'internal (same domain)' : `external (${senderDomain})`;
-    const toAddrs = (email.toAddress || '').toLowerCase();
-    const ccAddrs = (email.ccAddress || '').toLowerCase();
-    const userLower = this.deps.userEmail?.toLowerCase() || '';
-    // Exact address comparison — substring matching made "joann@example.com"
-    // match user "ann@example.com" and fed the LLM the wrong TO/CC role.
-    // addressTokens, not a regex: the regex went quadratic on a crafted header.
-    const userInTo = userLower ? addressTokens(toAddrs).some(a => a === userLower) : false;
-    const userInCc = userLower ? (!userInTo && addressTokens(ccAddrs).some(a => a === userLower)) : false;
+    // Whole addresses: substring matching made "joann@example.com" match user
+    // "ann@example.com" and fed the LLM the wrong TO/CC role.
+    const userInCc = !isAddressedTo(email.toAddress, own) && isAddressedTo(email.ccAddress, own);
     const subjectMap = repetitionStats.sameSubject[fromAddr];
     const sameSubjectCount = subjectMap ? (subjectMap[email.subject || ''] || 0) : 0;
     const senderReceived = ctx ? ctx.receivedCount : 0;
@@ -446,8 +502,8 @@ export class UnifiedPipeline {
     const slugSet = new Set(slugs);
 
     const promptOverride = this.deps.getPromptTemplate?.('categorization_system') || undefined;
-    const systemPrompt = buildCategorizationPrompt(categoryDefs, this.deps.userEmail, promptOverride);
-    const userMessage = buildEmailText(emails, this.deps.userEmail, slugs);
+    const systemPrompt = buildCategorizationPrompt(categoryDefs, this.deps.userEmail, promptOverride, this.deps.userName);
+    const userMessage = buildEmailText(emails, this.ownAddresses().join(' or '), slugs);
     const responseText = await this.deps.callAI(systemPrompt, userMessage);
     const results = validateCategorizationResponse(responseText, slugSet, categoryDefs);
 
@@ -477,34 +533,17 @@ export class UnifiedPipeline {
     // user to "confirm" or "respond", but a reply lands in /dev/null. Strip
     // needs_response and force shouldAutoDraft=false; preserve `important`
     // if the LLM set it (a billing reminder genuinely needs attention, just
-    // not a reply). Mirrors the runtime check in autoDraftReply so the two
-    // surfaces stay consistent — the Needs Response chip count and the
-    // draft pipeline both agree on what counts as needs_response.
-    if (results.length > 0) {
-      const enrichedById = new Map(emails.map(e => [e.id, e]));
-      const AUTOMATED_LOCAL =
-        /(^|[.\-_])(noreply|no-reply|donotreply|do-not-reply|notifications?|alerts?|mailer|mailer-daemon|postmaster|bounces?|automated|system|transactional|receipt|statement|billing|info|support-bot|hello)([.\-_]|$)/i;
-      const TRANSACTIONAL_SUBDOMAIN =
-        /^(mail|email|mailer|notify|notifications?|news|updates?|alerts?|marketing|reply|do-not-reply|bounce|bounces|receipts?|invoicing|billing|transactional|info|track|tracking|messages?|hello|comms?|relay|smtp\d*|em\d+|edm)\./i;
-      for (const r of results) {
-        const enriched = enrichedById.get(r.emailId);
-        if (!enriched) continue;
-        const from = (enriched.fromAddress || '').toLowerCase().trim();
-        const at = from.indexOf('@');
-        const local = at > 0 ? from.slice(0, at) : from;
-        const domain = at > 0 ? from.slice(at + 1) : '';
-        const malformed = at <= 0 || !local || !domain;
-        const automated =
-          malformed ||
-          AUTOMATED_LOCAL.test(local) ||
-          TRANSACTIONAL_SUBDOMAIN.test(domain);
-        if (!automated) continue;
-        if (r.categories.includes('needs_response')) {
-          r.categories = r.categories.filter((c) => c !== 'needs_response');
-        }
-        r.shouldAutoDraft = false;
-        r.autoDraftReason = undefined;
-      }
+    // not a reply). autoDraftReply asks the same helper, so the Needs Response
+    // chip count and the drafts agree. Somebody the user writes to is a person.
+    for (const r of results) {
+      const enriched = emails.find((e) => e.id === r.emailId);
+      if (!enriched) continue;
+      const written = enriched.senderContext;
+      const twoWay = !!written && (written.repliedCount > 0 || written.sentToCount > 0);
+      if (!isAutomatedSender(enriched.fromAddress, twoWay)) continue;
+      r.categories = r.categories.filter((c) => c !== 'needs_response');
+      r.shouldAutoDraft = false;
+      r.autoDraftReason = undefined;
     }
 
     // Security gate: the filter's verdict outranks the model. A message the
@@ -530,14 +569,16 @@ export class UnifiedPipeline {
         const saved = this.deps.saveEmailCategoriesBatch(stillEligible.map(r => ({
           emailId: r.emailId,
           categories: r.categories.map(slug => ({ slug, confidence: r.confidence })),
-          isSpam: r.isSpam,
+          // The tag is the filter's word. The model's opinion is on the result and shown
+          // as a hint; it used to hide Inbox mail as spam on this device only.
+          isSpam: r.spamByFilter === true,
           reasoning: r.reasoning,
           processedAt,
           confidence: r.confidence,
         })));
         // Partial/failed writes cannot prove which Spam verdict was persisted.
         if (saved === stillEligible.length) {
-          for (const result of stillEligible) if (result.isSpam) this.savedSpamVerdicts.add(result);
+          for (const result of stillEligible) if (result.spamByFilter) this.savedSpamVerdicts.add(result);
         }
       }
 
@@ -570,6 +611,7 @@ export class UnifiedPipeline {
     catResult: CategorizationResult | null,
   ): { action: UserActionType; confidence: number; reasoning: string } | null {
     if (!catResult) return null;
+    // An opinion, never an action: moving it to Spam is the user's decision.
     if (catResult.isSpam) return { action: 'spam', confidence: 0.9, reasoning: 'AI detected spam' };
 
     // Needs Response ⟺ Draft are COUPLED 1:1. The driver is the
@@ -595,14 +637,15 @@ export class UnifiedPipeline {
       const confidence = typeof catResult.confidence === 'number' ? catResult.confidence : 0.8;
       return {
         action: 'reply',
-        confidence: Math.max(0.5, Math.min(1, confidence)),
+        // As the model gave it: a floor here made "Suggestion confidence" do nothing below it.
+        confidence: Math.max(0, Math.min(1, confidence)),
         reasoning: catResult.autoDraftReason || catResult.reasoning || 'AI: draft reply',
       };
     }
 
-    // FALLBACK: learned per-category correlations from past user actions.
+    // FALLBACK: learned per-category habits from past user actions.
     // Still useful for non-reply actions (auto-archive a newsletter the user
-    // always archives, auto-spam obvious junk, etc.).
+    // always archives).
     //
     // Confidence = rate directly (capped at 0.95 so we never claim 100%
     // certainty). Previously used rate * 0.9 with a cap of 0.85, which made
@@ -610,19 +653,20 @@ export class UnifiedPipeline {
     // real user's category to cross. Using rate directly means a 0.85
     // autoActThreshold fires at an 85% pattern, which is realistic.
     if (catResult.categories.length === 0) return null;
-    const correlations = this.deps.getCategoryCorrelations(catResult.categories);
-    for (const cat of catResult.categories) {
-      const corr = correlations[cat];
-      if (corr && corr.rate >= 0.5) {
-        return {
-          action: corr.action as UserActionType,
-          confidence: Math.min(0.95, corr.rate),
-          reasoning: `Learned: ${Math.round(corr.rate * 100)}% of "${cat}" → ${corr.action}`,
-        };
-      }
-    }
-
-    return null;
+    const matters = catResult.categories.some((cat) => NEVER_BY_HABIT.has(cat));
+    const learned = this.deps.getCategoryCorrelations(catResult.categories);
+    const habits = catResult.categories.flatMap((cat) => (learned[cat] ?? []).map((habit) => ({ ...habit, cat })))
+      .filter((habit) => habit.rate >= 0.5 && habit.samples >= MIN_LEARNED_EMAILS)
+      .filter((habit) => isLearnableAction(habit.action) && !(matters && AUTOMATIC_ACTIONS.has(habit.action)));
+    // What the user switched on comes first: mail always archived unopened is still
+    // marked read for a user who allowed only that.
+    const habit = habits.find((entry) => this.canAutoAct(entry.action as UserActionType)) ?? habits[0];
+    if (!habit) return null;
+    return {
+      action: habit.action as UserActionType,
+      confidence: Math.min(0.95, habit.rate),
+      reasoning: `Learned: ${Math.round(habit.rate * 100)}% of "${habit.cat}" → ${habit.action}`,
+    };
   }
 
   // ========== Execute/Propose ==========
@@ -630,12 +674,11 @@ export class UnifiedPipeline {
   private async executeOrPropose(
     email: EmailRecord,
     prediction: { action: UserActionType; confidence: number; reasoning: string } | null,
-    ownSpam = false,
   ): Promise<{ executed: boolean; proposed: boolean; decisionId?: string; predictedAction?: string; spam?: PipelineResult }> {
-    if (!prediction) return { executed: false, proposed: false };
+    if (!prediction || prediction.action === 'spam') return { executed: false, proposed: false };
     // Provider/local Spam can arrive after model output but before an action.
     const latest = await this.deps.getEmail(email.id);
-    const spam = await this.spamProtectedResult(latest ?? email, ownSpam && prediction.action === 'spam');
+    const spam = await this.spamProtectedResult(latest ?? email);
     if (spam) return { executed: false, proposed: false, spam };
     // 'enabled' only gates auto-execution, not proposals (suggestions are passive)
     if (!this.isSafeToAct(latest ?? email, prediction.action)) return { executed: false, proposed: false };
@@ -650,10 +693,12 @@ export class UnifiedPipeline {
     const isReplyAction = prediction.action === 'reply' || prediction.action === 'reply_all';
 
     if (!isReplyAction && this.config.enabled && prediction.confidence >= this.config.autoActThreshold && this.canAutoAct(prediction.action)) {
+      if (this.config.requireApprovalForNew && this.isNewSender(email)) return { executed: false, proposed: false };
       if (!this.checkRateLimit()) return { executed: false, proposed: false };
       const decisionId = `dec-${now}-${Math.random().toString(36).substr(2, 9)}`;
       try {
-        await this.deps.executeAction(email.id, prediction.action);
+        // Nothing changed: nothing is counted, recorded or shown as done.
+        if (!await this.deps.executeAction(email.id, prediction.action)) return { executed: false, proposed: false };
         this.autoActionsThisHour++;
         await this.deps.agentStorage.saveDecision({
           id: decisionId,
@@ -700,28 +745,23 @@ export class UnifiedPipeline {
   private isSafeToAct(email: EmailRecord, action: UserActionType): boolean {
     const sender = email.fromAddress?.toLowerCase() || '';
     const domain = sender.split('@')[1] || '';
-    if (['delete', 'spam'].includes(action) && this.config.neverAutoDeleteFrom.some(s => sender.includes(s.toLowerCase()) || domain.includes(s.toLowerCase()))) return false;
-    // The user cleared this message ("Not spam", or a trusted sender): the
-    // model may still think it spam, but it must not act on that alone.
-    if (action === 'spam' && email.spamUserVerdict === 'ham') return false;
-    if (['reply', 'reply_all'].includes(action) && this.config.neverAutoReplyTo.some(s => sender.includes(s.toLowerCase()) || domain.includes(s.toLowerCase()))) return false;
-    return true;
+    const listed = (list: string[]) => list.some(s => s.trim() && (sender.includes(s.trim().toLowerCase()) || domain.includes(s.trim().toLowerCase())));
+    if (['reply', 'reply_all'].includes(action)) return !listed(this.config.neverAutoReplyTo);
+    // The list the user made to keep mail out of the agent's hands covers every change it may make.
+    return !listed(this.config.neverAutoDeleteFrom);
   }
 
+  /** No earlier mail from this sender here (requireApprovalForNew). Unknown counts as new. */
+  private isNewSender(email: EmailRecord): boolean {
+    const sender = email.fromAddress?.toLowerCase() || '';
+    return !((this.deps.getSenderContextBatch([sender])[sender]?.receivedCount ?? 0) > 1);
+  }
+
+  /** Whether the user allowed this automatic action. Replies are drafted or sent by the service layer, never here. */
   private canAutoAct(action: UserActionType): boolean {
-    switch (action) {
-      case 'archive': case 'delete': case 'spam': return this.config.autoTriage;
-      case 'read': return this.config.autoRead;
-      // Replies are excluded from in-pipeline auto-execution entirely
-      // (executeOrPropose routes them to a proposal before consulting this).
-      // config.autoReply now means SMTP auto-send, applied service-side in
-      // autoDraftReply with its own confidence/safety/rate gates.
-      case 'reply': case 'reply_all': return false;
-      // Auto-star / auto-important removed — the agent should not mutate
-      // star flags based on learned behavior. Users rely on star/flag as
-      // their own manual triage signal.
-      default: return false;
-    }
+    if (action === 'archive') return this.config.autoTriage;
+    if (action === 'read') return this.config.autoRead;
+    return false;
   }
 
   private checkRateLimit(): boolean {

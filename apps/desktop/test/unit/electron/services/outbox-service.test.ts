@@ -20,11 +20,20 @@ const h = vi.hoisted(() => {
   interface QueueRecord {
     initCalls: Array<{
       storage: unknown;
-      sendFn: (opts: Record<string, unknown>) => Promise<unknown>;
+      sendFn: (opts: Record<string, unknown>, hooks?: { onHandedOver: () => void }) => Promise<unknown>;
       appendSentFn?: (raw: unknown, mid: unknown, opts: Record<string, unknown>) => Promise<unknown>;
       isConnected: () => boolean;
+      onGivenUp?: () => void;
+      onPartlyRefused?: () => void;
+      onMaybeSent?: () => void;
+      onAttemptStarted?: () => void;
+      newMessageId?: (opts: Record<string, unknown>) => string;
     }>;
     events: string[];
+    /** `events.length` at each wake-up of the sends that waited for the server. */
+    wokenAt: number[];
+    /** How often it was told that the window is closed. */
+    windowsGone: number;
     loadRejects: boolean;
     processRejects: boolean;
     result: { sent: number; queued: number; failed: number };
@@ -43,6 +52,14 @@ const h = vi.hoisted(() => {
     smtpClient: true,
     smtpConnectedFor: new Map<string, boolean>(),
     window: null as { sent: string[]; sendThrows: boolean } | null,
+    /** What Electron says of the network link; null: no such API. */
+    online: null as boolean | null,
+    /** System notices shown. */
+    notices: [] as Array<{ title: string; body: string }>,
+    noticesSupported: true,
+    noticeThrows: false,
+    noticeClick: null as (() => void) | null,
+    told: [] as unknown[],
     sendCalls: [] as Array<Record<string, unknown>>,
     appendCalls: [] as Array<Record<string, unknown>>,
   };
@@ -51,6 +68,8 @@ const h = vi.hoisted(() => {
     record: QueueRecord = {
       initCalls: [],
       events: [],
+      wokenAt: [],
+      windowsGone: 0,
       loadRejects: false,
       processRejects: false,
       result: { sent: 0, queued: 0, failed: 0 },
@@ -66,6 +85,10 @@ const h = vi.hoisted(() => {
     async loadFromStorage(): Promise<void> {
       this.record.events.push('load');
       if (this.record.loadRejects) throw new Error('load failed');
+    }
+    windowGone(): void { this.record.windowsGone += 1; }
+    async wakeUnreached(): Promise<void> {
+      this.record.wokenAt.push(this.record.events.length);
     }
     async processQueue(): Promise<{ sent: number; queued: number; failed: number }> {
       this.record.events.push('process');
@@ -104,6 +127,7 @@ vi.mock('../../../../electron/shared', () => ({
     h.state.smtpConnectedFor.has(id)
       ? { isConnected: () => h.state.smtpConnectedFor.get(id)! }
       : null,
+  sendToWindow: (channel: string, detail: unknown) => { h.state.window?.sent.push(channel); h.state.told.push(detail); return true; },
   getMainWindow: () =>
     h.state.window
       ? {
@@ -116,6 +140,22 @@ vi.mock('../../../../electron/shared', () => ({
         }
       : null,
 }));
+
+vi.mock('electron', () => ({
+  net: { isOnline: () => h.state.online },
+  Notification: class {
+    static isSupported() { return h.state.noticesSupported; }
+    constructor(private options: { title: string; body: string }) {
+      if (h.state.noticeThrows) throw new Error('no notification server');
+    }
+    on(_event: 'click', clicked: () => void) { h.state.noticeClick = clicked; }
+    show() { h.state.notices.push(this.options); }
+  },
+}));
+
+const focusWindow = vi.hoisted(() => vi.fn());
+vi.mock('../../../../electron/utils/window-focus', () => ({ restoreAndFocusWindow: focusWindow }));
+vi.mock('../../../../electron/services/notification-service', () => ({ notificationShouldBeSilent: () => true }));
 
 type Service = typeof import('../../../../electron/services/outbox-service');
 
@@ -155,8 +195,11 @@ beforeEach(() => {
   h.state.smtpClient = true;
   h.state.smtpConnectedFor.clear();
   h.state.window = { sent: [], sendThrows: false };
+  h.state.told.length = 0;
   h.state.sendCalls.length = 0;
   h.state.appendCalls.length = 0;
+  Object.assign(h.state, { online: null, notices: [], noticesSupported: true, noticeThrows: false, noticeClick: null });
+  focusWindow.mockClear();
 });
 
 afterEach(() => { vi.useRealTimers(); });
@@ -203,12 +246,34 @@ describe('initOutbox', () => {
     expect(h.queues[0].initCalls[0].appendSentFn).toBeUndefined();
   });
 
-  it('SKIPS wiring (and the timer) when storage is not ready yet', async () => {
+  // Changed deliberately (lifecycle-4): this used to pin that the TIMER was
+  // skipped too, for the rest of the session.
+  it('wires nothing, and drains nothing, while no mailbox is open', async () => {
     h.state.storage = null;
     const svc = await load();
     svc.initOutbox({ sendFn });
     await vi.advanceTimersByTimeAsync(5 * 60_000);
     expect(h.queues).toHaveLength(0);
+  });
+
+  // Regression (lifecycle-4): on the first run after an install no account
+  // exists when the app starts. The timer never ran in that session, so a
+  // message scheduled in it did not leave until the app was opened again.
+  it('drains the first account added in this session, though none was open at start-up', async () => {
+    const added = h.state.storage;
+    h.state.storage = null;
+    const svc = await load();
+    svc.initOutbox({ sendFn });
+    await vi.advanceTimersByTimeAsync(30_000);
+
+    h.state.storage = added; // the user adds the account
+    h.state.activeId = 'acct-a';
+    h.state.storageFor.set('acct-a', added);
+    h.state.smtpConnected = true;
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(h.queues[0]!.events).toContain('process');
+    await h.queues[0]!.initCalls[0]!.sendFn({ to: 'x@y.com' });
+    expect(h.state.sendCalls[0]).toEqual({ to: 'x@y.com', accountId: 'acct-a' });
   });
 
   it('drains periodically as a retry backstop', async () => {
@@ -249,6 +314,152 @@ describe('initOutbox', () => {
     const before = q.events.filter((e) => e === 'process').length;
     await vi.advanceTimersByTimeAsync(60_000);
     expect(q.events.filter((e) => e === 'process').length).toBe(before + 1);
+  });
+});
+
+// What breaks if this block fails: the network is back and the messages that
+// waited for it still sit out the rest of their quarter of an hour.
+describe('sends that waited for the server', () => {
+  it('are made due before the drain when the active account connects', async () => {
+    const svc = await load();
+    svc.initOutbox({ sendFn });
+    await vi.advanceTimersByTimeAsync(0);
+    const [q] = h.queues;
+    await svc.drainOutbox();
+    expect(q!.wokenAt).toEqual([q!.events.length - 1]);
+    expect(q!.events.at(-1)).toBe('process');
+  });
+
+  it('are made due before the drain when another account connects', async () => {
+    const svc = await load();
+    svc.initOutbox({ sendFn });
+    h.state.storageFor.set('acct-b', { tag: 'b-db', getAllSends: async () => [] });
+    await svc.drainOutboxForAccount('acct-b');
+    const b = h.queues.at(-1)!;
+    expect(b.events).toEqual(['initialize', 'load', 'process']);
+    expect(b.wokenAt).toEqual([2]);
+  });
+
+  it('are made due once in every open outbox when the network comes back', async () => {
+    const svc = await load();
+    svc.initOutbox({ sendFn });
+    h.state.storageFor.set('acct-b', { tag: 'b-db', getAllSends: async () => [] });
+    h.state.online = true;
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(h.queues.flatMap((q) => q.wokenAt)).toEqual([]); // never offline: nothing to wake
+
+    h.state.online = false;
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(h.queues.flatMap((q) => q.wokenAt)).toEqual([]);
+
+    h.state.online = true;
+    await vi.advanceTimersByTimeAsync(180_000);
+    expect(h.queues.map((q) => q.wokenAt.length)).toEqual([1, 1]);
+  });
+});
+
+// Breaks: a scheduled or retried message is given up on and the only trace is a
+// number beside the Outbox that nobody looks at.
+describe('a message put in an outbox', () => {
+  // Breaks (W8): a message has no name until it is sent, and one the app was
+  // closed in the middle of goes out a second time under another name.
+  it('is named at once, by the account it is sent from', async () => {
+    h.state.activeId = 'acct-9';
+    const svc = await load();
+    const nameMessageFn = vi.fn(() => '<named@x.example>');
+    svc.initOutbox({ sendFn, nameMessageFn });
+    expect(h.queues[0]!.initCalls[0]!.newMessageId!({ subject: 'x' })).toBe('<named@x.example>');
+    expect(nameMessageFn).toHaveBeenCalledWith({ subject: 'x', accountId: 'acct-9' });
+  });
+
+  // Breaks (LV84-2): the queue never hears that the server has the whole message, and
+  // the next start sends one again that the app was closed on in that moment.
+  it('hands the way to say "the server has it" on to the sender', async () => {
+    const svc = await load();
+    const sender = vi.fn(async () => ({ success: true }));
+    svc.initOutbox({ sendFn: sender });
+    const hooks = { onHandedOver: vi.fn() };
+    await h.queues[0]!.initCalls[0]!.sendFn({ to: 'x@y.com' }, hooks);
+    expect(sender).toHaveBeenCalledWith(expect.objectContaining({ to: 'x@y.com' }), hooks);
+  });
+
+  // Breaks (W20): the Outbox still offers a bin for a message that is being sent.
+  it('tells the window the moment it is being sent', async () => {
+    const svc = await load();
+    svc.initOutbox({ sendFn });
+    await vi.advanceTimersByTimeAsync(0);
+    h.state.window!.sent.length = 0;
+    h.queues[0]!.initCalls[0]!.onAttemptStarted!();
+    expect(h.state.window!.sent).toEqual(['outbox:changed']);
+  });
+});
+
+describe('a send that was given up on', () => {
+  const giveUp = async () => {
+    const svc = await load();
+    svc.initOutbox({ sendFn });
+    h.queues[0]!.initCalls[0]!.onGivenUp!();
+  };
+
+  it('is told through the system, in fixed words, and a click opens the app', async () => {
+    await giveUp();
+    expect(h.state.notices).toEqual([{
+      title: 'A message was not sent',
+      body: 'Sarv Inbox has stopped trying to send it. Open the Outbox to see why and try again.',
+      silent: true, // the user's quiet hours
+    }]);
+    h.state.noticeClick!();
+    expect(focusWindow).toHaveBeenCalledTimes(1);
+  });
+
+  // Breaks (W1): a scheduled message went out while nobody looked, and nobody
+  // learns that one of its recipients was refused.
+  it('so is one that did not reach everybody, naming nobody', async () => {
+    const svc = await load();
+    svc.initOutbox({ sendFn });
+    h.queues[0]!.initCalls[0]!.onPartlyRefused!();
+    expect(h.state.notices).toEqual([{
+      title: 'A message did not reach everyone',
+      body: 'The server refused some of its recipients. Open the Outbox to see who did not get it.',
+      silent: true,
+    }]);
+  });
+
+  // Breaks: a message the server got and never confirmed waits in the Outbox, and nobody
+  // is told; or it is told as "not sent", and the user writes it again.
+  it('one that may have been sent says that, and what to do', async () => {
+    const svc = await load();
+    svc.initOutbox({ sendFn });
+    h.queues[0]!.initCalls[0]!.onMaybeSent!();
+    expect(h.state.notices).toEqual([{
+      title: 'A message may already have been sent',
+      body: 'The mail server did not confirm it. Open the Outbox to send it again or remove it.',
+      silent: true,
+    }]);
+  });
+
+  it('never disturbs the queue when the system shows no notices', async () => {
+    h.state.noticesSupported = false;
+    await giveUp();
+    h.state.noticesSupported = true;
+    h.state.noticeThrows = true;
+    await expect(giveUp()).resolves.toBeUndefined();
+    expect(h.state.notices).toEqual([]);
+  });
+});
+
+// Breaks: a message whose window was closed right after Send, from whichever
+// account, is refused by the server and nobody is told.
+describe('a closed window', () => {
+  it('is told to every open account\'s queue, and makes none', async () => {
+    const svc = await load();
+    svc.initOutbox({ sendFn });
+    h.state.storageFor.set('acct-b', { tag: 'b-db', getAllSends: async () => [] });
+    svc.noteOutboxWindowGone();
+    expect(h.queues.map((q) => q.windowsGone)).toEqual([1]);
+    svc.getOutboxQueueForAccount('acct-b');
+    svc.noteOutboxWindowGone();
+    expect(h.queues.map((q) => q.windowsGone)).toEqual([2, 1]);
   });
 });
 
@@ -713,13 +924,49 @@ describe('every open account\'s outbox', () => {
     expect(connect).not.toHaveBeenCalled();
   });
 
-  // The active account's sending belongs to the window (smtp:connect, with
-  // its certificate prompt): it is never opened from the background.
-  it('never connects the active account\'s sending', async () => {
-    h.state.storage = { ...outboxDb({ due: [due] }), tag: 'active-db' };
-    await twoAccounts(outboxDb({}));
-    await vi.advanceTimersByTimeAsync(3 * 60_000);
-    expect(connect).not.toHaveBeenCalledWith('acct-a');
+  // THE regression: the sending server refused the sign-in once (its accounts were being changed over) and took it again
+  // later. Mail of the account on screen stayed in the Outbox until the app was started again, and Retry did nothing.
+  describe('the account on screen, refused once', () => {
+    const onScreen = async () => {
+      h.state.storage = { ...outboxDb({ due: [due] }), tag: 'active-db' };
+      connect.mockRejectedValueOnce(Object.assign(new Error('535 auth failed'), { code: 'EAUTH' }));
+      const svc = await twoAccounts(outboxDb({}));
+      return { svc, a: recordOf(svc, 'acct-a') };
+    };
+
+    it('is connected again by itself, its mail leaves, and the window is told', async () => {
+      const { a } = await onScreen();
+      await vi.advanceTimersByTimeAsync(60_000); // refused
+      expect([connect.mock.calls, h.state.window!.sent.includes('smtp:connected')]).toEqual([[['acct-a']], false]);
+      a.result = { sent: 1, queued: 0, failed: 0 };
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(connect.mock.calls).toEqual([['acct-a'], ['acct-a']]);
+      expect([a.events.at(-1), h.state.told]).toEqual(['process', [{ accountId: 'acct-a' }]]);
+      expect(h.state.window!.sent).toEqual(expect.arrayContaining(['smtp:connected', 'outbox:changed']));
+      await vi.advanceTimersByTimeAsync(5 * 60_000);
+      expect(connect).toHaveBeenCalledTimes(2);
+    });
+
+    it('is connected at once by Retry', async () => {
+      const { svc } = await onScreen();
+      await vi.advanceTimersByTimeAsync(60_000);
+      await svc.retryOutboxOf({ accountId: 'acct-a', storage: h.state.storage as never });
+      expect([connect.mock.calls.length, h.state.smtpConnectedFor.get('acct-a')]).toEqual([2, true]);
+    });
+
+    // Breaks: a server that goes on refusing is asked every minute, and locks the account; or, once the user has put it
+    // right in Settings, the next blip waits as long as the refusals before it.
+    it('is asked ever less often, until somebody else connects it', async () => {
+      await onScreen();
+      connect.mockRejectedValue(Object.assign(new Error('535 auth failed'), { code: 'EAUTH' }));
+      await vi.advanceTimersByTimeAsync(7 * 60_000); // at 1, 2 and 4 minutes; the next at 8
+      expect(connect).toHaveBeenCalledTimes(3);
+      h.state.smtpConnectedFor.set('acct-a', true); // a new password in Settings
+      await vi.advanceTimersByTimeAsync(60_000);
+      h.state.smtpConnectedFor.set('acct-a', false);
+      await vi.advanceTimersByTimeAsync(2 * 60_000);
+      expect(connect).toHaveBeenCalledTimes(5);
+    });
   });
 
   // Breaks: a wrong saved password (or a server that is down) is tried against
@@ -879,5 +1126,78 @@ describe('every open account\'s outbox', () => {
     const before = processes(record);
     await vi.advanceTimersByTimeAsync(10_600);
     expect(processes(record)).toBe(before + 1);
+  });
+
+  // Breaks: after an outage the mail that waited stays in the Outbox for up to 15 minutes
+  // more, while the footer says "Live".
+  describe('when incoming mail is connected again', () => {
+    const refusedConnect = () => Object.assign(new Error('connect ECONNREFUSED'), { code: 'ECONNREFUSED', syscall: 'connect' });
+
+    it('sends what waited, for that account only, and tells the window', async () => {
+      h.state.smtpConnectedFor.set('acct-b', true);
+      const svc = await twoAccounts(outboxDb({ all: [scheduled(900)] }));
+      const [a, b] = ['acct-a', 'acct-b'].map((id) => svc.getOutboxQueueForAccount(id) as unknown as { record: Record_ & { wokenAt: number[] } });
+      const before = processes(a.record);
+      h.state.window!.sent = [];
+
+      await svc.wakeOutboxOf('acct-b');
+
+      // Woken once, before its drain.
+      expect(b.record.wokenAt).toHaveLength(1);
+      expect(b.record.events.slice(b.record.wokenAt[0])).toContain('process');
+      expect([a.record.wokenAt.length, processes(a.record)]).toEqual([0, before]);
+      expect(h.state.window!.sent).toContain('outbox:changed');
+      await svc.wakeOutboxOf('acct-a');
+      expect(a.record.wokenAt).toHaveLength(1);
+      expect(connect).not.toHaveBeenCalled();
+    });
+
+    it('connects sending at once when it had only been out of reach', async () => {
+      connect.mockRejectedValueOnce(refusedConnect()).mockRejectedValueOnce(Object.assign(new Error('Greeting never received'), { code: 'ETIMEDOUT' }));
+      const svc = await twoAccounts(outboxDb({ due: [due] }));
+      await vi.advanceTimersByTimeAsync(2 * 60_000); // two failures: the next try is 2 minutes away
+      expect(connect).toHaveBeenCalledTimes(2);
+      await svc.wakeOutboxOf('acct-b');
+      expect(connect).toHaveBeenCalledTimes(3);
+      expect(h.state.smtpConnectedFor.get('acct-b')).toBe(true);
+    });
+
+    // The try that began while the server was away must not set a new wait after the wake-up.
+    it('waits for a try that is under way, then connects', async () => {
+      let fail: (error: Error) => void = () => {};
+      connect.mockImplementationOnce(() => new Promise((_resolve, reject) => { fail = reject; }));
+      const svc = await twoAccounts(outboxDb({ due: [due] }));
+      await vi.advanceTimersByTimeAsync(60_000);
+      const woken = svc.wakeOutboxOf('acct-b');
+      fail(refusedConnect());
+      await woken;
+      expect(connect).toHaveBeenCalledTimes(2);
+    });
+
+    // Breaks: a wrong password for sending is tried at every reconnect, and the account is locked.
+    it.each([
+      ['a refused sign-in', () => connect.mockRejectedValue(Object.assign(new Error('535 auth failed'), { code: 'EAUTH', responseCode: 535 }))],
+      ['no sending set up', () => connect.mockResolvedValue(false)],
+    ])('leaves the wait after %s', async (_what, arrange) => {
+      arrange();
+      const svc = await twoAccounts(outboxDb({ due: [due] }));
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(connect).toHaveBeenCalledTimes(1);
+      await svc.wakeOutboxOf('acct-b');
+      expect(connect).toHaveBeenCalledTimes(1);
+    });
+
+    // A reconnect has no one to catch an error, and an account may have been removed meanwhile.
+    it('never throws', async () => {
+      const svc = await twoAccounts(outboxDb({ due: [due] }));
+      recordOf(svc, 'acct-b').processRejects = true;
+      await expect(svc.wakeOutboxOf('acct-b')).resolves.toBeUndefined();
+      await expect(svc.wakeOutboxOf('acct-gone')).resolves.toBeUndefined();
+      // Not even while the open accounts themselves cannot be listed: its callers do not wait for it.
+      const unlisted = vi.spyOn(h.state.storageFor, 'entries').mockImplementation(() => { throw new Error('closing'); });
+      await expect(svc.wakeOutboxOf('acct-b')).resolves.toBeUndefined();
+      expect(unlisted).toHaveBeenCalled();
+      unlisted.mockRestore();
+    });
   });
 });

@@ -54,7 +54,7 @@ function mount(which: keyof typeof ACCOUNTS): Mounted {
     connected: false, imapConfig: null, connect: vi.fn(), disconnect: vi.fn(), connectionStatus: 'disconnected',
     smtpConfigured: false, smtpConfig: null, accounts: [target], activeAccountId: 'other',
     selectAccount: vi.fn(async () => {}), removeAccountById: h.removeAccountById, removeSmtp: vi.fn(),
-    setAccountIdentities: vi.fn(), deletingAccountIds: [], accountActionError: null,
+    updateAccount: vi.fn(), deletingAccountIds: [], accountActionError: null,
   };
   view = render(<AccountsTab settings={defaultSettings} updateSetting={vi.fn()} />);
   return view;

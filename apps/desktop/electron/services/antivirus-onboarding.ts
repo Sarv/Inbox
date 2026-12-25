@@ -2,13 +2,13 @@ import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 
 import { createLogger, errorDiagnostic, UserFacingError, type AntivirusSetupStatus, type ExtensionPermission } from '@sarvinbox/core';
-import { app, shell } from 'electron';
+import { shell } from 'electron';
 
 import { getExtensionManager } from '../shared';
-import { isDevBuild } from '../utils/dev-mode';
 
 import { readRegistryAccounts } from './accounts-registry';
 import { prepareScannerCredentialStorage } from './antivirus-desktop-backend';
+import { shippedScannerExtension } from './antivirus-extension-files';
 import { AntivirusOAuthService, SARV_SCANNER_EXTENSION_ID } from './antivirus-oauth-service';
 import { getAntivirusScanService } from './antivirus-scan-service';
 import { isScannerExtensionAvailable } from './attachment-download-protection';
@@ -45,8 +45,7 @@ export async function prepareBundledAntivirusExtension(): Promise<void> {
     if (!existing.enabled) await enableScannerExtension(manager);
     return;
   }
-  const source = isDevBuild() ? path.resolve(app.getAppPath(), '../../extensions/clamav-scan')
-    : path.join(process.resourcesPath, 'optional-extensions', 'clamav-scan');
+  const source = shippedScannerExtension();
   let manifest: { id?: unknown; permissions?: unknown; main?: unknown };
   try { manifest = JSON.parse(await readFile(path.join(source, 'sarvinbox-extension.json'), 'utf8')); }
   catch { throw new UserFacingError('The optional antivirus extension is missing from this app. Update Inbox or skip for now.'); }

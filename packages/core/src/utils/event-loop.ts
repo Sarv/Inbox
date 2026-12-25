@@ -171,3 +171,42 @@ export function createLoopYielder(options: LoopYielderOptions = {}): () => Promi
     return true;
   };
 }
+
+/**
+ * Build a queue that lets ONE caller continue per turn of the event loop, in the order
+ * they asked. For work that arrives together from independent calls (the answers of ten
+ * parallel fetches in one network packet): a {@link createLoopYielder} would send them all
+ * to the same turn, where they run back to back again.
+ */
+export function createTurnQueue(yieldFn: () => Promise<void> = yieldToEventLoop): () => Promise<void> {
+  let last: Promise<void> = Promise.resolve();
+  return () => {
+    last = last.then(yieldFn);
+    return last;
+  };
+}
+
+export interface StepOptions {
+  /** What to await between two steps: one turn by default, or a pacer's `rest`. */
+  pause?: () => Promise<unknown>;
+  /** Asked after every pause; true ends the pass there. */
+  stopped?: () => boolean;
+}
+
+/**
+ * Run a stepwise pass: a generator that does one bounded piece of synchronous
+ * work and yields wherever it may be interrupted. Everything else gets its turn
+ * between the pieces. Answers the pass's own result, or undefined when `stopped`
+ * ended it early.
+ */
+export function runSteps<T>(steps: Generator<void, T>, options?: { pause?: StepOptions['pause'] }): Promise<T>;
+export function runSteps<T>(steps: Generator<void, T>, options: StepOptions): Promise<T | undefined>;
+export async function runSteps<T>(steps: Generator<void, T>, options: StepOptions = {}): Promise<T | undefined> {
+  const pause = options.pause ?? yieldToEventLoop;
+  for (;;) {
+    const step = steps.next();
+    if (step.done) return step.value;
+    await pause();
+    if (options.stopped?.()) return undefined;
+  }
+}

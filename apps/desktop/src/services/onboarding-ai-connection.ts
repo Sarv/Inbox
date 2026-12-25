@@ -1,4 +1,4 @@
-import { checkAIEndpoint, type AIEndpointRefusal } from '@sarvinbox/core/ai-provider-auth';
+import { checkAIEndpoint, isAIOnThisComputer, type AIEndpointRefusal } from '@sarvinbox/core/ai-provider-auth';
 import { trimTrailingSlashes } from '@sarvinbox/core/trailing-slash';
 
 import { aiFailureReason, aiProviderFetch, PROVIDER_CONFIGS, type AIProvider, type AIProviderType } from './ai-service';
@@ -111,7 +111,14 @@ export async function checkAIConnection(
   let pageToken = '';
   for (let page = 0; page < 20; page++) {
     const suffix = pageToken ? `?pageToken=${encodeURIComponent(pageToken)}` : '';
-    const response = await aiProviderFetch(provider, `${baseUrl}/models${suffix}`, { method: 'GET', headers, signal });
+    const response = await aiProviderFetch(provider, `${baseUrl}/models${suffix}`, { method: 'GET', headers, signal })
+      .catch((cause: unknown) => {
+        // What fetch says itself ("Failed to fetch") names neither the cause nor a cure.
+        if (!(cause instanceof TypeError)) throw cause;
+        throw new Error(isAIOnThisComputer(baseUrl)
+          ? 'Could not reach this address on this computer. Check that your AI server is running and that the address is right, then try again.'
+          : 'Could not reach this address. Check the address and your connection, then try again.');
+      });
     // Some local OpenAI-compatible servers support generation but no catalog.
     // They still need a specific model test; an auth/network failure never
     // masquerades as a successful connection or fallback.

@@ -31,7 +31,7 @@ function readNotifSettings(): NotifSettings {
  *  - pushes the config (mode/sound + per-account notify + current view) on mount
  *    and whenever accounts / active account / viewed folder change,
  *  - wires a notification CLICK back to opening that mail.
- * Mode/sound changes are pushed directly by Settings.saveSettings; this covers
+ * Mode/sound changes are pushed when they are chosen (settings/store-settings); this covers
  * the initial state + the store-driven pieces. Mount once (in App).
  */
 export function useNotificationBridge(): void {

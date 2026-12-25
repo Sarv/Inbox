@@ -62,6 +62,8 @@ export interface InboxAssistantAnswer {
   sources: InboxAssistantSource[];
   /** Related originals can be offered without implying a verified AI answer. */
   sourceStatus?: 'verified' | 'related';
+  /** The text is the model's own, with no fact checked against the mail or a tool result: also beside a card, which says what was really done. */
+  unsourced?: boolean;
   coverage: InboxAssistantAccountCoverage[];
   warnings: string[];
 }
@@ -145,7 +147,8 @@ export interface InboxAssistantErrorDiagnostic {
 }
 
 export type InboxAssistantFactRejectionReason =
-  | 'invalid_fact_shape' | 'unknown_source' | 'missing_exact_quote' | 'unsupported_number_or_currency' | 'personal_sent_attribution';
+  | 'invalid_fact_shape' | 'unknown_source' | 'missing_exact_quote' | 'unsupported_number_or_currency' | 'personal_sent_attribution'
+  | 'change_not_made' | 'event_status';
 
 /**
  * Which part of the number check refused a fact: an amount, a full timestamp,
@@ -384,7 +387,12 @@ export interface InboxAssistantChatSummary {
   rewindAvailable?: boolean;
   /** Live metadata only; the persisted summary index does not duplicate runs. */
   activeRun?: InboxAssistantRunRecord;
+  /** Live metadata too: the newest card of this chat that waits for the user's approval. */
+  waitingApproval?: InboxAgentWaitingApproval;
 }
+
+/** A change or setting card the user has not decided yet, and when it expires (milliseconds). */
+export interface InboxAgentWaitingApproval { id: string; until: number }
 
 export interface InboxAssistantChat extends InboxAssistantChatSummary {
   exchanges: InboxAssistantExchange[];

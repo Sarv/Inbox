@@ -97,6 +97,8 @@ export function AssistantChangeSetCard({ changeSet, busy, processingIds, onDecis
   const canApprove = !undoOnly && ['pending', 'partial'].includes(changeSet.status) && changeSet.approveBy > now && (pending.length > 0 || failed.length > 0);
   const canUndo = ['applied', 'partial'].includes(changeSet.status) && changeSet.undoBy > now && undoable.length > 0;
   const undoNote = undoOnly && undoRequestNote(undoOnly, { canUndo, undone: changeSet.status === 'undone' });
+  // What approving also does is no longer true of a set that was undone, cancelled or not approved in time.
+  const noteStands = changeSet.status === 'pending' ? changeSet.approveBy > now : changeSet.status === 'applied' || changeSet.status === 'partial';
   const chosen = pending.filter(item => selected.has(item.id));
   const protectedChosen = chosen.filter(item => item.protectedReason).length;
   const protectedCount = changeSet.items.filter(item => item.protectedReason && item.status === 'pending').length;
@@ -134,14 +136,14 @@ export function AssistantChangeSetCard({ changeSet, busy, processingIds, onDecis
   }
 
   return (
-    <section aria-labelledby={headingId} className="assistant-surface assistant-review min-w-0 overflow-clip rounded-xl border border-border bg-background">
+    <section aria-labelledby={headingId} data-approval-card={undoOnly ? undefined : changeSet.id} className="assistant-surface assistant-review min-w-0 overflow-clip rounded-xl border border-border bg-background">
       <div className="assistant-review-header">
         <div className="assistant-review-heading">
           <div className="min-w-0">
             <h3 id={headingId} className="assistant-review-title">{changeSet.action === 'trash' ? `Trash review · ${count(changeSet.items.length, 'email')} proposed` : changeSet.summary}</h3>
             <p role="status" className="assistant-review-subtitle">{processingIds ? `Processing ${processingIds.length} of ${changeSet.items.length} proposed emails…` : statusLine(changeSet, now)}</p>
             {undoNote && <p className="mt-1 text-xs font-medium leading-5">{undoNote}</p>}
-            {changeSet.note && <p className="mt-1 text-xs leading-5 text-muted-foreground">{changeSet.note}</p>}
+            {changeSet.note && noteStands && <p className="mt-1 text-xs leading-5 text-muted-foreground">{changeSet.note}</p>}
             {protectedCount > 0 && canApprove && <p className="mt-1 flex items-start gap-1.5 text-xs leading-5 text-muted-foreground"><ShieldAlert aria-hidden="true" className="mt-0.5 h-3.5 w-3.5 shrink-0" />{count(protectedCount, 'email')} {protectedCount === 1 ? 'is' : 'are'} protected and left unticked by default. Tick {protectedCount === 1 ? 'it' : 'them'} only if you are sure.</p>}
           </div>
         </div>

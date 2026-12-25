@@ -217,6 +217,16 @@ describe('local sent mirror — content_hash', () => {
     expect(first).not.toBe(hashOf(db, '<sent-2@test.local>'));
   });
 
+  // Breaks: the number of the Sent folder, and what the agent says about it, stays short by
+  // every message sent from this computer: the later sync finds the row here and counts nothing.
+  it('has the Sent folder counted again, once the row is there', async () => {
+    const rowsWhenCounted: number[] = [];
+    const recalculateFolderCounts = vi.fn(async () => { rowsWhenCounted.push(rowCount(db)); });
+    await writeLocalSentRow(sentRow(), { ...(storageOver(db) as object), recalculateFolderCounts } as never);
+    expect(recalculateFolderCounts).toHaveBeenCalledExactlyOnceWith([SENT]);
+    expect(rowsWhenCounted).toEqual([1]);
+  });
+
   // IDEMPOTENT RE-RUN: the send path can run twice for one message (a retry, an
   // outbox drain after a partial failure). The existing-row guard must still hold
   // — and the hash must not change under it.
@@ -248,6 +258,26 @@ describe('local sent mirror — content_hash', () => {
       .all() as Array<{ t: string }>;
     expect(threads).toHaveLength(1);
     expect(hashOf(db, '<sent-2@test.local>')).not.toBe(hashOf(db, '<sent-1@test.local>'));
+  });
+
+  // Breaks (EXT-P1): the Sent row of an encrypted message carries no OpenPGP mark,
+  // the next answer in its conversation starts with encryption off, and private
+  // text goes out readable; or the reader has nothing to open it from.
+  it('marks an encrypted send and keeps the message as it went out, with no readable text', async () => {
+    const source = 'Content-Type: multipart/encrypted\r\n\r\n-----BEGIN PGP MESSAGE-----';
+    await writeLocalSentRow(sentRow({ bodyText: 'Encrypted message', encryptedSource: source }), storageOver(db));
+    expect(db.prepare(`SELECT e.pgp_status AS status, e.content_type AS type, b.raw_body AS raw, b.clean_body AS clean
+      FROM emails e JOIN email_bodies b ON b.email_id = e.id`).get()).toEqual({ status: 'encrypted', type: 'text', raw: source, clean: 'Encrypted message' });
+  });
+
+  // The server's own copy can arrive first, as headers that say nothing about encryption.
+  it('marks a row the server copy wrote first, and leaves a readable send without a mark', async () => {
+    const status = () => (db.prepare("SELECT pgp_status AS s FROM emails WHERE message_id = '<sent-1@test.local>'").get() as { s: string | null }).s;
+    await writeLocalSentRow(sentRow(), storageOver(db));
+    expect(status()).toBeNull();
+    await writeLocalSentRow(sentRow({ bodyText: 'Encrypted message', encryptedSource: 'sealed' }), storageOver(db));
+    expect(rowCount(db)).toBe(1);
+    expect(status()).toBe('encrypted');
   });
 
   // An account whose folder list has no Sent folder at all (some IMAP servers,

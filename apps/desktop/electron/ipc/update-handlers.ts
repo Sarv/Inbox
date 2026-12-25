@@ -6,6 +6,7 @@
  * never has to keep a second, divergent copy of the update status.
  */
 
+import { FAILURE_CODES } from '@sarvinbox/core';
 import { ipcMain } from 'electron';
 
 import {
@@ -52,14 +53,13 @@ export function registerUpdateHandlers(): void {
   }));
 
   /**
-   * "Restart now". Resolves only if the install could not start; on success the
-   * app is already on its way down.
+   * "Restart now". On success the app is already on its way down.
    */
-  ipcMain.handle('updater:install', () => {
-    const started = installUpdateAndRestart();
-    return started
-      ? { success: true }
-      : { success: false, error: 'No update is ready to install yet.' };
+  ipcMain.handle('updater:install', async () => {
+    const install = await installUpdateAndRestart();
+    if (install === 'started') return { success: true };
+    if (install === 'cancelled') return { success: false, code: FAILURE_CODES.CANCELLED, error: 'The update waits until you restart.' };
+    return { success: false, error: 'No update is ready to install yet.' };
   });
 
   ipcMain.handle('updater:skip', () => ({ success: true, data: skipCurrentVersion() }));

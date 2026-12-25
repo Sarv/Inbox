@@ -201,6 +201,16 @@ CREATE TABLE IF NOT EXISTS ${prefix}contact_accounts (
   PRIMARY KEY (email, account_id)
 );
 CREATE INDEX IF NOT EXISTS ${prefix}idx_contact_accounts_account ON contact_accounts(account_id);
+
+-- Addresses a mailbox holds mail from in Spam and nowhere else. No contact is
+-- made for them; one that was there already (the mail was filed as spam later)
+-- stays out of the lists. A row outlives the mail: emptying Spam must not put
+-- the spammer in the address book. It goes when other mail of theirs is counted.
+CREATE TABLE IF NOT EXISTS ${prefix}contact_spam_only (
+  email      TEXT NOT NULL,
+  account_id TEXT NOT NULL,
+  PRIMARY KEY (email, account_id)
+) WITHOUT ROWID;
 `;
 
 /**

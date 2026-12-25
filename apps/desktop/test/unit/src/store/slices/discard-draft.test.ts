@@ -1,12 +1,10 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-// Discarding a thread's draft(s) optimistically, by the ONE draft predicate
-// (core `isDraftRow`, decision 6). What breaks if this file goes red: the
-// discard's hand-rolled `|draft|` / `|Drafts|` check comes back, and a sent
-// copy that kept a stale `|draft|` tag — the reader's own reply — vanishes from
-// the open thread the moment a draft beside it is discarded, while an
-// IMAP-synced draft tagged only with its provider path (`|INBOX.Drafts|`)
-// lingers in the thread as if it were a message.
+// Discarding a draft optimistically: the one on screen, and nothing beside it.
+// What breaks if this file goes red: throwing away one draft takes the others of
+// the conversation with it (WX-1), among them the long answer the user had saved
+// there; or a sent copy that kept a stale `|draft|` tag (the reader's own reply)
+// vanishes from the open thread.
 
 const FOLDERS = [
   { id: 'f1', path: 'INBOX', name: 'INBOX', specialUse: null },
@@ -49,14 +47,23 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-describe('discardDraft — the thread\'s drafts, by the one predicate', () => {
-  // THE regression: the sent copies (standard, Gmail, and the account's own
-  // Sent path) stay; the local mirror and the provider-path draft go.
-  it('keeps sent copies with a stale draft tag and removes every real draft', async () => {
-    const { get, actions } = await loadSlice({ threadEmails: THREAD, emails: [row('mirror', '|draft|')] }, async () => ({ success: true }));
+describe('discardDraft — the draft on screen, and only that', () => {
+  // THE regression (WX-1): the other draft of the conversation stays on screen,
+  // and main is not told of the conversation, whose drafts it would delete too.
+  // CHANGED on purpose: every draft of the thread used to go with it.
+  it('keeps the other draft of the conversation, and the sent copies', async () => {
+    const { get, actions, bridge } = await loadSlice({ threadEmails: THREAD, emails: [row('mirror', '|draft|')] }, async () => ({ success: true }));
     await actions.discardDraft('<mirror>', 't1', 'acct-a');
-    expect(ids(get().threadEmails)).toEqual(['inbox', 'sent-std', 'sent-gmail', 'sent-path']);
+    expect(ids(get().threadEmails)).toEqual(['inbox', 'sent-std', 'sent-gmail', 'sent-path', 'synced']);
     expect(ids(get().emails)).toEqual([]);
+    expect(bridge.delete).toHaveBeenCalledExactlyOnceWith({ messageId: '<mirror>', accountId: 'acct-a' });
+  });
+
+  // Breaks: a draft synced from a provider's own Drafts folder cannot be thrown away.
+  it('discards a draft that is tagged with its provider folder only', async () => {
+    const { get, actions } = await loadSlice({ threadEmails: THREAD }, async () => ({ success: true }));
+    await actions.discardDraft('<synced>', 't1', 'acct-a');
+    expect(ids(get().threadEmails)).toEqual(['inbox', 'sent-std', 'sent-gmail', 'sent-path', 'mirror']);
   });
 
   // Only the discarded thread is touched: another thread's draft stays.
@@ -74,5 +81,19 @@ describe('discardDraft — the thread\'s drafts, by the one predicate', () => {
     const { get, actions } = await loadSlice({ threadEmails: THREAD }, async () => ({ success: false, error: 'ECONNRESET' }));
     await actions.discardDraft('<mirror>', 't1', 'acct-a');
     expect(ids(get().threadEmails).sort()).toEqual(ids(THREAD).sort());
+  });
+
+  // Breaks: a deleted draft comes back into the list and the open thread, because
+  // the list could not be read again after it.
+  it('keeps the draft away when only the list could not be read again', async () => {
+    const refreshInboxView = vi.fn(async () => { throw new Error('storage is busy'); });
+    const { get, actions } = await loadSlice(
+      { threadEmails: THREAD, emails: [row('mirror', '|draft|')], selectedFolderId: 'f2', refreshInboxView },
+      async () => ({ success: true }),
+    );
+    await actions.discardDraft('<mirror>', 't1', 'acct-a');
+    expect(refreshInboxView).toHaveBeenCalledOnce();
+    expect(ids(get().emails)).toEqual([]);
+    expect(ids(get().threadEmails)).toEqual(['inbox', 'sent-std', 'sent-gmail', 'sent-path', 'synced']);
   });
 });

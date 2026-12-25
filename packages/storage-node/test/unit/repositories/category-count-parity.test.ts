@@ -26,7 +26,8 @@ function newDb(): Database.Database {
       from_name TEXT, from_address TEXT,
       -- Emptied since migration 73 but still the COALESCE fallback every body
       -- read names, so the columns have to exist even where no test sets them.
-      clean_body TEXT NOT NULL DEFAULT '', raw_body TEXT NOT NULL DEFAULT ''
+      clean_body TEXT NOT NULL DEFAULT '', raw_body TEXT NOT NULL DEFAULT '',
+      snooze_until INTEGER, snooze_original_tags TEXT
     );
     -- Where bodies live since migration 73; the has-body clause COALESCEs
     -- through it, so it has to exist even in this header-only fixture.
@@ -100,6 +101,27 @@ describe('category counters — total (pager) vs unread (chip)', () => {
         expect(ids.length).toBe(total[slug]);
       }
     }
+  });
+
+  // Breaks: a label's list says "1-2 of 5" over three conversations, or its last
+  // page cannot be reached: the number above it counts other mail than it lists.
+  it('counts a label as its list pages it: conversations, without Trash and Spam', async () => {
+    add(db, 'l1', 'INBOX|Bills', { threadId: 't-l' });
+    add(db, 'l2', 'Archive|Bills|read', { threadId: 't-l' }); // the same conversation
+    add(db, 'l3', 'Archive|Bills');
+    add(db, 'l4', 'Archive|Bills', { threadId: '' });          // mail without a conversation
+    add(db, 'l5', 'Trash|Bills');
+    add(db, 'l6', 'Archive|Bills and more');                   // another label
+    expect(repo.countEmailsByDynamicCategory('Bills')).toBe(3);
+    const seen = new Set<string>();
+    for (let offset = 0; offset < 3; offset++) {
+      const rows = await repo.getEmailsByDynamicCategory('Bills', { limit: 1, offset });
+      expect(rows.length).toBeGreaterThan(0);
+      for (const row of rows as any[]) seen.add(row.id);
+    }
+    expect([...seen].sort()).toEqual(['l1', 'l2', 'l3', 'l4']);
+    expect(await repo.getEmailsByDynamicCategory('Bills', { limit: 1, offset: 3 })).toEqual([]);
+    expect(repo.countEmailsByDynamicCategory('Trips')).toBe(0);
   });
 
   it("'total' equals the list length when scoped to INBOX, and for uncategorized", async () => {

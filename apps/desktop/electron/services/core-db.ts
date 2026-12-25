@@ -22,7 +22,7 @@
  * losing `core.db` loses accounts/settings/secrets but NOT the per-account mail
  * DBs (those are re-adopted on re-add via the deterministic id hash).
  */
-import { existsSync, copyFileSync } from 'fs';
+import { copyFileSync, existsSync, renameSync, rmSync } from 'fs';
 import { join } from 'path';
 
 import { createLogger, errorDiagnostic } from '@sarvinbox/core';
@@ -32,11 +32,15 @@ import { app } from 'electron';
 
 import { logPath } from '../utils/log-path';
 
+import { flushFile, probeDatabase } from './database-files';
 import { getDbEncryptionKey } from './db-key-store';
 
 const logger = createLogger('core-db');
 
 export const CORE_DB_FILE = 'sarvinbox-core.db';
+/** The latest checked copy of the core DB, and an earlier one. */
+export const CORE_DB_BACKUP_FILE = `${CORE_DB_FILE}.bak`;
+export const CORE_DB_OLDER_BACKUP_FILE = `${CORE_DB_BACKUP_FILE}.old`;
 
 let db: Database.Database | null = null;
 
@@ -45,6 +49,27 @@ export function getCoreDb(): Database.Database {
   if (db) return db;
   const dbPath = join(app.getPath('userData'), CORE_DB_FILE);
   const handle = new Database(dbPath);
+  try {
+    prepareCoreDb(handle);
+  } catch (error) {
+    // Not left open: Windows refuses to move or replace a file that is.
+    handle.close();
+    throw error;
+  }
+  db = handle;
+  logger.info('[CoreDB] opened', logPath(dbPath));
+  return db;
+}
+
+/** Let go of the file, so that it can be moved. The next read opens it again. */
+export function closeCoreDb(): void {
+  if (backupDue) clearTimeout(backupDue);
+  backupDue = null;
+  db?.close();
+  db = null;
+}
+
+function prepareCoreDb(handle: Database.Database): void {
   // Encrypt at rest with the same key and settings the per-account DBs use. This
   // file is new in this version, so there is never a legacy-plaintext DB to rekey;
   // the key goes on before any other pragma.
@@ -83,9 +108,6 @@ export function getCoreDb(): Database.Database {
       updated_at INTEGER
     );
   `);
-  db = handle;
-  logger.info('[CoreDB] opened', logPath(dbPath));
-  return db;
 }
 
 /** True once the core DB file exists on disk. */
@@ -93,21 +115,107 @@ export function coreDbExists(): boolean {
   return existsSync(join(app.getPath('userData'), CORE_DB_FILE));
 }
 
+/** The older copy stays this long once it is there, however often the app is started after some trouble. */
+const OLDER_BACKUP_KEPT_MS = 24 * 60 * 60 * 1000;
+/** When it was put there. Not the file's own date, which is that of the copy: days ago when the app ran for days. */
+const OLDER_BACKUP_SINCE_KEY = 'older_core_backup_since';
+/** Set when an account was removed and the copies that still name it could not be renewed. */
+const DROP_OLDER_BACKUP_KEY = 'drop_older_core_backup';
+
 /**
- * Best-effort backup of the core DB (the crown jewels now). Call at startup:
- * a WAL-checkpointed copy → `sarvinbox-core.db.bak`, so a corrupted core DB is
- * recoverable. No-op if the DB isn't open yet / copy fails.
+ * Keep a checked copy of the core DB beside it (`.bak`), and an earlier one
+ * (`.bak.old`), for core-db-recovery.ts to offer when the core DB cannot be read.
+ *
+ * Never a copy of a file that is not whole: it is skipped when the write-ahead log
+ * could not be folded in (the copy would miss what is only there), and the copy
+ * itself is read through before it takes the place of the last good one. True when
+ * a new copy was made. Never throws.
+ *
+ * `forgetOlder`: an account was removed, so no copy may bring it back. The older
+ * copy goes with the renewed one, now or as soon as one can be made.
  */
-export function backupCoreDb(): void {
+export function backupCoreDb({ forgetOlder = false }: { forgetOlder?: boolean } = {}): boolean {
   try {
-    if (!coreDbExists()) return;
-    // Checkpoint so the .bak is a complete, self-contained snapshot.
-    try { getCoreDb().pragma('wal_checkpoint(TRUNCATE)'); } catch { /* ignore */ }
-    const src = join(app.getPath('userData'), CORE_DB_FILE);
-    copyFileSync(src, `${src}.bak`);
+    return coreDbExists() && copyCoreDb(forgetOlder);
   } catch (e) {
-    logger.warn('[CoreDB] backup failed:', (e as Error)?.message);
+    logger.warn('[CoreDB] backup failed; the last good one is kept:', errorDiagnostic(e));
+    return false;
   }
+}
+
+/** Long enough for all that one step of the user stores: a password, then the settings it is for. */
+const BACKUP_SOON_MS = 1_000;
+let backupDue: ReturnType<typeof setTimeout> | null = null;
+
+/**
+ * `backupCoreDb`, once what is being stored now is all there. An account is stored
+ * in several steps, and a copy made between two of them brings back an account
+ * without its password, or one that cannot send.
+ */
+export function backupCoreDbSoon(): void {
+  if (backupDue) clearTimeout(backupDue);
+  backupDue = setTimeout(() => {
+    backupDue = null;
+    backupCoreDb();
+  }, BACKUP_SOON_MS);
+}
+
+function copyCoreDb(forgetOlder: boolean): boolean {
+  const live = join(app.getPath('userData'), CORE_DB_FILE);
+  const latest = join(app.getPath('userData'), CORE_DB_BACKUP_FILE);
+  const older = join(app.getPath('userData'), CORE_DB_OLDER_BACKUP_FILE);
+  const fresh = `${latest}.new`;
+  const clearFresh = (): void => { for (const suffix of ['', '-journal', '-wal', '-shm']) rmSync(fresh + suffix, { force: true }); };
+
+  if (forgetOlder) writeMeta(DROP_OLDER_BACKUP_KEY, '1');
+  const dropOlder = readMeta(DROP_OLDER_BACKUP_KEY) === '1';
+  const [folded] = getCoreDb().pragma('wal_checkpoint(TRUNCATE)') as Array<{ busy: number }>;
+  if (folded?.busy !== 0) {
+    logger.warn('[CoreDB] backup skipped: the latest changes could not be written into the file');
+    return false;
+  }
+  clearFresh(); // left by a backup that was cut off
+  try {
+    copyFileSync(live, fresh);
+    const key = getDbEncryptionKey();
+    const copy = new Database(fresh);
+    try {
+      applyDbKey(copy, key);
+      // One file that opens with nothing beside it.
+      copy.pragma('journal_mode = DELETE');
+    } finally {
+      copy.close();
+    }
+    const state = probeDatabase(fresh, key, { check: true });
+    if (state !== 'ok') {
+      logger.warn(`[CoreDB] backup skipped: the copy could not be read back (${state}); the last good one is kept`);
+      return false;
+    }
+    flushFile(fresh);
+    if (dropOlder) rmSync(older, { force: true });
+    const renewOlder = !dropOlder && existsSync(latest)
+      && (!existsSync(older) || (listsAccounts(latest, key) && (olderIsDue() || !listsAccounts(older, key))));
+    if (renewOlder) renameSync(latest, older);
+    renameSync(fresh, latest);
+    if (renewOlder) writeMeta(OLDER_BACKUP_SINCE_KEY, String(Date.now()));
+  } finally {
+    clearFresh();
+  }
+  if (dropOlder) writeMeta(DROP_OLDER_BACKUP_KEY, null);
+  return true;
+}
+
+/** Whether the older copy has been there long enough. Also when nothing says how long, or a clock that was wrong does. */
+function olderIsDue(): boolean {
+  const since = Number(readMeta(OLDER_BACKUP_SINCE_KEY));
+  return !(Math.abs(Date.now() - since) < OLDER_BACKUP_KEPT_MS);
+}
+
+/** Whether a copy names an account. One that names none, or cannot be read, never replaces an older one that may. */
+function listsAccounts(path: string, key: string): boolean {
+  let accounts = false;
+  probeDatabase(path, key, { read: (copy) => { accounts = copy.prepare('SELECT 1 FROM account_registry LIMIT 1').get() !== undefined; } });
+  return accounts;
 }
 
 // ===== registry_meta (small internal key/values) ===========================

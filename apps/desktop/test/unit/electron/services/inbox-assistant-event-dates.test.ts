@@ -1,7 +1,7 @@
 import type { EmailRecord, FolderRecord, SearchQuery } from '@sarvinbox/core';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { INCOMPLETE_SEARCH_WARNING, planInboxAssistantSearch, type InboxAssistantSearchPlan } from '../../../../electron/services/inbox-assistant-answer';
+import { INCOMPLETE_SEARCH_WARNING, OMITTED_WARNING, planInboxAssistantSearch, type InboxAssistantSearchPlan } from '../../../../electron/services/inbox-assistant-answer';
 import { inboxAssistantRunSummary } from '../../../../electron/services/inbox-assistant-diagnostics';
 import { researchInboxAssistant, type AssistantResearchMailbox, type AssistantResearchStorage } from '../../../../electron/services/inbox-assistant-retrieval';
 import type { InboxAssistantAccount, InboxAssistantRunDiagnostics } from '../../../../src/types/inbox-assistant';
@@ -238,6 +238,8 @@ describe('the reported question, end to end', () => {
     harness.agent = turn => turn.call === 1 ? call('deep_search', { question: QUESTION }) : call('answer', { facts: [] });
     const exchange = await harness.ask(QUESTION);
     expect(exchange.answer.text).toMatch(/^I did not find supporting mail in the mail searched so far\./);
+    // The notes are in the activity panel, not below the answer.
+    expect(exchange.answer.text).toContain('View activity says why');
     expect(exchange.answer.warnings).toContain(INCOMPLETE_SEARCH_WARNING);
     expect(exchange.answer.warnings.some(warning => warning.endsWith('so mail of every date was searched.'))).toBe(true);
     expect(exchange.answer.coverage[0]!.syncIncomplete).toBe(true);
@@ -300,6 +302,31 @@ describe('the reported question, end to end', () => {
     expect(answer.sources[0]!.excerpt).toContain('3:30 PM to 3:50 PM');
     expect(answer.text).toMatch(/3:50 PM\. \[S\d\]/);
     expect(answer.text).toMatch(/Two meetings .* 3:30 PM\.$/);
+  });
+
+  // Breaks: a meeting that is on is called cancelled, or one that is over or cancelled is
+  // given as the next one, as a checked fact: the quote was real, only the sentence was not.
+  it('refuses a fact that says the opposite of the calendar line it quotes', async () => {
+    harness = await createAssistantHarness({ now: () => NOW, timeZone: 'Asia/Kolkata', ai: misdatingPlanner });
+    const event = (title: string, startMs: number, status: 'confirmed' | 'cancelled') => ({ accountId: 'primary', emailId: 'none', organizer: 'k@a.example', response: 'accepted' as const,
+      title, location: '', startMs, endMs: startMs + 1_200_000, allDay: false, status });
+    harness.deps.calendarEvents = () => [event('Old review', NOW - 86_400_000, 'confirmed'), event('Budget', NOW + 3_600_000, 'cancelled'), event('Quarterly review', NOW + 86_400_000, 'confirmed')];
+    const lines: string[] = [];
+    const line = (title: string) => lines.find(value => value.includes(title))!;
+    const about = (text: string, title: string) => ({ text, sourceIds: ['T1'], quotes: [{ sourceId: 'T1', text: line(title) }] });
+    const wrong = () => [about('The Quarterly review was cancelled.', 'Quarterly review'), about('Your next meeting is Old review.', 'Old review'), about('Budget is upcoming.', 'Budget')];
+    const right = () => [about('The Quarterly review was not cancelled.', 'Quarterly review'), about('Your next meeting is Quarterly review.', 'Quarterly review'), about('Budget was cancelled.', 'Budget')];
+    const feedback: string[] = [];
+    harness.agent = turn => {
+      if (turn.call === 1) return call('list_events', {});
+      if (!lines.length) lines.push(...lastToolResult(turn).split('\n').filter(value => value.includes(' | Title: ')));
+      else feedback.push(lastToolResult(turn));
+      return call('answer', { facts: turn.call === 2 ? [...wrong(), ...right()] : [...right(), wrong()[0]] });
+    };
+    const { answer } = await harness.ask('Which meetings do I have?');
+    expect(feedback[0]!.match(/fact \d: event status/g)).toEqual(['fact 1: event status', 'fact 2: event status', 'fact 3: event status']);
+    expect(answer.text).toBe('The Quarterly review was not cancelled.\n\nYour next meeting is Quarterly review.\n\nBudget was cancelled.');
+    expect(answer.warnings).toContain(OMITTED_WARNING);
   });
 
   // Breaks: a complete search that found nothing is hedged as incomplete, so the

@@ -1,14 +1,44 @@
-import { useState } from 'react';
+import { ChevronRight } from 'lucide-react';
+import { useRef, useState } from 'react';
 
-import { type InboxType, type SectionFilter, type InboxSection, DEFAULT_SECTIONS, SECTION_FILTER_LABELS, SETTINGS_KEY } from '../../config/inbox-types';
-import { useEmailStore } from '../../store/email-store';
+import { type InboxType, type SectionFilter, type InboxSection, DEFAULT_SECTIONS, SECTION_FILTER_LABELS } from '../../config/inbox-types';
+import { useClickAway } from '../../hooks/useClickAway';
+import { useEscapeToClose } from '../../hooks/useEscapeToClose';
+import { isSignatureDetectionEnabled, saveHideSignatures } from '../../services/ai-service';
+import { sectionPreviewSize } from '../../store/inbox-scope';
+import { canSortByPriority, saveInboxOrder, useInboxOrder, type InboxOrder } from '../../utils/inbox-order';
 
-import type { SettingsTabProps } from './types';
+import type { SettingsTabProps, UpdateSettings } from './types';
 
-interface InboxTabProps extends SettingsTabProps {}
+interface InboxTabProps extends SettingsTabProps {
+  updateSettings: UpdateSettings;
+}
 
-export function InboxTab({ settings, updateSetting }: InboxTabProps) {
+/** The inbox types, each with what it does, in the order the list offers them. */
+const INBOX_TYPES: { type: InboxType; label: string; help: string }[] = [
+  { type: 'default', label: 'Default', help: 'All emails in a single list, in the order chosen under Sort by.' },
+  { type: 'important_first', label: 'Important first', help: 'Important emails at the top, then everything else.' },
+  { type: 'unread_first', label: 'Unread first', help: 'Unread emails at the top, then everything else.' },
+  { type: 'priority_first', label: 'Priority Inbox', help: 'Up to 4 sections that you choose, for example Important and unread, Starred, and Everything else.' },
+];
+
+/** The same sizes as the menu on a section in the list. There is no "all": the rest is one click away. */
+const SECTION_SIZES = [5, 10, 25, 50];
+
+export function InboxTab({ settings, updateSetting, updateSettings }: InboxTabProps) {
   const [expandedSectionOptions, setExpandedSectionOptions] = useState<string | null>(null);
+  // Around the open menu and its button: a press on the button is its own, not one beside the menu.
+  const openOptions = useRef<HTMLDivElement>(null);
+  useClickAway(openOptions, expandedSectionOptions !== null, () => setExpandedSectionOptions(null));
+  useEscapeToClose(expandedSectionOptions !== null, () => setExpandedSectionOptions(null));
+  const [hideSignatures, setHideSignatures] = useState(isSignatureDetectionEnabled);
+  const order = useInboxOrder();
+  const priorityAvailable = canSortByPriority();
+
+  const handleHideSignaturesChange = (next: boolean) => {
+    saveHideSignatures(next);
+    setHideSignatures(next);
+  };
 
   // Get current sections (use saved or default based on inbox type)
   const getCurrentSections = (): InboxSection[] => {
@@ -21,24 +51,16 @@ export function InboxTab({ settings, updateSetting }: InboxTabProps) {
 
   const currentSections = getCurrentSections();
 
-  // Handle inbox type change
+  // A new type shows its own sections: the ones the user arranged for it
+  // before, else the ones it comes with. The sections of the type they leave are
+  // kept for when they come back. One step, so the list is loaded again once.
   const handleInboxTypeChange = (newType: InboxType) => {
-    const newSections = newType === 'default' ? [] : (DEFAULT_SECTIONS[newType] || []);
-    updateSetting('inboxType', newType);
-    // Reset sections to defaults for new type
-    updateSetting('inboxSections', newSections);
-
-    // Persist the choice immediately (merged into existing settings) and apply
-    // it to the live inbox — so it survives a relaunch without needing the
-    // separate "Save Changes" click. This is the setting users switch most.
-    try {
-      const stored = localStorage.getItem(SETTINGS_KEY);
-      const merged = { ...(stored ? JSON.parse(stored) : {}), inboxType: newType, inboxSections: newSections };
-      localStorage.setItem(SETTINGS_KEY, JSON.stringify(merged));
-      useEmailStore.getState().reloadInboxSettings();
-    } catch (e) {
-      console.error('Failed to persist inbox type:', e);
-    }
+    const kept = { ...settings.inboxSectionsByType, ...(settings.inboxType === 'default' ? {} : { [settings.inboxType]: currentSections }) };
+    updateSettings({
+      inboxType: newType,
+      inboxSections: newType === 'default' ? [] : (kept[newType] ?? DEFAULT_SECTIONS[newType] ?? []),
+      inboxSectionsByType: kept,
+    });
   };
 
   // Handle section filter change
@@ -91,16 +113,60 @@ export function InboxTab({ settings, updateSetting }: InboxTabProps) {
             </div>
           </div>
           <select
+            aria-label="Inbox type"
             value={settings.inboxType}
             onChange={(e) => handleInboxTypeChange(e.target.value as InboxType)}
             className="px-3 py-1.5 bg-background border border-border rounded text-sm min-w-[180px]"
           >
-            <option value="default">Default</option>
-            <option value="important_first">Important first</option>
-            <option value="unread_first">Unread first</option>
-            <option value="priority_first">Priority Inbox</option>
+            {INBOX_TYPES.map(({ type, label }) => <option key={type} value={type}>{label}</option>)}
           </select>
         </div>
+        <ul className="space-y-1 pb-3 text-sm text-muted-foreground">
+          {INBOX_TYPES.map(({ type, label, help }) => (
+            <li key={type}><span className="font-medium text-foreground">{label}:</span> {help}</li>
+          ))}
+        </ul>
+
+        <div className="flex items-center justify-between gap-4 py-3">
+          <div>
+            <label htmlFor="inbox-sort-order" className="font-medium">Sort by</label>
+            <div className="text-sm text-muted-foreground">
+              {priorityAvailable
+                ? 'Newest shows the latest email first. Priority puts email that AI Assist scores higher first.'
+                : 'Newest shows the latest email first. Priority needs AI Assist, which is off (AI, Email Agent).'}
+            </div>
+          </div>
+          <select
+            id="inbox-sort-order"
+            value={order}
+            onChange={(e) => saveInboxOrder(e.target.value as InboxOrder)}
+            className="px-3 py-1.5 bg-background border border-border rounded text-sm min-w-[180px]"
+          >
+            <option value="newest">Newest</option>
+            <option value="priority" disabled={!priorityAvailable}>Priority</option>
+          </select>
+        </div>
+      </div>
+
+      {/* Reading */}
+      <div className="border-b border-border pb-6">
+        <h3 className="text-sm font-semibold mb-4 text-muted-foreground uppercase tracking-wider">
+          Reading
+        </h3>
+        <label className="flex items-start gap-3 cursor-pointer py-2">
+          <input
+            type="checkbox"
+            checked={hideSignatures}
+            onChange={(e) => handleHideSignaturesChange(e.target.checked)}
+            className="w-4 h-4 mt-0.5 rounded"
+          />
+          <div>
+            <div className="font-medium">Hide signatures in messages</div>
+            <div className="text-sm text-muted-foreground">
+              Signatures are folded away in List view on this computer. "Show signature" under a message brings one back. Chat view leaves them out by itself.
+            </div>
+          </div>
+        </label>
       </div>
 
       {/* Inbox Sections (shown for non-default types) */}
@@ -119,11 +185,14 @@ export function InboxTab({ settings, updateSetting }: InboxTabProps) {
                     <span className="font-medium">{SECTION_FILTER_LABELS[section.filter]}</span>
                   </div>
                 </div>
-                <div className="relative">
+                <div className="relative" ref={expandedSectionOptions === section.id ? openOptions : undefined}>
                   <button
                     onClick={() => setExpandedSectionOptions(
                       expandedSectionOptions === section.id ? null : section.id
                     )}
+                    aria-haspopup="dialog"
+                    aria-expanded={expandedSectionOptions === section.id}
+                    aria-label={`Options for ${SECTION_FILTER_LABELS[section.filter]}`}
                     className="px-3 py-1 text-sm border border-border rounded hover:bg-accent transition-colors"
                   >
                     Options ▾
@@ -131,11 +200,12 @@ export function InboxTab({ settings, updateSetting }: InboxTabProps) {
 
                   {/* Options Dropdown */}
                   {expandedSectionOptions === section.id && (
-                    <div className="absolute right-0 top-full mt-1 w-72 bg-card border border-border rounded-lg shadow-xl z-50 p-4 space-y-4">
+                    <div role="dialog" aria-label={`Options for ${SECTION_FILTER_LABELS[section.filter]}`} className="absolute right-0 top-full mt-1 w-72 bg-card border border-border rounded-lg shadow-xl z-50 p-4 space-y-4">
                       {/* Section Filter */}
                       <div>
-                        <label className="block text-sm font-medium mb-2">Show</label>
+                        <label htmlFor={`${section.id}-show`} className="block text-sm font-medium mb-2">Show</label>
                         <select
+                          id={`${section.id}-show`}
                           value={section.filter}
                           onChange={(e) => handleSectionFilterChange(section.id, e.target.value as SectionFilter)}
                           className="w-full px-3 py-1.5 bg-background border border-border rounded text-sm"
@@ -150,17 +220,14 @@ export function InboxTab({ settings, updateSetting }: InboxTabProps) {
 
                       {/* Max Items */}
                       <div>
-                        <label className="block text-sm font-medium mb-2">Maximum items</label>
+                        <label htmlFor={`${section.id}-size`} className="block text-sm font-medium mb-2">Show up to</label>
                         <select
-                          value={section.maxItems}
+                          id={`${section.id}-size`}
+                          value={sectionPreviewSize(section)}
                           onChange={(e) => handleSectionOptionChange(section.id, 'maxItems', Number(e.target.value))}
                           className="w-full px-3 py-1.5 bg-background border border-border rounded text-sm"
                         >
-                          <option value={0}>No limit</option>
-                          <option value={5}>5 items</option>
-                          <option value={10}>10 items</option>
-                          <option value={25}>25 items</option>
-                          <option value={50}>50 items</option>
+                          {SECTION_SIZES.map((size) => <option key={size} value={size}>{size} conversations</option>)}
                         </select>
                       </div>
 
@@ -205,9 +272,7 @@ export function InboxTab({ settings, updateSetting }: InboxTabProps) {
           </div>
 
           <p className="text-sm text-muted-foreground mt-4">
-            {settings.inboxType === 'important_first' && 'Emails marked as important or starred will appear in the first section.'}
-            {settings.inboxType === 'unread_first' && 'Unread emails will appear in the first section of your inbox.'}
-            {settings.inboxType === 'priority_first' && 'Customize which emails appear in each section. Priority Inbox learns what\'s important to you.'}
+            An email appears in the first section it fits. Use Options to choose what a section shows. The rest of a section is one click away in the list.
           </p>
         </div>
       )}
@@ -229,7 +294,7 @@ export function InboxTab({ settings, updateSetting }: InboxTabProps) {
             <div>
               <div className="font-medium">Show markers</div>
               <div className="text-sm text-muted-foreground">
-                Show a marker ({'\u2605'}) by messages marked as important
+                Show a yellow arrow (<ChevronRight aria-hidden className="inline h-4 w-4 text-yellow-500 fill-yellow-500" />) beside important messages
               </div>
             </div>
           </label>
@@ -250,41 +315,8 @@ export function InboxTab({ settings, updateSetting }: InboxTabProps) {
         </div>
 
         <p className="text-sm text-muted-foreground mt-4">
-          Sarv Inbox analyzes your incoming messages to predict what's important, considering things like how you've treated similar messages in the past and how directly the message is addressed to you.
+          Sarv Inbox works out what is important from what you did with similar messages before and from whether a message is written to you directly.
         </p>
-      </div>
-
-      {/* About Inbox Types */}
-      <div className="pb-6">
-        <h3 className="text-sm font-semibold mb-4 text-muted-foreground uppercase tracking-wider">
-          About Inbox Types
-        </h3>
-        <div className="space-y-4 text-sm">
-          <div className="p-3 bg-muted/50 rounded-lg">
-            <div className="font-medium mb-1">Default</div>
-            <div className="text-muted-foreground">
-              Emails are sorted by date, newest first. All emails appear in a single list.
-            </div>
-          </div>
-          <div className="p-3 bg-muted/50 rounded-lg">
-            <div className="font-medium mb-1">Important first</div>
-            <div className="text-muted-foreground">
-              Important and starred emails appear at the top, followed by everything else.
-            </div>
-          </div>
-          <div className="p-3 bg-muted/50 rounded-lg">
-            <div className="font-medium mb-1">Unread first</div>
-            <div className="text-muted-foreground">
-              Unread emails appear at the top, followed by read emails.
-            </div>
-          </div>
-          <div className="p-3 bg-muted/50 rounded-lg">
-            <div className="font-medium mb-1">Priority Inbox</div>
-            <div className="text-muted-foreground">
-              Fully customizable sections. Configure up to 4 sections with different filters like Important and unread, Starred, Unread, or Everything else.
-            </div>
-          </div>
-        </div>
       </div>
     </div>
   );

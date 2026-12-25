@@ -6,8 +6,10 @@ import {
   type FirstSplitRow,
 } from '@sarvinbox/core/first-split';
 import { accountLogLabel } from '@sarvinbox/core/log-labels';
+import { getLogLevel, setLogLevel, setLogSink } from '@sarvinbox/core/logger';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { captureLogs } from '../../../../../../../packages/core/src/test-support/log-capture';
 import {
   useFirstEmailSplit,
   type FirstEmailSplit,
@@ -226,6 +228,18 @@ describe('useFirstEmailSplit — reading the cache', () => {
     expect(warn.mock.calls.some((call) => String(call[0]).includes('ipc down'))).toBe(false);
   });
 
+  // Breaks: app.log, which goes into bug reports, names whose mail was open: the id of
+  // a conversation is the Message-ID it began with, the sender's own domain in it.
+  it('writes no whole conversation id into the log', async () => {
+    const logs = captureLogs({ setLogSink, setLogLevel, getLogLevel });
+    try {
+      const first = { ...FIRST, threadId: '<root-1@private-clinic.example>' };
+      await mount({ ...AUTO, first }, depsFor(bridgeWith({ [first.threadId]: 'fail' }).bridge));
+      expect(logs.containing('thread=root-1 failed')).toHaveLength(1);
+      expect(logs.containing('private-clinic')).toEqual([]);
+    } finally { logs.stop(); }
+  });
+
   // THE race: the reader moved to another thread before the first read came
   // back. Its answer must not paint the new thread.
   it('ignores an answer that arrives after the selection changed', async () => {
@@ -276,6 +290,21 @@ describe('useFirstEmailSplit — the automatic run', () => {
     const { bridge } = bridgeWith({ t1: answerFor(FIRST) });
     await mount({ ...AUTO, ...input }, depsFor(bridge));
     expect(run).not.toHaveBeenCalled();
+  });
+
+  // Breaks: clicking a mail that a "Skip AI checks" filter matches sends its quoted conversation
+  // to the AI (LT-029), or the reader's own "Process now" stops working for it.
+  it('never runs by itself for an email a filter keeps from the AI, and still runs on a click', async () => {
+    const { bridge } = bridgeWith({ t1: { ...answerFor(FIRST), keptFromAI: true }, t2: answerFor(OTHER) });
+    await mount(AUTO, depsFor(bridge));
+    expect(latest!.state).toBe('miss');
+    expect(latest!.automaticRunAllowed).toBe(false);
+    expect(run).not.toHaveBeenCalled();
+    await act(async () => { await latest!.run(); });
+    expect(runs()).toEqual([[{ accountId: 'acct-b', threadId: 't1' }, 'manual']]);
+    // The next email has no such filter.
+    await rerender({ ...AUTO, first: OTHER }, depsFor(bridge));
+    expect(runs().at(-1)).toEqual([{ accountId: 'acct-b', threadId: 't2' }, 'open']);
   });
 
   it('never runs while AI is unhealthy', async () => {

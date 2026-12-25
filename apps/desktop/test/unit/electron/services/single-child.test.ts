@@ -1,13 +1,20 @@
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
 import { describe, it, expect, vi } from 'vitest';
 
 import {
+  defaultHeartbeatDeps,
   evaluateLockContention,
+  markUpgrading,
   reclaimPids,
   readDevInstancePid,
   reclaimSingleDevInstance,
   startDevInstanceRecord,
   startHeartbeat,
   tagMainProcess,
+  UPGRADE_STALE_MS,
   type DevReclaimDeps,
   type HeartbeatDeps,
   type KillDeps,
@@ -224,6 +231,16 @@ describe('evaluateLockContention', () => {
     expect(evaluateLockContention(deps)).toEqual({ action: 'reclaim', holderPid: 4242 });
   });
 
+  // Breaks: the icon clicked again during a long mailbox upgrade kills the upgrade,
+  // which then starts over, at every impatient click.
+  it('leaves a holder alone that is upgrading a mailbox, and ends one that hangs in it', () => {
+    const now = 10 * UPGRADE_STALE_MS;
+    const at = (ageMs: number) => evaluateLockContention(makeHeartbeatDeps({ pid: 4242, ts: now - ageMs, upgrading: true }, { now: () => now }));
+    expect(at(60_000).action).toBe('defer');
+    expect(at(UPGRADE_STALE_MS).action).toBe('defer');
+    expect(at(UPGRADE_STALE_MS + 1)).toEqual({ action: 'reclaim', holderPid: 4242 });
+  });
+
   // Stale but the recorded holder is already dead → nothing to reclaim; defer (the
   // lock will be free for the normal acquire path).
   it('defers when the stale holder is no longer alive', () => {
@@ -319,6 +336,30 @@ describe('startHeartbeat', () => {
     } finally {
       try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* ignore */ }
     }
+  });
+
+  // Breaks: the mark comes with the next beat, which an upgrade does not let through,
+  // or it stays, and an app that hangs later is left alone for an hour.
+  it('says at once that an upgrade begins, and that it is over', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'sarv-hb-'));
+    const read = () => defaultHeartbeatDeps(dir, 'Sarv Inbox').readHeartbeat();
+    markUpgrading(true); // no heartbeat yet, as in a dev run: nothing to write
+    markUpgrading(false);
+    expect(read()).toBeNull();
+    const stop = startHeartbeat(dir);
+    try {
+      expect(read()).toEqual({ pid: process.pid, ts: expect.any(Number) });
+      markUpgrading(true);
+      expect(read()).toMatchObject({ pid: process.pid, upgrading: true });
+      markUpgrading(false);
+      expect(read()).not.toHaveProperty('upgrading');
+    } finally {
+      stop();
+    }
+    markUpgrading(true); // quitting: the record is gone and stays gone
+    markUpgrading(false);
+    expect(read()).toBeNull();
+    rmSync(dir, { recursive: true, force: true });
   });
 });
 

@@ -13,9 +13,10 @@
  */
 
 import type { ExtensionUIAction, PanelRequest, PanelResponse } from '@sarvinbox/core';
-import { errorDiagnostic, parsePanelRequest, toPanelMessage } from '@sarvinbox/core';
+import { errorDiagnostic, FAILURE_CODES, lacksProgramFiles, parsePanelRequest, toPanelMessage } from '@sarvinbox/core';
 import { ipcMain, dialog } from 'electron';
 
+import { requireNamedOrActiveStorage } from '../services/account-target';
 import { getAntivirusScanService } from '../services/antivirus-scan-service';
 import { getExtensionCrashGuard } from '../services/extension-crash-guard';
 import {
@@ -24,8 +25,8 @@ import {
   INSTALL_REFUSAL,
   installFromRegistry,
 } from '../services/extension-marketplace';
-import { takeHeldProblems } from '../services/extension-ui-backend';
-import { getExtensionManager, getMainWindow, getStorage } from '../shared';
+import { dismissHeldBackCard, takeHeldProblems } from '../services/extension-ui-backend';
+import { getExtensionManager, getMainWindow } from '../shared';
 import { ipcFailure, logIpcFailure, publicErrorMessage } from '../utils/ipc-failure';
 
 /** A capability id for a log line: the app's own job names look like `thread.summarize`. */
@@ -40,10 +41,29 @@ const INSTALL_REFUSAL_SENTENCES: Readonly<Record<string, string>> = {
     'The downloaded extension is not the one the registry listed, so nothing was installed.',
   [INSTALL_REFUSAL.CHECKSUM_MISMATCH]:
     'The downloaded extension did not match its published checksum, so nothing was installed.',
+  [INSTALL_REFUSAL.ARCHIVE_INCOMPLETE]:
+    'The downloaded extension is missing a panel page it needs, so nothing was installed. Check for an update from its author.',
 };
 
 /** What a panel is told when its request failed for a reason the host did not word for the user. */
 export const PANEL_SCANNER_UNAVAILABLE = 'Antivirus scanning is unavailable.';
+
+/** What the Extensions page says of an installed copy that did not load when the app started. */
+export const EXTENSION_DAMAGED = 'A file of this extension is missing, so it cannot run. Install it again.';
+export const EXTENSION_NOT_LOADED = 'This extension could not be loaded, so it does not run. Restart Sarv Inbox, or install it again.';
+
+/**
+ * The last extension held back at launch was turned on again, turned off, updated or
+ * removed by itself, not with "Turn extensions back on". That ends the hold just the
+ * same: the notice is no longer true, and a hold that stayed held all of them back again
+ * at the next start, which had nothing to do with a crash.
+ */
+function endHoldWhenNoneIsLeft(): void {
+  const guard = getExtensionCrashGuard();
+  if (!guard?.isHolding() || getExtensionManager()?.getHeldBack().length !== 0) return;
+  guard.release();
+  dismissHeldBackCard();
+}
 
 export function registerExtensionHandlers(): void {
   // ========== Capabilities ==========
@@ -144,16 +164,32 @@ export function registerExtensionHandlers(): void {
       const registry = extensionManager.getRegistry();
       const loaded = registry.getLoaded(extensionId);
 
-      if (!info && !loaded) {
+      const installed = registry.get(extensionId);
+      if (!info && !loaded && !installed) {
         return { success: false, error: 'This extension is not installed.' };
       }
+      // On the list, but nothing of it could be loaded when the app started: it looked switched on and did nothing.
+      if (!info && !loaded && installed) {
+        return {
+          success: true,
+          data: {
+            manifest: null, state: 'error', enabled: installed.enabled, path: installed.path, workflowIds: [],
+            error: await lacksProgramFiles(installed.path) ? EXTENSION_DAMAGED : EXTENSION_NOT_LOADED,
+          },
+        };
+      }
 
+      // With a panel it loads although its program is gone, and would look healthy.
+      const damaged = !!installed?.enabled && !!loaded && await lacksProgramFiles(loaded.path);
       const result = {
         manifest: loaded?.manifest || null,
-        state: info?.state || 'unloaded',
-        enabled: info?.enabled ?? false,
+        state: damaged ? 'error' : info?.state || 'unloaded',
+        // The list of installed extensions says whether it is on. The runtime record only
+        // knows about starts and stops, and went on saying "on" after it was turned off.
+        enabled: installed?.enabled ?? false,
         path: loaded?.path || info?.path || '',
-        error: info?.error,
+        error: damaged ? EXTENSION_DAMAGED : info?.error,
+        problems: info?.problems,
         activatedAt: info?.activatedAt,
         workflowIds: info?.workflowIds || [],
       };
@@ -174,6 +210,7 @@ export function registerExtensionHandlers(): void {
         return { success: false, error: 'Extension manager not initialized' };
       }
       await extensionManager.enableExtension(extensionId);
+      endHoldWhenNoneIsLeft();
       return { success: true };
     } catch (error) {
       return ipcFailure('extensions:enable', error, 'Could not turn on the extension.');
@@ -190,6 +227,7 @@ export function registerExtensionHandlers(): void {
         return { success: false, error: 'Extension manager not initialized' };
       }
       await extensionManager.disableExtension(extensionId);
+      endHoldWhenNoneIsLeft();
       return { success: true };
     } catch (error) {
       return ipcFailure('extensions:disable', error, 'Could not turn off the extension.');
@@ -206,6 +244,7 @@ export function registerExtensionHandlers(): void {
         return { success: false, error: 'Extension manager not initialized' };
       }
       await extensionManager.uninstallExtension(extensionId);
+      endHoldWhenNoneIsLeft();
       return { success: true };
     } catch (error) {
       return ipcFailure('extensions:uninstall', error, 'Could not uninstall the extension.');
@@ -231,11 +270,12 @@ export function registerExtensionHandlers(): void {
       });
 
       if (result.canceled || result.filePaths.length === 0) {
-        return { success: false, error: 'No folder selected' };
+        return { success: false, error: 'No folder selected', code: FAILURE_CODES.CANCELLED };
       }
 
       const extensionPath = result.filePaths[0];
-      const installed = await extensionManager.installExtension(extensionPath);
+      const installed = await extensionManager.installExtension(extensionPath, { undoIfItCannotStart: true });
+      endHoldWhenNoneIsLeft();
 
       return { success: true, data: installed };
     } catch (error) {
@@ -293,6 +333,7 @@ export function registerExtensionHandlers(): void {
           return { success: false, error: 'An extension id and the approved permissions are required' };
         }
         const installed = await installFromRegistry(extensionId, permissions);
+        endHoldWhenNoneIsLeft();
         return { success: true, data: installed };
       } catch (error) {
         // A refusal the user must act on (permissions changed, wrong or
@@ -328,6 +369,7 @@ export function registerExtensionHandlers(): void {
     try {
       getExtensionCrashGuard()?.release();
       await getExtensionManager()?.startHeldBack();
+      dismissHeldBackCard();
       return { success: true };
     } catch (error) {
       return ipcFailure('extensions:startHeldBack', error, 'Could not start the extensions that were held back.');
@@ -359,7 +401,7 @@ export function registerExtensionHandlers(): void {
    *
    * `currentMessageId` is the renderer saying WHICH message is open, never what
    * it contains: the row is read from storage here and reduced to the subset a
-   * panel may see.
+   * panel may see. The two ids say which message is on screen, in which account.
    */
   ipcMain.handle(
     'extensions:panelRequest',
@@ -398,8 +440,8 @@ export function registerExtensionHandlers(): void {
         getCurrentMessage: async () => {
           const messageId = context?.currentMessageId;
           if (!messageId) return null;
-          const storage = getStorage();
-          if (!storage) return null;
+          // The account of the message on screen, which need not be the active one.
+          const storage = await requireNamedOrActiveStorage(context?.currentAccountId);
           const email = await storage.getEmail(messageId);
           return email ? toPanelMessage(email) : null;
         },

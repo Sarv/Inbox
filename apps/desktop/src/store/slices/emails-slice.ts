@@ -2,51 +2,39 @@ import type { EmailRecord } from '@sarvinbox/core';
 // Deep import, not the barrel (Node-only transports) — see vite/renderer-aliases.ts.
 import {
   conversationFoldersOf,
+  isDeletedOrJunkCopy,
   isDraftRow,
-  isExcludedFolderCopy,
+  WAS_SNOOZED_TAG,
 } from '@sarvinbox/core/conversation-membership';
 import { errorDiagnostic } from '@sarvinbox/core/error-diagnostic';
-import { accountLogLabel, folderLogLabel } from '@sarvinbox/core/log-labels';
+import { findInboxFolder } from '@sarvinbox/core/folder-mapping';
+import { isUnderLabel } from '@sarvinbox/core/label-folders';
+import { accountLogLabel, folderLogLabel, labelLogLabel } from '@sarvinbox/core/log-labels';
 import { createLogger } from '@sarvinbox/core/logger';
+import { FAILURE_CODES } from '@sarvinbox/core/user-facing-error';
 
+import { isNotConnected } from '../../components/connection-status';
 import { clearCategoryBadgeCache } from '../../components/email-list/CategoryBadges';
-import type { InboxSection } from '../../config/inbox-types';
 import { needsAttachmentMetadata } from '../../utils/attachment-metadata';
 import { noteAccountFolders } from '../../utils/remote-images';
-import { buildThreads, threadRowCount, threadRowKey } from '../../utils/thread-utils';
+import { addTag, hasTag, removeTag } from '../../utils/tags';
+import { buildThreads, flatListOrder, threadRowCount } from '../../utils/thread-utils';
+import { showActionNotice } from '../action-notice';
 import { isRetryableBodyFetchAnswer, mayBeGoneFromServer, withFailedBody } from '../body-fetch-failures';
-import { categoryViewQuery, countCategoryView, pageCategoryView } from '../category-view-query';
-import { getEmailsPerPage, getPageSizeForView, getPageSizeForState, isThreadPagedView, isSecurityRefusal, mergePageWindow, SECTION_FULL_PAGE_SIZE, fetchAICategoryTotal, fetchVirtualFolderTotal, computeSectionFetchLimit, sectionDataUnchanged } from '../helpers';
-import type { EmailsSlice, EmailStore, SliceCreator } from '../types';
-
-// Monotonic sequence for loadAllSections. Concurrent reloads of the SAME
-// folder are routine (a new-mail event, a background single-folder sync, a
-// reconnect/focus refresh can all fire loadAllSections at once). Without this,
-// an OLDER in-flight reload — whose query ran before a new email was committed
-// — can resolve AFTER the fresh one and overwrite sectionData with the
-// pre-arrival set, so a just-arrived email vanishes until the folder is
-// re-selected (the counter, a separate persisted value, stays correct). Each
-// call captures the seq at entry and bails before writing if a newer one began.
-let sectionLoadSeq = 0;
-
-const sectionReadTokens = new WeakMap<object, Map<string, symbol>>();
-
-function beginSectionRead(get: () => EmailStore, sectionId: string) {
-  const tokens = sectionReadTokens.get(get) ?? new Map<string, symbol>();
-  sectionReadTokens.set(get, tokens);
-  const token = Symbol(sectionId);
-  tokens.set(sectionId, token);
-  // A targeted post-mutation read supersedes an older whole-inbox snapshot.
-  ++sectionLoadSeq;
-  return {
-    isCurrent: () => tokens.get(sectionId) === token,
-    finish: () => {
-      if (tokens.get(sectionId) !== token) return false;
-      tokens.delete(sectionId);
-      return true;
-    },
-  };
-}
+import { bodyUpdateActions, mergeBodyIntoSectionData } from '../body-updates';
+import { readCategoryPage } from '../category-view-query';
+import { getPageSizeForState, isSecurityRefusal, SECTION_FULL_PAGE_SIZE } from '../helpers';
+import {
+  flattenSectionEmails, goToSectionPage, keptSectionsPatch, loadAllSections, loadMoreSectionEmails, openListPage, openListView, refreshListView,
+  sectionsFromStart, showSectionsFromStart,
+} from '../inbox-loader';
+import {
+  ALL_INBOXES, emailListViewKey, inboxProblemPatch, isViewOpen, listsAllInboxes, sectionDataInScope, showsInboxSections, snoozedAccountIds,
+} from '../inbox-scope';
+import { LABEL_VIEW_PREFIX, openLabelFolders, rowOfOpenMail } from '../list-rows';
+import { openDeletedFolder } from '../listed-folder';
+import { placedSections } from '../section-rows';
+import type { BackgroundRefusalCode, EmailsSlice, EmailStore, SliceCreator } from '../types';
 
 // Monotonic sequence for loadThread — same "last-to-resolve wins" hazard as
 // sectionLoadSeq above, but on the navigation hot path. Arrowing quickly
@@ -68,6 +56,33 @@ const log = createLogger('EmailsSlice');
 // interval (transient, not UI state).
 let bgSyncRunning = false;
 
+/** Whether a code says why the account gets no mail until the user acts (marked, not retried quietly). */
+const isBackgroundRefusal = (code: unknown): code is BackgroundRefusalCode =>
+  isSecurityRefusal(code) || code === FAILURE_CODES.AUTH_REFUSED;
+
+/**
+ * Mark an account that is not on screen with why its server refused it, or
+ * unmark it (null). The account on screen is spoken for by its own banner
+ * (followActiveAccount dropped its mark), whatever a sync started before the
+ * switch still says.
+ */
+function markBackgroundAccount(
+  set: (partial: Partial<EmailStore>) => void,
+  get: () => EmailStore,
+  accountId: string,
+  code: string | null,
+): void {
+  if (accountId === get().activeAccountId || !get().accounts.some((a) => a.id === accountId)) return;
+  const marks = get().backgroundSecurityRefusals ?? {};
+  if (isBackgroundRefusal(code)) {
+    if (marks[accountId] !== code) set({ backgroundSecurityRefusals: { ...marks, [accountId]: code } });
+    return;
+  }
+  if (!(accountId in marks)) return;
+  const { [accountId]: _cleared, ...rest } = marks;
+  set({ backgroundSecurityRefusals: rest });
+}
+
 // Hard cap on rawSourceCache entries. Each entry is the FULL RFC822 source of
 // an email — headers + body + inline base64 attachments — so a single entry can
 // be several MB. It's only a "Show Original opens instantly" optimization, and
@@ -79,65 +94,50 @@ let bgSyncRunning = false;
 // on an already-cached id, so entries are never re-inserted / reordered.
 const MAX_RAW_SOURCE_CACHE = 15;
 
-/** Map section filter + inbox context to the DB filter string */
-function getDbFilter(section: InboxSection, inboxType: string): string {
-  // For priority_first, the named filters map 1:1
-  if (inboxType === 'priority_first') {
-    return section.filter; // 'important_unread', 'starred', 'everything_else'
-  }
-  // For important_first, "everything_else" means "not important"
-  if (inboxType === 'important_first') {
-    if (section.filter === 'everything_else') return 'not_important';
-    return section.filter; // 'important'
-  }
-  // For unread_first, "everything_else" means "read"
-  if (inboxType === 'unread_first') {
-    if (section.filter === 'everything_else') return 'read';
-    return section.filter; // 'unread'
-  }
-  return section.filter;
-}
+/** What opening a folder or All Inboxes clears: whatever lay over the view before, and its rows. */
+const NOTHING_OVER_THE_LIST = {
+  selectedEmailId: null, viewAccountId: null, highlightedEmailId: null,
+  viewingSnoozed: false, viewingAICategory: null,
+  searchQuery: '', searchResults: [], searchInterpretation: null,
+  activeInboxFilter: null, activeInboxFilterLabel: null,
+  viewingSection: null, viewingSectionLabel: null, viewingSectionPageSize: SECTION_FULL_PAGE_SIZE,
+  emailsOffset: 0, emailsPage: 0, emailsTotal: 0, hasMoreEmails: false, loadingEmails: false,
+} satisfies Partial<EmailStore>;
 
-/** List reads may finish after the user selects another account or tab. */
-function emailListViewKey(state: EmailStore): string {
-  return JSON.stringify([
-    state.activeAccountId, state.selectedFolderId, state.selectedVirtualFolder,
-    state.viewingAICategory, state.viewingSection, state.viewingSnoozed,
-    state.searchQuery, state.activeInboxFilter, state.inboxType,
-  ]);
+/** Open a list over all folders of the account: All Email, Important, Starred, or a label's mail. */
+async function openVirtualList(get: () => EmailStore, set: (partial: Partial<EmailStore>) => void, view: string): Promise<void> {
+  // A label is a name the user typed.
+  log.info(`[View] Selected: ${view.startsWith(LABEL_VIEW_PREFIX) ? 'a label' : view}`);
+  set({ ...NOTHING_OVER_THE_LIST, selectedVirtualFolder: view, selectedFolderId: null, emails: [] });
+  await openListView(get, set);
 }
-
-const LOAD_MORE_SIZE = 25;
 
 /**
- * Merge fetched body fields into any sectionData bucket that contains the
- * email(s). The sectioned inbox renders from sectionData (not `emails`), so
- * body/flag updates must patch it here or freshly-downloaded bodies never show
- * in the list. Returns a new sectionData object if anything changed, else null.
+ * Check the folders behind the list just opened on the server, one at a time.
+ * The list is there from the local database already. `syncSingleFolder` reads it
+ * again when something came.
+ *
+ * Not beside a sync that is running, which reads the view again when it is done,
+ * and not when KNOWN offline: an attempt then just spins the sync indicator;
+ * IDLE and the reconnect handler refresh the view once connectivity returns.
+ * ('reconnecting' still proceeds — it is transient.)
  */
-function mergeBodyIntoSectionData(
-  sectionData: Record<string, any> | undefined,
-  updates: Map<string, any>,
-): Record<string, any> | null {
-  if (!sectionData) return null;
-  let next: Record<string, any> | null = null;
-  for (const [sectionId, sd] of Object.entries(sectionData)) {
-    const bucket = sd as any;
-    if (!bucket?.emails) continue;
-    let changed = false;
-    const nextEmails = bucket.emails.map((e: any) => {
-      const u = updates.get(e.id);
-      if (!u) return e;
-      changed = true;
-      return { ...e, rawBody: u.rawBody, cleanBody: u.cleanBody, contentType: u.contentType };
-    });
-    if (changed) {
-      if (!next) next = { ...sectionData };
-      next[sectionId] = { ...bucket, emails: nextEmails, threads: buildThreads(nextEmails) };
+async function syncOpenedFolders(get: () => EmailStore, paths: string[]): Promise<void> {
+  for (const path of paths) {
+    if (get().syncing || isNotConnected(get().connectionStatus)) return;
+    try {
+      await get().syncSingleFolder(path);
+    } catch (error) {
+      log.error(`Sync failed for ${folderLogLabel(path)}:`, errorDiagnostic(error));
     }
   }
-  return next;
 }
+
+const folderPathsKey = (folders: Array<{ path: string }>): string => folders.map((folder) => folder.path).sort().join('\n');
+
+// The page read that owns `loadingMoreEmails`: an older one ends without
+// saying that the newer one is done.
+let pageReadSeq = 0;
 
 /**
  * Every email id currently held in renderer memory — the flat `emails` array,
@@ -166,6 +166,10 @@ export function selectLoadedEmailIds(state: {
   return ids;
 }
 
+/** A row read again from its own database, which does not name the account: the row it replaces does. */
+const keepingAccount = (row: any, before: any): any =>
+  (before.accountId && !row.accountId ? { ...row, accountId: before.accountId } : row);
+
 /**
  * Build the state patch that swaps in freshly-read rows wherever the renderer
  * already holds them: the flat `emails` array, `searchResults`, and every
@@ -182,18 +186,22 @@ export function buildEmailReplacementPatch(
   fresh: Map<string, any>,
 ): { emails?: any[]; sectionData?: Record<string, any>; searchResults?: any[] } | null {
   if (fresh.size === 0) return null;
+  const freshOr = (e: any) => {
+    const row = fresh.get(e.id);
+    return row ? keepingAccount(row, e) : e;
+  };
 
   const patch: { emails?: any[]; sectionData?: Record<string, any>; searchResults?: any[] } = {};
 
   if ((state.emails || []).some((e: any) => fresh.has(e.id))) {
-    patch.emails = state.emails.map((e: any) => fresh.get(e.id) ?? e);
+    patch.emails = state.emails.map(freshOr);
   }
 
   // A search view (and the flat-search Unread filter) renders from
   // `searchResults` only, so a row swapped in `emails` alone is invisible
   // there — the row kept its stale read/starred state on screen.
   if ((state.searchResults || []).some((e: any) => fresh.has(e.id))) {
-    patch.searchResults = state.searchResults!.map((e: any) => fresh.get(e.id) ?? e);
+    patch.searchResults = state.searchResults!.map(freshOr);
   }
 
   const sectionData = state.sectionData;
@@ -202,14 +210,8 @@ export function buildEmailReplacementPatch(
     for (const [sectionId, sd] of Object.entries(sectionData)) {
       const bucket = sd as any;
       if (!bucket?.emails) continue;
-      let changed = false;
-      const nextEmails = bucket.emails.map((e: any) => {
-        const f = fresh.get(e.id);
-        if (!f) return e;
-        changed = true;
-        return f;
-      });
-      if (!changed) continue;
+      if (!bucket.emails.some((e: any) => fresh.has(e.id))) continue;
+      const nextEmails = bucket.emails.map(freshOr);
       if (!nextSectionData) nextSectionData = { ...sectionData };
       nextSectionData[sectionId] = { ...bucket, emails: nextEmails, threads: buildThreads(nextEmails) };
     }
@@ -219,47 +221,13 @@ export function buildEmailReplacementPatch(
   return patch.emails || patch.sectionData || patch.searchResults ? patch : null;
 }
 
-/** Merge all section emails into a flat deduplicated array for the `emails` state */
-function flattenSectionEmails(sectionData: Record<string, { emails: any[] }>): any[] {
-  const seen = new Set<string>();
-  const result: any[] = [];
-  for (const sd of Object.values(sectionData)) {
-    for (const email of sd.emails) {
-      if (!seen.has(email.id)) {
-        seen.add(email.id);
-        result.push(email);
-      }
-    }
-  }
-  return result;
-}
-
-/**
- * The `set()` patch that swaps freshly-loaded section rows into the store.
- *
- * `emails` is the flat pool `selectEmail` resolves a clicked row against, and it
- * is DERIVED from `sectionData` — EXCEPT while drilled into one section's full
- * page ("X-Y of Z"), where `emails` holds THAT section's paginated page and is
- * owned by goToEmailPage. Writing the pool over it there replaces the page the
- * user is reading with the whole sectioned inbox, on any background reload.
- *
- * Shared by every section loader so they cannot disagree about who owns
- * `emails`. Pure.
- */
-export function sectionRowsPatch(
-  viewingSection: string | null | undefined,
-  sectionData: Record<string, any>,
-): { sectionData: Record<string, any>; emails?: any[] } {
-  return viewingSection
-    ? { sectionData }
-    : { sectionData, emails: flattenSectionEmails(sectionData) };
-}
-
 export const createEmailsSlice: SliceCreator<EmailsSlice> = (set, get) => ({
+  ...bodyUpdateActions(set, get),
   folders: [],
   labels: [],
   selectedFolderId: null,
   loadingFolders: false,
+  foldersUnreadable: false,
 
   emails: [],
   selectedEmailId: null,
@@ -281,13 +249,16 @@ export const createEmailsSlice: SliceCreator<EmailsSlice> = (set, get) => ({
 
   selectedVirtualFolder: null,
   viewingSnoozed: false,
+  snoozedInAllInboxes: false,
   manuallyMarkedUnreadId: null,
   accountUnread: {},
   backgroundSecurityRefusals: {},
   viewAccountId: null,
 
   sectionData: {},
+  sectionScope: null,
   sectionLoading: new Set<string>(),
+  inboxProblem: null,
 
   loadingBodies: new Set<string>(),
   failedBodies: new Set<string>(),
@@ -295,21 +266,21 @@ export const createEmailsSlice: SliceCreator<EmailsSlice> = (set, get) => ({
   rawSourceCache: {},
   rawSourceLoading: new Set<string>(),
 
-  // Fetch the full raw RFC822 source once and cache it, so "Show Original"
-  // opens instantly. Called in the background when a mail is opened. No-ops if
-  // already cached or in flight; failures are swallowed (the modal falls back
-  // to an on-demand fetch / reconstruction).
-  prefetchRawSource: async (emailId) => {
+  // Fetch the full raw RFC822 source once and cache it for "Show original",
+  // from the account the mail belongs to. No-ops if already cached or in
+  // flight. Answers main's sentence for a failure, which the modal shows.
+  prefetchRawSource: async (emailId, accountId) => {
     const { rawSourceCache, rawSourceLoading } = get();
-    if (!emailId || rawSourceCache[emailId] || rawSourceLoading.has(emailId)) return;
+    if (!emailId || rawSourceCache[emailId] || rawSourceLoading.has(emailId)) return undefined;
 
     const nextLoading = new Set(rawSourceLoading);
     nextLoading.add(emailId);
     set({ rawSourceLoading: nextLoading });
 
     try {
-      const result = await window.electronAPI.emails.getRawSource(emailId);
-      if (result.success && result.data) {
+      const result = await window.electronAPI.emails.getRawSource(emailId, accountId);
+      if (!result.success) return result.error;
+      if (result.data) {
         set(state => {
           const next: Record<string, string> = { ...state.rawSourceCache, [emailId]: result.data as string };
           const keys = Object.keys(next);
@@ -320,7 +291,7 @@ export const createEmailsSlice: SliceCreator<EmailsSlice> = (set, get) => ({
         });
       }
     } catch {
-      // Ignore — the modal will retry on demand.
+      // Ignore — the modal offers to try again.
     } finally {
       set(state => {
         const done = new Set(state.rawSourceLoading);
@@ -328,18 +299,17 @@ export const createEmailsSlice: SliceCreator<EmailsSlice> = (set, get) => ({
         return { rawSourceLoading: done };
       });
     }
+    return undefined;
   },
 
-  // Single source of truth for "is the current view the sectioned INBOX?"
-  // (Important & Unread etc.). Navigation, total-count and load-more all keyed
-  // off this same predicate. viewingSection (a section opened full-page as a
-  // flat paginated list) is deliberately NOT section-nav — it walks `emails`.
+  // Single source of truth for "is the current view an inbox in its sections?"
+  // (Important & Unread etc.), Inbox or All Inboxes. Navigation, total-count and
+  // load-more all keyed off this same predicate. viewingSection (a section opened
+  // full-page as a flat paginated list) is deliberately NOT section-nav — it
+  // walks `emails`.
   usesSectionNav: () => {
-    const s = get() as any;
-    const isInbox = s.folders.find((f: any) => f.id === s.selectedFolderId)?.path === 'INBOX';
-    const hasSectionData = Object.keys(s.sectionData || {}).length > 0;
-    return isInbox && s.inboxType !== 'default' && !s.selectedVirtualFolder
-      && !s.viewingAICategory && !s.searchQuery && !s.viewingSection && hasSectionData;
+    const state = get();
+    return showsInboxSections(state) && Object.keys(sectionDataInScope(state)).length > 0;
   },
 
   getNavigationThreads: () => {
@@ -350,99 +320,10 @@ export const createEmailsSlice: SliceCreator<EmailsSlice> = (set, get) => ({
 
     const pool = storeState.searchQuery ? storeState.searchResults : storeState.emails;
 
-    const { inboxSections, sectionData } = storeState;
-    const useDbSections = get().usesSectionNav();
+    // All sections in order, as the list shows them, so arrow keys flow across section boundaries
+    if (get().usesSectionNav()) return placedSections(storeState).flatMap((section) => section.threads);
 
-    if (useDbSections) {
-      // Combine all sections in order so arrow keys flow across section boundaries
-      const orderedThreads = [];
-      const seen = new Set<string>();
-      for (const section of inboxSections) {
-        if (section.filter === 'none') continue;
-        const sd = sectionData[section.id];
-        if (!sd?.threads) continue;
-        for (const thread of sd.threads) {
-          if (!seen.has(thread.threadId)) {
-            seen.add(thread.threadId);
-            orderedThreads.push(thread);
-          }
-        }
-      }
-      return orderedThreads;
-    }
-
-    return buildThreads(pool);
-  },
-
-  getNavigationTotalCount: () => {
-    const state = get() as any;
-    const storeState = state;
-
-    // Search Mode
-    if (storeState.searchQuery) {
-      return storeState.searchResults.length;
-    }
-
-    // Snoozed or Virtual Folders
-    if (storeState.viewingSnoozed || storeState.selectedVirtualFolder) {
-      return storeState.emails.length;
-    }
-
-    // AI Category Mode
-    if (storeState.viewingAICategory) {
-      return storeState.emails.length;
-    }
-
-    // Full-page section view: total is the section's COUNT (already in emailsTotal).
-    if (storeState.viewingSection) {
-      return storeState.emailsTotal || storeState.emails.length;
-    }
-
-    const { inboxSections, sectionData } = storeState;
-    const useDbSections = get().usesSectionNav();
-
-    // DB Section Mode (e.g. Important & Unread)
-    if (useDbSections) {
-      const { selectedEmailId, highlightedEmailId } = storeState;
-      const activeId = selectedEmailId || highlightedEmailId;
-
-      let activeSectionId: string | null = null;
-      if (activeId) {
-        for (const section of inboxSections) {
-          if (section.filter === 'none') continue;
-          const sd = sectionData[section.id];
-          if (sd?.threads?.some((t: any) => t.threadId === activeId || t.emails.some((e: any) => e.id === activeId))) {
-            activeSectionId = section.id;
-            break;
-          }
-        }
-      }
-
-      if (activeSectionId) {
-        const sd = sectionData[activeSectionId];
-        return sd?.total || sd?.threads?.length || 0;
-      }
-
-      let total = 0;
-      for (const section of inboxSections) {
-        if (section.filter === 'none') continue;
-        const sd = sectionData[section.id];
-        if (sd && typeof sd.total === 'number') {
-          total += sd.total;
-        }
-      }
-      return total > 0 ? total : storeState.emails.length;
-    }
-
-    // Standard Folder Mode
-    if (storeState.selectedFolderId) {
-      const folder = storeState.folders.find((f: any) => f.id === storeState.selectedFolderId);
-      if (folder) {
-        return folder.totalCount || storeState.emails.length;
-      }
-    }
-
-    return storeState.emails.length;
+    return buildThreads(pool, flatListOrder({ ...storeState, listsSeveralAccounts: listsAllInboxes(storeState) }));
   },
 
   setFolders: (folders) => set({ folders }),
@@ -453,69 +334,46 @@ export const createEmailsSlice: SliceCreator<EmailsSlice> = (set, get) => ({
     // "Everything else" flat list): the user is on a DIFFERENT layout of the same
     // folder, and clicking the folder again must reset back to the normal (sectioned)
     // view. Without this, clicking INBOX while inside a section drill-in was a no-op.
-    const { selectedFolderId, selectedVirtualFolder, viewingSnoozed, viewingAICategory, viewingSection } = get();
-    if (selectedFolderId === folderId && !selectedVirtualFolder && !viewingSnoozed && !viewingAICategory && !viewingSection && !get().selectedEmailId) {
-      console.log(`[View] Already viewing folder ${folderId}, skipping reload`);
+    // The same for a search or a quick filter over it: the folder is chosen to leave them.
+    const view = { selectedFolderId: folderId, selectedVirtualFolder: null };
+    if (isViewOpen(get(), view)) {
+      log.info(`[View] Already viewing folder ${folderId}, skipping reload`);
+      void showSectionsFromStart(get, set);
       return;
     }
 
     clearCategoryBadgeCache();
     const selectedFolder = get().folders.find(f => f.id === folderId);
-    console.log(`[View] Selected folder: ${folderLogLabel(selectedFolder?.path || selectedFolder?.name || folderId)} (inboxType=${get().inboxType})`);
-    // NOTE: sectionData is intentionally NOT cleared here. It only ever
-    // holds INBOX section data and is only rendered in the INBOX sectioned
-    // view, so keeping it cached lets a return to INBOX show the previous
-    // sections INSTANTLY while loadAllSections swaps fresh data in
-    // atomically — instead of wiping to empty, which forced the full
-    // "loading" spinner on every folder switch (the 2-3s loader). Stale
-    // sections self-correct on the atomic swap; loadAllSections still shows
-    // the spinner on a genuine first load (empty sectionData).
-    set({ selectedFolderId: folderId, selectedEmailId: null, highlightedEmailId: null, selectedVirtualFolder: null, viewingSnoozed: false, viewingAICategory: null, searchQuery: '', searchResults: [], searchInterpretation: null, activeInboxFilter: null, activeInboxFilterLabel: null, viewingSection: null, viewingSectionLabel: null, viewingSectionPageSize: SECTION_FULL_PAGE_SIZE, emails: [], emailsOffset: 0, emailsPage: 0, emailsTotal: 0, hasMoreEmails: false });
+    log.info(`[View] Selected folder: ${folderLogLabel(selectedFolder?.path || selectedFolder?.name || folderId)} (inboxType=${get().inboxType})`);
+    // NOTE: sectionData is intentionally NOT cleared when it is this inbox's own.
+    // It is only rendered in the sectioned view, so keeping it cached lets a
+    // return to INBOX show the previous sections INSTANTLY while loadAllSections
+    // swaps fresh data in atomically — instead of wiping to empty, which forced
+    // the full "loading" spinner on every folder switch (the 2-3s loader). Stale
+    // sections self-correct on the atomic swap; loadAllSections still shows the
+    // spinner on a genuine first load (empty sectionData). Sections read for
+    // another scope (All Inboxes, another account) or under a quick filter are
+    // dropped (keptSectionsPatch).
+    const next = { ...NOTHING_OVER_THE_LIST, ...view };
+    set({ ...next, ...keptSectionsPatch(get(), next) });
 
-    // Step 1: Load emails — sectioned view only applies to INBOX
-    const { inboxType, inboxSections } = get();
-    const isInbox = selectedFolder?.path === 'INBOX';
-    if (isInbox && inboxType !== 'default' && inboxSections.length > 0) {
-      // Section-based loading: each section gets its own DB query
-      get().loadAllSections(selectedFolder?.path);
-    } else {
-      get().loadEmails(folderId);
-    }
+    // Step 1: Load emails. INBOX in its sections, or as one list (its type).
+    void get().loadEmails(folderId);
 
-    // Step 2: Trigger background sync to check IMAP for updates (per-folder tracking)
-    // Skip if a global sync is already running — it will reload the view when done.
-    // Also skip when KNOWN offline: the view already loaded from the local DB
-    // above (non-blocking), so the folder opens instantly regardless. Attempting
-    // a sync while disconnected just spins the sync indicator and burns a failing
-    // ensureConnection round-trip; IDLE + the reconnect handler refresh the view
-    // once connectivity returns. ('reconnecting' still proceeds — it's transient.)
-    const folder = selectedFolder;
-    if (folder && !get().syncing && get().connectionStatus !== 'disconnected') {
-      const { syncingFolders } = get();
-      if (syncingFolders.has(folder.path)) {
-        console.log(`[Store] Skipping sync for ${folderLogLabel(folder.path)} - this folder already syncing`);
-      } else {
-        console.log(`[Store] Starting background sync for folder: ${folderLogLabel(folder.path)}`);
-        // syncSingleFolder now owns the post-sync view-refresh routing
-        // (AI-category → loadAICategoryEmails, sectioned INBOX →
-        // loadAllSections, flat → mergeNewEmails, virtual-all/starred
-        // → their merge helpers). Previously this .then() block had a
-        // duplicate of that logic, which meant non-selectFolder
-        // callers of syncSingleFolder (ensureConnectionAndSync's
-        // periodic poll, etc.) missed the section/AI-category refresh.
-        get().syncSingleFolder(folder.path).catch((err) => {
-          console.error(`[Store] Sync failed for ${folderLogLabel(folder.path)}:`, errorDiagnostic(err));
-        });
-      }
-    }
+    // Step 2: check the server for updates, without waiting for it.
+    if (selectedFolder) void syncOpenedFolders(get, [selectedFolder.path]);
   },
 
   loadFolders: async () => {
     set({ loadingFolders: true });
     try {
       const result = await window.electronAPI.folders.list();
+      set({ foldersUnreadable: !result.success });
       if (result.success && result.data) {
+        const before = get().folders ?? [];
         set({ folders: result.data });
+        // A label knows its folders on the server, which may have come or gone.
+        if ((get().labels ?? []).some((label) => label.syncedToServer) && folderPathsKey(before) !== folderPathsKey(result.data)) void get().loadLabels();
         // The account's Spam/Junk folders by their special-use, whatever they
         // are called — so mail in them never counts as a trusted sender's.
         noteAccountFolders(get().activeAccountId, result.data);
@@ -524,17 +382,17 @@ export const createEmailsSlice: SliceCreator<EmailsSlice> = (set, get) => ({
         const currentVirtual = get().selectedVirtualFolder;
         const currentSnoozed = get().viewingSnoozed;
         const currentAICategory = get().viewingAICategory;
-        if (!currentSelectedId && !currentVirtual && !currentSnoozed && !currentAICategory && result.data.length > 0) {
-          const inbox = result.data.find(
-            (f: any) => f.path === 'INBOX' || f.name.toLowerCase() === 'inbox'
-          );
+        // The open folder was here before and is gone from the server now: another program deleted it.
+        const isOpenFolderGone = before.some((f) => f.id === currentSelectedId) && !result.data.some((f: { id: string }) => f.id === currentSelectedId);
+        if ((isOpenFolderGone || !currentSelectedId) && !currentVirtual && !currentSnoozed && !currentAICategory && result.data.length > 0) {
+          const inbox = findInboxFolder(result.data);
           if (inbox) {
             get().selectFolder(inbox.id);
           }
         }
       }
     } catch (error) {
-      console.error('Failed to load folders:', error);
+      log.error('Failed to load folders:', errorDiagnostic(error));
     } finally {
       set({ loadingFolders: false });
     }
@@ -544,12 +402,14 @@ export const createEmailsSlice: SliceCreator<EmailsSlice> = (set, get) => ({
 
   selectEmail: (emailId) => {
     const currentId = get().selectedEmailId;
+    if (!emailId) set({ highlightedEmailId: rowOfOpenMail(get()) });
     const { selectedFolderId, selectedVirtualFolder, viewingSnoozed, viewingAICategory, searchQuery, folders } = get();
     const folderName = selectedFolderId ? folders.find(f => f.id === selectedFolderId)?.path : null;
     // `AI:category`, never the slug: a custom category's slug is made from the
     // name the user typed. Built-in views (virtual folders, snoozed) are ours.
-    // A folder the user named is written as its label (folderLogLabel).
-    const view = viewingAICategory ? 'AI:category' : selectedVirtualFolder || (viewingSnoozed ? 'snoozed' : folderName ? folderLogLabel(folderName) : 'unknown');
+    // A folder or label the user named is written as its label (log-labels).
+    const virtual = selectedVirtualFolder?.startsWith('label:') ? labelLogLabel(selectedVirtualFolder.slice('label:'.length)) : selectedVirtualFolder;
+    const view = viewingAICategory ? 'AI:category' : virtual || (viewingSnoozed ? 'snoozed' : folderName ? folderLogLabel(folderName) : 'unknown');
     // `search=set`, never the query: it is what the user typed, and this line
     // repeats on every email opened while a search is active.
     log.info(`[View] selectEmail id=${emailId ? emailId.substring(0, 12) + '...' : 'null'}, view=${view}${searchQuery ? ', search=set' : ''}, pool=${get().emails.length} emails`);
@@ -581,178 +441,44 @@ export const createEmailsSlice: SliceCreator<EmailsSlice> = (set, get) => ({
     }
     if (email && email.threadId) {
       get().loadThread(email.threadId);
+    } else if (email && hasTag(email.tags, WAS_SNOOZED_TAG)) {
+      get().noteReturnedMailOpened([email.id]);
     }
   },
 
   loadEmails: async (folderId) => {
-    // The folder's own tier: 50 for the account's standard mailboxes (Sent,
-    // Drafts, Trash, Spam, Archive), the user's emailsPerPage elsewhere.
-    const PAGE_SIZE = getPageSizeForView({ folder: get().folders.find((f) => f.id === folderId) });
-    console.log(`[View] loadEmails folderId=${folderId}, pageSize=${PAGE_SIZE}`);
-    // Only show spinner on first load (no emails yet), not on refresh
-    const hasExistingEmails = get().emails.length > 0;
-    if (!hasExistingEmails) {
-      set({ loadingEmails: true });
-    }
-    // Bail if the user navigated to another folder/view while this was in flight
-    const isStale = () => {
-      const s = get();
-      return s.selectedFolderId !== folderId || !!s.selectedVirtualFolder || s.viewingSnoozed || !!s.viewingAICategory;
-    };
-    try {
-      const result = await window.electronAPI.emails.list(folderId, PAGE_SIZE);
-      if (isStale()) return;
-      if (result.success && result.data) {
-        const selectedFolder = get().folders.find(f => f.id === folderId);
-        const localTotal = selectedFolder?.totalCount || 0;
-        const serverTotal = selectedFolder?.serverMessageCount || 0;
-        const loadedCount = result.data.length;
-        // Flat per-message folder view: the "of N" is the folder's MESSAGE count
-        // (server-authoritative), so it matches webmail exactly.
-        set({
-          emails: result.data,
-          emailsPage: 0,
-          emailsOffset: PAGE_SIZE,
-          emailsTotal: Math.max(localTotal, serverTotal),
-          hasMoreEmails: loadedCount >= PAGE_SIZE || localTotal > loadedCount,
-        });
-      }
-    } catch (error) {
-      console.error('Failed to load emails:', error);
-    } finally {
-      set({ loadingEmails: false });
-    }
+    // Asked for a folder that was left meanwhile: the list on screen has its own read.
+    if (folderId === get().selectedFolderId) await openListView(get, set);
   },
 
   loadMoreEmails: async () => {
-    const { selectedFolderId, emailsOffset, loadingMoreEmails, folders, viewingAICategory, selectedVirtualFolder, activeInboxFilter } = get();
+    const { emailsOffset, emailsPage, loadingMoreEmails, viewingAICategory } = get();
     if (loadingMoreEmails) return;
+    // Every list is turned page by page, never grown. Only a category still grows.
+    if (!viewingAICategory) {
+      await get().goToEmailPage(emailsPage + 1);
+      return;
+    }
+
     const viewKey = emailListViewKey(get());
-
     const PAGE_SIZE = getPageSizeForState(get());
-
-    // Unified pagination keeps an active category in the server query. The
-    // category pill leaves virtual-unified selected as its underlying view.
-    if (selectedVirtualFolder === 'virtual-unified') {
-      set({ loadingMoreEmails: true });
-      try {
-        const accountIds = get().accounts
-          .filter((a) => a.includeInUnified !== false)
-          .map((a) => a.id);
-        const res = await window.electronAPI.accounts.unifiedInbox({
-          accountIds, limit: PAGE_SIZE, offset: emailsOffset,
-          ...(viewingAICategory ? { aiCategory: viewingAICategory } : {}),
-          ...(activeInboxFilter ? { filter: activeInboxFilter } : {}),
-        });
-        if (emailListViewKey(get()) !== viewKey) return;
-        if (res?.success && res.data && res.data.emails.length > 0) {
-          const currentEmails = get().emails;
-          const existingIds = new Set(currentEmails.map((e) => e.id));
-          const newEmails = (res.data.emails as any[]).filter((e) => !existingIds.has(e.id));
-          set({
-            emails: [...currentEmails, ...newEmails],
-            emailsOffset: emailsOffset + PAGE_SIZE,
-            hasMoreEmails: res.data.hasMore,
-          });
-        } else {
-          set({ hasMoreEmails: false });
-        }
-      } catch (error) {
-        console.error('Failed to load more unified emails:', error);
-      } finally {
-        set({ loadingMoreEmails: false });
-      }
-      return;
-    }
-
-    // AI category pagination — load more within same category + folder
-    if (viewingAICategory) {
-      set({ loadingMoreEmails: true });
-      try {
-        const query = categoryViewQuery(viewingAICategory, selectedFolderId, activeInboxFilter);
-        const result = query
-          ? await pageCategoryView(query, PAGE_SIZE, emailsOffset)
-          : await window.electronAPI.ai.getByCategory(viewingAICategory, PAGE_SIZE, emailsOffset, selectedFolderId ?? undefined);
-        if (emailListViewKey(get()) !== viewKey) return;
-        if (result.success && result.data && result.data.length > 0) {
-          const currentEmails = get().emails;
-          const existingIds = new Set(currentEmails.map(e => e.id));
-          const newEmails = result.data.filter((e: any) => !existingIds.has(e.id));
-          set({
-            emails: [...currentEmails, ...newEmails],
-            emailsOffset: emailsOffset + PAGE_SIZE,
-            hasMoreEmails: threadRowCount(result.data) >= PAGE_SIZE,
-          });
-        } else {
-          set({ hasMoreEmails: false });
-        }
-      } catch (error) {
-        console.error('Failed to load more AI category emails:', error);
-      } finally {
-        set({ loadingMoreEmails: false });
-      }
-      return;
-    }
-
-    if (!selectedFolderId) return;
-
-    const selectedFolder = folders.find(f => f.id === selectedFolderId);
-    const localTotal = selectedFolder?.totalCount || 0;
-    const serverTotal = selectedFolder?.serverMessageCount || 0;
-    const serverHasMore = serverTotal > localTotal;
-
     set({ loadingMoreEmails: true });
     try {
-      const result = await window.electronAPI.emails.list(selectedFolderId, PAGE_SIZE, emailsOffset);
-      if (result.success && result.data && result.data.length > 0) {
+      const result = await readCategoryPage(get(), viewingAICategory, { limit: PAGE_SIZE, offset: emailsOffset, knownTotal: get().emailsTotal });
+      if (emailListViewKey(get()) !== viewKey) return;
+      if (result && result.emails.length > 0) {
         const currentEmails = get().emails;
-        const newEmails = result.data.filter(
-          (e: any) => !currentEmails.some((ce) => ce.id === e.id)
-        );
-        if (newEmails.length > 0) {
-          set({
-            emails: [...currentEmails, ...newEmails],
-            emailsOffset: emailsOffset + PAGE_SIZE,
-            hasMoreEmails: result.data.length >= PAGE_SIZE || serverHasMore,
-          });
-          return;
-        }
-      }
-
-      if (serverHasMore && selectedFolder) {
-        // Local page is exhausted but the server holds older mail. Pull ONE
-        // bounded chunk of older mail via the background backfill (header-only,
-        // a bounded UID window) instead of the old growing, blocking full re-sync
-        // (`maxMessages: localTotal + PAGE_SIZE` grew every scroll). The backfill
-        // scheduler also runs continuously, so most scrolls are already covered —
-        // this just nudges it — and it yields to any in-flight foreground sync.
-        console.log(`[Store] loadMoreEmails: local exhausted (${localTotal}), server has ${serverTotal} — nudging backfill for ${folderLogLabel(selectedFolder.path)}`);
-        const res = await window.electronAPI.imap.backfillChunk(selectedFolder.path);
-        const inserted = res?.success ? (res.data?.inserted ?? 0) : 0;
-
-        if (inserted > 0) {
-          await get().loadFolders();
-          const newResult = await window.electronAPI.emails.list(selectedFolderId, PAGE_SIZE, emailsOffset);
-          if (newResult.success && newResult.data && newResult.data.length > 0) {
-            const currentEmails = get().emails;
-            const newEmails = newResult.data.filter((e: any) => !currentEmails.some((ce) => ce.id === e.id));
-            set({
-              emails: [...currentEmails, ...newEmails],
-              emailsOffset: emailsOffset + newEmails.length,
-              hasMoreEmails: true,
-            });
-            return;
-          }
-        }
-        // Nothing pageable landed this tick — keep the "load more" affordance only
-        // while backfill still has older history to fetch (done=false); once it has
-        // reached the bottom we've genuinely run out.
-        set({ hasMoreEmails: res?.success ? !(res.data?.done) : false });
-      } else {
+        const existingIds = new Set(currentEmails.map((e) => e.id));
+        set({
+          emails: [...currentEmails, ...result.emails.filter((e) => !existingIds.has(e.id))],
+          emailsOffset: emailsOffset + PAGE_SIZE,
+          hasMoreEmails: result.hasMoreEmails,
+        });
+      } else if (result) {
         set({ hasMoreEmails: false });
       }
     } catch (error) {
-      console.error('Failed to load more emails:', error);
+      log.error('more AI category emails could not be loaded', errorDiagnostic(error));
     } finally {
       set({ loadingMoreEmails: false });
     }
@@ -761,219 +487,43 @@ export const createEmailsSlice: SliceCreator<EmailsSlice> = (set, get) => ({
   /**
    * Gmail-style discrete pagination: jump to `page` (0-based) and REPLACE the
    * visible rows with just that page — never append, so the DOM never holds more
-   * than one page. Covers the flat folder, the unified inbox, and an AI-category
-   * view. When a page is past what's synced locally (server has more), it nudges
-   * the background backfill once (bounded chunk) then re-reads. Sections paginate
-   * independently via goToSectionPage (works for every inbox-type config).
+   * than one page. Every list is read by `openListPage`; an AI category here, by
+   * the query of its tab. The sections of an inbox page on their own
+   * (`goToSectionPage`).
    */
   goToEmailPage: async (page) => {
     if (page < 0 || get().loadingMoreEmails) return;
+    const { viewingAICategory } = get();
+    if (!viewingAICategory) {
+      await openListPage(get, set, page);
+      return;
+    }
     const viewKey = emailListViewKey(get());
-    const isStale = () => emailListViewKey(get()) !== viewKey;
-    const { selectedFolderId, folders, viewingAICategory, viewingSection, selectedVirtualFolder, viewingSnoozed, accounts } = get();
-    // One source of truth for the tiers (section 50 / All Email 100 / standard
-    // mailbox 50 / everything else emailsPerPage) — see getPageSizeForView.
     const PAGE_SIZE = getPageSizeForState(get());
     const offset = page * PAGE_SIZE;
+    const seq = ++pageReadSeq;
     set({ loadingMoreEmails: true });
     try {
-      // Full-page section view (Gmail: clicking a section's count) — that
-      // section's filter as a flat paginated list; total = the section's COUNT.
-      if (viewingSection) {
-        const folder = folders.find((f) => f.id === selectedFolderId);
-        const folderPath = selectedVirtualFolder === 'virtual-all' ? undefined : folder?.path;
-        const viewFilter = get().activeInboxFilter ?? undefined;
-        // The section COUNT is a full GROUP BY over every thread with the
-        // correlated section+filter HAVING — no LIMIT, so it's the heavy half of
-        // a page load, and it's INVARIANT across pages of the same section/filter.
-        // Fetch it only when we don't have it yet (first open); reuse it while
-        // paging so next/prev fires just the (LIMIT-ed) list query, not a second
-        // full scan each click — that double query per click was the beachball.
-        const cachedTotal = get().emailsTotal;
-        const needCount = page === 0 || cachedTotal === 0;
-        const [listRes, countRes] = await Promise.all([
-          window.electronAPI.emails.listBySection(viewingSection, PAGE_SIZE, offset, folderPath, viewFilter),
-          needCount
-            ? window.electronAPI.emails.sectionCounts([viewingSection], folderPath, viewFilter)
-            : Promise.resolve(null),
-        ]);
-        if (isStale()) return;
-        const rows = listRes.success && listRes.data ? listRes.data : [];
-        const total = needCount
-          ? (countRes?.success && countRes.data ? (countRes.data[viewingSection] || 0) : 0)
-          : cachedTotal;
-        set({ emails: rows, emailsPage: page, emailsOffset: offset + rows.length, emailsTotal: total, hasMoreEmails: offset + rows.length < total });
-        return;
-      }
-      // A category over All Inboxes must reach the category branch below.
-      if (selectedVirtualFolder === 'virtual-unified' && !viewingAICategory) {
-        const accountIds = accounts.filter((a) => a.includeInUnified !== false).map((a) => a.id);
-        const res = await window.electronAPI.accounts.unifiedInbox({ accountIds, limit: PAGE_SIZE, offset });
-        if (isStale()) return;
-        if (res?.success && res.data) {
-          set({ emails: res.data.emails, emailsPage: page, emailsOffset: offset + threadRowCount(res.data.emails), hasMoreEmails: res.data.hasMore, emailsTotal: res.data.total ?? 0 });
-        }
-        return;
-      }
-      // AI category. Checked BEFORE the static virtual folders
-      // so a category active on top of "All Email" still pages by category, not
-      // the whole mailbox. On unified, browse the category across every opted-in
-      // account; otherwise the active account/folder — mirrors
-      // loadAICategoryEmails so prev/next matches the initial load.
-      if (viewingAICategory) {
-        // The category total is invariant across pages, so fetch it only on page 0
-        // (first open) or when it's been invalidated to 0 (e.g. after a delete) and
-        // reuse it while paging — mirrors the section view's needCount pattern, and
-        // uses the category predicate, including a retained inbox quick-filter.
-        const cachedTotal = get().emailsTotal;
-        const needCount = page === 0 || cachedTotal === 0;
-        const viewFilter = get().activeInboxFilter;
-        const query = categoryViewQuery(viewingAICategory, selectedFolderId, viewFilter);
-        let rows: any[] = [];
-        let unifiedTotal = 0;
-        let unifiedHasMore: boolean | undefined;
-        const [, categoryTotal] = await Promise.all([
-          (async () => {
-            if (selectedVirtualFolder === 'virtual-unified') {
-              const accountIds = accounts.filter((a) => a.includeInUnified !== false).map((a) => a.id);
-              const res = await window.electronAPI.accounts.unifiedInbox({
-                accountIds, limit: PAGE_SIZE, offset, aiCategory: viewingAICategory,
-                ...(viewFilter ? { filter: viewFilter } : {}),
-              });
-              rows = res?.success && res.data ? res.data.emails : [];
-              unifiedTotal = res?.success && res.data ? (res.data.total ?? 0) : 0;
-              unifiedHasMore = res?.success && res.data ? res.data.hasMore : undefined;
-            } else {
-              const res = query
-                ? await pageCategoryView(query, PAGE_SIZE, offset)
-                : await window.electronAPI.ai.getByCategory(viewingAICategory, PAGE_SIZE, offset, selectedFolderId ?? undefined);
-              rows = res.success && res.data ? res.data : [];
-            }
-          })(),
-          needCount
-            ? query
-              ? selectedVirtualFolder === 'virtual-unified' ? Promise.resolve(0) : countCategoryView(query)
-              : fetchAICategoryTotal({
-                  category: viewingAICategory,
-                  selectedFolderId,
-                  selectedVirtualFolder,
-                  unifiedAccountIds: accounts.filter((a) => a.includeInUnified !== false).map((a) => a.id),
-                })
-            : Promise.resolve(cachedTotal),
-        ]);
-        if (isStale()) return;
-        const total = selectedVirtualFolder === 'virtual-unified' ? unifiedTotal : categoryTotal;
-        const threadCount = threadRowCount(rows);
-        const hasMore = total ? offset + threadCount < total
-          : selectedVirtualFolder === 'virtual-unified' ? (unifiedHasMore ?? threadCount >= PAGE_SIZE)
-            : threadCount >= PAGE_SIZE;
-        set({ emails: rows, emailsPage: page, emailsOffset: offset + threadCount, hasMoreEmails: hasMore, emailsTotal: total });
-        return;
-      }
-      // Static virtual folders (All Email / Important / Starred) — flat,
-      // cross-folder lists with no exact total. Page by the SAME PAGE_SIZE as
-      // every other view; without this branch prev/next silently no-op'd here
-      // (they fell through to the flat-folder path, which bails on a null
-      // selectedFolderId).
-      if (selectedVirtualFolder === 'virtual-all' || selectedVirtualFolder === 'virtual-important' || selectedVirtualFolder === 'virtual-starred') {
-        // The total is invariant across pages of the same view, so fetch it only
-        // on the first page (or when it's been invalidated to 0) and reuse it —
-        // the same needCount pattern the section and category views use.
-        const cachedTotal = get().emailsTotal;
-        const needCount = page === 0 || cachedTotal === 0;
-        const [result, total] = await Promise.all([
-          selectedVirtualFolder === 'virtual-important'
-            ? window.electronAPI.emails.getImportant(PAGE_SIZE, offset)
-            : selectedVirtualFolder === 'virtual-starred'
-              ? window.electronAPI.emails.getStarred(PAGE_SIZE, offset)
-              : window.electronAPI.emails.getAll(PAGE_SIZE, offset),
-          needCount ? fetchVirtualFolderTotal(selectedVirtualFolder) : Promise.resolve(cachedTotal),
-        ]);
-        if (isStale()) return;
-        if (result.success && result.data) {
-          // These views page by CONVERSATION (so do their totals). Measure the
-          // page in whichever unit the source used, or the label promises pages
-          // the list can't show.
-          const rows = isThreadPagedView({ virtualFolder: selectedVirtualFolder })
-            ? threadRowCount(result.data)
-            : result.data.length;
-          set({
-            emails: result.data,
-            emailsPage: page,
-            emailsOffset: offset + rows,
-            hasMoreEmails: total > 0 ? offset + rows < total : rows >= PAGE_SIZE,
-            emailsTotal: total,
-          });
-        }
-        return;
-      }
-      // Snoozed — a cross-folder list like Starred, paged by CONVERSATION with an
-      // exact total from the same predicate the list uses. Before this it had no
-      // branch at all: prev/next fell through to the flat-folder path, which
-      // bails on a null selectedFolderId, so the view was silently capped at one
-      // page of whatever the storage default happened to be.
-      if (viewingSnoozed) {
-        const cachedTotal = get().emailsTotal;
-        const needCount = page === 0 || cachedTotal === 0;
-        const [result, total] = await Promise.all([
-          window.electronAPI.snooze.listEmails({ limit: PAGE_SIZE, offset }),
-          needCount ? fetchVirtualFolderTotal('virtual-snoozed') : Promise.resolve(cachedTotal),
-        ]);
-        if (isStale()) return;
-        if (result.success && result.data) {
-          const rows = threadRowCount(result.data as any[]);
-          set({
-            emails: result.data,
-            emailsPage: page,
-            emailsOffset: offset + rows,
-            emailsTotal: total,
-            hasMoreEmails: total > 0 ? offset + rows < total : rows >= PAGE_SIZE,
-          });
-        }
-        return;
-      }
-      // Flat folder — one row per message, message-level "of N" (matches webmail).
-      if (!selectedFolderId) return;
-      const folder = folders.find((f) => f.id === selectedFolderId);
-      const localTotal = folder?.totalCount || 0;
-      const serverTotal = folder?.serverMessageCount || 0;
-      const total = Math.max(localTotal, serverTotal);
-      let result = await window.electronAPI.emails.list(selectedFolderId, PAGE_SIZE, offset);
-      if (isStale()) return;
-      let rows = result.success && result.data ? result.data : [];
-      // Page past what's synced locally but the server holds more → nudge the
-      // background backfill (bounded, header-only) then re-read this page once.
-      if (rows.length < PAGE_SIZE && offset + rows.length < serverTotal && folder) {
-        const res = await window.electronAPI.imap.backfillChunk(folder.path);
-        if (isStale()) return;
-        if (res?.success && (res.data?.inserted ?? 0) > 0) {
-          await get().loadFolders();
-          if (isStale()) return;
-          result = await window.electronAPI.emails.list(selectedFolderId, PAGE_SIZE, offset);
-          if (isStale()) return;
-          rows = result.success && result.data ? result.data : [];
-        }
-      }
-      // Nothing at this offset, and the backfill could not produce it either —
-      // the server count promised mail this folder cannot actually show (an
-      // alias/duplicate mailbox, or a backfill with nothing left to fetch).
-      // Stay on the page the user was reading instead of stranding them on a
-      // blank list, and stop "next" from promising a page that isn't there.
-      if (rows.length === 0 && page > 0) {
-        set({ emailsTotal: offset, hasMoreEmails: false });
-        return;
-      }
-      set({
-        emails: rows,
-        emailsPage: page,
-        emailsOffset: offset + rows.length,
-        emailsTotal: total,
-        hasMoreEmails: offset + rows.length < total,
+      // The category total is invariant across pages, so fetch it only on page 0
+      // (first open) or when it's been invalidated to 0 (e.g. after a delete) and
+      // reuse it while paging — mirrors the section view's needCount pattern, and
+      // uses the category predicate, including a retained inbox quick-filter.
+      const result = await readCategoryPage(get(), viewingAICategory, {
+        limit: PAGE_SIZE, offset, knownTotal: page === 0 ? 0 : get().emailsTotal,
       });
+      if (emailListViewKey(get()) !== viewKey) return;
+      const problem = inboxProblemPatch(get(), [result]);
+      // Mail that could not be read is not an empty category: the rows stay.
+      if (!result) {
+        set(problem);
+        return;
+      }
+      const { emails, total, hasMoreEmails } = result;
+      set({ ...problem, emails, emailsPage: page, emailsOffset: offset + threadRowCount(emails), hasMoreEmails, emailsTotal: total });
     } catch (error) {
-      console.error('goToEmailPage failed:', error);
+      log.error('goToEmailPage failed', errorDiagnostic(error));
     } finally {
-      set({ loadingMoreEmails: false });
+      if (seq === pageReadSeq) set({ loadingMoreEmails: false });
     }
   },
 
@@ -985,15 +535,19 @@ export const createEmailsSlice: SliceCreator<EmailsSlice> = (set, get) => ({
       viewingSection: filter, viewingSectionLabel: label,
       viewingSectionPageSize: SECTION_FULL_PAGE_SIZE,
       emails: [], emailsPage: 0, emailsTotal: 0, hasMoreEmails: false,
-      selectedEmailId: null, highlightedEmailId: null,
+      selectedEmailId: null, viewAccountId: null, highlightedEmailId: null,
     });
-    await get().goToEmailPage(0);
+    await openListPage(get, set, 0);
   },
 
   closeSectionFullPage: async () => {
-    set({ viewingSection: null, viewingSectionLabel: null, emailsPage: 0, emailsTotal: 0 });
-    // Restore the sectioned inbox rows from the still-loaded section data.
-    set({ emails: flattenSectionEmails(get().sectionData) });
+    // Restore the sectioned inbox rows from the still-loaded section data, and
+    // read them again: they were not refreshed behind the full page.
+    set({
+      viewingSection: null, viewingSectionLabel: null, emailsPage: 0, emailsTotal: 0,
+      emails: flattenSectionEmails(sectionDataInScope(get())),
+    });
+    await get().loadAllSections();
   },
 
   // Re-read one row from the DB and swap it into every place the renderer
@@ -1002,35 +556,37 @@ export const createEmailsSlice: SliceCreator<EmailsSlice> = (set, get) => ({
   // into a single set() using exactly the same semantics.
   loadEmail: async (emailId) => {
     try {
-      const result = await window.electronAPI.emails.get(emailId);
+      const result = await window.electronAPI.emails.get(emailId, get()._accountIdFor(emailId));
       if (!result.success || !result.data) return;
       const patch = buildEmailReplacementPatch(get(), new Map([[emailId, result.data as any]]));
       if (patch) set(patch as any);
     } catch (error) {
-      console.error('Failed to load email:', error);
+      log.warn('could not read an email again', errorDiagnostic(error));
     }
   },
 
-  loadThread: async (threadId) => {
+  loadThread: async (threadId, { quiet = false } = {}) => {
     const seq = ++threadLoadSeq;
     const selectedAtStart = get().selectedEmailId;
     const ownerAtStart = get().viewAccountId ?? get().activeAccountId ?? null;
-    set({ loadingThread: true });
+    if (!quiet) set({ loadingThread: true });
     try {
       // Unified view: read the thread from the open email's own account DB.
       const accountId = get().viewAccountId ?? undefined;
-      const result = await window.electronAPI.emails.getThread(threadId, accountId);
+      const deletedIn = openDeletedFolder(get());
+      const result = await window.electronAPI.emails.getThread(threadId, accountId, ...(deletedIn ? [deletedIn] : []));
       // A newer loadThread (or a newer selection) began while we awaited —
       // discard this stale result so it can't overwrite the current thread.
       if (seq !== threadLoadSeq || get().selectedEmailId !== selectedAtStart
         || (get().viewAccountId ?? get().activeAccountId ?? null) !== ownerAtStart) return;
       if (result.success && result.data) {
-        // Belt-and-suspenders (backend getByThread already excludes these):
+        // Belt-and-suspenders (backend getByThread already excludes these, but
+        // for a thread opened from Trash or Spam, of which it sends only what is there):
         // drop trashed/junked copies — by the SAME folder list the membership
-        // predicate uses (`isExcludedFolderCopy`: Gmail's `[Gmail]/Trash`,
+        // predicate uses (`isDeletedOrJunkCopy`: the account's own, Gmail's `[Gmail]/Trash`,
         // Outlook's `Deleted Items` and `Junk Email` included, which a
         // hand-written `|Trash|`/`|Spam|`/`|Junk|` check missed) — and empty
-        // unsent drafts, so a message the user deleted can't reappear in the
+        // unsent drafts (one that holds only a file is not empty), so a message the user deleted can't reappear in the
         // conversation. Drafts themselves are KEPT: they are not messages
         // (useEmailDetail's `conversationMembers` leaves them out of every
         // view), but the reply box is seeded from them.
@@ -1039,8 +595,10 @@ export const createEmailsSlice: SliceCreator<EmailsSlice> = (set, get) => ({
         // is the reader's reply, kept even before its body has downloaded.
         const folders = conversationFoldersOf(get().folders);
         const withoutBlankDrafts = raw.filter((e) =>
-          !(isDraftRow(e.tags, folders) && !(e.cleanBody || '').trim() && !(e.rawBody || '').trim()));
-        const cleaned = withoutBlankDrafts.filter((e) => !isExcludedFolderCopy(e.tags));
+          !(isDraftRow(e.tags, folders) && !e.hasAttachments && !(e.cleanBody || '').trim() && !(e.rawBody || '').trim()));
+        // Another account's Trash (All Inboxes) is not known here; main has left it out.
+        const own = !accountId || accountId === get().activeAccountId ? folders : null;
+        const cleaned = withoutBlankDrafts.filter((e) => !isDeletedOrJunkCopy(e.tags, own));
         // If no MESSAGE survived, the whole conversation is Trash/Spam/Junk
         // (e.g. viewing the Junk folder) — keep those copies rather than
         // collapsing the conversation to nothing. "No message", not "no row":
@@ -1061,10 +619,11 @@ export const createEmailsSlice: SliceCreator<EmailsSlice> = (set, get) => ({
           threadAccountId: accountId ?? get().activeAccountId ?? null,
           ...(get().pendingThreadEmailIds.length > 0 ? { pendingThreadEmailIds: [] } : {}),
         });
+        get().noteReturnedMailOpened(threadEmails.filter((e) => hasTag(e.tags, WAS_SNOOZED_TAG)).map((e) => e.id));
       }
     } catch (error) {
       if (seq !== threadLoadSeq) return;
-      log.error(`Failed to load thread ${threadId}: ${(error as Error)?.message ?? error}`);
+      log.error('Failed to load thread:', errorDiagnostic(error));
     } finally {
       // Only the latest load owns the spinner — a stale load resolving late
       // must not clear it while the current thread is still loading.
@@ -1078,17 +637,22 @@ export const createEmailsSlice: SliceCreator<EmailsSlice> = (set, get) => ({
   // 'new' event we resolve the arriving email's thread and, if it matches the
   // open one, queue it for the "new message" banner rather than injecting it
   // into what the user is mid-read on.
-  noteNewEmailForOpenThread: async (emailId) => {
+  noteNewEmailForOpenThread: async (emailId, accountId) => {
     if (!emailId) return;
     const { selectedEmailId, threadEmails, pendingThreadEmailIds } = get();
     const openThreadId = threadEmails[0]?.threadId;
     // No thread open, or already visible / already queued — nothing to do.
     if (!selectedEmailId || !openThreadId) return;
+    // A thread opened from All Inboxes can be another account's, and the same
+    // thread id is in both: only that account's own mail belongs in it.
+    const { threadAccountId, activeAccountId } = get();
+    const owner = accountId ?? activeAccountId;
+    if (threadAccountId && owner && threadAccountId !== owner) return;
     if (threadEmails.some((e) => e.id === emailId)) return;
     if (pendingThreadEmailIds.includes(emailId)) return;
 
     try {
-      const result = await window.electronAPI.emails.get(emailId);
+      const result = await window.electronAPI.emails.get(emailId, accountId);
       if (!result.success || !result.data) return;
       const arrived = result.data as EmailRecord;
       if (arrived.threadId !== openThreadId) return;
@@ -1102,12 +666,12 @@ export const createEmailsSlice: SliceCreator<EmailsSlice> = (set, get) => ({
       // Re-check after the async gap: the user may have navigated to another
       // thread, or the message may have been folded in by a concurrent load.
       const s = get();
-      if (s.threadEmails[0]?.threadId !== openThreadId) return;
+      if (s.threadEmails[0]?.threadId !== openThreadId || s.threadAccountId !== threadAccountId) return;
       if (s.threadEmails.some((e) => e.id === emailId)) return;
       if (s.pendingThreadEmailIds.includes(emailId)) return;
       set({ pendingThreadEmailIds: [...s.pendingThreadEmailIds, emailId] });
     } catch (error) {
-      log.warn(`noteNewEmailForOpenThread failed for ${emailId}: ${(error as Error)?.message ?? error}`);
+      log.warn(`noteNewEmailForOpenThread failed for ${emailId}`, errorDiagnostic(error));
     }
   },
 
@@ -1119,7 +683,8 @@ export const createEmailsSlice: SliceCreator<EmailsSlice> = (set, get) => ({
       set({ pendingThreadEmailIds: [] });
       return;
     }
-    await get().loadThread(openThreadId);
+    // Quiet: the reader may be writing an answer below the conversation.
+    await get().loadThread(openThreadId, { quiet: true });
   },
 
   // "Ignore" on the banner: drop the queue without loading. The messages are
@@ -1128,260 +693,32 @@ export const createEmailsSlice: SliceCreator<EmailsSlice> = (set, get) => ({
     if (get().pendingThreadEmailIds.length > 0) set({ pendingThreadEmailIds: [] });
   },
 
-  loadAllEmails: async () => {
-    console.log(`[View] Selected: All Mail (virtual-all, inboxType=${get().inboxType})`);
-    set({
-      loadingEmails: true,
-      emails: [],
-      selectedEmailId: null,
-      highlightedEmailId: null,
-      selectedVirtualFolder: 'virtual-all',
-      viewingSnoozed: false,
-      viewingAICategory: null,
-      selectedFolderId: null,
-      sectionData: {},
-      searchQuery: '', searchResults: [], searchInterpretation: null,
-      activeInboxFilter: null, activeInboxFilterLabel: null,
-      // Leaving a section full-page view — clear it so the paginator doesn't
-      // keep the section's page size / branch.
-      viewingSection: null, viewingSectionLabel: null, viewingSectionPageSize: SECTION_FULL_PAGE_SIZE,
-      emailsPage: 0, emailsTotal: 0,
-    });
-
-    const { inboxType, inboxSections } = get();
-    if (inboxType !== 'default' && inboxSections.length > 0) {
-      // Section-based loading for "All Mail" (no folderPath constraint)
-      await get().loadAllSections();
-      return;
-    }
-
-    // Bail if the user navigated away while this was in flight
-    const isStale = () => get().selectedVirtualFolder !== 'virtual-all' || !!get().viewingAICategory;
-    try {
-      const PAGE_SIZE = getPageSizeForView({ virtualFolder: 'virtual-all' }); // the fixed 100
-      // List and its "of N" together: one round trip each, so the header reads
-      // "1-100 of 1,718" from the first paint instead of a bare "1-100".
-      const [result, total] = await Promise.all([
-        window.electronAPI.emails.getAll(PAGE_SIZE, 0),
-        fetchVirtualFolderTotal('virtual-all'),
-      ]);
-      if (isStale()) return;
-      if (result.success && result.data) {
-        // CONVERSATIONS, not messages: getAll pages by thread and hands back every
-        // message of the threads on this page, so counting rows here would make the
-        // offset and "has more" run ahead of the list by however many replies the
-        // page happened to contain.
-        const rows = threadRowCount(result.data);
-        set({ emails: result.data, loadingEmails: false, emailsPage: 0, emailsOffset: rows, emailsTotal: total, hasMoreEmails: total > 0 ? rows < total : rows >= PAGE_SIZE });
-      } else {
-        console.error('[Store] Failed to load all emails:', result.error);
-        set({ loadingEmails: false });
-      }
-    } catch (error) {
-      console.error('[Store] Error loading all emails:', error);
-      set({ loadingEmails: false });
-    }
-  },
-
-  loadImportantEmails: async () => {
-    console.log('[View] Selected: Important (virtual-important)');
-    set({
-      loadingEmails: true,
-      emails: [],
-      selectedEmailId: null,
-      highlightedEmailId: null,
-      selectedVirtualFolder: 'virtual-important',
-      viewingSnoozed: false,
-      viewingAICategory: null,
-      selectedFolderId: null,
-      searchQuery: '', searchResults: [], searchInterpretation: null,
-      viewingSection: null, viewingSectionLabel: null, viewingSectionPageSize: SECTION_FULL_PAGE_SIZE,
-      emailsPage: 0, emailsTotal: 0,
-    });
-    const isStale = () => get().selectedVirtualFolder !== 'virtual-important' || !!get().viewingAICategory;
-    try {
-      const PAGE_SIZE = getPageSizeForView({ virtualFolder: 'virtual-important' });
-      const [result, total] = await Promise.all([
-        window.electronAPI.emails.getImportant(PAGE_SIZE, 0),
-        fetchVirtualFolderTotal('virtual-important'),
-      ]);
-      if (isStale()) return;
-      if (result.success && result.data) {
-        // Thread-grained view: the repository paged by CONVERSATION and `total`
-        // counts conversations, so the offset and the "is there more" test must
-        // be in rows too — the message count is larger and would claim a full page.
-        const rows = threadRowCount(result.data);
-        set({ emails: result.data, loadingEmails: false, emailsPage: 0, emailsOffset: rows, emailsTotal: total, hasMoreEmails: total > 0 ? rows < total : rows >= PAGE_SIZE });
-      } else {
-        console.error('[Store] Failed to load important emails:', result.error);
-        set({ loadingEmails: false });
-      }
-    } catch (error) {
-      console.error('[Store] Error loading important emails:', error);
-      set({ loadingEmails: false });
-    }
-  },
-
-  loadStarredEmails: async () => {
-    console.log('[View] Selected: Starred (virtual-starred)');
-    set({
-      loadingEmails: true,
-      emails: [],
-      selectedEmailId: null,
-      highlightedEmailId: null,
-      selectedVirtualFolder: 'virtual-starred',
-      viewingSnoozed: false,
-      viewingAICategory: null,
-      selectedFolderId: null,
-      searchQuery: '', searchResults: [], searchInterpretation: null,
-      viewingSection: null, viewingSectionLabel: null, viewingSectionPageSize: SECTION_FULL_PAGE_SIZE,
-      emailsPage: 0, emailsTotal: 0,
-    });
-    const isStale = () => get().selectedVirtualFolder !== 'virtual-starred' || !!get().viewingAICategory;
-    try {
-      const PAGE_SIZE = getPageSizeForView({ virtualFolder: 'virtual-starred' });
-      const [result, total] = await Promise.all([
-        window.electronAPI.emails.getStarred(PAGE_SIZE, 0),
-        fetchVirtualFolderTotal('virtual-starred'),
-      ]);
-      if (isStale()) return;
-      if (result.success && result.data) {
-        // Thread-grained view: the repository paged by CONVERSATION and `total`
-        // counts conversations, so the offset and the "is there more" test must
-        // be in rows too — the message count is larger and would claim a full page.
-        const rows = threadRowCount(result.data);
-        set({ emails: result.data, loadingEmails: false, emailsPage: 0, emailsOffset: rows, emailsTotal: total, hasMoreEmails: total > 0 ? rows < total : rows >= PAGE_SIZE });
-      } else {
-        console.error('[Store] Failed to load starred emails:', result.error);
-        set({ loadingEmails: false });
-      }
-    } catch (error) {
-      console.error('[Store] Error loading starred emails:', error);
-      set({ loadingEmails: false });
-    }
-  },
+  // All Email is always one list, whatever the inbox type: the sections, and what
+  // is unread in them, are asked of an INBOX.
+  loadAllEmails: () => openVirtualList(get, set, 'virtual-all'),
+  loadImportantEmails: () => openVirtualList(get, set, 'virtual-important'),
+  loadStarredEmails: () => openVirtualList(get, set, 'virtual-starred'),
 
   refreshVirtualFolder: async (type) => {
-    // ONE page size per view — the same value the Paginator and goToEmailPage
-    // use — so a refresh replaces exactly one page, never a mismatched size that
-    // makes next/prev overlap. "All Email" and "All Inboxes" are the fixed-100
-    // firehose views.
-    const PAGE_SIZE = getPageSizeForView({
-      virtualFolder: type === 'all' ? 'virtual-all' : type === 'unified' ? 'virtual-unified' : `virtual-${type}`,
-    });
-    // Refresh the page the user is ON, not page 0. A background refresh that
-    // re-read the first page while they were on page 4 used to splice page 1's
-    // mail into page 4's list and grow it past the window ("1-111 of ...").
-    const page = get().emailsPage;
-    const offset = page * PAGE_SIZE;
-    // A folder switch clears the virtual selection before its own list loads.
-    // Ignore an older virtual response or it can paint Inbox rows under Trash.
-    const expectedVirtualFolder = `virtual-${type}`;
-    const isStale = () => get().selectedVirtualFolder !== expectedVirtualFolder
-      || !!get().viewingAICategory || get().emailsPage !== page;
-    try {
-      let result;
-      if (type === 'unified') {
-        // Merged INBOX across opted-in accounts. Rows arrive tagged with
-        // accountId (for the color dot) and sorted newest-first by the main
-        // process. Reads each account's local DB — no network wait.
-        const accountIds = get().accounts
-          .filter((a) => a.includeInUnified !== false)
-          .map((a) => a.id);
-        const res = await window.electronAPI.accounts.unifiedInbox({ accountIds, limit: PAGE_SIZE, offset });
-        if (isStale()) return;
-        if (res?.success && res.data) {
-          const merged = res.data.emails as any[];
-          set({ emails: merged, hasMoreEmails: res.data.hasMore, emailsOffset: offset + threadRowCount(merged), emailsTotal: res.data.total ?? 0 });
-          // Rows synced header-only (e.g. just arrived via IDLE) have no preview
-          // snippet. Fetch their bodies — fetchEmailBody routes to each row's OWN
-          // account (via the accountId tag), so it works across accounts.
-          const missing = merged.filter((e) => !((e.cleanBody as string) || '').trim());
-          if (missing.length > 0) {
-            // Clear any prior "failed" marks first: a body fetch that failed once
-            // (e.g. that account's IMAP wasn't connected yet) would otherwise be
-            // skipped forever, leaving the snippet permanently blank. Retrying is
-            // safe — fetchEmailBody no-ops once the body is present.
-            const failed = new Set(get().failedBodies);
-            missing.forEach((e) => failed.delete(e.id));
-            set({ failedBodies: failed });
-            missing.slice(0, 30).forEach((e) => { void get().fetchEmailBody(e.id); });
-          }
-        }
-        return;
-      }
-      if (type === 'all') {
-        result = await window.electronAPI.emails.getAll(PAGE_SIZE, offset);
-      } else if (type === 'starred') {
-        result = await window.electronAPI.emails.getStarred(PAGE_SIZE, offset);
-      } else if (type === 'important') {
-        result = await window.electronAPI.emails.getImportant(PAGE_SIZE, offset);
-      } else if (type === 'snoozed') {
-        // Emails, not snooze records: this shares the merge/cap path below with
-        // every other virtual folder, and that path renders rows. (Reached only
-        // via a 'virtual-snoozed' selection; the Snoozed view itself flags
-        // `viewingSnoozed` and reloads through loadSnoozedEmails.)
-        result = await window.electronAPI.snooze.listEmails({ limit: PAGE_SIZE, offset });
-      }
-      if (isStale()) return;
-      if (result?.success && result.data) {
-        // Merge instead of replace to avoid flicker, but CAP to the page window:
-        // a refresh must never leave more rows on screen than the page holds.
-        const freshEmails = result.data as any[];
-        // Starred/Important pages hold PAGE_SIZE CONVERSATIONS, not messages —
-        // cap and measure in the same unit the fetch used, or the merge lops off
-        // the tail of a thread and "of N" disagrees with the rows again.
-        const threadPaged = isThreadPagedView({ virtualFolder: `virtual-${type}` });
-        const merge = mergePageWindow(
-          get().emails as any[], freshEmails, PAGE_SIZE, undefined,
-          threadPaged ? (row: any) => threadRowKey(row) : undefined,
-        );
-        const total = await fetchVirtualFolderTotal(`virtual-${type}`);
-        if (isStale()) return;
-        const mergedRows = threadPaged ? threadRowCount(merge.emails as any[]) : merge.emails.length;
-        const freshRows = threadPaged ? threadRowCount(freshEmails) : freshEmails.length;
-        set({
-          emails: merge.changed ? merge.emails : get().emails,
-          hasMoreEmails: total > 0 ? offset + mergedRows < total : freshRows >= PAGE_SIZE,
-          ...(total > 0 ? { emailsTotal: total } : {}),
-        });
-      }
-    } catch (error) {
-      console.error(`[Store] Error refreshing virtual folder ${type}:`, error);
-    }
+    if (get().selectedVirtualFolder === `virtual-${type}`) await refreshListView(get, set);
   },
 
   clearVirtualFolder: () => set({ selectedVirtualFolder: null }),
 
   selectUnifiedInbox: () => {
-    // Switch to the merged "All Inboxes" view. Reset every other view selector
-    // so it renders as a flat, cross-account list (refreshView treats any
-    // non-'all' virtual folder as flat) and the previous view's mail is cleared.
-    set({
-      selectedVirtualFolder: 'virtual-unified',
-      selectedFolderId: null,
-      selectedEmailId: null,
-      highlightedEmailId: null,
-      viewingSnoozed: false,
-      viewingAICategory: null,
-      searchQuery: '',
-      searchResults: [],
-      searchInterpretation: null,
-      // Leaving a section full-page view — clear it so the unified paginator
-      // uses the unified page size, not the stale section's (the 1–20 that then
-      // jumped to 50 when navigating).
-      viewingSection: null, viewingSectionLabel: null, viewingSectionPageSize: SECTION_FULL_PAGE_SIZE,
-      emails: [],
-      emailsOffset: 0,
-      emailsPage: 0,
-      emailsTotal: 0,
-      hasMoreEmails: false,
-      // Show the spinner during the async merge instead of a flash of "No emails
-      // in this folder" (unified is a flat list, so the empty `emails` above
-      // would otherwise trip the empty-state until refreshVirtualFolder fills it).
-      loadingEmails: true,
-    });
-    get().refreshVirtualFolder('unified').finally(() => set({ loadingEmails: false }));
+    // Inbox over every account shown in All Inboxes: the same sections, order and
+    // paging as one account's Inbox, read for another scope (inbox-scope.ts).
+    // Chosen again while it is on screen, it stays as it is, as a folder does.
+    const view = { selectedVirtualFolder: ALL_INBOXES, selectedFolderId: null };
+    if (isViewOpen(get(), view)) {
+      void showSectionsFromStart(get, set);
+      return;
+    }
+    clearCategoryBadgeCache();
+    const next = { ...NOTHING_OVER_THE_LIST, ...view };
+    // The sections of one account's Inbox are never shown as those of all.
+    set({ ...next, ...keptSectionsPatch(get(), next) });
+    void openListView(get, set);
   },
 
   refreshUnreadSummary: async () => {
@@ -1395,32 +732,29 @@ export const createEmailsSlice: SliceCreator<EmailsSlice> = (set, get) => ({
         set({ accountUnread: map });
       }
     } catch (error) {
-      console.error('[Store] Failed to refresh unread summary:', error);
+      log.error('Failed to refresh unread summary:', errorDiagnostic(error));
     }
   },
 
+  noteBackgroundRefusal: (accountId, code) => markBackgroundAccount(set, get, accountId, code),
+
   runBackgroundSyncCycle: async () => {
     /**
-     * Mark or unmark an account from its background sync's result: a refusal
-     * made before any credential was sent (CASA M-5 / 4.1.2) marks it with why,
-     * any other attempt that ran unmarks it (it connected, or now fails for
-     * another reason), and a skipped one (asleep, backing off, on screen)
-     * changes nothing. Without the mark, an account set to None for a remote
-     * server just stopped receiving mail, its badge frozen, with nothing on
-     * screen saying why until the user switched to it. An account the user
-     * switched to while its sync ran is left alone: its own connect speaks
-     * for it now (followActiveAccount dropped its mark).
+     * Mark or unmark an account from its background sync's result: a refusal —
+     * made before any credential was sent (CASA M-5 / 4.1.2), or the server not
+     * accepting the sign-in — marks it with why, any other attempt that ran
+     * unmarks it (it connected, or now fails for another reason), and a skipped
+     * one (asleep, backing off, on screen) changes nothing. Without the mark, an
+     * account set to None for a remote server, or one whose password was changed
+     * elsewhere, just stopped receiving mail, its badge frozen, with nothing on
+     * screen saying why until the user switched to it. A failure that is no
+     * verdict on the password (the network is down) leaves a rejected one marked.
      */
-    const markBackgroundSecurity = (accountId: string, res: Awaited<ReturnType<typeof window.electronAPI.accounts.backgroundSync>> | undefined) => {
-      if (accountId === get().activeAccountId) return;
-      const marks = get().backgroundSecurityRefusals ?? {};
-      if (res && !res.success && isSecurityRefusal(res.code)) {
-        if (marks[accountId] !== res.code) set({ backgroundSecurityRefusals: { ...marks, [accountId]: res.code } });
-        return;
-      }
-      if (!res || res.data?.skipped || !(accountId in marks)) return;
-      const { [accountId]: _cleared, ...rest } = marks;
-      set({ backgroundSecurityRefusals: rest });
+    const markFromResult = (accountId: string, res: Awaited<ReturnType<typeof window.electronAPI.accounts.backgroundSync>> | undefined) => {
+      if (!res || res.data?.skipped) return;
+      if (res.success) markBackgroundAccount(set, get, accountId, null);
+      else if (isBackgroundRefusal(res.code)) markBackgroundAccount(set, get, accountId, res.code);
+      else if (get().backgroundSecurityRefusals?.[accountId] !== FAILURE_CODES.AUTH_REFUSED) markBackgroundAccount(set, get, accountId, null);
     };
     if (bgSyncRunning) return; // don't overlap with a still-running cycle
     const { accounts, activeAccountId } = get();
@@ -1441,16 +775,16 @@ export const createEmailsSlice: SliceCreator<EmailsSlice> = (set, get) => ({
           if (res?.success && res.data) {
             set({ accountUnread: { ...get().accountUnread, [acct.id]: res.data.unread } });
           }
-          markBackgroundSecurity(acct.id, res);
+          markFromResult(acct.id, res);
         } catch (e) {
           log.warn('[TierB] backgroundSync failed for', accountLogLabel(acct.id), errorDiagnostic(e));
         }
       }
       // If the merged view is open, refresh it so newly-synced mail appears.
-      if (get().selectedVirtualFolder === 'virtual-unified') {
+      if (get().selectedVirtualFolder === ALL_INBOXES) {
         const category = get().viewingAICategory;
         if (category) await get().loadAICategoryEmails(category);
-        else await get().refreshVirtualFolder('unified');
+        else await get().refreshInboxView();
       }
       // Recompute every account's unread badge from LOCAL folder counts (no IMAP
       // needed, so it's accurate even when an account's background IMAP sync
@@ -1464,37 +798,11 @@ export const createEmailsSlice: SliceCreator<EmailsSlice> = (set, get) => ({
   },
 
   loadSnoozedEmails: async () => {
-    console.log('[View] Selected: Snoozed');
-    set({ loadingEmails: true, emails: [], selectedEmailId: null, highlightedEmailId: null, viewingSnoozed: true, selectedFolderId: null, selectedVirtualFolder: null, viewingAICategory: null, sectionData: {}, searchQuery: '', searchResults: [], searchInterpretation: null, viewingSection: null, viewingSectionLabel: null, viewingSectionPageSize: SECTION_FULL_PAGE_SIZE, emailsPage: 0, emailsTotal: 0 });
-    try {
-      // One page of CONVERSATIONS with their snoozed messages, in one call. This
-      // used to list snooze RECORDS and then fetch each message back over its own
-      // IPC round trip, on a view that took the storage layer's accidental
-      // 100-message default and still claimed to be showing everything.
-      const PAGE_SIZE = getPageSizeForState(get());
-      const [result, total] = await Promise.all([
-        window.electronAPI.snooze.listEmails({ limit: PAGE_SIZE, offset: 0 }),
-        fetchVirtualFolderTotal('virtual-snoozed'),
-      ]);
-      if (result.success && result.data) {
-        const emails = result.data as any[];
-        // CONVERSATIONS on both sides: the list collapses each thread to one row
-        // and getSnoozedCount counts threads under the same predicate, so the
-        // offset, "has more" and "of N" are all in the unit the rows are in.
-        const rows = threadRowCount(emails);
-        set({
-          emails,
-          emailsPage: 0,
-          emailsOffset: rows,
-          emailsTotal: total,
-          hasMoreEmails: total > 0 ? rows < total : rows >= PAGE_SIZE,
-        });
-      }
-    } catch (error) {
-      console.error('Failed to load snoozed emails:', error);
-    } finally {
-      set({ loadingEmails: false });
-    }
+    log.info('[View] Selected: Snoozed');
+    // Before the view changes: it lists the accounts of the one it is opened from.
+    const snoozedInAllInboxes = snoozedAccountIds(get()) !== null;
+    set({ ...NOTHING_OVER_THE_LIST, viewingSnoozed: true, snoozedInAllInboxes, selectedFolderId: null, selectedVirtualFolder: null, emails: [] });
+    await openListView(get, set);
   },
 
   clearSnoozedView: () => set({ viewingSnoozed: false }),
@@ -1505,7 +813,7 @@ export const createEmailsSlice: SliceCreator<EmailsSlice> = (set, get) => ({
   showOutbox: () => set({
     selectedVirtualFolder: 'virtual-outbox',
     selectedFolderId: null,
-    selectedEmailId: null,
+    selectedEmailId: null, viewAccountId: null,
     highlightedEmailId: null,
     viewingSnoozed: false,
     viewingAICategory: null,
@@ -1519,7 +827,7 @@ export const createEmailsSlice: SliceCreator<EmailsSlice> = (set, get) => ({
   showFollowUps: () => set({
     selectedVirtualFolder: 'virtual-follow-ups',
     selectedFolderId: null,
-    selectedEmailId: null,
+    selectedEmailId: null, viewAccountId: null,
     highlightedEmailId: null,
     viewingSnoozed: false,
     viewingAICategory: null,
@@ -1552,445 +860,113 @@ export const createEmailsSlice: SliceCreator<EmailsSlice> = (set, get) => ({
       const res = await window.electronAPI.labels.list();
       if (res.success && res.data) set({ labels: res.data });
     } catch (err) {
-      console.error('[Store] loadLabels failed:', err);
+      log.error('loadLabels failed:', errorDiagnostic(err));
     }
   },
 
   // Toggle a label on an email: optimistically patch the tag across every view
-  // (flat list, thread, search, and sectionData) then persist via IPC.
+  // (flat list, thread, search, and sectionData) then persist via IPC. What
+  // main did not do is taken back on screen, and it says why.
   setEmailLabel: async (emailId, label, on) => {
     const name = label.trim();
     if (!name) return;
-    const patchTags = (t?: string | null): string => {
-      const tags = t || '||';
-      const has = tags.includes('|' + name + '|');
-      if (on && !has) {
-        const l = tags.split('|').filter(Boolean);
-        l.push(name);
-        return '|' + l.join('|') + '|';
-      }
-      if (!on && has) {
-        const l = tags.split('|').filter((x) => x && x !== name);
-        return l.length ? '|' + l.join('|') + '|' : '||';
-      }
-      return tags;
-    };
-    const st = get();
-    const upd = (arr: any[]) => arr.map((e) => (e.id === emailId ? { ...e, tags: patchTags(e.tags) } : e));
-    const patch: any = {
-      emails: upd(st.emails),
-      threadEmails: upd(st.threadEmails),
-      searchResults: upd(st.searchResults),
-    };
-    const sd = st.sectionData || {};
-    let nextSd: any = null;
-    for (const [sid, b] of Object.entries(sd)) {
-      const bucket = b as any;
-      if (!bucket?.emails?.some((e: any) => e.id === emailId)) continue;
-      if (!nextSd) nextSd = { ...sd };
-      const ne = bucket.emails.map((e: any) => (e.id === emailId ? { ...e, tags: patchTags(e.tags) } : e));
-      nextSd[sid] = { ...bucket, emails: ne, threads: buildThreads(ne) };
-    }
-    if (nextSd) patch.sectionData = nextSd;
-    set(patch);
-    try {
-      await window.electronAPI.labels.setOnEmail(emailId, name, on, get()._accountIdFor(emailId));
-    } catch (err) {
-      console.error('[Store] setEmailLabel failed:', err);
-    }
-  },
-
-  // Show all emails carrying a label (a tag). Reuses the generic tag query.
-  showLabel: (label) => {
-    const vf = `label:${label}`;
-    set({
-      selectedVirtualFolder: vf,
-      selectedFolderId: null,
-      selectedEmailId: null,
-      highlightedEmailId: null,
-      viewingSnoozed: false,
-      viewingAICategory: null,
-      searchQuery: '',
-      searchResults: [],
-      searchInterpretation: null,
-      sectionData: {},
-      emails: [],
-      loadingEmails: true,
-      viewingSection: null, viewingSectionLabel: null, viewingSectionPageSize: SECTION_FULL_PAGE_SIZE,
-      emailsPage: 0, emailsTotal: 0,
-    });
-    window.electronAPI.ai
-      .getByCategory(label, 500, 0)
-      .then((res: any) => {
-        if (get().selectedVirtualFolder !== vf) return; // superseded
-        set({ emails: res.success && res.data ? res.data : [], loadingEmails: false });
-      })
-      .catch(() => {
-        if (get().selectedVirtualFolder === vf) set({ loadingEmails: false });
+    let changed = false;
+    const patchTags = (put: boolean) => {
+      const patchRows = (rows: EmailRecord[]) => rows.map((row) => {
+        if (row.id !== emailId || hasTag(row.tags, name) === put) return row;
+        changed = true;
+        return { ...row, tags: put ? addTag(row.tags || '||', name) : removeTag(row.tags, name) };
       });
-  },
-
-  clearSectionData: () => set({ sectionData: {}, sectionLoading: new Set() }),
-
-  loadSectionEmails: async (sectionId, filter, folderPath?) => {
-    const viewKey = emailListViewKey(get());
-    const request = beginSectionRead(get, sectionId);
-    // Gmail "Show up to" — the home section preview shows the section's maxItems
-    // (5/10/25/50; default 25). Clicking the count opens the full paginated page.
-    const section = get().inboxSections.find((s) => s.id === sectionId);
-    const pageSize = section?.maxItems && section.maxItems > 0 ? section.maxItems : 25;
-    console.log(`[View] loadSectionEmails section=${sectionId}, filter=${filter}, folderPath=${folderPath ? folderLogLabel(folderPath) : 'all'}, pageSize=${pageSize}`);
-
-    // Mark section loading
-    const newLoading = new Set(get().sectionLoading);
-    newLoading.add(sectionId);
-    set({ sectionLoading: newLoading });
-
-    try {
-      const viewFilter = get().activeInboxFilter ?? undefined;
-      const [emailsResult, countsResult] = await Promise.all([
-        window.electronAPI.emails.listBySection(filter, pageSize, 0, folderPath, viewFilter),
-        window.electronAPI.emails.sectionCounts([filter], folderPath, viewFilter),
-      ]);
-
-      if (!request.isCurrent() || emailListViewKey(get()) !== viewKey) return;
-      const emails = emailsResult.success && emailsResult.data ? emailsResult.data : [];
-      const total = countsResult.success && countsResult.data ? (countsResult.data[filter] || 0) : 0;
-      const threads = buildThreads(emails);
-
-      const currentSectionData = get().sectionData;
-      const newSectionData = {
-        ...currentSectionData,
-        [sectionId]: {
-          emails,
-          threads,
-          offset: pageSize,
-          page: 0,
-          hasMore: threads.length >= pageSize && threads.length < total,
-          total,
-          loading: false,
-        },
-      };
-      set(sectionRowsPatch(get().viewingSection, newSectionData));
-    } catch (error) {
-      console.error(`[Store] Failed to load section ${sectionId}:`, error);
-    } finally {
-      if (request.finish()) {
-        const updatedLoading = new Set(get().sectionLoading);
-        updatedLoading.delete(sectionId);
-        set({ sectionLoading: updatedLoading });
-      }
-    }
-  },
-
-  loadMoreSectionEmails: async (sectionId, filter, folderPath?) => {
-    const currentSection = get().sectionData[sectionId];
-    if (!currentSection || currentSection.loading) return;
-
-    // Mark section loading
-    const currentSectionData = get().sectionData;
-    set({
-      sectionData: {
-        ...currentSectionData,
-        [sectionId]: { ...currentSection, loading: true },
-      },
-    });
-
-    try {
-      // offset is thread-based (current thread count = offset into thread list)
-      const result = await window.electronAPI.emails.listBySection(
-        filter, LOAD_MORE_SIZE, currentSection.offset, folderPath, get().activeInboxFilter ?? undefined
-      );
-
-      if (result.success && result.data && result.data.length > 0) {
-        const existingIds = new Set(currentSection.emails.map(e => e.id));
-        const newEmails = result.data.filter((e: any) => !existingIds.has(e.id));
-        const allEmails = [...currentSection.emails, ...newEmails];
-        const threads = buildThreads(allEmails);
-        const newOffset = currentSection.offset + LOAD_MORE_SIZE;
-
-        const latestSectionData = get().sectionData;
-        const newSectionData = {
-          ...latestSectionData,
-          [sectionId]: {
-            emails: allEmails,
-            threads,
-            offset: newOffset,
-            hasMore: threads.length < currentSection.total,
-            total: currentSection.total,
-            loading: false,
-          },
-        };
-        set(sectionRowsPatch(get().viewingSection, newSectionData));
-      } else {
-        const latestSectionData = get().sectionData;
-        const newSectionData = {
-          ...latestSectionData,
-          [sectionId]: { ...currentSection, hasMore: false, loading: false },
-        };
-        set(sectionRowsPatch(get().viewingSection, newSectionData));
-      }
-    } catch (error) {
-      console.error(`[Store] Failed to load more for section ${sectionId}:`, error);
-      const latestSectionData = get().sectionData;
-      const newSectionData = {
-        ...latestSectionData,
-        [sectionId]: { ...currentSection, loading: false },
-      };
-      set(sectionRowsPatch(get().viewingSection, newSectionData));
-    }
-  },
-
-  /**
-   * Gmail-style discrete pagination for ONE section: jump to `page` (0-based) and
-   * REPLACE that section's rows with just that page — never append. Generic per
-   * (sectionId, filter), so it works for every inbox-type config (unread /
-   * everything, important / starred / everything, custom). `total` is the
-   * section's real COUNT (sectionCounts), so "X–Y of Z" and prev/next stay honest.
-   */
-  goToSectionPage: async (sectionId, filter, page, folderPath?) => {
-    const cur = get().sectionData[sectionId];
-    if (page < 0 || cur?.loading) return;
-    const viewKey = emailListViewKey(get());
-    const request = beginSectionRead(get, sectionId);
-    const pageSize = getEmailsPerPage();
-    const offset = page * pageSize;
-    // Mark loading (preserve current rows so the list doesn't flash empty).
-    set({ sectionData: { ...get().sectionData, [sectionId]: { ...(cur || { emails: [], threads: [] }), loading: true } } });
-    try {
-      const viewFilter = get().activeInboxFilter ?? undefined;
-      const [emailsResult, countsResult] = await Promise.all([
-        window.electronAPI.emails.listBySection(filter, pageSize, offset, folderPath, viewFilter),
-        window.electronAPI.emails.sectionCounts([filter], folderPath, viewFilter),
-      ]);
-      if (!request.isCurrent() || emailListViewKey(get()) !== viewKey) return;
-      const emails = emailsResult.success && emailsResult.data ? emailsResult.data : [];
-      const total = countsResult.success && countsResult.data ? (countsResult.data[filter] || 0) : (cur?.total || 0);
-      const threads = buildThreads(emails);
-      const newSectionData = {
-        ...get().sectionData,
-        [sectionId]: {
-          emails,
-          threads,
-          offset,
-          page,
-          total,
-          loading: false,
-          hasMore: offset + threads.length < total,
-        },
-      };
-      set(sectionRowsPatch(get().viewingSection, newSectionData));
-    } catch (error) {
-      console.error(`[Store] goToSectionPage ${sectionId} failed:`, error);
-    } finally {
-      if (request.finish()) {
-        const latest = get().sectionData;
-        if (latest[sectionId]?.loading) {
-          set({ sectionData: { ...latest, [sectionId]: { ...latest[sectionId], loading: false } } });
-        }
-      }
-    }
-  },
-
-  loadAllSections: async (folderPath?) => {
-    const { inboxType, inboxSections } = get();
-    if (inboxType === 'default' || inboxSections.length === 0) return;
-
-    // Latest-request-wins: a newer reload of the same view must not be clobbered
-    // by an older one that resolves later (see sectionLoadSeq note above).
-    const mySeq = ++sectionLoadSeq;
-
-    // Rows in the 5s delete-undo window still exist in the DB — exclude them so
-    // a reload doesn't resurrect a row the user just deleted (ghost row).
-    const pendingDeleteIds = new Set(get().pendingDeletes.map((p) => p.emailId));
-
-    // Active quick-filter (unread/read/starred/attachment/unlabelled) narrows
-    // every section query without leaving the sectioned layout.
-    const viewFilter = get().activeInboxFilter ?? undefined;
-
-    // Capture view identity so a stale load can't overwrite a view the user
-    // switched to while the section queries were in flight
-    const entryFolderId = get().selectedFolderId;
-    const entryVirtual = get().selectedVirtualFolder;
-    const isStale = () => {
-      const s = get();
-      return s.selectedFolderId !== entryFolderId || s.selectedVirtualFolder !== entryVirtual
-        || s.viewingSnoozed || !!s.viewingAICategory;
+      const { emails, threadEmails, searchResults, sectionData } = get();
+      set({
+        emails: patchRows(emails),
+        threadEmails: patchRows(threadEmails),
+        searchResults: patchRows(searchResults),
+        sectionData: Object.fromEntries(Object.entries(sectionData ?? {}).map(([id, section]) => {
+          if (!section?.emails?.some((row) => row.id === emailId)) return [id, section];
+          const rows = patchRows(section.emails);
+          return [id, { ...section, emails: rows, threads: buildThreads(rows) }];
+        })),
+      });
     };
-
-    // Only show loading spinner if this is the first load (no existing data)
-    const hasExistingData = Object.keys(get().sectionData).length > 0;
-    if (!hasExistingData) {
-      set({ sectionData: {}, loadingEmails: true });
-    }
-
-    const sectionsToLoad = inboxSections.filter(s => s.filter !== 'none');
-
-    const currentSectionData = get().sectionData;
-
-    // Fetch all sections in parallel, then batch into a single set() to avoid flicker
-    const results = await Promise.all(
-      sectionsToLoad.map(async (section) => {
-        const dbFilter = getDbFilter(section, inboxType);
-        // If the user has scrolled and paginated this section, we must fetch up to their current offset
-        // so that an IMAP sync does not abruptly truncate their view back down to page 1.
-        const existingData = currentSectionData[section.id];
-        // Home preview size = the section's "Show up to" maxItems (default 25),
-        // matching Gmail; if the user has paginated, keep their current offset.
-        const previewSize = section.maxItems && section.maxItems > 0 ? section.maxItems : 25;
-        // Preserve the user's paginated depth so a background sync doesn't snap
-        // the list back to page 1 — but CAP it, so a deeply-paginated section
-        // can't make every sync tick re-fetch + re-buildThreads its whole grown
-        // set (the "lags every few seconds" beachball). See computeSectionFetchLimit.
-        const fetchLimit = computeSectionFetchLimit(existingData?.offset, previewSize);
-
-        try {
-          const [emailsResult, countsResult] = await Promise.all([
-            window.electronAPI.emails.listBySection(dbFilter, fetchLimit, 0, folderPath, viewFilter),
-            window.electronAPI.emails.sectionCounts([dbFilter], folderPath, viewFilter),
-          ]);
-
-          const rawEmails = emailsResult.success && emailsResult.data ? emailsResult.data : [];
-          const emails = pendingDeleteIds.size > 0
-            ? rawEmails.filter((e: any) => !pendingDeleteIds.has(e.id))
-            : rawEmails;
-          const total = countsResult.success && countsResult.data ? (countsResult.data[dbFilter] || 0) : 0;
-          const threads = buildThreads(emails);
-
-          return {
-            sectionId: section.id,
-            data: {
-              emails,
-              threads,
-              offset: fetchLimit,
-              hasMore: threads.length >= fetchLimit && threads.length < total,
-              total,
-              loading: false
-            },
-          };
-        } catch (error) {
-          console.error(`[Store] Failed to load section ${section.id}:`, error);
-          return {
-            sectionId: section.id,
-            data: { emails: [], threads: [], offset: existingData?.offset || 0, hasMore: false, total: 0, loading: false },
-          };
-        }
-      })
-    );
-
-    // Single set() call with all section data — no flicker
-    const newSectionData: Record<string, any> = {};
-    for (const r of results) {
-      newSectionData[r.sectionId] = r.data;
-    }
-
-    // Bail if the view changed OR a newer loadAllSections started while our
-    // queries were in flight — otherwise this (now-stale) snapshot would
-    // overwrite the fresher one.
-    if (isStale() || mySeq !== sectionLoadSeq) return;
-
-    // No-op guard: a background reload (IMAP sync / IDLE flush / AI-complete)
-    // fires every few seconds, but most ticks bring NO change to the visible
-    // section rows. Running set() anyway rebuilds every thread object (fresh
-    // identities) and re-renders every row — the "lags every few seconds"
-    // beachball. Skip the set() when the fetched rows + header counts render
-    // identically to what's already shown. sectionDataUnchanged is conservative
-    // (id/updatedAt/date/tags/flags/subject/snippet + total/hasMore/loading), so
-    // it can only ever FAIL to skip — never skip a render the user needed to see.
-    const currentSnapshot = get().sectionData;
-    const nextRows = sectionRowsPatch(get().viewingSection, newSectionData);
-    // ...and only while the flat pool still matches those rows. `emails` is
-    // DERIVED from sectionData but kept in its own slot, and selectFolder
-    // clears it to [] while deliberately KEEPING sectionData cached (see its
-    // note). So "the sections render identically" does NOT imply "the pool
-    // survived": re-selecting INBOX with a message open left every row on
-    // screen unclickable, because selectEmail resolves the clicked id out of
-    // `emails`, found nothing, never loaded the thread — and the reading pane
-    // sat on "Select an email to read" until the sections happened to change.
-    // Only asked when the pool is ours to write: while drilled into a section
-    // `emails` belongs to that section's page, so sectionRowsPatch leaves it out
-    // and there is nothing here to compare.
-    const poolMatchesSections =
-      nextRows.emails === undefined || get().emails.length === nextRows.emails.length;
-    if (
-      Object.keys(currentSnapshot).length > 0
-      && sectionDataUnchanged(currentSnapshot, newSectionData)
-      && poolMatchesSections
-    ) {
-      if (import.meta.env.DEV) console.log('[Store] loadAllSections: no visible change — skipped re-render');
-      // Clear the first-load spinner if it somehow remained on.
-      if (get().loadingEmails) set({ loadingEmails: false });
-      return;
-    }
-
-    set({ ...nextRows, loadingEmails: false });
+    const accountId = get()._accountIdFor(emailId);
+    patchTags(on);
+    const answer = await window.electronAPI.labels.setOnEmail(emailId, name, on, accountId).catch((error: unknown) => {
+      log.error('setEmailLabel failed:', errorDiagnostic(error));
+      return { success: false, error: undefined };
+    });
+    if (answer.success) return;
+    if (changed) patchTags(!on);
+    showActionNotice(answer.error || 'Could not change the label on this email.');
   },
+
+  saveLabel: async (id, updates) => {
+    const before = get().labels;
+    const answer = await window.electronAPI.labels.update(id, updates).catch((error: unknown) => {
+      log.warn('a label could not be saved:', errorDiagnostic(error));
+      return { success: false, error: undefined, notice: undefined };
+    });
+    await get().loadLabels();
+    if (!answer.success) return { success: false, error: answer.error || 'Could not save the label. Try again.' };
+
+    // Main renamed it on the mail, and the labels under it with it. The rows on
+    // screen, and the label that is open, follow. The old name stays on them
+    // here: it can be a folder's, too, and as a label it is not shown any more.
+    const after = new Map(get().labels.map((label) => [label.id, label.name]));
+    const renamed = before.flatMap((label) => {
+      const now = after.get(label.id);
+      return now && now !== label.name ? [{ label, name: label.name, now }] : [];
+    });
+    if (renamed.length === 0) return answer;
+    const { activeAccountId, emails, threadEmails, searchResults, sectionData, selectedVirtualFolder } = get();
+    const rename = (rows: EmailRecord[]) => rows.map((row) => {
+      if (row.accountId && row.accountId !== activeAccountId) return row;
+      const tags = renamed.reduce((list, { label, now }) => (isUnderLabel(list, label) ? addTag(list, now) : list), row.tags || '||');
+      return tags === row.tags ? row : { ...row, tags };
+    });
+    set({
+      emails: rename(emails), threadEmails: rename(threadEmails), searchResults: rename(searchResults),
+      sectionData: Object.fromEntries(Object.entries(sectionData).map(([key, section]) => {
+        const rows = rename(section.emails);
+        return [key, { ...section, emails: rows, threads: buildThreads(rows) }];
+      })),
+    });
+    const open = renamed.find(({ name }) => selectedVirtualFolder === `${LABEL_VIEW_PREFIX}${name}`);
+    if (open) get().showLabel(open.now);
+    return answer;
+  },
+
+  // Show all emails under a label, and as with a folder that is opened, look for
+  // mail that came into its folder on the server.
+  showLabel: (label) => {
+    void openVirtualList(get, set, `${LABEL_VIEW_PREFIX}${label}`);
+    void syncOpenedFolders(get, openLabelFolders(get()));
+  },
+
+  clearSectionData: () => set({ sectionData: {}, sectionScope: null, sectionLoading: new Set() }),
+
+  loadSectionEmails: (sectionId) => goToSectionPage(get, set, sectionId, 0),
+  loadMoreSectionEmails: (sectionId) => loadMoreSectionEmails(get, set, sectionId),
+  goToSectionPage: (sectionId, page) => goToSectionPage(get, set, sectionId, page),
+  loadAllSections: () => loadAllSections(get, set),
+  refreshInboxView: () => refreshListView(get, set),
 
   _reloadCurrentView: async () => {
     // Clear category badge cache so badges refresh with latest data
     clearCategoryBadgeCache();
-    // For AI category / virtual folder / snoozed / search views, sync MUST NOT
-    // inject fresh inbox emails into `emails` — those views are curated
-    // (Needs Response, Starred, virtual-all, etc.) and mixing in plain
-    // INBOX content during a background sync makes the user's filtered list
-    // suddenly show "all emails". selectedFolderId can still be set (it's
-    // preserved as the return target), so we need to check EVERY override.
-    const {
-      selectedFolderId,
-      viewingAICategory,
-      selectedVirtualFolder,
-      viewingSnoozed,
-      searchQuery,
-    } = get();
     // A search owns its own results and pagination, even when scoped to a
     // category. A category-only view, however, must re-read its CURRENT page:
     // background categorization already changed its badges, and leaving the
     // old rows in place showed Promotions mail under Needs Response.
+    const { viewingAICategory, searchQuery } = get();
     if (searchQuery) return;
-    if (viewingAICategory) {
-      await get().loadAICategoryEmails(viewingAICategory);
-      return;
-    }
-    if (selectedVirtualFolder || viewingSnoozed) {
-      // Curated view — leave `emails` alone. Realtime delete/flag events
-      // still update rows in place; the user can pull-to-refresh or leave
-      // and re-enter the view to see new items.
-      return;
-    }
-    // Sectioned INBOX renders from `sectionData`, NOT the flat `emails` array,
-    // so the flat merge below would update the wrong store slot and look like a
-    // no-op. Reload sections instead — otherwise a manual refresh / full sync
-    // bumps the counter (loadFolders) but leaves the Unread/Everything-else
-    // lists stale until a later realtime event happens to reload them.
-    const { inboxType, inboxSections, folders } = get();
-    if (selectedFolderId && inboxType !== 'default' && inboxSections.length > 0) {
-      const sel = folders?.find((f) => f.id === selectedFolderId);
-      if (sel?.path === 'INBOX') {
-        await get().loadAllSections('INBOX');
-        return;
-      }
-    }
-    if (selectedFolderId) {
-      try {
-        // The same window the view is paged to, at the same size — a fixed 100
-        // at offset 0 refreshed page 1 while the user read page 4 and stretched
-        // the page past its own size (the "1-100 of 1,718" label on 25 rows).
-        const pageSize = getPageSizeForState(get());
-        const result = await window.electronAPI.emails.list(
-          selectedFolderId,
-          pageSize,
-          get().emailsPage * pageSize,
-        );
-        if (result.success && result.data) {
-          const merge = mergePageWindow(get().emails as any[], result.data as any[], pageSize);
-          if (!merge.changed) return;
-          set({ emails: merge.emails });
-          // Intentionally do NOT touch emailsOffset or hasMoreEmails — the
-          // user's page position is preserved.
-        }
-      } catch (error) {
-        console.error('[Store] _reloadCurrentView merge failed:', error);
-      }
+    if (viewingAICategory) await get().loadAICategoryEmails(viewingAICategory);
+    // Every other list by its own query, so no other mail comes into it. The
+    // sections begin at their newest mail, unless a mail that was opened from a
+    // later page covers them.
+    else {
+      if (!get().selectedEmailId) set(sectionsFromStart(get()));
+      await get().refreshInboxView();
     }
   },
 
@@ -1998,11 +974,11 @@ export const createEmailsSlice: SliceCreator<EmailsSlice> = (set, get) => ({
     const { loadingBodies, failedBodies, emails, threadEmails, searchResults } = get();
 
     if (loadingBodies.has(emailId)) {
-      console.log('[Store] fetchEmailBody: already loading', emailId);
+      log.debug('fetchEmailBody: already loading', emailId);
       return;
     }
     if (failedBodies.has(emailId)) {
-      console.log('[Store] fetchEmailBody: previously failed, skipping', emailId);
+      log.debug('fetchEmailBody: previously failed, skipping', emailId);
       return;
     }
 
@@ -2014,11 +990,11 @@ export const createEmailsSlice: SliceCreator<EmailsSlice> = (set, get) => ({
     // whose attachment flag was incorrectly hardcoded to false.
     const needsAttachmentMeta = needsAttachmentMetadata(email);
     if (email?.rawBody && !needsAttachmentMeta) {
-      console.log('[Store] fetchEmailBody: body already exists', emailId);
+      log.debug('fetchEmailBody: body already exists', emailId);
       return;
     }
 
-    console.log('[Store] fetchEmailBody: fetching body for', emailId);
+    log.debug('fetchEmailBody: fetching body for', emailId);
 
     const newLoadingBodies = new Set(loadingBodies);
     newLoadingBodies.add(emailId);
@@ -2062,7 +1038,7 @@ export const createEmailsSlice: SliceCreator<EmailsSlice> = (set, get) => ({
 
         if (Object.keys(updates).length > 0) {
           set(updates);
-          console.log('[Store] fetchEmailBody: updated email with body', emailId);
+          log.debug('fetchEmailBody: updated email with body', emailId);
         }
       } else {
         // A body fetch can fail because the message was deleted OR MOVED on the
@@ -2093,7 +1069,7 @@ export const createEmailsSlice: SliceCreator<EmailsSlice> = (set, get) => ({
         if (looksGone && !retryable) {
           const folderId = get().selectedFolderId;
           const folderPath = folderId ? get().folders.find((f: any) => f.id === folderId)?.path : undefined;
-          get().syncEmails(folderPath ? { folders: [folderPath] } : undefined).catch(() => {});
+          get().syncEmails({ ...(folderPath ? { folders: [folderPath] } : {}), automatic: true }).catch(() => {});
         }
       }
     } catch (error) {
@@ -2113,104 +1089,43 @@ export const createEmailsSlice: SliceCreator<EmailsSlice> = (set, get) => ({
   fetchBodiesForVisibleEmails: async (emailIds) => {
     const { loadingBodies, failedBodies, emails, threadEmails, searchResults } = get();
 
+    const rowById = (emailId: string) => emails.find(e => e.id === emailId)
+      || threadEmails.find(e => e.id === emailId)
+      || searchResults.find(e => e.id === emailId);
     const emailsNeedingBodies = emailIds.filter(emailId => {
       if (loadingBodies.has(emailId)) return false;
       if (failedBodies.has(emailId)) return false;
-
-      const email = emails.find(e => e.id === emailId)
-        || threadEmails.find(e => e.id === emailId)
-        || searchResults.find(e => e.id === emailId);
-
-      return !email?.rawBody;
+      return !rowById(emailId)?.rawBody;
     });
 
     if (emailsNeedingBodies.length === 0) {
       return;
     }
 
-    console.log(`[Store] fetchBodiesForVisibleEmails: ${emailsNeedingBodies.length} emails need bodies`);
+    log.debug(`fetchBodiesForVisibleEmails: ${emailsNeedingBodies.length} emails need bodies`);
 
     const newLoadingBodies = new Set(loadingBodies);
     emailsNeedingBodies.forEach(id => newLoadingBodies.add(id));
     set({ loadingBodies: newLoadingBodies });
 
-    const pendingBodyUpdates: Map<string, any> = new Map();
-    let flushTimer: ReturnType<typeof setTimeout> | null = null;
-
-    const flushBodyUpdates = () => {
-      if (pendingBodyUpdates.size === 0) return;
-
-      const updates = new Map(pendingBodyUpdates);
-      pendingBodyUpdates.clear();
-
-      const state = get();
-      const result: any = {};
-
-      const loading = new Set(state.loadingBodies);
-      updates.forEach((_, id) => loading.delete(id));
-      result.loadingBodies = loading;
-
-      if (state.emails.some(e => updates.has(e.id))) {
-        result.emails = state.emails.map(e => {
-          const updated = updates.get(e.id);
-          return updated ? { ...e, rawBody: updated.rawBody, cleanBody: updated.cleanBody, contentType: updated.contentType } : e;
-        });
-      }
-
-      if (state.threadEmails.some(e => updates.has(e.id))) {
-        result.threadEmails = state.threadEmails.map(e => {
-          const updated = updates.get(e.id);
-          return updated ? { ...e, rawBody: updated.rawBody, cleanBody: updated.cleanBody, contentType: updated.contentType } : e;
-        });
-      }
-
-      if (state.searchResults.some(e => updates.has(e.id))) {
-        result.searchResults = state.searchResults.map(e => {
-          const updated = updates.get(e.id);
-          return updated ? { ...e, rawBody: updated.rawBody, cleanBody: updated.cleanBody, contentType: updated.contentType } : e;
-        });
-      }
-
-      // Sectioned inbox renders from sectionData — patch it too, else bodies
-      // download to the DB but the visible section rows stay blank.
-      const nextSectionData = mergeBodyIntoSectionData(state.sectionData, updates);
-      if (nextSectionData) result.sectionData = nextSectionData;
-
-      set(result);
-    };
-
-    const updateEmailInState = (updatedEmail: any) => {
-      if (!updatedEmail?.id || !updatedEmail?.rawBody) return;
-
-      pendingBodyUpdates.set(updatedEmail.id, updatedEmail);
-
-      if (pendingBodyUpdates.size >= 4) {
-        if (flushTimer) clearTimeout(flushTimer);
-        flushBodyUpdates();
-      } else {
-        if (flushTimer) clearTimeout(flushTimer);
-        flushTimer = setTimeout(flushBodyUpdates, 500);
-      }
-    };
-
-    // Per-call unsubscribe — removeAllListeners would kill overlapping calls' listeners
-    const unsubscribeBodyFetched = window.electronAPI.emails.onBodyFetched(updateEmailInState);
-
     try {
-      console.log('[Store] Calling electronAPI.emails.fetchBodiesBatch (parallel)...');
-      const result = await window.electronAPI.emails.fetchBodiesBatch(emailsNeedingBodies);
-      console.log('[Store] fetchBodiesBatch done:', result.success, 'count:', result.data?.length || 0);
-
-      if (!result.success) {
-        console.warn('[Store] fetchBodiesForVisibleEmails: batch failed', result.error);
+      // The rows of All Inboxes name their account; their ids are in no other database.
+      const byAccount = new Map<string | undefined, string[]>();
+      for (const id of emailsNeedingBodies) {
+        const accountId = rowById(id)?.accountId;
+        byAccount.set(accountId, [...(byAccount.get(accountId) ?? []), id]);
       }
-    } catch (error) {
-      console.error('[Store] fetchBodiesForVisibleEmails: error', error);
-    } finally {
-      if (flushTimer) clearTimeout(flushTimer);
-      flushBodyUpdates();
+      const results = await Promise.all([...byAccount].map(([accountId, ids]) => window.electronAPI.emails.fetchBodiesBatch(ids, accountId)));
+      log.debug('fetchBodiesBatch done, count:', results.reduce((sum, result) => sum + (result.data?.length ?? 0), 0));
 
-      unsubscribeBodyFetched();
+      const failed = results.filter((result) => !result.success).length;
+      if (failed > 0) log.warn(`fetchBodiesForVisibleEmails: ${failed} of ${results.length} batches failed`);
+    } catch (error) {
+      log.error('fetchBodiesForVisibleEmails failed:', errorDiagnostic(error));
+    } finally {
+      // What came of it is with the listener by now (App, `body:fetched`): shown before
+      // these rows stop counting as loading.
+      get().showStoredBodies();
 
       const currentLoadingBodies = get().loadingBodies;
       const updatedLoadingBodies = new Set(currentLoadingBodies);

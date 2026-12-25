@@ -19,7 +19,7 @@
  */
 import { createHash } from 'crypto';
 
-import { createLogger } from '@sarvinbox/core';
+import { createLogger, errorDiagnostic } from '@sarvinbox/core';
 
 import { getStorage, getMainWindow } from '../shared';
 
@@ -53,7 +53,9 @@ async function tick(): Promise<void> {
   try {
     const storage = getStorage() as any;
     if (!storage?.getContactsNeedingAvatar) return; // no active account yet
-    const staleBefore = Date.now() - STALE_MS;
+    // Contacts store seconds. In milliseconds everyone was stale again at once,
+    // and the same people were looked up every five minutes.
+    const staleBefore = Math.floor((Date.now() - STALE_MS) / 1000);
     const contacts = await storage.getContactsNeedingAvatar(BATCH, staleBefore);
     if (!contacts?.length) return;
 
@@ -88,7 +90,7 @@ async function tick(): Promise<void> {
       try { getMainWindow()?.webContents.send('contacts:avatars-updated'); } catch { /* window gone */ }
     }
   } catch (e) {
-    logger.warn('[AvatarDiscovery] tick failed:', (e as Error)?.message);
+    logger.warn('[AvatarDiscovery] tick failed:', errorDiagnostic(e));
   } finally {
     running = false;
   }

@@ -29,6 +29,7 @@ import {
   type FirstSplitGetResult,
 } from '@sarvinbox/core/first-split';
 import { accountLogLabel } from '@sarvinbox/core/log-labels';
+import { messageIdForLog } from '@sarvinbox/core/log-text';
 import { createLogger } from '@sarvinbox/core/logger';
 
 import { aiEligibilityFor, firstEmailFacts } from '../../components/email-detail/ai-view-compose';
@@ -105,7 +106,7 @@ export async function processCandidate(ref: FirstSplitRef, deps: FirstSplitJobDe
   const bridge = deps.bridge ?? defaultFirstSplitBridge;
   const answer = await bridge.get(ref.accountId, ref.threadId, { withSource: true });
   if (!answer.success || !answer.data) {
-    log.trace(`thread acct=${accountLogLabel(ref.accountId)} thread=${ref.threadId} get failed`);
+    log.trace(`thread acct=${accountLogLabel(ref.accountId)} thread=${messageIdForLog(ref.threadId)} get failed`);
     return 'error';
   }
   const got: FirstSplitGetResult = answer.data;
@@ -174,14 +175,14 @@ export function createFirstSplitJob(deps: FirstSplitJobDeps = {}): FirstSplitJob
       try {
         result = await processCandidate(ref, deps);
       } catch (error) {
-        log.trace(`thread acct=${accountLogLabel(ref.accountId)} thread=${ref.threadId} threw: ${failureCause(error)}`);
+        log.trace(`thread acct=${accountLogLabel(ref.accountId)} thread=${messageIdForLog(ref.threadId)} threw: ${failureCause(error)}`);
         result = 'error';
       } finally {
         known.delete(`${ref.accountId}|${ref.threadId}`);
       }
       tally[result] += 1;
       processed += 1;
-      log.trace(`thread acct=${accountLogLabel(ref.accountId)} thread=${ref.threadId} -> ${result}`);
+      log.trace(`thread acct=${accountLogLabel(ref.accountId)} thread=${messageIdForLog(ref.threadId)} -> ${result}`);
     }
     // Only drained with at least one ref, so at least one count is non-zero.
     const counts = (Object.keys(tally) as JobItemResult[])

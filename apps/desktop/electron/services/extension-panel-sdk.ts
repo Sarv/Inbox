@@ -159,5 +159,51 @@ export const PANEL_SDK_SOURCE = `/* Sarv Inbox panel SDK */
   };
 
   window.sarv = sarv;
+
+  // ---- How a panel looks before its author has styled anything ----
+  //
+  // A page with no colours of its own is black on white, which in the dark theme is a
+  // white block beside the message. Such a page follows the app's theme. One that sets
+  // any colour is left alone: half its colours changed under it could make it unreadable.
+
+  var COLOUR_PROPERTIES = ['color', 'background-color', 'background-image', 'color-scheme'];
+
+  function setsColours(rules) {
+    return Array.prototype.some.call(rules, function (rule) {
+      if (rule.style && Array.prototype.some.call(rule.style, function (name) {
+        return COLOUR_PROPERTIES.indexOf(name) !== -1;
+      })) return true;
+      var nested = rule.cssRules || (rule.styleSheet && rule.styleSheet.cssRules);
+      return nested ? setsColours(nested) : false;
+    });
+  }
+
+  function pageSetsColours() {
+    if (document.querySelector('[style*="color"], [style*="background"], [bgcolor], font[color], meta[name="color-scheme"]')) return true;
+    try {
+      return Array.prototype.some.call(document.styleSheets, function (sheet) {
+        return setsColours(sheet.cssRules);
+      });
+    } catch (error) {
+      return true; // a stylesheet that cannot be read may well set them
+    }
+  }
+
+  function applyDefaultLook() {
+    var sheet = new CSSStyleSheet();
+    // In a layer, so any rule of the panel's own wins, whatever its order.
+    sheet.replaceSync(
+      '@layer sarv-defaults { :root { overflow-wrap: anywhere; ' +
+        (pageSetsColours() ? '' : 'color-scheme: light dark; color: CanvasText; background-color: Canvas; ') +
+        '} }'
+    );
+    document.adoptedStyleSheets = Array.from(document.adoptedStyleSheets).concat(sheet);
+  }
+
+  if (typeof document !== 'undefined') {
+    // Once every stylesheet is in, so the page's own colours are seen.
+    if (document.readyState === 'complete') applyDefaultLook();
+    else window.addEventListener('load', applyDefaultLook, { once: true });
+  }
 })();
 `;

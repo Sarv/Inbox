@@ -33,7 +33,7 @@ describe('Inbox Agent account-bound read receipts', () => {
     expect(await changeAssistantReadFlags(owner, ['unread', 'local', 'read', 'missing', 'unread'], true)).toEqual({
       appliedIds: [], queuedIds: ['unread'], failedIds: ['local', 'missing'],
     });
-    expect(owner.engine.bulkMarkAsRead).toHaveBeenCalledExactlyOnceWith('INBOX', [10]);
+    expect(owner.engine.bulkMarkAsRead).toHaveBeenCalledExactlyOnceWith('INBOX', [10], ['unread'], { takesBack: true });
     expect(owner.rows.get('unread')?.tags).toContain('|starred|');
     expect(owner.rows.get('unread')?.tags).toContain('|read|');
     expect(owner.rows.get('local')?.tags).toBe('|INBOX|');
@@ -87,7 +87,7 @@ describe('Inbox Agent account-bound read receipts', () => {
     const owner = target();
     await changeAssistantReadFlags(owner, ['unread'], true);
     expect(await changeAssistantReadFlags(owner, ['unread'], false)).toEqual({ appliedIds: ['unread'], queuedIds: [], failedIds: [] });
-    expect(owner.engine.bulkMarkAsUnread).toHaveBeenCalledExactlyOnceWith('INBOX', [10]);
+    expect(owner.engine.bulkMarkAsUnread).toHaveBeenCalledExactlyOnceWith('INBOX', [10], ['unread'], { takesBack: true });
     expect(owner.rows.get('read')?.tags).toContain('|read|');
   });
 });
@@ -103,7 +103,7 @@ describe('Inbox Agent account-bound star receipts', () => {
   it('stars through the durable queue without touching read state or counts', async () => {
     const owner = starTarget();
     expect(await changeAssistantStarFlags(owner, ['read', 'unread'], true)).toEqual({ appliedIds: [], queuedIds: ['read'], failedIds: [] });
-    expect(owner.engine.bulkStar).toHaveBeenCalledExactlyOnceWith('INBOX', [11]);
+    expect(owner.engine.bulkStar).toHaveBeenCalledExactlyOnceWith('INBOX', [11], ['read'], { takesBack: true });
     expect(owner.rows.get('read')?.tags).toBe('|INBOX|read|starred|');
     expect(owner.storage.applyReadFlagToFolderCountsBatch).not.toHaveBeenCalled();
     expect(owner.onChanged).toHaveBeenCalledExactlyOnceWith('read', true);
@@ -113,7 +113,7 @@ describe('Inbox Agent account-bound star receipts', () => {
   it('unstars only starred mail and keeps every other tag', async () => {
     const owner = starTarget();
     expect(await changeAssistantStarFlags(owner, ['unread', 'read'], false)).toEqual({ appliedIds: ['unread'], queuedIds: [], failedIds: [] });
-    expect(owner.engine.bulkUnstar).toHaveBeenCalledExactlyOnceWith('INBOX', [10]);
+    expect(owner.engine.bulkUnstar).toHaveBeenCalledExactlyOnceWith('INBOX', [10], ['unread'], { takesBack: true });
     expect(owner.rows.get('unread')?.tags).toBe('|INBOX|');
   });
 

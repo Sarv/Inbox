@@ -188,6 +188,102 @@ describe('SyncEngine — a user-named folder never reaches app.log', () => {
   });
 });
 
+describe('SyncEngine — failures around the connection never quote the server', () => {
+  type Internals = {
+    connectionManager: { emit: (event: string, ...args: unknown[]) => void; imapConfig: unknown; forceReconnect: () => Promise<void> };
+    connectionPool: unknown;
+    unselectableFolders: { set: (path: string, value: boolean) => void };
+    initializePool: () => Promise<void>;
+  };
+
+  // Regression: a refused sign-in or an odd protocol error writes the server's
+  // reply and the command it ran on (the address, the mailbox) to app.log.
+  it('logs a connection error by its class and code', async () => {
+    const internals = engineSetup().engine as unknown as Internals;
+    internals.connectionManager.emit('error', serverError('EODD'));
+    internals.connectionManager.emit('error', Object.assign(new Error(`read ECONNRESET ${FOLDER}`), { code: 'ECONNRESET' }));
+    expect(leaks(logs)).toEqual([]);
+    expect(logs.containing('ConnectionManager error event')[0]).toContain("code: 'EODD'");
+    expect(logs.containing('connection error (reconnecting): ECONNRESET')).toHaveLength(1);
+  });
+
+  // Regression: the pool's own failures, on a quota pause and after a wake.
+  it('logs a pool that will not close or open by class and code', async () => {
+    const { engine } = engineSetup();
+    const internals = engine as unknown as Internals;
+    const pool = () => ({ close: async () => { throw serverError('POOL_CLOSE'); }, isInitialized: () => true });
+    internals.connectionPool = pool();
+    internals.connectionManager.emit('quota-exceeded');
+    await vi.waitFor(() => expect(logs.containing('Pool close after quota error failed')).toHaveLength(1));
+    internals.connectionPool = pool();
+    vi.spyOn(internals.connectionManager, 'forceReconnect').mockResolvedValue(undefined);
+    vi.spyOn(internals.connectionManager, 'imapConfig', 'get').mockReturnValue({ host: 'imap.example.com' });
+    vi.spyOn(internals, 'initializePool').mockRejectedValue(serverError('POOL_OPEN'));
+    await engine.forceReconnect();
+    expect(leaks(logs)).toEqual([]);
+    expect(logs.containing('pool close error (ignored)')[0]).toContain('POOL_CLOSE');
+    expect(logs.containing('pool re-init failed')[0]).toContain('POOL_OPEN');
+  });
+
+  // Regression: an attachment that has to be fetched a second time, and that fails
+  // too, writes the server's reply and the mailbox.
+  it('logs a second try for an attachment by its code', async () => {
+    const { server, engine } = engineSetup();
+    vi.spyOn(server, 'fetchMessagesByUID').mockResolvedValue([{ bodyStructure: { type: 'multipart/mixed', parts: [
+      { type: 'text/plain', part: '2', encoding: 'base64', size: 400, disposition: { type: 'attachment', params: { filename: 'note.txt' } } },
+    ] } }] as never);
+    Object.assign(server, { downloadPart: async () => Buffer.alloc(7), downloadPartRaw: async () => { throw serverError('RAW_FETCH'); } });
+    expect(await engine.fetchAttachmentPart('e1', FOLDER, 4, 'note.txt')).toMatchObject({ content: Buffer.alloc(7) });
+    expect(leaks(logs)).toEqual([]);
+    expect(logs.containing('the undecoded re-fetch failed: RAW_FETCH')).toHaveLength(1);
+  });
+
+  // Regression: a local store that is busy while two names of one mailbox are
+  // compared writes its error's text, which can quote the query and the folder.
+  it('logs a recount of two names for one mailbox by its code', async () => {
+    const { server, db, engine } = engineSetup();
+    for (const path of ['Sent', 'Sent Mail']) {
+      server.addFolder(path, { uidValidity: 9 });
+      db.addFolder(path, { uidValidity: 9, serverMessageCount: 5 });
+    }
+    vi.spyOn(server, 'listFolders').mockResolvedValue([imapFolder('INBOX'), imapFolder('Sent'), imapFolder('Sent Mail')]);
+    vi.spyOn(db, 'recalculateFolderCounts').mockRejectedValueOnce(Object.assign(new Error(`UPDATE ${FOLDER} failed`), { code: 'SQLITE_BUSY' }));
+    await engine.syncAll();
+    expect(leaks(logs)).toEqual([]);
+    expect(logs.containing('Could not recount folders sharing a role')[0]).toMatch(/: SQLITE_BUSY$/);
+  });
+
+  // Regression: this error's text is what a caller logs or keeps when a body is
+  // put off, and it spelled the folder.
+  it('names a folder that will not open by its label in the error itself', async () => {
+    const { engine } = engineSetup();
+    (engine as unknown as Internals).unselectableFolders.set(FOLDER, true);
+    await expect(engine.fetchBody('e1', FOLDER, 4)).rejects.toMatchObject({ code: 'BODY_FETCH_DEFERRED', message: expect.stringContaining(FOLDER_LABEL) });
+    await expect(engine.fetchBody('e1', FOLDER, 4)).rejects.not.toMatchObject({ message: expect.stringContaining('Acme') });
+  });
+
+  // Breaks: "Show Original" on a message the server no longer has keeps or logs an error that spells the folder.
+  it('names the folder of a message without a source by its label', async () => {
+    const { engine } = engineSetup();
+    const failure = await engine.getRawSource('e1', FOLDER, 4).catch((error: unknown) => error as Error);
+    expect(failure).toMatchObject({ message: `Raw source unavailable: UID 4 in ${FOLDER_LABEL}` });
+    expect(leaks(logs)).toEqual([]);
+  });
+
+  // The first refusal of the folder answers everyone waiting for a body in it.
+  it('names it by its label to everyone who was waiting', async () => {
+    const { server, db, engine, mail } = engineSetup();
+    const [uid] = server.addMessages(FOLDER, 1, mail('Deed'));
+    await engine.syncAll();
+    const [row] = db.rowsTaggedWith(FOLDER);
+    vi.spyOn(server, 'fetchMessagesByUID').mockRejectedValue(serverError('SELECT_FOLDER_ERROR'));
+    const failure = await engine.fetchBody(row.id, FOLDER, uid).catch((error: unknown) => error as Error);
+    expect(failure).toMatchObject({ code: 'BODY_FETCH_DEFERRED', message: expect.stringContaining(FOLDER_LABEL) });
+    expect((failure as Error).message).not.toContain('Acme');
+    expect(leaks(logs)).toEqual([]);
+  });
+});
+
 /** The pending-operation rows the queue persists before it sends a command. */
 function queueStorage(db: FakeEmailStorage): IEmailStorage {
   const ops = new Map<number, { id: number; type: string; folderPath: string; uid: number; data?: unknown; status: string; retryCount: number }>();
@@ -263,6 +359,16 @@ describe('OperationQueue — a user-named folder never reaches app.log', () => {
     const failed = logs.containing('failed (dead-lettered)');
     expect(failed).toHaveLength(1);
     expect(failed[0]).toContain("code: 'MOVE_ERROR'");
+  });
+
+  // Breaks: a local store that fails writes its error's text, which can quote the query with the folder in it.
+  it('logs a store that fails by its code', async () => {
+    const { queue } = await queueSetup();
+    const storage = (queue as unknown as { storage: { getPendingOperations: () => Promise<unknown> } }).storage;
+    vi.spyOn(storage, 'getPendingOperations').mockRejectedValue(Object.assign(new Error(`SELECT ${FOLDER}`), { code: 'SQLITE_BUSY' }));
+    await queue.loadFromStorage().catch(() => undefined);
+    expect(leaks(logs)).toEqual([]);
+    expect(logs.containing('Failed to load operations from storage')[0]).toContain('SQLITE_BUSY');
   });
 });
 

@@ -1,3 +1,4 @@
+import { getLogLevel, setLogLevel, setLogSink } from '@sarvinbox/core';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 // What breaks if this file fails: a message the user sent never reaches their
@@ -49,6 +50,7 @@ vi.mock('../../../../electron/services/outbox-service', () => ({
 vi.mock('../../../../electron/services/accounts-runtime', () => ({ ensureAccountRuntime: vi.fn() }));
 vi.mock('../../../../electron/services/account-target', () => ({ resolveNamedOrActiveAccountTarget: vi.fn() }));
 
+import { captureLogs } from '../../../../../../packages/core/src/test-support/log-capture';
 import { appendSentCopy } from '../../../../electron/ipc/smtp-handlers';
 import { getStorage, getSyncEngine } from '../../../../electron/shared';
 import { appendClient } from '../../../helpers/append-client';
@@ -74,10 +76,9 @@ function wire(conn: ReturnType<typeof makeConnection>) {
   vi.mocked(getStorage).mockReturnValue({
     getFolders: async () => [{ id: 'f-sent', name: 'Sent', path: 'Sent', specialUse: '\\Sent' }],
   } as never);
-  vi.mocked(getSyncEngine).mockReturnValue({
-    isConnected: () => true,
-    getClient: () => conn,
-  } as never);
+  const onSpareConnection = vi.fn(async (work: (client: typeof conn) => Promise<unknown>) => work(conn));
+  vi.mocked(getSyncEngine).mockReturnValue({ isConnected: () => true, getClient: () => conn, onSpareConnection } as never);
+  return onSpareConnection;
 }
 
 describe('appendSentCopy — the dedupe scan ahead of the upload', () => {
@@ -97,6 +98,31 @@ describe('appendSentCopy — the dedupe scan ahead of the upload', () => {
     const [, options] = conn.fetchMessageIdToUidMap.mock.calls[0];
     expect(options?.recent).toBeGreaterThan(0);
     expect(conn.appendMessage).toHaveBeenCalledWith('Sent', RAW, ['\\Seen']);
+  });
+
+  // Breaks: after an answer the AI sent for an account that is not open, its one
+  // connection waits in Sent, and new mail stays unseen while the app says "Live".
+  it('uses the way of the sync engine that goes back to the Inbox when there is no pool', async () => {
+    const conn = makeConnection();
+    const onSpareConnection = wire(conn);
+
+    await appendSentCopy(RAW, MESSAGE_ID, PAYLOAD);
+
+    expect(onSpareConnection).toHaveBeenCalledOnce();
+    expect(conn.appendMessage).toHaveBeenCalledOnce();
+  });
+
+  // Breaks: app.log names the user's mail domain for every mail sent.
+  it('names the uploaded copy without the domain in its Message-ID', async () => {
+    wire(makeConnection());
+    const logs = captureLogs({ setLogSink, setLogLevel, getLogLevel });
+    try {
+      await appendSentCopy(RAW, '<unique-1@sentinel.example>', PAYLOAD);
+      expect(logs.containing('Sent copy appended')).toEqual([expect.stringMatching(/ Sent unique-1$/)]);
+      expect(logs.containing('sentinel')).toEqual([]);
+    } finally {
+      logs.stop();
+    }
   });
 
   // The server already has it — appending again gives the user two copies of

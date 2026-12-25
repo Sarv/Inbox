@@ -228,6 +228,18 @@ export function classifyFolder(folder: ClassifiableFolder): StandardFolderType |
   return null;
 }
 
+/**
+ * The account's INBOX: IMAP has exactly one, known by its WHOLE path in any
+ * case (RFC 3501), or by what the server says it is for. Never a folder that is
+ * only called that: with "Archive/Inbox" listed first, All Inboxes showed the
+ * archive's mail as the account's inbox, and Inbox showed the real one.
+ */
+export function findInboxFolder<T extends { path?: string; specialUse?: string | null }>(folders: readonly T[]): T | null {
+  return folders.find((folder) => folder.path === 'INBOX')
+    ?? folders.find((folder) => folder.specialUse === '\\Inbox' || folder.path?.toLowerCase() === 'inbox')
+    ?? null;
+}
+
 /** "sent" as a whole word anywhere in the path — `Sent Items`, `INBOX.Sent`,
  *  `sent-to-legal` — but never as part of a longer word like `Consent`. */
 const OWN_MAIL_WORD_RE = /(^|[^a-z])sent([^a-z]|$)/i;
@@ -577,13 +589,14 @@ export const isStarredFolder = (f: ClassifiableFolder) => classifyFolder(f) === 
  * This is a SUPERSET: every non-Spam/Trash message lives there regardless of
  * label, so a single pass over it gives complete coverage. Distinct from the
  * DISJOINT `\Archive` folder (a plain archive), which `isArchiveFolder` also
- * matches — this checks the `\All` special-use specifically (with a Gmail path
- * fallback for servers that don't advertise SPECIAL-USE). Used by the historical
- * backfill to avoid re-downloading each message once per label it carries.
+ * matches — this checks the `\All` special-use specifically (or Gmail's own path,
+ * for a list without SPECIAL-USE). A folder the user called "All Mail" holds only
+ * what is filed in it. Used by the historical backfill to avoid re-downloading
+ * each message once per label it carries.
  */
 export const isAllMailSuperset = (f: ClassifiableFolder): boolean => {
   if ((f.specialUse ?? '').toLowerCase() === '\\all') return true;
-  return /(^|\/)(\[gmail\]\/)?all mail$/i.test(f.path ?? '');
+  return /^\[(gmail|google mail)\]\/all mail$/i.test(f.path ?? '');
 };
 
 /**

@@ -1,3 +1,4 @@
+import { FAILURE_CODES } from '@sarvinbox/core/user-facing-error';
 import { useCallback, useEffect, useState } from 'react';
 
 import type { UpdateState } from '../../electron/services/update-policy';
@@ -40,8 +41,10 @@ export const useUpdater = () => {
     };
   }, []);
 
-  const install = useCallback(async () => {
+  const install = useCallback(async (): Promise<boolean | 'cancelled'> => {
     const result = await window.electronAPI?.updater?.install();
+    // The user was asked, and goes on writing a message: nothing failed.
+    if (result?.code === FAILURE_CODES.CANCELLED) return 'cancelled';
     // On success the app is already quitting, so there is nothing to render.
     return result?.success ?? false;
   }, []);

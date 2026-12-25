@@ -124,7 +124,9 @@ export function createExtensionMailBackend(): ExtensionMailBackend {
     async get(_extensionId: string, emailId: string): Promise<EmailRecord | null> {
       const storage = findStorageForEmail(emailId);
       if (!storage) return null;
-      return (await storage.getEmail(emailId)) ?? null;
+      const row = await storage.getEmail(emailId);
+      // With its account, as a workflow is given it: the row itself does not say.
+      return row ? { ...row, accountId: getAccountIdForStorage(storage) ?? row.accountId } : null;
     },
 
     async folders(_extensionId: string, accountId?: string): Promise<ExtensionMailFolder[]> {

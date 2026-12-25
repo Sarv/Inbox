@@ -24,6 +24,8 @@
  *     clearing the uid), and hard-deletes only the last-folder case.
  *   - `invalidateFolderMembership` re-keys a whole folder through those same
  *     unlink-or-delete semantics, leaving rows with no server UID untouched.
+ *   - `releaseFolderUids` forgets a folder's UIDs and keeps its rows; a uid of 0
+ *     ("never on the server") stays 0 through that and through every move.
  *
  * Deliberately NOT modelled: SQL, threads/rollups, FTS, embeddings, ordering
  * beyond `date DESC`. Storage-layer SQL is covered by the storage-node tests.
@@ -38,9 +40,10 @@
 
 import type { FilterRule } from '../types/filters';
 import type { EmailRecord, FolderRecord, PaginationOptions } from '../types/models';
-import type { IEmailStorage } from '../types/storage';
-import { providerCategorySelection } from '../utils/category-authority';
-import { addTag, hasTag, parseTags, removeTag } from '../utils/tags';
+import type { IEmailStorage, RowIdentity, RowIdentityQuery } from '../types/storage';
+import { partialServerCategoryChange, providerCategorySelection, withServerImportance } from '../utils/category-authority';
+import { SHARED_MESSAGE_ID_PREFIX, SYNTHESIZED_MESSAGE_ID_PREFIX } from '../utils/id';
+import { addTag, FLAG_TAG_NAMES, hasTag, parseTags, removeTag } from '../utils/tags';
 
 export interface FakeFolderSeed extends Partial<FolderRecord> {
   path?: string;
@@ -221,8 +224,12 @@ export class FakeEmailStorage {
 
   // ── Email operations ──────────────────────────────────────────────────
 
-  async insertEmailBatch(emails: EmailRecord[]): Promise<void> {
+  /** What left its last folder, for the moment it turns up in another one (storage-node `departed-mail.ts`). */
+  private readonly departed = new Map<string, { date: number; marks: string[]; spamScore?: number | null }>();
+
+  async insertEmailBatch(emails: EmailRecord[]): Promise<string[]> {
     this.note('insertEmailBatch');
+    const movedHere: string[] = [];
     for (const email of emails) {
       // message_id dedup: link the EXISTING row to this folder instead of
       // inserting a duplicate (what makes a re-run of a sync idempotent).
@@ -232,8 +239,16 @@ export class FakeEmailStorage {
         if (folder) existing.tags = addTag(existing.tags || '||', folder.path);
         continue;
       }
+      const kept = this.departed.get(email.messageId);
+      if (kept && Math.abs(kept.date - email.date) <= 60) {
+        this.departed.delete(email.messageId);
+        const tags = kept.marks.includes('spam') ? email.tags : removeTag(email.tags, 'spam');
+        Object.assign(email, { tags: kept.marks.reduce(addTag, tags), spamScore: kept.spamScore });
+        movedHere.push(email.id);
+      }
       this.emails.set(email.id, { ...email });
     }
+    return movedHere;
   }
 
   async insertEmail(email: EmailRecord): Promise<void> {
@@ -259,6 +274,30 @@ export class FakeEmailStorage {
     return this.allRows().filter((e) => wanted.has(e.messageId)) as EmailRecord[];
   }
 
+  /** The same rows as `EmailRepository.getIncomplete` picks. */
+  async getIncompleteEmails(limit: number): Promise<EmailRecord[]> {
+    this.note('getIncompleteEmails');
+    return this.allRows()
+      .filter((e) => !e.fromAddress || !e.toAddress || !e.subject
+        || (e.messageId.startsWith(SYNTHESIZED_MESSAGE_ID_PREFIX) && !e.messageId.startsWith(SHARED_MESSAGE_ID_PREFIX)))
+      .sort((a, b) => b.date - a.date).slice(0, limit) as EmailRecord[];
+  }
+
+  async getRowIdentities(query: RowIdentityQuery): Promise<RowIdentity[]> {
+    this.note('getRowIdentities');
+    return this.allRows()
+      .filter((e) => ('ids' in query ? query.ids.includes(e.id)
+        : 'messageIds' in query ? query.messageIds.includes(e.messageId)
+          : e.folderId === query.folderId && (query.uids === undefined || (e.uid !== null && query.uids.includes(e.uid)))))
+      .map((e) => ({ id: e.id, folderId: e.folderId, uid: e.uid, messageId: e.messageId }));
+  }
+
+  private serverKeepsCategories: () => boolean = () => true;
+
+  setServerKeepsCategories(keeps: () => boolean): void {
+    this.serverKeepsCategories = keeps;
+  }
+
   /** Same provider projection ownership as SQLite: pending-operation protection happens in ingestion. */
   setServerCategories(id: string, categories: string[], gmailImportant?: boolean | null): void {
     const row = this.emails.get(id);
@@ -266,12 +305,19 @@ export class FakeEmailStorage {
     const prior = row.serverCategories ?? [];
     const native = gmailImportant === undefined ? row.gmailImportant : gmailImportant;
     const selected = providerCategorySelection([...new Set(categories)], native);
+    const partial = native == null
+      ? partialServerCategoryChange(prior, selected, { serverKeepsCategories: this.serverKeepsCategories(), held: row.manualCategories ?? [] })
+      : null;
     const ordinaryRefresh = !prior.length && !selected.length && row.manualCategories == null;
     row.serverCategories = selected;
     row.gmailImportant = native;
     if (typeof gmailImportant === 'boolean' && typeof row.manualImportant === 'boolean') row.manualImportant = gmailImportant;
     let tags = row.tags || '||';
-    if (!ordinaryRefresh) {
+    if (partial) {
+      for (const slug of partial.removed) tags = removeTag(tags, slug);
+      for (const slug of partial.added) tags = addTag(tags, slug);
+      if (row.manualCategories != null) row.manualCategories = withServerImportance(row.manualCategories, partial);
+    } else if (!ordinaryRefresh) {
       for (const slug of new Set([...prior, ...(row.manualCategories ?? [])])) tags = removeTag(tags, slug);
       for (const slug of selected) tags = addTag(tags, slug);
       if (row.manualCategories != null) row.manualCategories = [...selected];
@@ -281,6 +327,9 @@ export class FakeEmailStorage {
         : native || selected.includes('important') || (ordinaryRefresh && row.importanceSource === 'ai' && hasTag(row.tags, 'important'));
       tags = important ? addTag(tags, 'important') : removeTag(tags, 'important');
       row.importanceSource = typeof row.manualImportant === 'boolean' ? 'user' : native ? 'provider' : important ? 'ai' : 'none';
+    } else if (partial) {
+      if (partial.removed.includes('important')) row.importanceSource = 'none';
+      else if (partial.added.includes('important') && !hasTag(row.tags || '||', 'important')) row.importanceSource = row.manualCategories != null ? 'user' : 'provider';
     } else if (!ordinaryRefresh) row.importanceSource = selected.includes('important') ? 'provider' : 'none';
     row.tags = tags;
   }
@@ -301,8 +350,10 @@ export class FakeEmailStorage {
     // A uid only means something inside its own folder's UID space: repointing
     // the primary folder without a new uid must CLEAR it, or the destination's
     // deletion reconcile treats the stale uid as a server-side deletion.
-    if (updates.folderId !== undefined && updates.uid === undefined && email.folderId !== updates.folderId) {
-      patch.uid = null;
+    // 0 ("never had one", a row that exists only here) stays 0.
+    if (updates.folderId !== undefined && updates.uid == null
+      && (updates.uid === null || email.folderId !== updates.folderId)) {
+      patch.uid = email.uid === 0 ? 0 : null;
     }
     Object.assign(email, patch);
   }
@@ -357,7 +408,10 @@ export class FakeEmailStorage {
       if (!email) continue;
       const others = this.otherFolderPaths(email, folder.path);
       if (others.length === 0) {
-        this.emails.delete(id); // last folder — genuinely gone
+        const flags: readonly string[] = FLAG_TAG_NAMES;
+        const marks = parseTags(email.tags).filter((tag) => tag !== folder.path && !flags.includes(tag));
+        this.departed.set(email.messageId, { date: email.date, marks, spamScore: email.spamScore });
+        this.emails.delete(id); // last folder — gone, or on its way to one not read yet
         result.deleted++;
         continue;
       }
@@ -366,7 +420,7 @@ export class FakeEmailStorage {
         // The primary pointer left with this folder: repoint to a surviving
         // folder and clear the uid so THAT folder's sync stamps the right one.
         email.folderId = this.folder(others[0]).id;
-        email.uid = null;
+        email.uid = email.uid === 0 ? 0 : null;
       }
       result.unlinked++;
     }
@@ -387,6 +441,37 @@ export class FakeEmailStorage {
     return { ...(await this.unlinkOrDeleteEmailsFromFolder(ids, folderId)), kept };
   }
 
+  /** Folders whose rows wait for the numbers of a new UIDVALIDITY. */
+  private readonly rekeying = new Set<string>();
+
+  async releaseFolderUids(folderId: string): Promise<{ released: number }> {
+    this.note('releaseFolderUids');
+    const filed = this.allRows().filter((e) => e.folderId === folderId);
+    if (!this.rekeying.has(folderId)) {
+      for (const e of filed) if (e.uid == null) e.uid = 0;
+      this.rekeying.add(folderId);
+    }
+    const keyed = filed.filter((e) => (e.uid ?? 0) > 0);
+    for (const e of keyed) e.uid = null;
+    return { released: keyed.length };
+  }
+
+  async rowsAwaitingUid(folderId: string): Promise<Array<{ id: string; messageId: string }>> {
+    this.note('rowsAwaitingUid');
+    const waiting = this.allRows().filter((e) => e.folderId === folderId && e.uid == null);
+    if (!this.rekeying.has(folderId)) {
+      const others = (await this.getFolders()).filter((f) => f.id !== folderId).map((f) => `|${f.path}|`);
+      return waiting.filter((e) => others.some((tag) => (e.tags || '').includes(tag))).map((e) => ({ id: e.id, messageId: e.messageId }));
+    }
+    if (waiting.length === 0) this.rekeying.delete(folderId);
+    return waiting.map((e) => ({ id: e.id, messageId: e.messageId }));
+  }
+
+  async getEmailByFolderAndUid(folderId: string, uid: number): Promise<EmailRecord | null> {
+    this.note('getEmailByFolderAndUid');
+    return (this.allRows().find((e) => e.folderId === folderId && e.uid === uid) ?? null) as EmailRecord | null;
+  }
+
   async getEmailIdsByFolderAndUids(folderId: string, uids: number[]): Promise<Array<{ id: string; uid: number }>> {
     this.note('getEmailIdsByFolderAndUids');
     const wanted = new Set(uids);
@@ -397,22 +482,23 @@ export class FakeEmailStorage {
 
   async getEmailUidsInFolder(folderId: string): Promise<Array<{ id: string; uid: number }>> {
     this.note('getEmailUidsInFolder');
+    // As SqliteStorage (`scanFolderByUid`): only rows with a server UID.
     return this.allRows()
-      .filter((e) => e.folderId === folderId && e.uid != null)
+      .filter((e) => e.folderId === folderId && (e.uid ?? 0) > 0)
       .map((e) => ({ id: e.id, uid: e.uid as number }));
   }
 
   async getEmailTagsInFolder(folderId: string): Promise<Array<{ id: string; uid: number | null; tags: string; serverCategories?: string[] | null; gmailCategoriesPending?: boolean; manualCategories?: string[] | null; gmailImportant?: boolean | null; manualImportant?: boolean | null }>> {
     this.note('getEmailTagsInFolder');
     return this.allRows()
-      .filter((e) => e.folderId === folderId)
+      .filter((e) => e.folderId === folderId && (e.uid ?? 0) > 0)
       .map((e) => ({ id: e.id, uid: e.uid ?? null, tags: e.tags, serverCategories: e.serverCategories, manualCategories: e.manualCategories, gmailCategoriesPending: e.gmailCategoriesPending, gmailImportant: e.gmailImportant, manualImportant: e.manualImportant }));
   }
 
   async getOldestUidInFolder(folderId: string): Promise<number | null> {
     this.note('getOldestUidInFolder');
     const uids = this.allRows()
-      .filter((e) => e.folderId === folderId && e.uid != null)
+      .filter((e) => e.folderId === folderId && (e.uid ?? 0) > 0)
       .map((e) => e.uid as number);
     return uids.length ? Math.min(...uids) : null;
   }
@@ -534,6 +620,15 @@ export class FakeEmailStorage {
     this.note('updateFolder');
     const folder = this.folders.get(id);
     if (folder) Object.assign(folder, updates);
+  }
+
+  async renameFolder(id: string, to: { path: string; name: string }): Promise<boolean> {
+    this.note('renameFolder');
+    const folder = this.folders.get(id);
+    if (!folder || [...this.folders.values()].some((other) => other.id !== id && other.path === to.path)) return false;
+    for (const email of this.rowsTaggedWith(folder.path)) email.tags = addTag(removeTag(email.tags, folder.path), to.path);
+    Object.assign(folder, to);
+    return true;
   }
 
   async deleteFolder(id: string): Promise<void> {

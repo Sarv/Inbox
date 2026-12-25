@@ -21,18 +21,25 @@ export function readerCurrentUserEmail(input: {
     : input.fallback;
 }
 
-export function readerFolderFlags(input: {
+/**
+ * Whether the reader acts on mail in Spam. The folder on screen says so; where
+ * the list is of no single folder (a search in all mail, a cited conversation)
+ * the open mail's own folder does. `tags` are that mail's. For Trash, whose
+ * Delete cannot be undone, buttons and action share one rule: `isOpenInTrash`.
+ */
+export function readerIsInSpam(input: {
   threadOnly?: boolean;
+  /** A search is showing: `selectedFolder` is where it looked, none for all mail. */
+  searching?: boolean;
   tags?: string | null;
   selectedFolder: ClassifiableFolder | null | undefined;
-}): { isInTrash: boolean; isInSpam: boolean } {
-  if (input.threadOnly) {
-    const roles = (input.tags || '').split('|').filter(Boolean).map(path => classifyFolder({ path }));
-    return { isInTrash: roles.includes('trash'), isInSpam: roles.includes('spam') };
+  /** This account's folders, for one whose role only the server names ("Werbung"). */
+  folders?: readonly ClassifiableFolder[];
+}): boolean {
+  if (input.threadOnly || (input.searching && !input.selectedFolder)) {
+    return (input.tags || '').split('|').filter(Boolean)
+      .some(path => classifyFolder(input.folders?.find(folder => folder.path === path) ?? { path }) === 'spam');
   }
   const path = input.selectedFolder?.path.toLowerCase() || '';
-  return {
-    isInTrash: !!input.selectedFolder && classifyFolder(input.selectedFolder) === 'trash',
-    isInSpam: path.includes('spam') || path.includes('junk') || input.selectedFolder?.specialUse === '\\Junk',
-  };
+  return path.includes('spam') || path.includes('junk') || input.selectedFolder?.specialUse === '\\Junk';
 }

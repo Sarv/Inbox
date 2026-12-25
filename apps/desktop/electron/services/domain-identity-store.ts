@@ -100,6 +100,33 @@ export function faviconIsStale(row: DomainIdentityRow | null, nowSec: number): b
   return nowSec - row.faviconCheckedAt > ttl;
 }
 
+const NOT_VERIFIED = 'Certificate not verified: ';
+/** The library's reasons for an unverified certificate that are fixed words, and the ones {@link bimiDetailFor} puts in place of the rest. */
+const CERTIFICATE_REASON = /^(?:The certificate (?:file contains no certificate|is not a Verified Mark Certificate \(no BIMI key usage\)|(?:is not valid until|expired on) \d{4}-\d{2}-\d{2}|names no domain|carries no logotype extension|was issued for other domains|does not lead to a recognised authority)|The logo the domain serves is not the one the certificate was issued for|An issuing certificate is outside its validity period)$/;
+
+/**
+ * Why a BIMI lookup ended as it did, in fixed words (CASA 6.2.1). The library
+ * puts a caught error's text after "Lookup failed:" (a resolver's names the
+ * sender's domain) and "Certificate not verified:", and quotes names from the
+ * certificate. Applied when a row is written and, for the rows older builds
+ * wrote, when it is read; its own sentences pass through unchanged.
+ */
+function bimiDetailFor(status: string | null, detail: string | null): string | null {
+  if (status === 'error') return 'The lookup failed. It is tried again later, or use the refresh button to try now.';
+  if (!detail?.startsWith(NOT_VERIFIED)) return detail;
+  const reason = detail.slice(NOT_VERIFIED.length);
+  if (CERTIFICATE_REASON.test(reason)) return detail;
+  if (reason.includes(VERIFIER_MISSING)) return `${NOT_VERIFIED}The check ${VERIFIER_MISSING}, which this build lacks`;
+  if (reason.startsWith('The certificate covers ')) return `${NOT_VERIFIED}The certificate was issued for other domains`;
+  if (/^The chain (?:stops|ends) at "/.test(reason)) return `${NOT_VERIFIED}The certificate does not lead to a recognised authority`;
+  if (reason.startsWith('An issuing certificate ')) return `${NOT_VERIFIED}An issuing certificate is outside its validity period`;
+  return `${NOT_VERIFIED}The certificate could not be read or checked`;
+}
+
+/** The same for a favicon: only a failed fetch ('error') can carry a caught error's text. */
+const faviconDetailFor = (status: string | null, detail: string | null): string | null =>
+  status === 'error' ? 'The domain could not be reached' : detail;
+
 interface Raw {
   domain: string;
   bimi_status: string | null; bimi_logo: string | null; bimi_organization: string | null; bimi_issuer: string | null;
@@ -116,13 +143,13 @@ const toRow = (r: Raw): DomainIdentityRow => ({
   bimiOrganization: r.bimi_organization ?? null,
   bimiIssuer: r.bimi_issuer ?? null,
   bimiExpires: r.bimi_expires ?? null,
-  bimiDetail: r.bimi_detail ?? null,
+  bimiDetail: bimiDetailFor(r.bimi_status, r.bimi_detail),
   bimiRecordDomain: r.bimi_record_domain ?? null,
   dmarcPolicy: r.dmarc_policy ?? null,
   bimiCheckedAt: r.bimi_checked_at ?? null,
   favicon: r.favicon ?? null,
   faviconStatus: (r.favicon_status as FaviconStatus | null) ?? null,
-  faviconDetail: r.favicon_detail ?? null,
+  faviconDetail: faviconDetailFor(r.favicon_status, r.favicon_detail),
   faviconCheckedAt: r.favicon_checked_at ?? null,
   updatedAt: r.updated_at,
 });
@@ -169,7 +196,7 @@ export class DomainIdentityStore {
       organization: lookup.organization,
       issuer: lookup.issuer,
       expires: lookup.certificateExpires,
-      detail: lookup.detail,
+      detail: bimiDetailFor(lookup.status, lookup.detail),
       recordDomain: lookup.recordDomain,
       dmarcPolicy: lookup.dmarcPolicy,
       checkedAt: checkedAtSec,
@@ -189,7 +216,7 @@ export class DomainIdentityStore {
       domain: normalizeDomain(domain),
       favicon: result.dataUri,
       status: result.status,
-      detail: result.detail,
+      detail: faviconDetailFor(result.status, result.detail),
       checkedAt: checkedAtSec,
     });
   }

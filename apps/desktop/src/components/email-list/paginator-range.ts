@@ -41,12 +41,14 @@ export function pageRange({ page, pageSize, count, total, hasMore, loading, fixe
   // is the window edge (clamped to the real total); otherwise it's the rows
   // rendered, itself capped at pageSize — a background refresh that spliced in
   // rows the page never asked for used to read "1–111" on a 100-row page.
-  const end = fixedWindow && total > 0
-    ? Math.min((page + 1) * pageSize, total)
-    : page * pageSize + Math.min(count, pageSize);
+  const shown = page * pageSize + Math.min(count, pageSize);
+  // A total can be older than the rows (a filter just put mail here): it is
+  // never less than what is on screen. "1–8 of 5" counts mail away that is there.
+  const known = total > 0 ? Math.max(total, shown) : 0;
+  const end = fixedWindow && known > 0 ? Math.min((page + 1) * pageSize, known) : shown;
 
   const label = hasRows
-    ? `${start.toLocaleString()}–${end.toLocaleString()}${total > 0 ? ` of ${total.toLocaleString()}` : ''}`
+    ? `${start.toLocaleString()}–${end.toLocaleString()}${known > 0 ? ` of ${known.toLocaleString()}` : ''}`
     : (loading ? 'Loading…' : 'No messages');
 
   return {
@@ -54,6 +56,6 @@ export function pageRange({ page, pageSize, count, total, hasMore, loading, fixe
     end,
     label,
     canPrev: page > 0 && !loading,
-    canNext: !loading && (total > 0 ? end < total : hasMore),
+    canNext: !loading && (known > 0 ? end < known : hasMore),
   };
 }

@@ -161,8 +161,9 @@ describe('any other refusal', () => {
 
     await expect(slice.sendEmail(OPTIONS)).rejects.toThrow(PGP_FAILURE_MESSAGE);
     await expect(slice.sendEmail({ ...OPTIONS, sendAt: SEND_AT })).rejects.toThrow(PGP_FAILURE_MESSAGE);
-    expect(getState().restoreDraft).toBeNull();
-    expect(getState().compose).toMatchObject({ isOpen: false });
+    // Changed (compose-10): nothing was stored, so the message itself comes back; only the prompt must not.
+    expect(getState().restoreDraft).toEqual(OPTIONS.draft);
+    expect(getState().restoreDraft).not.toHaveProperty('pgpUnlock');
   });
 });
 

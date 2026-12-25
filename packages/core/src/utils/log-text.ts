@@ -33,6 +33,19 @@ export function hostForLog(host: unknown): string {
   return line.length > MAX_HOST_CHARS ? `${line.slice(0, MAX_HOST_CHARS)}…` : line;
 }
 
+const MAX_MESSAGE_ID_CHARS = 64;
+
+/**
+ * A Message-ID for a log line: the part before the "@", one line, at most 64
+ * characters. What the app sends or saves as a draft gets an id that ends in the
+ * user's own mail domain, so the whole id names whose mailbox it is; the part
+ * before it is unique, and still finds the message.
+ */
+export function messageIdForLog(messageId: unknown): string {
+  if (typeof messageId !== 'string' || messageId.length === 0) return 'none';
+  return toOneLine(messageId.replace(/^</, '').split('@', 1)[0]).slice(0, MAX_MESSAGE_ID_CHARS);
+}
+
 const SCHEME = /^[a-z][a-z0-9+.-]{0,31}:$/;
 
 /**

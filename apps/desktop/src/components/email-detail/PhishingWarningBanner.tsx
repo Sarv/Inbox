@@ -1,8 +1,9 @@
 import type { LinkMismatch } from '@sarv-in/mailguard/links';
 import { authenticationFailed } from '@sarv-in/mailguard/verdict';
-import { ShieldAlert, ShieldX, Check, Ban, UserCheck, Loader2 } from 'lucide-react';
-import { useState } from 'react';
+import { ShieldAlert, ShieldX, Check, Ban, UserCheck, Loader2, OctagonAlert } from 'lucide-react';
+import { useEffect, useState } from 'react';
 
+import { useEmailStore } from '../../store/email-store';
 import { LEVEL_RANK, parseAuthStatus } from '../../utils/email-security';
 import { addLinkRule } from '../../utils/security-rules';
 import { trustSender } from '../../utils/trusted-senders';
@@ -37,6 +38,102 @@ interface PhishingWarningBannerProps {
    *  renders it BELOW a body — the chat bubble, whose library gives no slot
    *  above one — passes its own margin instead. */
   className?: string;
+  /** False in a thread for every message but the one that carries the warning. The AI's
+   *  hint belongs to one message, so it is not held back with it. */
+  showWarning?: boolean;
+}
+
+/** What is said above one message: the AI's opinion that it is spam, then the security warning. */
+export function PhishingWarningBanner({ showWarning = true, ...message }: PhishingWarningBannerProps) {
+  return (
+    <>
+      {message.emailId && <AiSpamHint emailId={message.emailId} accountId={message.accountId} className={message.className} />}
+      {showWarning && <SecurityWarning {...message} />}
+    </>
+  );
+}
+
+/**
+ * Store the user's "Not spam" without moving the message in the list, and show the tags it has
+ * now on the open mail and its row: its spam tag is what holds its pictures back.
+ */
+async function storeNotSpam(emailId: string, accountId?: string): Promise<boolean> {
+  try {
+    const answer = await window.electronAPI.spam.setUserVerdict(emailId, 'ham', accountId);
+    if (answer?.success && answer.data?.tags) useEmailStore.getState().applyPersistedTags(emailId, answer.data.tags);
+    return !!answer?.success;
+  } catch {
+    return false;
+  }
+}
+
+/** The hints on screen. A chat shows up to 40 at once, so they share one listener for the AI's verdicts. */
+const openHints = new Set<(emailId: string) => void>();
+let stopListening: (() => void) | undefined;
+
+function onAiVerdict(hint: (emailId: string) => void): () => void {
+  if (openHints.size === 0) {
+    stopListening = window.electronAPI?.agent?.onEmailProcessed?.((done) => openHints.forEach((open) => open(done?.emailId)));
+  }
+  openHints.add(hint);
+  return () => {
+    openHints.delete(hint);
+    if (openHints.size === 0) stopListening?.();
+  };
+}
+
+/**
+ * "AI thinks this is spam", with the user's two answers. The model's opinion alone moves
+ * and tags nothing: it was tagged as spam on this device only, so the mail left the Inbox
+ * here while every other device still showed it, and nothing said why.
+ */
+export function AiSpamHint(props: { emailId: string; accountId?: string; className?: string }) {
+  return <SpamOpinion key={`${props.accountId}:${props.emailId}`} {...props} />;
+}
+
+function SpamOpinion({ emailId, accountId, className = 'mb-4' }: { emailId: string; accountId?: string; className?: string }) {
+  const [suspected, setSuspected] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [failed, setFailed] = useState(false);
+
+  useEffect(() => {
+    let current = true;
+    const ask = async () => {
+      const answer = await window.electronAPI?.agent?.getAiSpamOpinion?.(emailId, accountId).catch(() => null);
+      if (current) setSuspected(answer?.success === true && answer.data === true);
+    };
+    void ask();
+    // The verdict may arrive while the email is open.
+    const off = onAiVerdict((sorted) => { if (sorted === emailId) void ask(); });
+    return () => { current = false; off(); };
+  }, [emailId, accountId]);
+
+  if (!suspected) return null;
+
+  const notSpam = async () => {
+    setBusy(true);
+    setFailed(false);
+    const stored = await storeNotSpam(emailId, accountId);
+    setBusy(false);
+    if (stored) setSuspected(false);
+    else setFailed(true);
+  };
+  const button = 'inline-flex items-center gap-1 rounded-md border border-border bg-background px-2 py-0.5 hover:bg-muted/60 disabled:opacity-50 transition-colors';
+
+  return (
+    <div className={`${className} flex flex-wrap items-center gap-2 rounded-lg border border-amber-500/40 bg-amber-500/[0.07] p-3 text-xs dark:bg-amber-400/[0.10]`} role="status">
+      <OctagonAlert className="h-4 w-4 flex-shrink-0 text-amber-600 dark:text-amber-400" />
+      <span className="font-medium text-foreground/80">AI thinks this may be spam.</span>
+      <span className="text-muted-foreground">It stays where it is until you decide.</span>
+      <button onClick={() => void useEmailStore.getState().moveToSpam(emailId)} disabled={busy} className={button}>
+        <Ban className="h-3 w-3" /> Move to Spam
+      </button>
+      <button onClick={() => void notSpam()} disabled={busy} className={button}>
+        {busy ? <Loader2 className="h-3 w-3 animate-spin" /> : <Check className="h-3 w-3" />} Not spam
+      </button>
+      {failed && <span className="text-red-700 dark:text-red-300">Could not save your answer. Try again.</span>}
+    </div>
+  );
 }
 
 /**
@@ -62,7 +159,7 @@ interface PhishingWarningBannerProps {
  * that failed authentication: that is where a forged copy of a trusted address
  * would be, and one click must not wave it through.
  */
-export function PhishingWarningBanner({
+function SecurityWarning({
   emailId,
   accountId,
   onTrusted,
@@ -73,7 +170,7 @@ export function PhishingWarningBanner({
   authStatus,
   spamScore,
   spamReasons,
-}: PhishingWarningBannerProps) {
+}: Omit<PhishingWarningBannerProps, 'showWarning'>) {
   const assessment = useEmailSecurity({ emailId, fromName, fromAddress, html, authStatus, spamScore, spamReasons, accountId });
   const [busy, setBusy] = useState<string | null>(null);
   const [trustError, setTrustError] = useState<string | null>(null);
@@ -119,8 +216,10 @@ export function PhishingWarningBanner({
     : 'bg-amber-500/15 text-amber-600 dark:text-amber-400';
   const heading = isDanger ? 'text-red-700 dark:text-red-300' : 'text-amber-700 dark:text-amber-300';
 
+  // The user's own "Block this link" says nothing about who sent the message.
+  const onlyBlockedLink = assessment.blockedLinks.length > 0 && reasons.every((r) => r.id === 'links' || r.id === 'spam');
   const title = isDanger
-    ? 'This message may not be from who it claims to be'
+    ? onlyBlockedLink ? 'This message contains a link you blocked' : 'This message may not be from who it claims to be'
     : assessment.spam.verdict === 'spam' && !assessment.trusted
       ? 'The spam filter flagged this message'
       : 'Be careful with this message';
@@ -203,5 +302,5 @@ export function clearAfterTrust(
   accountId?: string,
 ): Promise<unknown> {
   if (ctx.isInSpam) return ctx.handleNotSpam();
-  return window.electronAPI.spam.setUserVerdict(emailId, 'ham', accountId);
+  return storeNotSpam(emailId, accountId);
 }

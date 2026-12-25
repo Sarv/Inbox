@@ -14,6 +14,7 @@ const h = vi.hoisted(() => ({
   accountIds: [] as string[],
   storages: new Map<string, any>(),
   active: null as any,
+  sent: [] as unknown[][],
 }));
 
 vi.mock('electron', () => ({
@@ -24,6 +25,7 @@ vi.mock('../../../../electron/shared', () => ({
   getStorageFor: (id: string) => h.storages.get(id) ?? null,
   getAllAccountIds: () => h.accountIds,
   getMainWindow: () => null,
+  sendToWindow: (...message: unknown[]) => { h.sent.push(message); return true; },
 }));
 vi.mock('../../../../electron/services/notification-service', () => ({ notifyFollowUpDue: () => {} }));
 vi.mock('@sarvinbox/core', async () => ({
@@ -69,6 +71,7 @@ beforeEach(() => {
   h.accountIds = [];
   h.storages.clear();
   h.active = null;
+  h.sent.length = 0;
 });
 
 describe('recordFollowUpForSend', () => {
@@ -86,6 +89,8 @@ describe('recordFollowUpForSend', () => {
       sentAt: SENT,
       dueAt: SENT + 3 * DAY,
     });
+    // Breaks: the Follow-ups page that is open does not list the new reminder.
+    expect(h.sent).toEqual([['follow-ups:changed', { due: 0, replied: 0 }]]);
   });
 
   // Most sends ask for nothing; a missing store or Message-ID can't be linked.
@@ -101,6 +106,7 @@ describe('recordFollowUpForSend', () => {
   it('swallows a failed write', async () => {
     const createFollowUp = vi.fn(async () => { throw new Error('database is locked'); });
     await expect(recordFollowUpForSend({ createFollowUp }, { ...options, subject: undefined as unknown as string }, '<m@x>', 'me', SENT)).resolves.toBeNull();
+    expect(h.sent).toEqual([]);
   });
 
   // Default send time is now, so a reminder never lands in the past.

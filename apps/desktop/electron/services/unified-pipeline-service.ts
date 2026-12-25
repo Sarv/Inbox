@@ -17,6 +17,8 @@ import {
   categoryLogLabel,
   folderLogLabel,
   accountLogLabel,
+  AUTO_MAYBE_SENT_ACTION,
+  AUTO_SENT_ACTION,
   BehaviorIntelligence,
   LogAggregator,
   MAX_API_RETRIES,
@@ -26,28 +28,48 @@ import {
   callAIWithRetry,
   classifyCategorizationPass,
   decideCategorizationAction,
+  aiThinksSpam,
   encodeAiCategories,
+  encodeAiVerdict,
   existingCategoryClassification,
   isSpamProtectedEmail,
+  isAddressedTo,
+  isAutomatedSender,
+  isForwardSubject,
+  isMalformedSender,
+  isMessageGoneError,
+  failedAuthentication,
+  greetingOf,
   automaticCategorizationDeferred,
   parseCategorySelection,
   folderPathForCategory,
+  generateMessageId,
   getEventBus,
   labelDrainDecision,
+  messageIdForLog,
   mirrorableCategories,
+  namesBeside,
   parseTags,
+  resolveStandardFolder,
+  runSteps,
   setEmailReadFlag,
+  signOffOf,
   createLogger,
   escapeHtml,
   addressTokens,
+  replyAddresses,
+  senderAddressOf,
   type AIEndpointRefusal,
   type AIProviderConfig,
   type ContactType,
+  type EmailRecord,
   type FolderLabelMode,
   type OAuthProviderId,
+  type SendEmailOptions,
   type UnifiedPipelineConfig,
   type UserActionType,
 } from '@sarvinbox/core';
+import { REPLY_HANDED_OVER_FEEDBACK, type AgentRepository } from '@sarvinbox/storage-node';
 import { ipcMain } from 'electron';
 import pLimit from 'p-limit';
 // One import for the whole barrel. It used to be five separate statements from
@@ -56,23 +78,36 @@ import pLimit from 'p-limit';
 // leaving the file syntactically invalid. Merged by hand so the fixer has
 // nothing left to do here.
 
+import { replySubject } from '../../src/utils/reply-subject';
 import { logUserAction } from '../ipc/agent-handlers';
 import { newDraftMessageId, saveDraftToIMAP } from '../ipc/draft-handlers';
 import { sendEmailFromMain, appendSentCopy } from '../ipc/smtp-handlers';
-import { getStorage, getAllAccountRuntimes, getAccountRuntime, getSyncEngine, getSyncEngineForStorage, getAccountIdForStorage, getMainWindow, getSmtpClient, findStorageForEmail, getAICategorizationService } from '../shared';
+import { getStorage, requireStorage, getAllAccountRuntimes, getAccountRuntime, getSyncEngineForStorage, getAccountIdForStorage, getMainWindow, getSmtpClient, getSystemSuspended, findStorageForEmail, getAICategorizationService, sendToWindow } from '../shared';
 import { ipcFailure } from '../utils/ipc-failure';
 
-import { registryAccountEmail, resolveAccountEmail, resolveAccountIdentity } from './accounts-registry';
-import { loadAgentConfig } from './agent-config-store';
+import { requireNamedOrActiveStorage } from './account-target';
+import { readOwnAddresses, readRegistryAccounts, readSenderName, registryAccountEmail, resolveAccountEmail, resolveAccountIdentity } from './accounts-registry';
+import { TEST_MODE_ACTION } from './agent-action-undo';
+import { autoSendSince, loadAgentConfig } from './agent-config-store';
+import { startAgentLearning, stopAgentLearning } from './agent-learning-run';
 import { ensureBundledAgentPrompts, readBundledAgentPrompt } from './agent-prompt-defaults';
 import { getAutoBacklogCap } from './ai-backlog-cap';
 import { decideAIErrorPolicy } from './ai-error-policy';
+import { aiMarkedReadMail } from './ai-marked-read';
+import { isSameProvider, setPipelineSignals, type AskedProvider } from './ai-pipeline-signals';
 import { aiRefusalSentence, isAIEndpointRefusedError, prepareAIProviderConfig, reportAIConfigRefused, reportAIEndpointRefused, type AIEndpointRefusedError } from './ai-provider-config';
+import { changeAssistantReadFlags } from './assistant-mail-actions';
+import { changeAssistantMailLocation } from './assistant-mail-moves';
+import { categoryLabelConfig, setCategoryLabelConfig } from './category-label-config';
 import { runClassificationMutation } from './classification-actions';
-import { refreshContactClassifications, startContactClassificationRefresh, stopContactClassificationRefresh } from './contact-classification-service';
+import { listUnsentMessages, openUnsentMessage } from './compose-journal';
+import { startContactClassificationRefresh, stopContactClassificationRefresh } from './contact-classification-service';
 import { getMeta, setMeta } from './core-db';
 import { filterAiVerdict } from './filter-ai-skip';
 import { ensureGmailLabelColor, renameGmailLabel, deleteGmailLabelsUnder } from './gmail-label-api';
+import { changeProtection, createConversationGuard } from './inbox-assistant-change-sets';
+import { labelsDue, labelSettled, waitWithLabel } from './label-mirror-retries';
+import { mailboxIdentity, type MailboxIdentity } from './mailbox-identity';
 import { chromiumFetch } from './net-fetch';
 import { notifyNewMail } from './notification-service';
 import { oauthSignInLogLabel } from './oauth-log-label';
@@ -83,6 +118,7 @@ import { isAIAssistOn, resolveDeferredPipelineConfig } from './pipeline-init-con
 import { readCategorizationSenderHistory } from './sender-history-context';
 import { SiblingCategoryCache } from './sibling-category-cache';
 import { buildThreadMessages } from './thread-context';
+import { searchWeb, webSearchKey } from './web-search';
 
 // Live AI-pipeline diagnostics (why categorization is / isn't running). Stored in
 // the core DB's registry_meta as a JSON snapshot instead of a plaintext file, so
@@ -108,6 +144,19 @@ const logger = createLogger('unified-pipeline-service');
 // guard also skips building the message string when trace is off. See the shared
 // logger's level model in packages/core/src/utils/logger.ts (SARV_LOG_LEVEL=trace).
 const traceEnabled = (): boolean => logger.isLevelEnabled('trace');
+
+/**
+ * Mail finished or kept waiting without a verdict because of a state that holds for ALL
+ * mail (AI Assist off, the provider not answering). That state is a choice or has its own
+ * banner, and a line per email buried everything else in app.log: one count a minute.
+ */
+const withoutVerdict = new LogAggregator({
+  windowMs: 60_000,
+  emit: (summary) => logger.info(`[Pipeline:P2] mail without an AI verdict — ${summary}`),
+  format: (entries) => entries.map(({ key, count }) => `${key}: ${count}`).join(', '),
+});
+/** Per account, the rows its last maintenance found stuck: the same ones are named once. */
+const namedStuckRows = new WeakMap<object, string>();
 
 /**
  * Bring the last renderer-pushed AI config back after a main restart, with its
@@ -164,22 +213,45 @@ function withChromiumFetch(config: AIProviderConfig | null): AIProviderConfig | 
   return config ? { ...config, fetchImpl: chromiumFetch } : null;
 }
 
-// ========== Helpers ==========
+/** Thrown instead of a request to the AI provider that the user no longer allows. */
+class AISwitchedOffError extends Error {
+  constructor() {
+    super('AI Assist was switched off');
+    this.name = 'AISwitchedOffError';
+  }
+}
 
 /**
- * True when the user's address appears in the email's TO field. CC / BCC /
- * bystander positions return false.
+ * Whether the background AI may go on with a mail it already started on: there is a
+ * provider and AI Assist is on. Work on one mail takes seconds to minutes, and in that
+ * time the user can switch AI Assist off, which means "no more of my mail to the AI and
+ * nothing in my name". False too while the window has not said yet (`assistReady`).
  */
-function isUserInToField(
-  email: { toAddress?: string | null },
-  userEmail: string,
-): boolean {
-  if (!userEmail) return false;
-  const me = userEmail.toLowerCase().trim();
-  const to = (email.toAddress || '').toLowerCase();
-  if (!to) return false;
-  return addressTokens(to).some((a) => a === me);
+function aiAssistStillOn(): boolean {
+  if (!aiConfig) return false;
+  const cfg = pipeline?.getConfig();
+  return !cfg || (isAIAssistOn(cfg.enabled) && cfg.assistReady !== false);
 }
+
+/** The same for writing replies, which has its own switch below AI Assist. */
+function draftRepliesStillOn(): boolean {
+  const cfg = pipeline?.getConfig();
+  return aiAssistStillOn() && (!cfg || !!cfg.draftReplies);
+}
+
+/** `config` with every request, each retry included, refused once `allowed` says no. */
+function stoppable(config: AIProviderConfig, allowed: () => boolean): AIProviderConfig {
+  const send = config.fetchImpl ?? chromiumFetch;
+  return {
+    ...config,
+    fetchImpl: async (url, init) => {
+      if (!allowed()) throw new AISwitchedOffError();
+      return send(url, init);
+    },
+  };
+}
+
+// ========== Helpers ==========
 
 /**
  * Regex-escape a string for safe embedding in a RegExp source.
@@ -201,32 +273,21 @@ function escapeRegex(s: string): string {
  */
 function isUserMentionedInBody(
   email: { cleanBody?: string | null; rawBody?: string | null },
-  userEmail: string,
-  userName: string,
+  own: Pick<MailboxIdentity, 'addresses' | 'names'>,
 ): boolean {
   const body = (email.cleanBody || email.rawBody || '').toLowerCase();
   if (!body) return false;
 
   // 1. Full email address mention (e.g. "@you@sarv.com" or just "you@sarv.com")
-  if (userEmail) {
-    const me = userEmail.toLowerCase().trim();
-    if (me && body.includes(me)) return true;
-  }
+  if (own.addresses.some((address) => body.includes(address))) return true;
 
   // 2. Greeting + @-mention forms using the user's name. Require the name
   // to be at least 2 chars so we don't match every "a", "i", "q".
-  const candidateNames = new Set<string>();
-  if (userName) {
-    userName
-      .split(/[\s,]+/)
-      .map((p) => p.trim())
-      .filter((p) => p.length >= 2)
-      .forEach((p) => candidateNames.add(p.toLowerCase()));
-  }
-  if (userEmail) {
-    const local = userEmail.split('@')[0] || '';
-    if (local.length >= 2) candidateNames.add(local.toLowerCase());
-  }
+  const candidateNames = new Set(
+    [...own.names.flatMap((name) => name.split(/[\s,]+/)), ...own.addresses.map((address) => address.split('@')[0] ?? '')]
+      .map((part) => part.trim().toLowerCase())
+      .filter((part) => part.length >= 2),
+  );
   if (candidateNames.size === 0) return false;
 
   for (const name of candidateNames) {
@@ -267,6 +328,49 @@ function pStorage(): any {
 function pRepos(): any {
   try { return (pStorage() as any)?.getRepositories(); } catch { return null; }
 }
+
+/** Who the user is in the account `storage` belongs to; Settings' own address only stands in for the account on screen. */
+function identityOf(storage: any): MailboxIdentity {
+  return mailboxIdentity(storage, { name: serviceConfig.userName, email: storage && storage === getStorage() ? serviceConfig.userEmail : '' });
+}
+
+/**
+ * How often the USER wrote to this address from this account: their replies, and mail
+ * that went out to it. What the agent sent by itself is taken off, or one automatic
+ * answer (or a copy of it to somebody in Cc) would count as the user's own
+ * correspondence and allow the next. Throws when it cannot be read.
+ */
+function userWroteTo(storage: any, address: string): { replies: number; sent: number } {
+  const counts = storage.db.prepare(`
+    SELECT
+      (SELECT COUNT(*) FROM user_action_log WHERE sender_address = @address AND source = 'user' AND action_type IN ('reply', 'reply_all')) AS replies,
+      (SELECT COALESCE(SUM(sent_to_count), 0) FROM sender_stats WHERE email = @address) AS sent,
+      (SELECT COUNT(*) FROM user_action_log l LEFT JOIN emails e ON e.id = l.email_id
+        WHERE l.source = 'agent_auto' AND l.action_value IN (@sent, @maybeSent)
+          AND (e.id IS NULL OR l.sender_address = @address
+            OR instr(lower(COALESCE(e.to_address, '') || ' ' || COALESCE(e.cc_address, '')), @address) > 0)) AS byAgent
+  `).get({ address, sent: AUTO_SENT_ACTION, maybeSent: AUTO_MAYBE_SENT_ACTION }) as { replies: number; sent: number; byAgent: number };
+  return { replies: counts.replies, sent: Math.max(0, counts.sent - counts.byAgent) };
+}
+
+/**
+ * Whether the user wrote to this address themselves, more than passing mail on to it:
+ * somebody they only forwarded something to is still a stranger to Auto-send. The
+ * recorded replies do not count here: releases before this one also recorded one to
+ * the sender of a mail the user forwarded to somebody else. Asked only when an answer
+ * is about to leave by itself, because it reads the mail the user sent (through the
+ * sender index). Throws when it cannot be read.
+ */
+function userWroteThemselvesTo(storage: any, address: string): boolean {
+  const { sent } = userWroteTo(storage, address);
+  if (sent === 0) return false;
+  const subjectsTo = storage.db.prepare('SELECT subject FROM emails WHERE LOWER(from_address) = ? AND instr(lower(to_address), ?) > 0').pluck();
+  const forwards = identityOf(storage).addresses
+    .flatMap((own): string[] => subjectsTo.all(own, address))
+    .filter(isForwardSubject).length;
+  return sent > forwards;
+}
+
 // Serialize the core LLM categorization across accounts so the shared
 // `activeProcessingStorage` context is deterministic (one email at a time).
 // Backed by p-limit(1) — a rejected run never wedges the chain.
@@ -410,13 +514,18 @@ async function propagateCategoriesToLinkedAccounts(messageId: string | undefined
 }
 
 // When categorization hits a TERMINAL provider error (bad key, no credits,
-// cai_account_required, 4xx), retrying every 30s just spams a doomed request
+// cai_account_required), retrying every 30s just spams a doomed request
 // and the failure stays invisible. Instead we surface the Fix banner once and
 // PAUSE background categorization until the user re-configures the provider
-// (setAIConfig clears this). Transient errors (502/429/network) are unaffected
-// — they keep retrying.
+// (setAIConfig clears this) or the pause ends. A provider that cannot be reached
+// is asked less and less often instead (noteProviderFailure).
 const AI_TERMINAL_PAUSE_MS = 15 * 60_000;
 let aiPausedUntil = 0;
+/**
+ * No AI call now. Asleep counts as paused: a Mac wakes for seconds now and then, too
+ * short for an answer, and each cut-off request would look like the provider failing.
+ */
+const aiPaused = (): boolean => Date.now() < aiPausedUntil || getSystemSuspended();
 let lastAIErrorReason = '';
 // Cross-account category reconciliation cadence (0 = run on the first poll).
 let lastReconcileAt = 0;
@@ -436,17 +545,122 @@ function surfaceTerminalAIError(err: unknown): { terminal: boolean; kind: string
   if (lastAIErrorReason === decision.reason) return { terminal: true, kind: decision.kind, paused: true };
   lastAIErrorReason = decision.reason;
   logger.warn(`[Pipeline] Terminal AI error — pausing categorization ${Math.round(AI_TERMINAL_PAUSE_MS / 60000)}min: ${decision.reason}`);
-  try {
-    const win = getMainWindow();
-    win?.webContents.send('ai-categorization:error', {
-      message: decision.reason,
-      terminal: true,
-      kind: decision.kind,
-      status: decision.status,
-      reason: decision.reason,
-    });
-  } catch { /* window gone */ }
+  showAIFailure(decision);
   return { terminal: true, kind: decision.kind, paused: true };
+}
+
+/** Raise the window's "AI is inactive / Fix" banner with one of classifyAIError's fixed sentences. */
+function showAIFailure(failure: { kind: string; status?: number; reason: string }): void {
+  try {
+    const { kind, status, reason } = failure;
+    getMainWindow()?.webContents.send('ai-categorization:error', { message: reason, terminal: true, kind, status, reason });
+  } catch { /* window gone */ }
+}
+
+/** Failures of the provider or the way to it. Any other says something about the one email that was sent. */
+const PROVIDER_FAILURES: ReadonlySet<string> = new Set(['rate_limit', 'upstream', 'timeout', 'network', 'server']);
+/** This many failures in a row, and the provider is taken to be down. */
+const PROVIDER_DOWN_AFTER = 3;
+/** How long the pipeline then waits before asking again, longer each time. */
+const PROVIDER_RETRY_PAUSES_MS = [60_000, 120_000, 300_000, 600_000] as const;
+let providerFailuresInARow = 0;
+let providerSuccesses = 0;
+/** How many answers the provider had given when each email last failed. */
+const successesAtFailure = new Map<string, number>();
+/** Mail given up on is queued again with the provider's next answer: once per launch, and after each outage. */
+let requeueOnNextAnswer = true;
+/**
+ * Mail was closed without a verdict since the provider was set up, because its calls failed
+ * or there was no provider: queue it again when the user changes the setup.
+ */
+let gaveUpOnMail = false;
+
+/**
+ * One categorization call threw. True when the provider is at fault: the email costs no
+ * strike and waits. False when this one email is: the provider rejects it, or it fails
+ * again and again while other mail gets through, and without a limit it would be sent
+ * for ever.
+ */
+function noteProviderFailure(emailId: string, error: unknown, stopped: AbortSignal | undefined): boolean {
+  // The app is closing, or the computer went to sleep under the request.
+  if (stopped?.aborted || getSystemSuspended()) return true;
+  // The user switched the AI off under it: the next pass closes the mail as "AI is off".
+  if (error instanceof AISwitchedOffError) return true;
+  const failure = surfaceTerminalAIError(error);
+  if (failure.paused) {
+    requeueOnNextAnswer = true;
+    return true;
+  }
+  if (!PROVIDER_FAILURES.has(failure.kind)) return false;
+  const answersThen = successesAtFailure.get(emailId);
+  if (successesAtFailure.size > 1_000) successesAtFailure.clear();
+  successesAtFailure.set(emailId, providerSuccesses);
+  if (answersThen !== undefined && providerSuccesses > answersThen) return false;
+
+  providerFailuresInARow += 1;
+  const outage = providerFailuresInARow - PROVIDER_DOWN_AFTER;
+  if (outage < 0) return true;
+  requeueOnNextAnswer = true;
+  const pause = PROVIDER_RETRY_PAUSES_MS[Math.min(outage, PROVIDER_RETRY_PAUSES_MS.length - 1)]!;
+  aiPausedUntil = Date.now() + pause;
+  const decision = decideAIErrorPolicy(error);
+  logger.warn(`[Pipeline] The AI provider does not answer (${decision.kind}) — asking again in ${Math.round(pause / 60_000)}min, mail waits`);
+  // A blip is over by the first retry; only a failure that outlasts it is worth a banner.
+  if (outage > 0 && lastAIErrorReason !== decision.reason) {
+    lastAIErrorReason = decision.reason;
+    showAIFailure(decision);
+  }
+  return true;
+}
+
+/** The provider answered: take the banner down, and queue the mail earlier failures cost a verdict. */
+function noteProviderAnswer(emailId?: string): void {
+  providerSuccesses += 1;
+  providerFailuresInARow = 0;
+  if (emailId !== undefined) successesAtFailure.delete(emailId);
+  if (lastAIErrorReason) {
+    lastAIErrorReason = '';
+    // Not emitAiPipelineStatus: that reports only a provider that came or went.
+    getMainWindow()?.webContents.send('ai:pipeline-status', { available: true, reason: '' });
+  }
+  if (requeueOnNextAnswer) requeueGivenUpMail();
+}
+
+/** Another part of the app got an answer from the provider this pipeline waits for: go on now. */
+function noteAnswerElsewhere(provider: AskedProvider): void {
+  // Core's config does not declare the fields that name the provider (see oauthSignInOfAIConfig).
+  if (!aiConfig || !isSameProvider(provider, aiConfig as AskedProvider)) return;
+  const waited = Date.now() < aiPausedUntil;
+  aiPausedUntil = 0;
+  noteProviderAnswer();
+  if (!waited) return;
+  logger.info('[Pipeline] the AI provider answers again — sorting goes on');
+  startAllWaitingMail();
+}
+
+/**
+ * The user asked for the mail that waits. The provider is asked now, not when the pause
+ * ends; if it still fails, the banner says so again, also when it was dismissed.
+ */
+function sortWaitingMailNow(): void {
+  aiPausedUntil = 0;
+  lastAIErrorReason = '';
+  startAllWaitingMail();
+}
+
+/** In every open account; the poll then sorts it. */
+function requeueGivenUpMail(): void {
+  requeueOnNextAnswer = false;
+  gaveUpOnMail = false;
+  let queued = 0;
+  for (const storage of openStorages()) {
+    try {
+      queued += storage?.getRepositories()?.agent?.requeueGivenUpForAgent?.(AUTO_BACKLOG_RECENT_CAP()) ?? 0;
+    } catch (error) {
+      logger.warn(`[Pipeline] could not queue an account's unsorted mail again: ${failureCause(error)}`);
+    }
+  }
+  if (queued > 0) logger.info(`[Pipeline] ${queued} email(s) that got no verdict from the AI provider are queued again`);
 }
 let aiConfig: AIProviderConfig | null = null;
 /** The renderer pushed a provider config in this process (see restorePersistedAIConfig). */
@@ -556,6 +770,8 @@ function applyPreparedAIConfig(config: AIProviderConfig, prepared: AIProviderCon
   void savePipelineAIConfig(config);
   aiPausedUntil = 0;
   lastAIErrorReason = '';
+  providerFailuresInARow = 0;
+  if (gaveUpOnMail) requeueGivenUpMail();
   emitAiPipelineStatus();
 }
 
@@ -626,6 +842,16 @@ export function setPipelineUserProfile(profile: {
  */
 export function getPipelineUserEmail(): string {
   return serviceConfig.userEmail || '';
+}
+
+/** The name an AI draft's From shows: the one sent mail shows. One that cannot be read is left out, as when sending. */
+function draftSenderName(accountId: string | null, address: string): string | undefined {
+  try {
+    return readSenderName(accountId, address) ?? undefined;
+  } catch (error) {
+    logger.warn('[Pipeline] Saving the draft without a name in From: it could not be read:', errorDiagnostic(error));
+    return undefined;
+  }
 }
 
 /**
@@ -714,6 +940,8 @@ function forgetPipelineAIConfig(): void {
   cancelAIKeyRetry();
   // The manual categorization run holds its own copy of the provider.
   getAICategorizationService()?.stop();
+  // An earlier run may have closed mail for want of a provider, too.
+  gaveUpOnMail = true;
   if (!aiConfig) return;
   dropLiveAIConfig();
   logger.info('[Pipeline] no AI provider configured — background AI is off');
@@ -865,7 +1093,6 @@ export function initializeUnifiedPipeline(
   if (aiConfig) emitAiPipelineStatus();
   abortController = new AbortController();
   const userEmail = serviceConfig.userEmail || '';
-  const userName = userEmail.split('@')[0] || '';
 
   // Seed this account now; background accounts are seeded on their first read.
   // The shared helper preserves edits and avoids per-email seed writes.
@@ -878,11 +1105,18 @@ export function initializeUnifiedPipeline(
   // Create UnifiedPipeline
   pipeline = new UnifiedPipeline(
     {
-      agentStorage: repos.agent,
-      userEmail,
+      // The email's own account, like every callback below: a decision saved in the
+      // launch account's database is refused there (its email does not exist), and
+      // the reply that decision was for was then never drafted.
+      agentStorage: { saveDecision: (decision) => pRepos().agent.saveDecision(decision) },
+      // Getters: one pipeline sorts every account, and each email is judged by the
+      // address and name of its own.
+      get userEmail() { return identityOf(pStorage()).email; },
+      get userName() { return identityOf(pStorage()).name; },
+      get userAliases() { return identityOf(pStorage()).addresses; },
       callAI: async (sys: string, msg: string) => {
-        if (!aiConfig) throw new Error('No AI provider configured');
-        return callAIWithRetry(aiConfig, sys, msg, abortController?.signal);
+        if (!aiConfig || !aiAssistStillOn()) throw new AISwitchedOffError();
+        return callAIWithRetry(stoppable(aiConfig, aiAssistStillOn), sys, msg, abortController?.signal);
       },
       // Storage callbacks resolve against the account CURRENTLY being processed
       // (pStorage()/pRepos()), not the account that was active at init — so a
@@ -901,7 +1135,7 @@ export function initializeUnifiedPipeline(
       getSenderRepetitionStats: (emails: string[]) => { try { return (pStorage() as any).getSenderRepetitionStats(emails); } catch { return { sameSubject: {}, totalEmails: 0 }; } },
       getEnabledCategoryDefinitions: () => { try { return (pStorage() as any).getEnabledCategoryDefinitions(); } catch { return []; } },
       saveEmailCategoriesBatch: (batch) => { try { return pRepos().ai.saveEmailCategoriesBatch(batch); } catch { return 0; } },
-      executeAction: (emailId, action, value) => executeAgentAction(emailId, action, value),
+      executeAction: (emailId, action) => executeAgentAction(pStorage(), emailId, action),
       // Goes through the storage facade rather than reaching into `.db`: the
       // contact directory is shared across accounts and lives in an ATTACHed
       // schema, so the table name is qualified in exactly one place.
@@ -926,16 +1160,13 @@ export function initializeUnifiedPipeline(
         catch { return null; }
       },
       // Addressing gate — core uses this to strip needs_response (and
-      // block auto-draft) for emails the user isn't addressed in. Fails
-      // open when the account email isn't known yet so fresh installs
-      // don't silently drop needs_response across the board.
+      // block auto-draft) for emails the user isn't addressed in. Fails open
+      // when the account's addresses aren't all known, so the model's answer
+      // stands instead of needs_response silently dropping across the board.
       isUserAddressed: (enriched) => {
-        const ue = serviceConfig.userEmail || '';
-        const un = serviceConfig.userName || '';
-        if (!ue) return true;
-        const inTo = isUserInToField({ toAddress: enriched.toAddress }, ue);
-        const mentioned = isUserMentionedInBody({ cleanBody: enriched.body }, ue, un);
-        return inTo || mentioned;
+        const own = identityOf(pStorage());
+        if (!own.email || !own.aliasesKnown) return true;
+        return isAddressedTo(enriched.toAddress, own.addresses) || isUserMentionedInBody({ cleanBody: enriched.body }, own);
       },
     },
     config,
@@ -949,20 +1180,16 @@ export function initializeUnifiedPipeline(
   // categorization callbacks. Falls back to the active account when no email is
   // being processed.
   intelligence = new BehaviorIntelligence({
-    userEmail,
-    userName,
-    getSenderSignalData: (s: string) => pRepos().agent.getSenderSignalData(s, userEmail),
-    getThreadParticipation: (t: string) => pRepos().agent.getThreadParticipation(t, userEmail),
+    get userEmail() { return identityOf(pStorage()).email; },
+    get userName() { return identityOf(pStorage()).name; },
+    getSenderSignalData: (s: string) => pRepos().agent.getSenderSignalData(s, identityOf(pStorage()).email),
+    getThreadParticipation: (t: string) => pRepos().agent.getThreadParticipation(t, identityOf(pStorage()).email),
     getContactType: (e: string) => {
       try { return pStorage().getContactType(e); }
       catch { return 'unknown'; }
     },
     getPeakHours: () => pRepos().agent.getPeakActivityHours(),
   });
-
-  // `isBackfilled` is a cheap flag check; the actual backfill / contact
-  // classification / sender-memory build is heavy and DEFERRED below.
-  const alreadyBackfilled = repos.agent.isBackfilled();
 
   // Start triggers immediately — the pipeline is usable right away (it just lacks
   // sender-memory personalization until the deferred learning finishes).
@@ -977,71 +1204,12 @@ export function initializeUnifiedPipeline(
   const pStats = repos.agent.getPipelineStatsLite();
   logger.info(`[Pipeline] Initialized — event+30s poll | emails: total=${pStats.totalEmails} ext_status_pending=${pStats.extractionStatusPending} agent_status_pending=${pStats.agentStatusPending} | hasAI=${!!aiConfig} | userEmail=${userEmail ? 'known' : 'none'}`);
 
-  // DEFER the heavy learning (backfill + classify + sender-memory build) OFF the
-  // init critical path. These are synchronous better-sqlite3 passes that take
-  // SECONDS on a large mailbox — running them inline here froze the main event
-  // loop during startup, delaying createWindow and stalling the renderer's
-  // connect/account IPC, which then flashed "No account connected". A short defer
-  // lets the window + account come up first; the learning runs a moment later.
-  const initialLearnTimer = setTimeout(() => {
-    try {
-      if (!alreadyBackfilled) {
-        logger.info('[Pipeline] Backfilling behavior from existing emails...');
-        const bf = repos.agent.backfillFromHistory();
-        logger.info(`[Pipeline] Backfill: ${bf.actionsCreated} actions from ${bf.totalEmails} emails, ${bf.sendersProcessed} senders`);
-      } else {
-        const s = repos.agent.getLearningSummary();
-        logger.info(`[Pipeline] Already learned: ${s.totalActions} actions (${s.fromHistory} hist, ${s.fromLive} live), ${s.uniqueSenders} senders`);
-      }
-      if (userEmail) {
-        const cl = refreshContactClassifications(userEmail, true);
-        if (cl > 0) logger.info(`[Pipeline] Classified ${cl} contacts`);
-        const m = repos.agent.buildAllSenderMemories(userEmail);
-        if (m > 0) logger.info(`[Pipeline] Built ${m} sender memories`);
-      }
-    } catch (e) {
-      logger.warn('[Pipeline] deferred initial learning failed:', failureCause(e));
-    }
-  }, 3000);
-  initialLearnTimer.unref?.();
-
-  // Wait for emails to exist in DB then run backfill (checks every 10s, max 2 min)
-  if (!alreadyBackfilled || repos.agent.getLearningSummary().totalActions === 0) {
-    let backfillAttempts = 0;
-    const backfillCheck = setInterval(() => {
-      backfillAttempts++;
-      try {
-        const emailCount = (storage as any).db?.prepare?.('SELECT COUNT(*) as c FROM emails')?.get()?.c || 0;
-        if (emailCount === 0 && backfillAttempts < 12) return; // Wait for sync, max 2 min
-
-        clearInterval(backfillCheck);
-
-        if (emailCount === 0) {
-          logger.info('[Pipeline] No emails after 2 min, skipping backfill');
-          return;
-        }
-
-        // Clear any previous empty backfill
-        (repos.agent as any).db?.prepare?.("DELETE FROM user_action_log WHERE source = 'history'")?.run();
-
-        logger.info(`[Pipeline] Post-sync backfill (${emailCount} emails in DB)...`);
-        const bf = repos.agent.backfillFromHistory();
-        logger.info(`[Pipeline] Post-sync backfill: ${bf.actionsCreated} actions, ${bf.sendersProcessed} senders`);
-
-        // Re-resolve userEmail via the shared identity resolver (registry-first,
-        // never an arbitrary Sent from_address). Keep any value already set.
-        const email = serviceConfig.userEmail || resolveAccountEmail(storage);
-        if (email) {
-          serviceConfig.userEmail = email;
-          logger.info('[Pipeline] Post-sync: the account\'s address is known now');
-          const cl = refreshContactClassifications(email, true);
-          if (cl > 0) logger.info(`[Pipeline] Classified ${cl} contacts`);
-          const m = repos.agent.buildAllSenderMemories(email);
-          if (m > 0) logger.info(`[Pipeline] Built ${m} sender memories`);
-        }
-      } catch (e) { logger.error('[Pipeline] Backfill check error:', errorDiagnostic(e)); clearInterval(backfillCheck); }
-    }, 10_000);
-  }
+  // Learning from stored mail reads the whole mailbox: one paced run, shared with
+  // agent:setConfig, once a day at most and never on this path.
+  startAgentLearning(userEmail);
+  // An account added just now may not have been listed yet when the config was
+  // made. Keep any address already set.
+  if (!serviceConfig.userEmail) serviceConfig.userEmail = resolveAccountEmail(storage);
 }
 
 export function getUnifiedPipeline(): UnifiedPipeline | null { return pipeline; }
@@ -1050,13 +1218,17 @@ export function updatePipelineAIConfig(config: AIProviderConfig): void { aiConfi
 
 export function stopUnifiedPipeline(): void {
   stopContactClassificationRefresh();
+  stopAgentLearning();
   if (unsubscribeSync) { unsubscribeSync(); unsubscribeSync = null; }
   if (unsubscribeBodyReady) { unsubscribeBodyReady(); unsubscribeBodyReady = null; }
   if (pollingTimer) { clearInterval(pollingTimer); pollingTimer = null; }
+  setPipelineSignals(null);
   if (abortController) { abortController.abort(); abortController = null; }
   pipeline = null;
   intelligence = null;
   processingLock.clear();
+  replyAttempted.clear();
+  withoutVerdict.flush();
   logger.info('[Pipeline] Stopped');
 }
 
@@ -1106,6 +1278,29 @@ export async function runPipeline1(emailId: string, storage: any = getStorage())
 
 // ========== Pipeline 2: Agent Intelligence ==========
 
+/** AI Assist is off, or there is no provider: new mail gets no verdict. False while the window has not said yet. */
+function noVerdictWillCome(): boolean {
+  const cfg = pipeline?.getConfig();
+  if (!cfg || cfg.assistReady === false) return false;
+  return !isAIAssistOn(cfg.enabled) || !(aiConfig || loadPipelineAIConfigSync());
+}
+
+/** Tell the user about one new email. Without `categories` the AI gave no verdict and none is coming. */
+function announceNewMail(storage: any, email: any, categories?: string[]): void {
+  notifyNewMail({
+    emailId: email.id,
+    accountId: getAccountIdForStorage(storage) ?? '',
+    fromName: email.fromName,
+    fromAddress: email.fromAddress,
+    subject: email.subject,
+    date: email.date,
+    categories,
+    noVerdict: !categories,
+    tags: email.tags,
+    folderId: email.folderId,
+  });
+}
+
 async function runPipeline2(emailId: string, storage: any = getStorage()): Promise<void> {
   if (!storage) return;
 
@@ -1132,12 +1327,14 @@ async function runPipeline2(emailId: string, storage: any = getStorage()): Promi
     if (filterVerdict === 'unknown') return;
     if (filterVerdict === 'skip') {
       (storage as any).getRepositories()?.agent?.markAgentGaveUp?.(emailId, {});
+      announceNewMail(storage, email);
       return;
     }
 
     // Skip emails without body — can't categorize or score content without it
     const hasBody = (email.cleanBody && email.cleanBody.length > 0) || (email.rawBody && email.rawBody.length > 0);
     if (!hasBody) {
+      if (noVerdictWillCome()) announceNewMail(storage, email);
       // Reset status so polling picks it up later when body is downloaded
       const repos = (storage as any).getRepositories();
       repos?.agent?.db?.prepare?.("UPDATE emails SET agent_status = 'pending' WHERE id = ?")?.run(emailId);
@@ -1178,7 +1375,11 @@ async function runPipeline2(emailId: string, storage: any = getStorage()): Promi
     let executed = false;
     let proposed = false;
     let categorizationFailed = false;
-    let modelDetectedSpam = false;
+    // The call failed because of the provider, not this email: wait, no strike.
+    let providerUnavailable = false;
+    let filterDetectedSpam = false;
+    // The model's opinion only: shown above the email, never a tag (AiSpamHint).
+    let looksLikeSpam = false;
     // Deterministic parse failure only (LLM answered but dropped/mangled THIS
     // email) — distinct from a transient/terminal thrown error. Used to cap
     // retries so an unparseable email doesn't loop through the LLM forever.
@@ -1190,6 +1391,7 @@ async function runPipeline2(emailId: string, storage: any = getStorage()): Promi
     // revisits pending rows) never retries it. Leave it pending so it gets
     // categorized the moment the provider becomes ready.
     let categorizationSkipped = false;
+    let aiAnswered = false;
     let existingClassification = existingCategoryClassification(email);
     let classificationPending = automaticCategorizationDeferred(email);
 
@@ -1197,7 +1399,9 @@ async function runPipeline2(emailId: string, storage: any = getStorage()): Promi
     // a real `true` opens it: a value that is not a boolean did not survive
     // storage, and an unreadable switch fails closed (isAIAssistOn).
     const aiEnabled = isAIAssistOn(pipeline?.getConfig().enabled);
-    const aiPaused = Date.now() < aiPausedUntil;
+    // The window is starting or reconnecting: not the user's answer yet, so no AI
+    // call is made and no email is closed as "off" or "no provider".
+    const settingsPending = pipeline?.getConfig().assistReady === false;
     // AI is OFF *by the user* (pipeline exists but disabled) — distinct from
     // "AI on but not ready yet" (no config pushed / paused / no pipeline). When
     // the user has AI off we must still FINALIZE the row with its local priority
@@ -1214,11 +1418,16 @@ async function runPipeline2(emailId: string, storage: any = getStorage()): Promi
       categories = existingClassification.categories;
     } else if (classificationPending) {
       categorizationSkipped = true;
-    } else if (pipeline && aiConfig && aiEnabled && !aiPaused) {
+    } else if (pipeline && aiConfig && aiEnabled && !settingsPending && !aiPaused()) {
+      // Held from here: stopping the pipeline aborts it and then forgets it.
+      const stopped = abortController?.signal;
       try {
         // Serialize + set the account context so the pipeline's storage
         // callbacks (esp. saveEmailCategoriesBatch) hit THIS email's account db.
         const result = await runCategorizeExclusive(async () => {
+          // While this one waited its turn, an email ahead of it found the provider down,
+          // or the user switched AI Assist off.
+          if (aiPaused() || !aiAssistStillOn()) return { categories: [], paused: true } as any;
           const current = await storage.getEmail(emailId);
           if (!current || await isStoredSpam(storage, current)) return { categories: [], classificationPending: true, executed: false, proposed: false } as any;
           const authority = existingCategoryClassification(current);
@@ -1237,6 +1446,8 @@ async function runPipeline2(emailId: string, storage: any = getStorage()): Promi
           activeProcessingStorage = storage;
           try {
             const r = await pipeline!.processEmail(email);
+            if (r?.categorizationError !== undefined) providerUnavailable = noteProviderFailure(emailId, r.categorizationError, stopped);
+            else if (r && !r.classificationSource && !r.classificationPending) { aiAnswered = true; noteProviderAnswer(emailId); }
             // Record for sibling copies still to be processed this session.
             if (r && !r.classificationSource && !r.classificationPending && Array.isArray(r.categories)) siblingCache.record(email.messageId, r.categories);
             return r;
@@ -1244,7 +1455,9 @@ async function runPipeline2(emailId: string, storage: any = getStorage()): Promi
         });
         if (result) {
           categories = result.categories;
-          modelDetectedSpam = result.isSpam === true && !result.classificationSource;
+          categorizationSkipped = result.paused === true;
+          filterDetectedSpam = result.isSpam === true && result.spamByFilter === true;
+          looksLikeSpam = result.isSpam === true && !result.classificationSource;
           executed = result.executed;
           proposed = result.proposed;
           if (result.predictedAction) recommendedAction = result.predictedAction;
@@ -1256,13 +1469,8 @@ async function runPipeline2(emailId: string, storage: any = getStorage()): Promi
         }
       } catch (err) {
         logger.error(`[Pipeline] Categorization error for ${emailId}:`, errorDiagnostic(err));
-        // Auth/credit terminal errors pause categorization globally + raise the
-        // Fix banner. A per-email 4xx ('client', not paused) is a doomed request
-        // for THIS message only — accept it (mark done, no categories) so we
-        // don't retry one bad email forever. Everything else (transient, or a
-        // global auth/credit pause) leaves the email pending to retry on recovery.
-        const cls = surfaceTerminalAIError(err);
-        categorizationFailed = !(cls.terminal && cls.kind === 'client' && !cls.paused);
+        providerUnavailable = noteProviderFailure(emailId, err, stopped);
+        categorizationFailed = true;
       }
     } else {
       // We did NOT run categorization this pass — either AI Assist is OFF
@@ -1285,9 +1493,9 @@ async function runPipeline2(emailId: string, storage: any = getStorage()): Promi
     const latest = await storage.getEmail(emailId);
     if (!latest) return;
     if (await isStoredSpam(storage, latest)) {
-      // The current AI verdict may just have filed ordinary mail as Spam.
+      // The security filter's verdict may just have filed ordinary mail as Spam.
       // Finalize its score without relabeling, mirroring or notifying about Junk.
-      if (modelDetectedSpam) repos?.agent?.markAgentDone(emailId, { priorityScore, priorityTier, priorityReasoning, recommendedAction });
+      if (filterDetectedSpam) repos?.agent?.markAgentDone(emailId, { priorityScore, priorityTier, priorityReasoning, recommendedAction });
       return;
     }
     // `latest` is non-null here: a vanished email returned above.
@@ -1309,6 +1517,7 @@ async function runPipeline2(emailId: string, storage: any = getStorage()): Promi
       proposed = false;
     }
     let notifyWithCategories = !!existingClassification;
+    let noVerdict = false;
     if (repos?.agent) {
       // Which outcome this pass had, and finalize-or-retry, are decided by the
       // pure helpers in core so the precedence between the arms is unit-tested
@@ -1328,6 +1537,8 @@ async function runPipeline2(emailId: string, storage: any = getStorage()): Promi
         skipped: categorizationSkipped,
         aiDisabledByUser,
         providerConfigured,
+        settingsPending,
+        providerUnavailable,
       });
       // Count the strike BEFORE deciding, and only for outcomes that carry a
       // budget. 'not-ready' deliberately gets none: AI being unavailable is a
@@ -1335,10 +1546,17 @@ async function runPipeline2(emailId: string, storage: any = getStorage()): Promi
       // it would give up on the whole mailbox during one outage.
       const strikes =
         outcome === 'parse-failure' ? (repos.ai?.incrementParseFailureCount?.(emailId) ?? 0)
-        : outcome === 'call-failure' ? (repos.ai?.incrementAgentFailureCount?.(emailId) ?? 0)
+        // Without a provider it is no strike but the mark that brings the email back once
+        // there is one (requeueGivenUpForAgent).
+        : outcome === 'call-failure' || outcome === 'no-provider' ? (repos.ai?.incrementAgentFailureCount?.(emailId) ?? 0)
         : 0;
       const decision = decideCategorizationAction(outcome, strikes, MAX_API_RETRIES);
       const finalScore = { priorityScore, priorityTier, priorityReasoning, recommendedAction };
+
+      // No verdict will come, or not before the user repairs the provider: "Important
+      // only" must not turn into silence.
+      noVerdict = !existingClassification && !classificationPending
+        && (decision.type !== 'retry' ? outcome !== 'success' : outcome === 'not-ready' && !settingsPending && Date.now() < aiPausedUntil);
 
       if (existingClassification) {
         // Local scoring stays useful. Existing categories are neither an AI
@@ -1349,7 +1567,8 @@ async function runPipeline2(emailId: string, storage: any = getStorage()): Promi
         // category state as an empty AI verdict or charge an AI failure strike.
         repos.agent.db?.prepare?.("UPDATE emails SET agent_status = 'pending' WHERE id = ?")?.run(emailId);
       } else if (decision.type === 'retry') {
-        logger.warn(`[Pipeline:P2] categorization ${outcome} for ${emailId} ` +
+        if (outcome === 'not-ready') withoutVerdict.note('kept for later, the AI is not ready');
+        else logger.warn(`[Pipeline:P2] categorization ${outcome} for ${emailId} ` +
           `(${strikes}/${decision.limit ?? '-'}) — leaving agent_status pending for retry`);
       } else if (outcome !== 'success') {
         // Finalized WITHOUT categories: strikes exhausted, AI off by the user's
@@ -1357,17 +1576,18 @@ async function runPipeline2(emailId: string, storage: any = getStorage()): Promi
         // still persists so Important-sort keeps working. markAgentGaveUp (not
         // markAgentDone) because it also stamps ai_processed_at — without that the
         // row stays in the dashboard's "unprocessed" denominator forever and the
-        // bar sticks just short of 100% with nothing left running.
-        if (outcome === 'no-provider') {
-          // Expected steady state (AI on, nothing configured) — NOT a failure.
-          // Keep it out of the log so it doesn't read as churn; the one-time
-          // drain is enough. Trace-only for when someone is actively debugging.
-          if (traceEnabled()) logger.trace(`[Pipeline:P2] no AI provider configured — finalizing ${emailId} with local score only`);
+        // bar sticks just short of 100% with nothing left running. Except without a
+        // provider: that mail does wait for the AI, and "Process More" must find it.
+        if (outcome === 'no-provider' || outcome === 'ai-off') {
+          // Expected steady states, not failures.
+          withoutVerdict.note(outcome === 'ai-off' ? 'finished, AI Assist is off' : 'finished, no AI provider is connected');
         } else {
           logger.warn(`[Pipeline:P2] categorization ${outcome} for ${emailId} ` +
             `after ${strikes} attempt(s) — giving up, marking done with local score only`);
         }
-        repos.agent.markAgentGaveUp(emailId, finalScore);
+        if (outcome === 'call-failure' || outcome === 'no-provider') gaveUpOnMail = true;
+        if (outcome === 'no-provider') repos.agent.markAgentDone(emailId, finalScore);
+        else repos.agent.markAgentGaveUp(emailId, finalScore);
       } else {
         // Success — clear any prior failure counts so a formerly-flaky email
         // doesn't carry stale strikes.
@@ -1391,7 +1611,7 @@ async function runPipeline2(emailId: string, storage: any = getStorage()): Promi
         // Record what the AI actually decided BEFORE marking the label pending:
         // the drain mirrors from this column, so a crash between the two must
         // leave a row the drain skips, never one it mirrors from a stale verdict.
-        repos.agent.recordAiCategories(emailId, encodeAiCategories(categories));
+        repos.agent.recordAiCategories(emailId, encodeAiVerdict(categories, looksLikeSpam));
         repos.agent.markLabelPending(emailId);
         void mirrorCategoryLabels(storage, email, categories);
         notifyWithCategories = true;
@@ -1400,17 +1620,8 @@ async function runPipeline2(emailId: string, storage: any = getStorage()): Promi
 
     // Existing provider importance remains useful for new-mail notification;
     // importing it must not depend on paying for a new AI categorization.
-    if (notifyWithCategories) notifyNewMail({
-      emailId,
-      accountId: getAccountIdForStorage(storage) ?? 'active',
-      fromName: email.fromName,
-      fromAddress: email.fromAddress,
-      subject: email.subject,
-      date: email.date,
-      categories,
-      tags: latest?.tags ?? email.tags,
-      folderId: email.folderId,
-    });
+    if (notifyWithCategories) announceNewMail(storage, latest, categories);
+    else if (noVerdict) announceNewMail(storage, latest);
 
     // 4. Auto-draft reply when pipeline proposes "reply" action
     if (proposed && (recommendedAction === 'reply' || recommendedAction === 'reply_all') && aiConfig) {
@@ -1419,10 +1630,9 @@ async function runPipeline2(emailId: string, storage: any = getStorage()): Promi
       );
     }
 
-    // On the no-live-provider path this is just the local score echo (no AI ran),
-    // so keep it to trace — otherwise it prints per email every drain and reads
+    // Without the AI this is just the local score echo, so keep it to trace — otherwise it prints per email every drain and reads
     // as "the AI pipeline is churning" when nothing AI is happening.
-    if (aiConfig) {
+    if (aiConfig && !categorizationSkipped) {
       // `cats=<count>`, never the slugs: a custom category's slug is made from
       // the name the user typed, and this line is written for every email.
       logger.info(`[Pipeline:P2] ✓ ${emailId} score=${priorityScore} tier=${priorityTier} cats=${categories.length} action=${recommendedAction || 'none'} exec=${executed} prop=${proposed}`);
@@ -1436,6 +1646,8 @@ async function runPipeline2(emailId: string, storage: any = getStorage()): Promi
       mainWindow.webContents.send('pipeline:email-processed', {
         emailId, priorityScore, priorityTier, priorityReasoning,
         categories, recommendedAction, executed, proposed,
+        // The provider works: the window takes down a banner its own request raised.
+        aiAnswered,
       });
     }
   } catch (error) {
@@ -1453,6 +1665,12 @@ async function runPipeline2(emailId: string, storage: any = getStorage()): Promi
  */
 export const USER_HAS_DRAFT_FEEDBACK = 'user-has-draft';
 
+/** The same for a draft dropped because the mail it answers was deleted, reported as spam or filtered away. */
+export const MAIL_GONE_FEEDBACK = 'mail-gone';
+
+/** The same for a mail a program sent (an out-of-office notice, a bounce): nobody there reads an answer. */
+export const AUTOMATIC_MAIL_FEEDBACK = 'automatic-mail';
+
 /**
  * Feedback markers this file writes when IT resolves a decision. Only a
  * dismissal WITHOUT one of these (the user's own, via agent:resolveProposal)
@@ -1463,7 +1681,7 @@ export const SYSTEM_DISMISSAL_FEEDBACK: readonly string[] = [
   'superseded-by-newer-email', 'user-not-addressed',
   'body-mention-weak', 'malformed-sender',
   'empty-draft-output', 'no-recipient',
-  USER_HAS_DRAFT_FEEDBACK,
+  USER_HAS_DRAFT_FEEDBACK, MAIL_GONE_FEEDBACK, AUTOMATIC_MAIL_FEEDBACK,
 ];
 
 /**
@@ -1475,42 +1693,76 @@ export const SYSTEM_DISMISSAL_FEEDBACK: readonly string[] = [
  *     so drafting for a background account would write the reply from the
  *     wrong identity or send it from the wrong address. (It never ran for one
  *     before either: it read the email from the active storage, where another
- *     account's id does not exist.) Per-account auto-draft is a follow-up.
+ *     account's id does not exist.) The proposal waits until its account is
+ *     on screen: {@link draftWaitingReplies}.
  *     Because the drafter takes seconds, the gates run again right before the
  *     reply leaves ({@link lateAutoDraftStop}), and the Drafts save names the
  *     account captured here rather than "whichever is active by then".
+ *   * `gone` — the mail is not in the user's mail any more: deleted, in Trash or
+ *     Spam (the user, a filter or the server put it there), or reported as spam.
+ *     Read fresh: the row the drafter started from is seconds old.
  *   * `newer-member` — the conversation already holds a message after this
  *     one (core `hasNewerMember`: a newer draft or Trash copy does not count).
  *     One draft per thread, for its latest message.
  *   * `user-has-draft` — the thread holds a LIVE draft the user is writing,
- *     however old (the agent's own recorded drafts excluded).
+ *     however old (the agent's own recorded drafts excluded), is writing an
+ *     answer in it right now ({@link userIsAnswering}), or has pressed Send on one
+ *     that still waits in the Outbox (Undo send, Send later, offline).
  *
  * Null when those pass; the relationship and addressing gates follow in
  * autoDraftReply. Throws when a gate cannot be answered — the caller skips.
  */
-export type AutoDraftSkipReason = 'not-active-account' | 'newer-member' | 'user-has-draft';
+export type AutoDraftSkipReason = 'not-active-account' | 'gone' | 'newer-member' | 'user-has-draft';
+
+/**
+ * Whether the user is writing an answer to this mail, or in its conversation, that is not
+ * saved as a draft yet: what the window keeps of it in the journal of unsent messages, long
+ * before the first draft save. One left by a crash counts too, until the user has decided
+ * about it. Throws when the journal, or an entry that may be about this mail, cannot be
+ * read: somebody may be writing there.
+ */
+function userIsAnswering(email: { id: string; threadId?: string | null }, accountId: string | null): boolean {
+  return listUnsentMessages()
+    .filter((entry) => entry.mode !== 'new' && (!entry.accountId || !accountId || entry.accountId === accountId))
+    .map((entry) => openUnsentMessage(entry.composeId))
+    .some(({ sourceEmailId, threadId }) => sourceEmailId === email.id || (!!threadId && threadId === email.threadId));
+}
 
 export function autoDraftSkipReason(
   storage: any,
   email: { id: string; threadId?: string | null },
 ): AutoDraftSkipReason | null {
   if (!storage || storage !== getStorage()) return 'not-active-account';
-  if (!email.threadId) return null;
-  if (storage.hasNewerMember(email.threadId, email.id)) return 'newer-member';
-  if (storage.hasLiveUserDraft(email.threadId)) return 'user-has-draft';
-  return null;
+  if (storage.getRepositories().email.isGoneSync(email.id)) return 'gone';
+  if (email.threadId && storage.hasNewerMember(email.threadId, email.id)) return 'newer-member';
+  if (email.threadId && storage.hasLiveUserDraft(email.threadId)) return 'user-has-draft';
+  if (storage.getRepositories().email.hasUnsentAnswerSync(email)) return 'user-has-draft';
+  return userIsAnswering(email, getAccountIdForStorage(storage)) ? 'user-has-draft' : null;
 }
+
+/** The gates that settle the proposal for good, and what it is settled as; after the others it waits. */
+const SETTLED_BY_SKIP: { [reason in LateAutoDraftStop]?: string } = {
+  'user-has-draft': USER_HAS_DRAFT_FEEDBACK,
+  gone: MAIL_GONE_FEEDBACK,
+};
+
+/** Why a reply that was being written is dropped: a gate of its own, or the user switched it off. */
+type LateAutoDraftStop = AutoDraftSkipReason | 'gates-unreadable' | 'switched-off';
 
 /**
  * The thread gates AGAIN, just before the reply leaves the drafter (the
  * auto-send, then the Drafts save). The LLM calls since the entry gates take
  * seconds to tens of seconds, plus any web searches, and meanwhile:
  *
+ *   * the user may have switched AI Assist or "Draft replies" off, or removed the
+ *     provider: from then on nothing is written or sent for them;
  *   * the user may have switched account — the identity, auto-send's SMTP
  *     client and the Drafts save's fallback all follow the ACTIVE account, so
  *     this account's reply would be written into the other one's Drafts (with
  *     this thread id) or sent from the other one's address;
- *   * the user may have started a draft in the thread;
+ *   * the user may have deleted the mail or reported it as spam, or a filter
+ *     put it in Trash: nothing is answered in their name then;
+ *   * the user may have started a draft in the thread, or be typing one;
  *   * a newer message may have arrived.
  *
  * Synchronous on purpose: the caller acts on a null answer in the SAME tick,
@@ -1521,10 +1773,10 @@ function lateAutoDraftStop(
   storage: any,
   email: { id: string; threadId?: string | null },
   stage: 'send' | 'save',
-): AutoDraftSkipReason | 'gates-unreadable' | null {
-  let reason: AutoDraftSkipReason | 'gates-unreadable' | null;
+): LateAutoDraftStop | null {
+  let reason: LateAutoDraftStop | null;
   try {
-    reason = autoDraftSkipReason(storage, email);
+    reason = draftRepliesStillOn() ? autoDraftSkipReason(storage, email) : 'switched-off';
   } catch (err) {
     logger.warn(`[Pipeline] Drop auto-draft for ${email.id} before ${stage} — thread gates could not be checked:`, errorDiagnostic(err));
     return 'gates-unreadable';
@@ -1535,20 +1787,24 @@ function lateAutoDraftStop(
 
 /**
  * Settle a decision whose draft was dropped by {@link lateAutoDraftStop}. A
- * user draft resolves it exactly as the entry gate does; every other reason
+ * user draft, or a mail that is gone, resolves it exactly as the entry gate does; every other reason
  * leaves it pending (with its draft body attached): a newer email's own run
- * supersedes it, and an account switch is not the user rejecting anything.
+ * supersedes it, and an account switch is not the user rejecting anything. One that
+ * was switched off keeps no draft body, and counts as not tried: with the switch on
+ * again it is drafted like any reply that still waits ({@link draftWaitingReplies}).
  */
 async function settleLateAutoDraftStop(
-  reason: AutoDraftSkipReason | 'gates-unreadable',
-  decision: { id: string },
+  reason: LateAutoDraftStop,
+  decision: { id: string; emailId: string },
   agentRepo: any,
 ): Promise<void> {
-  if (reason !== 'user-has-draft') return;
+  if (reason === 'switched-off') replyAttempted.delete(decision.emailId);
+  const feedback = SETTLED_BY_SKIP[reason];
+  if (!feedback) return;
   try {
-    await agentRepo.updateDecisionStatus(decision.id, 'rejected', 'dismissed', USER_HAS_DRAFT_FEEDBACK);
+    await agentRepo.updateDecisionStatus(decision.id, 'rejected', 'dismissed', feedback);
   } catch (err) {
-    logger.warn(`[Pipeline] Could not resolve decision ${decision.id} as '${USER_HAS_DRAFT_FEEDBACK}':`, errorDiagnostic(err));
+    logger.warn(`[Pipeline] Could not resolve decision ${decision.id} as '${feedback}':`, errorDiagnostic(err));
   }
 }
 
@@ -1572,8 +1828,10 @@ async function settleLateAutoDraftStop(
  *     after the LLM calls ({@link lateAutoDraftStop}), found the account
  *     switched or a newer message arrived meanwhile.
  */
-export async function autoDraftReply(emailId: string, storage: any = getStorage()): Promise<void> {
-  if (!storage || !aiConfig) return;
+export async function autoDraftReply(emailId: string, storage: any = getStorage(), { maySend = true }: { maySend?: boolean } = {}): Promise<void> {
+  if (!storage || !draftRepliesStillOn()) return;
+  // Before the first await: draftWaitingReplies must not pick the same proposal up.
+  if (storage === getStorage()) replyAttempted.add(emailId);
 
   const email = await storage.getEmail(emailId);
   if (!email) return;
@@ -1595,7 +1853,7 @@ export async function autoDraftReply(emailId: string, storage: any = getStorage(
     return;
   }
   if (skip === 'newer-member') {
-    logger.info(`[Pipeline] Skip auto-draft for ${emailId} — not the latest message in thread ${email.threadId}`);
+    logger.info(`[Pipeline] Skip auto-draft for ${emailId} — not the latest message in thread ${messageIdForLog(email.threadId)}`);
     return;
   }
   // The account this draft belongs to, captured while it is known to be the
@@ -1613,13 +1871,21 @@ export async function autoDraftReply(emailId: string, storage: any = getStorage(
   const decision = decisions.find((d: any) => d.emailId === emailId && (d.proposedAction === 'reply' || d.proposedAction === 'reply_all'));
   if (!decision) return;
 
-  // The user is already writing a reply in this thread: never draft over it.
-  // Resolved as a SYSTEM dismissal (USER_HAS_DRAFT_FEEDBACK is in the
-  // exclusion list below), so it never reads as the user dismissing a draft
-  // and never blocks the thread's later emails.
-  if (skip === 'user-has-draft') {
-    logger.info(`[Pipeline] Skip auto-draft for ${emailId} — the user has a draft in thread ${email.threadId}`);
-    await agentRepo.updateDecisionStatus(decision.id, 'rejected', 'dismissed', USER_HAS_DRAFT_FEEDBACK);
+  // The user is already writing a reply in this thread: never draft over it. Or
+  // the mail is not there any more: nothing left to answer. Resolved as a SYSTEM
+  // dismissal (these markers are in the exclusion list below), so it never reads
+  // as the user dismissing a draft and never blocks the thread's later emails.
+  if (skip) {
+    logger.info(`[Pipeline] Skip auto-draft for ${emailId} — ${skip === 'gone' ? 'the mail is gone' : `the user has a draft in thread ${messageIdForLog(email.threadId)}`}`);
+    await settleLateAutoDraftStop(skip, decision, agentRepo);
+    return;
+  }
+
+  // An out-of-office notice or a bounce: no person reads what is written back,
+  // and an answer to it can be answered automatically in turn.
+  if (email.autoReply === true) {
+    logger.info(`[Pipeline] Skip auto-draft for ${emailId} — a program sent this mail`);
+    await agentRepo.updateDecisionStatus(decision.id, 'rejected', 'dismissed', AUTOMATIC_MAIL_FEEDBACK);
     return;
   }
 
@@ -1645,7 +1911,7 @@ export async function autoDraftReply(emailId: string, storage: any = getStorage(
          LIMIT 1
       `)?.get(email.threadId, ...SYSTEM_DISMISSAL_FEEDBACK) as any;
       if (rejected) {
-        logger.info(`[Pipeline] Skip auto-draft for ${emailId} — user recently dismissed a draft in thread ${email.threadId}`);
+        logger.info(`[Pipeline] Skip auto-draft for ${emailId} — user recently dismissed a draft in thread ${messageIdForLog(email.threadId)}`);
         return;
       }
     }
@@ -1655,8 +1921,8 @@ export async function autoDraftReply(emailId: string, storage: any = getStorage(
   // don't accumulate one per email. Resolve them as 'superseded' (stored as
   // 'auto' with a feedback marker so they drop out of pending and don't
   // pollute the Drafts folder with stale reply attempts). Replies the agent
-  // actually SENT are excluded — they're history, not stale drafts, and
-  // relabeling them 'rejected' would falsify the record.
+  // actually SENT, or may have, are excluded — they're history, not stale
+  // drafts, and relabeling them 'rejected' would falsify the record.
   try {
     if (email.threadId) {
       const staleDecisions = (storage as any).db?.prepare?.(`
@@ -1665,9 +1931,9 @@ export async function autoDraftReply(emailId: string, storage: any = getStorage(
          WHERE e.thread_id = ?
            AND d.email_id != ?
            AND d.status IN ('pending', 'auto')
-           AND (d.user_feedback IS NULL OR d.user_feedback != ?)
+           AND (d.user_feedback IS NULL OR d.user_feedback NOT IN (?, ?))
            AND d.proposed_action IN ('reply', 'reply_all')
-      `)?.all(email.threadId, emailId, REPLY_SENT_FEEDBACK) as any[];
+      `)?.all(email.threadId, emailId, REPLY_SENT_FEEDBACK, REPLY_HANDED_OVER_FEEDBACK) as any[];
       for (const s of staleDecisions || []) {
         await agentRepo.updateDecisionStatus(s.id, 'rejected', 'dismissed', 'superseded-by-newer-email');
       }
@@ -1680,10 +1946,9 @@ export async function autoDraftReply(emailId: string, storage: any = getStorage(
   // the categorization AI's `shouldAutoDraft` said. This closes a loophole
   // where smaller LLMs produced drafts for team FYIs / loop-ins based on
   // any stray name reference in the body.
-  const userEmail = serviceConfig.userEmail || '';
-  const userName = serviceConfig.userName || '';
-  const inTo = isUserInToField(email, userEmail);
-  const mentioned = isUserMentionedInBody(email, userEmail, userName);
+  const own = identityOf(storage);
+  const inTo = isAddressedTo(email.toAddress, own.addresses);
+  const mentioned = isUserMentionedInBody(email, own);
   if (!inTo && !mentioned) {
     logger.info(
       `[Pipeline] Skip auto-draft for ${emailId} — user not in TO and not addressed in body`,
@@ -1697,82 +1962,56 @@ export async function autoDraftReply(emailId: string, storage: any = getStorage(
     return;
   }
 
-  try {
-    const fromAddr = (email.fromAddress || '').toLowerCase();
-    if (fromAddr) {
-      const stats = (storage as any).db?.prepare?.(`
-        SELECT
-          SUM(CASE WHEN action_type = 'reply' AND sender_address = ? THEN 1 ELSE 0 END) AS repliedTo,
-          SUM(CASE WHEN action_type = 'send' AND sender_address = ? THEN 1 ELSE 0 END) AS sentTo
-        FROM user_action_log
-      `)?.get(fromAddr, fromAddr) as any;
-      const repliedTo = stats?.repliedTo || 0;
-      const sentTo = stats?.sentTo || 0;
-
-      // Body-only addressing (CC'd but named in the body) is a weaker
-      // signal than direct TO — require at least one prior reply OR high
-      // confidence from the AI. Keeps the "he explicitly asked me" case
-      // working while still filtering "Hi team, and @Advik, heads up".
-      if (!inTo && mentioned) {
-        if (repliedTo === 0 && (decision.confidence || 0) < 0.85) {
-          logger.info(
-            `[Pipeline] Skip auto-draft for ${emailId} — body-mention only, no reply history, confidence ${decision.confidence}`,
-          );
-          await agentRepo.updateDecisionStatus(
-            decision.id,
-            'rejected',
-            'dismissed',
-            'body-mention-weak',
-          );
-          return;
-        }
-      }
-
-      // Extra signal: local-part looks automated/transactional. These rarely
-      // deserve a draft even if AI said should_auto_draft=true, because the
-      // AI sometimes latches onto a polite closing line as "needs response".
-      const atIdx = fromAddr.indexOf('@');
-      const localPart = atIdx > 0 ? fromAddr.slice(0, atIdx) : '';
-      const domainPart = atIdx > 0 ? fromAddr.slice(atIdx + 1) : '';
-      const AUTOMATED_HINTS = /(^|[.\-_])(noreply|no-reply|donotreply|do-not-reply|notifications?|alerts?|mailer|mailer-daemon|postmaster|bounces?|automated|system|transactional|receipt|statement|billing|info|support-bot|hello)([.\-_]|$)/i;
-      // Common transactional sub-domains used for outbound-only mail
-      // (Anthropic billing, Stripe receipts, marketing platforms, etc.).
-      // A reply to one of these either bounces or lands in a shared
-      // mailbox nobody reads, so don't auto-draft.
-      const TRANSACTIONAL_SUBDOMAIN = /^(mail|email|mailer|notify|notifications?|news|updates?|alerts?|marketing|reply|do-not-reply|bounce|bounces|receipts?|invoicing|billing|transactional|info|track|tracking|messages?|hello|comms?|relay|smtp\d*|em\d+|edm)\./i;
-      const looksAutomated = AUTOMATED_HINTS.test(localPart) || TRANSACTIONAL_SUBDOMAIN.test(domainPart);
-
-      // Malformed address (no @, or no usable local-part) — likely a
-      // header-parsing artefact like `"Anthropic` where the display
-      // name leaked into from_address. Refuse to draft; we'd be sending
-      // to a bogus recipient.
-      const malformed = atIdx <= 0 || !localPart || !domainPart;
-      if (malformed) {
-        // Its shape, never the value: a malformed From is usually the sender's
-        // display name, which the release log's address redaction cannot see.
-        logger.info(`[Pipeline] Skip auto-draft for ${emailId} — malformed sender address (length ${fromAddr.length}, has @: ${atIdx >= 0})`);
-        await agentRepo.updateDecisionStatus(decision.id, 'rejected', 'dismissed', 'malformed-sender');
-        return;
-      }
-
-      // Hard skip: zero two-way history AND sender looks automated.
-      if (repliedTo === 0 && sentTo === 0 && looksAutomated) {
-        logger.info(`[Pipeline] Skip auto-draft for ${emailId} — no two-way history with an automated-looking sender`);
-        return;
-      }
-
-      // Soft skip: completely cold sender (no history) AND AI confidence is
-      // below a high bar. The AI should only be trusted to initiate replies
-      // to strangers when it's very confident (e.g. a direct personal ask
-      // from a clearly-named human). Otherwise we wait for the user to
-      // engage first.
-      if (repliedTo === 0 && sentTo === 0 && (decision.confidence || 0) < 0.85) {
-        logger.info(`[Pipeline] Skip auto-draft for ${emailId} — cold sender (no reply or send history) with only ${decision.confidence} confidence`);
-        return;
-      }
+  const fromAddr = (email.fromAddress || '').trim().toLowerCase();
+  if (fromAddr) {
+    // Unreadable history is treated as none: every gate below is then at its strictest.
+    let written = 0;
+    try {
+      const { replies, sent } = userWroteTo(storage, fromAddr);
+      written = replies + sent;
+    } catch (err) {
+      logger.warn(`[Pipeline] History with the sender of ${emailId} could not be read, drafting as for a stranger:`, errorDiagnostic(err));
     }
-  } catch (err) {
-    logger.warn('[Pipeline] Relationship gate check failed, continuing:', errorDiagnostic(err));
+
+    // Body-only addressing (CC'd but named in the body) is a weaker
+    // signal than direct TO — require at least one mail by the user OR high
+    // confidence from the AI. Keeps the "he explicitly asked me" case
+    // working while still filtering "Hi team, and @Advik, heads up".
+    if (!inTo && written === 0 && (decision.confidence || 0) < 0.85) {
+      logger.info(
+        `[Pipeline] Skip auto-draft for ${emailId} — body-mention only, no history, confidence ${decision.confidence}`,
+      );
+      await agentRepo.updateDecisionStatus(decision.id, 'rejected', 'dismissed', 'body-mention-weak');
+      return;
+    }
+
+    // Malformed address (no @, or no usable local-part) — likely a
+    // header-parsing artefact like `"Anthropic` where the display
+    // name leaked into from_address. Refuse to draft; we'd be sending
+    // to a bogus recipient.
+    if (isMalformedSender(fromAddr)) {
+      // Its shape, never the value: a malformed From is usually the sender's
+      // display name, which the release log's address redaction cannot see.
+      logger.info(`[Pipeline] Skip auto-draft for ${emailId} — malformed sender address (length ${fromAddr.length}, has @: ${fromAddr.includes('@')})`);
+      await agentRepo.updateDecisionStatus(decision.id, 'rejected', 'dismissed', 'malformed-sender');
+      return;
+    }
+
+    // The same robot check that keeps "Needs response" off such mail in core.
+    if (isAutomatedSender(fromAddr, written > 0)) {
+      logger.info(`[Pipeline] Skip auto-draft for ${emailId} — ${written === 0 ? 'no two-way history with an automated-looking sender' : 'a sender that takes no answers'}`);
+      return;
+    }
+
+    // Soft skip: completely cold sender (no history) AND AI confidence is
+    // below a high bar. The AI should only be trusted to initiate replies
+    // to strangers when it's very confident (e.g. a direct personal ask
+    // from a clearly-named human). Otherwise we wait for the user to
+    // engage first.
+    if (written === 0 && (decision.confidence || 0) < 0.85) {
+      logger.info(`[Pipeline] Skip auto-draft for ${emailId} — cold sender (no reply or send history) with only ${decision.confidence} confidence`);
+      return;
+    }
   }
 
   // The AI's `should_auto_draft` decision already weighed reply-worthiness,
@@ -1783,6 +2022,8 @@ export async function autoDraftReply(emailId: string, storage: any = getStorage(
   // supersede step.
 
   logger.info(`[Pipeline] Auto-drafting reply for ${emailId}...`);
+  // Held from here: stopping the pipeline aborts it and then forgets it.
+  const stopped = abortController?.signal;
 
   try {
     const { AgentReplyDrafter, callAIWithRetry } = require('@sarvinbox/core');
@@ -1791,22 +2032,16 @@ export async function autoDraftReply(emailId: string, storage: any = getStorage(
     // Without this the LLM only sees the email local-part ("advik.d") and happily
     // refers to the user in the third person ("copy Advik on it") when a
     // thread mentions their real name.
-    //   1. Profile Information → Full Name (pushed from Settings via IPC)
-    //   2. accounts.name (entered during IMAP setup)
+    //   1. The name the user gave this account, as in the From of its mail
+    //   2. Profile Information → Full Name (pushed from Settings via IPC). For a
+    //      shared mailbox too: its From shows no name, but the model must still
+    //      know whom the mail it answers may be talking about
     //   3. Match incoming email's to/cc recipients to an account address,
     //      use the display name that arrived on that header line
     //   4. Fallback: split the email local-part
-    // Tier 2: shared identity resolver (registry-first, legacy accounts table
-    // fallback) — the same source every other pipeline path uses.
-    const identity = resolveAccountIdentity(storage);
-    const userEmail = identity.email;
-    let userName = identity.name;
-    const userAliases: string[] = identity.aliases;
-
-    // Tier 1: profile name pushed from Settings (highest priority)
-    if (serviceConfig.userName && serviceConfig.userName.trim()) {
-      userName = serviceConfig.userName.trim();
-    }
+    const userEmail = own.email;
+    let userName = own.name;
+    const userAliases: string[] = resolveAccountIdentity(storage).aliases;
 
     // Tier 3: if still nothing, scan the incoming email's to/cc headers for
     //         an address that matches any of our accounts, use its display
@@ -1817,11 +2052,9 @@ export async function autoDraftReply(emailId: string, storage: any = getStorage(
         const tryMatchRecipient = (addrs: string | null, names: string | null): string | null => {
           if (!addrs) return null;
           const addrList = addrs.split(',').map(s => s.trim().toLowerCase());
-          const nameList = (names || '').split(',').map(s => s.trim());
+          const nameList = namesBeside(addrList.length, names) ?? [];
           for (let i = 0; i < addrList.length; i++) {
-            if (userAliases.includes(addrList[i]) && nameList[i]) {
-              return nameList[i].replace(/^["']|["']$/g, '');
-            }
+            if (userAliases.includes(addrList[i]) && nameList[i]) return nameList[i];
           }
           return null;
         };
@@ -1837,12 +2070,15 @@ export async function autoDraftReply(emailId: string, storage: any = getStorage(
       userName = userEmail.split('@')[0] || '';
     }
 
+    const cfg = pipeline?.getConfig();
+    const webKey = cfg?.searchWebEnabled ? await webSearchKey(cfg.tavilyApiKey) : null;
     const drafter = new AgentReplyDrafter({
       userEmail,
       userName,
       userAliases,
       callAI: async (sys: string, msg: string) => {
-        return callAIWithRetry(aiConfig!, sys, msg);
+        if (!aiConfig || !draftRepliesStillOn()) throw new AISwitchedOffError();
+        return callAIWithRetry(stoppable(aiConfig, draftRepliesStillOn), sys, msg, stopped);
       },
       getPromptTemplate: (id: 'agent_plan' | 'agent_draft') => {
         try {
@@ -1861,71 +2097,35 @@ export async function autoDraftReply(emailId: string, storage: any = getStorage(
           const row = (storage as any).db?.prepare?.(
             'SELECT greeting, closing, tone FROM sender_stats WHERE email = ?'
           )?.get(e.toLowerCase()) as any;
-          return { greeting: row?.greeting || null, closing: row?.closing || null, tone: row?.tone || null };
+          // What an older version learned can be a sentence cut in the middle.
+          return { greeting: greetingOf(row?.greeting || ''), closing: signOffOf(row?.closing || ''), tone: row?.tone || null };
         } catch { return { greeting: null, closing: null, tone: null }; }
       },
-      searchEmails: (query: string, options?: { from?: string; limit?: number }) => {
-        try {
-          const results = (storage as any).fullTextSearch?.(query, {
-            from: options?.from,
-            limit: options?.limit || 5,
-          }) || [];
-          return results.map((r: any) => ({
-            id: r.id,
-            subject: r.subject || '',
-            from: r.fromAddress || '',
-            date: r.date,
-            snippet: (r.cleanBody || '').substring(0, 200),
-          }));
-        } catch { return []; }
+      searchEmails: async (query: string, options?: { from?: string; limit?: number }) => {
+        if (!draftRepliesStillOn()) return [];
+        const limit = options?.limit || 5;
+        // This email's own account, without Trash, Spam and drafts. A few more than asked
+        // for: its own conversation is already in the request.
+        const matches = await storage.searchEmails({ query, from: options?.from, scope: 'mailbox', limit: limit + 10 }) as EmailRecord[];
+        const found: Array<{ id: string; subject: string; from: string; date: number; snippet: string }> = [];
+        for (const match of matches) {
+          if (found.length >= limit) break;
+          if (match.id === email.id || (match.threadId && match.threadId === email.threadId)) continue;
+          // A filter's "Skip AI checks" keeps that mail from the provider here too.
+          if (await filterAiVerdict(storage, match) !== 'run') continue;
+          found.push({ id: match.id, subject: match.subject || '', from: match.fromAddress || '', date: match.date, snippet: (match.cleanBody || '').substring(0, 200) });
+        }
+        return found;
       },
-      // Only expose web search when user has enabled it AND provided a Tavily key
-      ...(() => {
-        const pipelineConfig = pipeline?.getConfig();
-        const webEnabled = pipelineConfig?.searchWebEnabled;
-        const tavilyKey = pipelineConfig?.tavilyApiKey;
-        if (!webEnabled || !tavilyKey) return {};
-        return {
-          searchWeb: async (query: string) => {
-            try {
-              const { net } = require('electron');
-              return await new Promise<Array<{ title: string; url: string; snippet: string }>>((resolve) => {
-                const request = net.request({
-                  method: 'POST',
-                  url: 'https://api.tavily.com/search',
-                });
-                request.setHeader('Content-Type', 'application/json');
-                let body = '';
-                request.on('response', (response: any) => {
-                  response.on('data', (chunk: Buffer) => { body += chunk.toString(); });
-                  response.on('end', () => {
-                    try {
-                      const data = JSON.parse(body);
-                      const results = (data.results || []).slice(0, 5).map((r: any) => ({
-                        title: r.title || '',
-                        url: r.url || '',
-                        snippet: r.content || '',
-                      }));
-                      resolve(results);
-                    } catch { resolve([]); }
-                  });
-                });
-                request.on('error', () => resolve([]));
-                request.write(JSON.stringify({
-                  api_key: tavilyKey,
-                  query,
-                  max_results: 3,
-                  search_depth: 'basic',
-                }));
-                request.end();
-              });
-            } catch { return []; }
-          },
-        };
-      })(),
+      // Only when the user switched web search on AND a key of theirs can be read. The
+      // query is made from the mail: it stays here too once replies are switched off.
+      ...(webKey ? { searchWeb: async (query: string) => (draftRepliesStillOn() ? searchWeb(webKey, query) : []) } : {}),
     });
 
     const draftResult = await drafter.draftReply(email);
+
+    // Switched off while the last answer was on its way: keep none of it, not even on the decision row.
+    if (!draftRepliesStillOn()) throw new AISwitchedOffError();
 
     // Refuse to persist an empty or whitespace-only draft. The LLM sometimes
     // returns an empty body (rate limit, bad prompt, model refusal, etc.),
@@ -1938,11 +2138,14 @@ export async function autoDraftReply(emailId: string, storage: any = getStorage(
       return;
     }
 
-    // Refuse to save a draft with no recipient — the To header comes from
-    // email.fromAddress, and if that's empty (parsing glitch, malformed
-    // envelope) the draft would show up in Gmail as a fresh compose with
-    // no To and no subject. Better to skip than dump garbage in Drafts.
-    if (!email.fromAddress?.trim()) {
+    // The people the user's own Reply button would answer: Reply-To, else the sender.
+    const replyTo = email.fromAddress?.trim() ? replyAddresses(email, [...userAliases, userEmail]) : [];
+
+    // Refuse to save a draft with no recipient — if the sender is empty
+    // (parsing glitch, malformed envelope) or only the user themself, the
+    // draft would show up in Gmail as a fresh compose with no To and no
+    // subject. Better to skip than dump garbage in Drafts.
+    if (replyTo.length === 0) {
       logger.info(`[Pipeline] Skip auto-draft for ${emailId} — no sender address to reply to`);
       await agentRepo.updateDecisionStatus(decision.id, 'rejected', 'dismissed', 'no-recipient');
       return;
@@ -1960,15 +2163,15 @@ export async function autoDraftReply(emailId: string, storage: any = getStorage(
     // Auto-send and the Drafts append must build the SAME reply: identical
     // subject, threading headers, and HTML body — only the destination
     // differs (SMTP outbox vs IMAP Drafts).
-    const accountEmail = serviceConfig.userEmail || '';
-    const accountName = serviceConfig.userName || '';
+    const accountEmail = own.email;
+    const accountName = draftSenderName(draftAccountId ?? null, accountEmail);
     // Convert plain-text draft body into simple HTML paragraphs so the
     // inline editor can render it faithfully when the draft is restored.
     const htmlBody = String(draftResult.body || '')
       .split('\n')
       .map(line => `<p>${line ? escapeHtml(line) : '&nbsp;'}</p>`)
       .join('');
-    const subject = draftResult.subject || (email.subject?.startsWith('Re:') ? email.subject : `Re: ${email.subject || ''}`);
+    const subject = replySubject(draftResult.subject || email.subject);
     // Build the References chain the way RFC 5322 expects: parent's own
     // References header (if any) + parent's Message-ID. Without this,
     // Gmail/Outlook show our draft as a brand-new email rather than a
@@ -1993,16 +2196,18 @@ export async function autoDraftReply(emailId: string, storage: any = getStorage(
     // When every gate passes, the reply is SENT via SMTP instead of saved
     // as a draft. Any failure (or any gate not met) falls through to the
     // Drafts append below so nothing is ever lost.
-    const sentViaSmtp = await tryAutoSendReply({
+    const sentViaSmtp = maySend && await tryAutoSendReply({
       email,
       decision,
       agentRepo,
       draftBody: draftResult.body || '',
       draftReasoning: draftResult.reasoning || '',
+      usedOtherMail: draftResult.usedOtherMail,
       htmlBody,
       subject,
       referencesChain,
-      userAliases,
+      replyTo,
+      storage,
     });
     if (sentViaSmtp) return;
 
@@ -2040,7 +2245,7 @@ export async function autoDraftReply(emailId: string, storage: any = getStorage(
     // the user's own saved drafts and auto-surfaces when the thread is re-opened.
     try {
       const result = await saveDraftToIMAP({
-        to: email.fromAddress || '',
+        to: replyTo.join(', '),
         subject,
         body: draftResult.body || '',
         htmlBody,
@@ -2079,7 +2284,7 @@ export async function autoDraftReply(emailId: string, storage: any = getStorage(
           threadId: email.threadId,
           senderAddress: email.fromAddress,
           source: 'agent_auto',
-        });
+        }, storage);
       } else {
         forgetDraftKey();
         // Our own words only (what precedes the first colon): the rest of a
@@ -2101,7 +2306,60 @@ export async function autoDraftReply(emailId: string, storage: any = getStorage(
       });
     }
   } catch (error) {
+    if (error instanceof AISwitchedOffError || stopped?.aborted) {
+      logger.info(`[Pipeline] Drop auto-draft for ${emailId} — ${stopped?.aborted ? 'the app is closing' : 'switched off while drafting'}`);
+      await settleLateAutoDraftStop('switched-off', decision, agentRepo);
+      return;
+    }
     logger.error(`[Pipeline] Auto-draft error for ${emailId}:`, errorDiagnostic(error));
+  }
+}
+
+/** Emails a reply was already tried for in this run: one that fails is not asked for again every 30 seconds. */
+const replyAttempted = new Set<string>();
+let draftingWaitingReplies = false;
+const WAITING_REPLIES_PER_TICK = 3;
+const WAITING_REPLY_MAX_AGE_SECONDS = 7 * 86_400;
+
+/**
+ * Write the replies that were proposed while their account was not on screen
+ * (`not-active-account`), or whose drafting failed in an earlier run. Without this they
+ * stay under "Needs your review" with no draft for good. A few per poll tick, the newest
+ * first, each tried once per run. Only for mail that still waits in the Inbox: a
+ * conversation that moved on settles its proposal. Never sends: nobody expects an answer
+ * to leave by itself hours after the mail came.
+ */
+async function draftWaitingReplies(): Promise<void> {
+  const storage = getStorage() as any;
+  if (!storage || draftingWaitingReplies || aiPaused() || !pipeline || !draftRepliesStillOn()) return;
+  draftingWaitingReplies = true;
+  try {
+    const agentRepo = storage.getRepositories().agent;
+    const oldest = Math.floor(Date.now() / 1000) - WAITING_REPLY_MAX_AGE_SECONDS;
+    // Asked every 30 seconds, so not for every pending decision: an old mailbox has thousands.
+    const waiting = (storage.db.prepare(`
+      SELECT id, email_id AS emailId FROM agent_decisions
+      WHERE status = 'pending' AND proposed_action IN ('reply', 'reply_all') AND proposed_at >= ? AND COALESCE(draft_body, '') = ''
+      ORDER BY proposed_at DESC
+    `).all(oldest) as Array<{ id: string; emailId: string }>)
+      .filter(({ emailId }) => !processingLock.has(emailId) && !replyAttempted.has(emailId));
+    for (const decision of waiting.slice(0, WAITING_REPLIES_PER_TICK)) {
+      if (storage !== getStorage()) break; // the user moved on: the rest waits for them to come back
+      const email = await storage.getEmail(decision.emailId);
+      const filtered = email ? await filterAiVerdict(storage, email) : 'skip';
+      if (filtered === 'unknown') continue; // the user's filters could not be read: next time
+      replyAttempted.add(decision.emailId);
+      if (filtered === 'skip' || !(email.tags || '').includes('|INBOX|') || await isStoredSpam(storage, email)) continue;
+      if (autoDraftSkipReason(storage, email) === 'newer-member') {
+        await agentRepo.updateDecisionStatus(decision.id, 'rejected', 'dismissed', 'superseded-by-newer-email');
+        continue;
+      }
+      await autoDraftReply(decision.emailId, storage, { maySend: false });
+    }
+  } catch (err) {
+    logger.warn('[Pipeline] Waiting reply proposals could not be drafted:', errorDiagnostic(err));
+  } finally {
+    draftingWaitingReplies = false;
   }
 }
 
@@ -2118,14 +2376,92 @@ export function drafterFallbackLabel(reasoning: string): 'parse-failed' | 'skipp
 }
 
 /**
+ * Why this email gets a draft only, however confident the model is; null when a reply
+ * may go out by itself. An automatic answer goes to one person, and only to one the user
+ * already writes to (passing a mail on to them is not writing to them): a stranger's mail could otherwise make the app write to them in the
+ * user's name. An answer to everybody is always looked at first: others read it as well,
+ * and anybody can put addresses in Cc.
+ *
+ * And only to the sender's own address. `replyTo` is who the user's Reply button would
+ * answer, and whoever wrote the message chose it: a mailing list names all its members
+ * there, a stranger may name anybody, at the sender's own mail provider too. Such an
+ * answer, or one to a Reply-To nobody can read, waits as a draft the user looks at first.
+ *
+ * Nor does a program get one, or two of them write to each other for ever: mail its
+ * headers call automatic, a list's or a bulk mailing. On mail whose headers could not be
+ * read when it arrived (`autoReply` is null) nobody has judged that: it is not answered
+ * either. And as the second barrier, for programs that do not say what they are, a
+ * conversation gets one automatic answer until the user writes in it themselves.
+ */
+function autoSendRefusal(storage: any, email: any, replyTo: readonly string[], action: string): 'automatic-mail' | 'automatic-mail-unknown' | 'answered-automatically' | 'reply-all' | 'no-history' | 'history-unreadable' | 'reply-to-elsewhere' | 'authentication-failed' | null {
+  if (email.autoReply === true || (email.tags || '').includes('|bulk|')) return 'automatic-mail';
+  if (typeof email.autoReply !== 'boolean') return 'automatic-mail-unknown';
+  if (action !== 'reply') return 'reply-all';
+  const from = senderAddressOf(email).toLowerCase();
+  if (email.replyTo?.trim() && addressTokens(email.replyTo).length === 0) return 'reply-to-elsewhere';
+  if (replyTo.some((address) => address.toLowerCase() !== from)) return 'reply-to-elsewhere';
+  if (failedAuthentication(email.authStatus)) return 'authentication-failed';
+  try {
+    if (automaticAnswerWasLast(storage, email)) return 'answered-automatically';
+    return userWroteThemselvesTo(storage, from) ? null : 'no-history';
+  } catch (err) {
+    logger.warn(`[Pipeline] History with the sender of ${email.id} could not be read:`, errorDiagnostic(err));
+    return 'history-unreadable';
+  }
+}
+
+/** An automatic answer carries the time it left, a little after its entry in the log: within this, a mail in Sent may be that answer. */
+const AUTOMATIC_ANSWER_WITHIN_SECONDS = 600;
+
+/**
+ * Whether the last answer of ours in this conversation went out by itself: the user has
+ * written nothing in it since, neither here nor (its Sent copy says so) on another device.
+ * Throws when it cannot be read.
+ */
+function automaticAnswerWasLast(storage: any, email: any): boolean {
+  if (!email.threadId) return false;
+  const repos = storage.getRepositories();
+  const answeredAt: number | null = repos.agent.lastAutomaticAnswerAt(email.threadId);
+  if (answeredAt === null) return false;
+  const own = new Set(identityOf(storage).addresses.map((address: string) => address.toLowerCase()));
+  return !repos.email.getConversationMemberRowsSync(email.threadId)
+    .some((row: { date: number; fromAddress: string }) => row.date > answeredAt + AUTOMATIC_ANSWER_WITHIN_SECONDS && own.has((row.fromAddress || '').toLowerCase()));
+}
+
+/** How old a mail may be to still get an automatic answer: nobody expects one to leave by itself days later. */
+const AUTO_SEND_MAX_AGE_SECONDS = 86_400;
+
+/**
+ * Whether this email came after the user let answers go out by themselves, and not long
+ * ago. Switching Auto-send on also has the mail of the past weeks sorted, which must not
+ * be answered in the user's name; nor is anything while that moment is not known. A mail
+ * dated in the future counts from when it was stored here.
+ */
+function cameSinceAutoSend(email: { date: number; createdAt?: number | null }): boolean {
+  const since = autoSendSince();
+  if (since === null) return false;
+  const came = Math.min(email.date, email.createdAt || email.date);
+  return came >= since && came >= Math.floor(Date.now() / 1000) - AUTO_SEND_MAX_AGE_SECONDS;
+}
+
+/**
  * Attempt to actually SEND a drafted reply via SMTP (config.autoReply = true
- * auto-send). Returns true only when the reply was sent and the decision was
- * resolved — the caller then skips the Drafts append. Returns false for ANY
- * unmet gate or failure so the caller falls back to saving a draft:
+ * auto-send). Returns true when the reply was sent, or may have been (handed
+ * over and never confirmed), and the decision was resolved — the caller then
+ * skips the Drafts append. Returns false for ANY unmet gate or definite failure
+ * so the caller falls back to saving a draft:
  *
  *   - autoReply off, or confidence < autoActThreshold
+ *   - the mail came before Auto-send was switched on, or over a day ago ({@link cameSinceAutoSend})
  *   - drafter signaled a fallback/salvage body (never send those)
+ *   - the model was shown mail from other conversations: the reply may quote it
+ *     to somebody who never had it, so the user reads it first
  *   - sender matches neverAutoReplyTo (re-verified at send time)
+ *   - a program sent the mail or may have, the conversation already got an
+ *     automatic answer, the answer would go to everybody, the user never wrote to this sender (or
+ *     that cannot be read), the message asks for answers anywhere but at the
+ *     sender's own address, or the mail failed sender authentication:
+ *     {@link autoSendRefusal}
  *   - testMode (logs "[test mode] would send", draft is saved instead)
  *   - SMTP not connected (main can't connect on its own — renderer owns the
  *     credentials and connects lazily on first user send)
@@ -2139,16 +2475,24 @@ async function tryAutoSendReply(params: {
   agentRepo: any;
   draftBody: string;
   draftReasoning: string;
+  usedOtherMail: boolean;
   htmlBody: string;
   subject: string;
   referencesChain: string;
-  userAliases: string[];
+  /** Who the draft of this answer is addressed to (see {@link autoSendRefusal}). */
+  replyTo: readonly string[];
+  storage: any;
 }): Promise<boolean> {
-  const { email, decision, agentRepo, draftBody, draftReasoning, htmlBody, subject, referencesChain, userAliases } = params;
+  const { email, decision, agentRepo, draftBody, draftReasoning, usedOtherMail, htmlBody, subject, referencesChain, replyTo, storage } = params;
   const emailId = email.id;
 
+  // Read here and not earlier: everything from this line to the send runs in one tick.
   const cfg = pipeline?.getConfig();
-  if (!cfg?.autoReply) return false;
+  if (!cfg?.autoReply || !draftRepliesStillOn()) return false;
+  if (!cameSinceAutoSend(email)) {
+    logger.info(`[Pipeline] Auto-send skipped for ${emailId} — the mail came before Auto-send was switched on or is over a day old, saving draft instead`);
+    return false;
+  }
 
   const confidence = typeof decision.confidence === 'number' ? decision.confidence : 0;
   const threshold = typeof cfg.autoActThreshold === 'number' ? cfg.autoActThreshold : 0.85;
@@ -2168,19 +2512,25 @@ async function tryAutoSendReply(params: {
     return false;
   }
   if (!draftBody.trim()) return false; // caller already guards; belt-and-braces
+  if (usedOtherMail) {
+    logger.info(`[Pipeline] Auto-send skipped for ${emailId} — written with other mail at hand, saving draft instead`);
+    return false;
+  }
 
   // Re-verify the neverAutoReplyTo safety list at send time (cheap, and the
   // list may have changed since the proposal was created). Same matching as
   // UnifiedPipeline.isSafeToAct: substring on sender address or domain.
+  const never = (cfg.neverAutoReplyTo || []).map((s: string) => (s || '').toLowerCase().trim()).filter(Boolean);
   const sender = (email.fromAddress || '').toLowerCase();
-  const senderDomain = sender.split('@')[1] || '';
-  const blocked = (cfg.neverAutoReplyTo || []).some((s: string) => {
-    const t = (s || '').toLowerCase().trim();
-    return !!t && (sender.includes(t) || senderDomain.includes(t));
-  });
-  if (blocked) {
-    // Not the address, nor the list entry it matched: both name the sender.
+  if (never.some((entry) => sender.includes(entry))) {
+    // Not the address, nor the list entry it matched: both name a person.
     logger.info(`[Pipeline] Auto-send skipped for ${emailId} — sender matches neverAutoReplyTo`);
+    return false;
+  }
+
+  const refusal = autoSendRefusal(storage, email, replyTo, decision.proposedAction);
+  if (refusal) {
+    logger.info(`[Pipeline] Auto-send skipped for ${emailId} — ${refusal}, saving draft instead`);
     return false;
   }
 
@@ -2209,44 +2559,63 @@ async function tryAutoSendReply(params: {
   const looksLikeMessageId = (id: string | null | undefined): id is string =>
     !!id && /@/.test(id) && !/\s/.test(id);
 
-  // reply → original sender only (mirrors the draft's To header).
-  // reply_all → original sender + everyone on the original To/Cc except our
-  // own aliases and the sender (who is already in To).
-  let cc: string[] | undefined;
-  if (decision.proposedAction === 'reply_all') {
-    const aliasSet = new Set(
-      [...userAliases, serviceConfig.userEmail || ''].map(a => a.toLowerCase()).filter(Boolean),
-    );
-    const extractAddrs = (s: string | null | undefined) => addressTokens(s || '');
-    const others = [...new Set(
-      [...extractAddrs(email.toAddress), ...extractAddrs(email.ccAddress)].map(a => a.toLowerCase()),
-    )].filter(a => !aliasSet.has(a) && a !== sender);
-    if (others.length > 0) cc = others;
-  }
-
-  const sendOptions: any = {
+  // Its Message-ID is chosen here, as the Outbox does for its own sends: it is
+  // written down with the decision before the reply leaves.
+  const messageId = generateMessageId(identityOf(storage).email);
+  const sendOptions: SendEmailOptions = {
     to: [email.fromAddress],
     subject,
     body: draftBody,
     htmlBody,
+    automatic: true,
+    queued: { messageId, at: Math.floor(Date.now() / 1000) },
   };
-  if (cc) sendOptions.cc = cc;
   if (looksLikeMessageId(email.messageId)) {
     sendOptions.inReplyTo = wrapId(email.messageId);
     const refs = referencesChain.split(/\s+/).filter(looksLikeMessageId).map(wrapId);
     sendOptions.references = refs.length > 0 ? refs : [sendOptions.inReplyTo];
   }
 
+  // Before it leaves, in the tick of the last gate: if the app ends while the server
+  // has the reply and has not answered, the next start must neither offer nor send it
+  // again. What cannot be written down is not sent.
   try {
-    const result = await sendEmailFromMain(sendOptions, { source: 'agent_auto' });
+    if (!agentRepo.markReplyHandedOver(decision.id, messageId)) {
+      logger.info(`[Pipeline] Auto-send skipped for ${emailId} — its proposal was settled meanwhile`);
+      return false;
+    }
+  } catch (err) {
+    logger.warn(`[Pipeline] Auto-send skipped for ${emailId} — it could not be written down first, saving draft instead:`, errorDiagnostic(err));
+    return false;
+  }
+  const settle = (sent: boolean): void => {
+    try {
+      agentRepo.settleHandedOverReply(decision.id, sent);
+    } catch (err) {
+      logger.warn(`[Pipeline] Could not settle decision ${decision.id} (${sent ? 'sent' : 'not sent'}); it stays as maybe sent:`, errorDiagnostic(err));
+    }
+  };
+  // It may have reached them: kept as that, in Activity too, and never sent or offered again.
+  const mayHaveBeenSent = (why: string): true => {
+    logger.warn(`[Pipeline] Auto-send for ${emailId} was handed over but not confirmed (${why}) — it may have been sent`);
+    getMainWindow()?.webContents.send('agent:draft-ready', { emailId, decisionId: decision.id, draftBody, sent: true });
+    return true;
+  };
+
+  let handedOver = false;
+  try {
+    const result = await sendEmailFromMain(sendOptions, { source: 'agent_auto', onHandedOver: () => { handedOver = true; } });
+    if (result?.maybeSent) return mayHaveBeenSent(result.failure ?? 'unknown');
     if (!result?.success) {
+      settle(false);
       // The kind of failure, never `error`: that is the server's reply (or the
       // recipient check's), and it quotes the recipients' addresses.
       logger.warn(`[Pipeline] Auto-send FAILED for ${emailId} (${result?.failure ?? 'unknown'}, transient=${result?.transient === true}) — falling back to Drafts`);
       return false;
     }
 
-    logger.info(`[Pipeline] ✓ Auto-SENT reply for ${emailId} (1 to${cc ? `, ${cc.length} cc` : ''}) messageId=${result.messageId || '?'}`);
+    handedOver = true; // whatever fails from here on, it is with them
+    logger.info(`[Pipeline] ✓ Auto-SENT reply for ${emailId} (1 to) messageId=${messageIdForLog(result.messageId)}`);
 
     // Durable Sent copy. The agent sends OUTSIDE the outbox queue, so append the
     // Sent-folder copy here (best-effort) — otherwise an auto-sent reply exists
@@ -2260,9 +2629,11 @@ async function tryAutoSendReply(params: {
       }
     }
 
-    // Resolve the decision: status 'auto' + the reply-sent feedback marker
+    // Resolve the decision: status 'auto' + the reply-sent feedback marker, in one
+    // step with its entry in the activity log, which replaces "may have been sent"
     // (same status convention as drafted replies, distinct marker so the
     // dashboard can tell "sent for you" apart from "waiting in Drafts").
+    settle(true);
     try {
       await agentRepo.updateDecisionStatus(
         decision.id,
@@ -2281,8 +2652,8 @@ async function tryAutoSendReply(params: {
       threadId: email.threadId,
       senderAddress: email.fromAddress,
       source: 'agent_auto',
-      actionValue: 'auto-sent',
-    });
+      actionValue: AUTO_SENT_ACTION,
+    }, storage); // the mailbox may have been switched while the reply went out
 
     // Notify renderer. Reuses the agent:draft-ready channel with sent:true —
     // verified tolerable: AgentDashboard just refreshes; useEmailDetail's
@@ -2299,6 +2670,8 @@ async function tryAutoSendReply(params: {
     }
     return true;
   } catch (err) {
+    if (handedOver) return mayHaveBeenSent(failureCause(err));
+    settle(false);
     logger.error(`[Pipeline] Auto-send error for ${emailId} — falling back to Drafts:`, errorDiagnostic(err));
     return false;
   }
@@ -2309,15 +2682,7 @@ async function tryAutoSendReply(params: {
 // Reflect AI categories onto the mail server so they're visible in the
 // provider's own UI (Gmail labels, sarv keyword-labels, folders elsewhere).
 // OFF by default; the renderer pushes the setting via pipeline:setCategoryLabels.
-
-// Default ON to match the user-facing default (defaultSettings.categoryLabels)
-// so provisioning runs even before/without the renderer's on-boot push. The
-// push still flips it OFF for users who disabled it.
-let categoryLabelConfig: { enabled: boolean; folderMode: FolderLabelMode } = { enabled: true, folderMode: 'copy' };
-
-export function setCategoryLabelConfig(cfg: { enabled: boolean; folderMode: FolderLabelMode }): void {
-  categoryLabelConfig = { enabled: !!cfg.enabled, folderMode: cfg.folderMode === 'move' ? 'move' : 'copy' };
-}
+export { setCategoryLabelConfig };
 
 /**
  * The Gmail API token for ONE account runtime: the stored GOOGLE-OAUTH grant
@@ -2463,6 +2828,12 @@ const mirrorDeferrals = new LogAggregator<number>({
 // Keyed by the account's label, so the summary line never spells out an address.
 const noteMirrorDeferred = (acct: string, uid: number): void => mirrorDeferrals.note(accountLogLabel(acct), uid);
 
+/** This email's labels are on the server, or never will be: the drain passes it over from now on. */
+function settleLabel(storage: any, emailId: string): void {
+  labelSettled(storage, emailId);
+  try { storage.getRepositories?.()?.agent?.markLabelDone?.(emailId); } catch { /* non-fatal */ }
+}
+
 /** Mirror one email's categories onto ITS OWN account's server. Exported only
  *  so the per-account Gmail-token tests can drive it directly. */
 export async function mirrorCategoryLabels(storage: any, email: any, categorySlugs: string[]): Promise<void> {
@@ -2471,6 +2842,7 @@ export async function mirrorCategoryLabels(storage: any, email: any, categorySlu
   const expectedFolderId = email.folderId;
   return runClassificationMutation(storage, email.id, async () => {
     const canApply = async (): Promise<boolean> => {
+      if (!categoryLabelConfig.enabled) return false; // turned off (labels being removed) meanwhile
       const latest = await storage.getEmail(email.id);
       return !!latest && latest.uid === expectedUid && latest.folderId === expectedFolderId &&
         !existingCategoryClassification(latest) && !automaticCategorizationDeferred(latest) && !await isStoredSpam(storage, latest);
@@ -2507,6 +2879,7 @@ export async function mirrorCategoryLabels(storage: any, email: any, categorySlu
 
       const folder = await storage.getFolder(email.folderId);
       if (!folder?.path) {
+        waitWithLabel(storage, email.id);
         logger.info(`[Pipeline] mirror skipped acct=${accountLogLabel(acct)} uid=${email.uid}: folder ${email.folderId} has no path`);
         return;
       }
@@ -2526,12 +2899,19 @@ export async function mirrorCategoryLabels(storage: any, email: any, categorySlu
       // Automatic mirrors mark label_status → 'done' only on a CONFIRMED apply. A merely-'queued' op
       // (background account mid-sync) is NOT yet on the server — if it later
       // dead-letters it would be silently lost, so we keep the mail 'pending' and
-      // let the next drain re-apply (label ops are idempotent).
-      if (email.id && result !== 'queued' && result !== 'superseded') {
-        try { (storage as any).getRepositories?.()?.agent?.markLabelDone?.(email.id); } catch { /* non-fatal */ }
-      }
+      // let a later drain re-apply (label ops are idempotent).
+      if (result === 'queued') waitWithLabel(storage, email.id);
+      else if (result !== 'superseded') settleLabel(storage, email.id);
     } catch (e) {
-      logger.warn(`[Pipeline] mirror acct=${accountLogLabel(acct)} uid=${email?.uid} best-effort failed:`, failureCause(e));
+      if (isMessageGoneError(e)) {
+        // The server has no such message (any more) and never will under this
+        // number: asked again, it was the same line every 30 seconds for hours.
+        settleLabel(storage, email.id);
+        logger.info(`[Pipeline] mirror acct=${accountLogLabel(acct)} uid=${email.uid}: the server no longer has the message, no label to set`);
+        return;
+      }
+      waitWithLabel(storage, email.id);
+      logger.warn(`[Pipeline] mirror acct=${accountLogLabel(acct)} uid=${email.uid} best-effort failed:`, failureCause(e));
     }
   });
 }
@@ -2569,7 +2949,13 @@ export async function backfillCategoryLabels(limit = 50): Promise<{ accounts: nu
           .filter((t) => catSlugs.has(t))
           .map((slug) => ({ slug, name: bySlug.get(slug)?.name || slug }));
         if (cats.length === 0) continue;
-        await applyEmailLabels(engine, email, inbox.path, cats, isGmail, token, bySlug);
+        try {
+          await applyEmailLabels(engine, email, inbox.path, cats, isGmail, token, bySlug);
+        } catch (e) {
+          // One message deleted elsewhere must not leave the older ones without theirs.
+          if (isMessageGoneError(e)) continue;
+          throw e;
+        }
         labeled++;
       }
     } catch (e) {
@@ -2581,60 +2967,48 @@ export async function backfillCategoryLabels(limit = 50): Promise<{ accounts: nu
 }
 
 /**
- * Proactively create the (empty) category labels on every provider that can
- * register a blank label up front:
- *  - Gmail — nested + coloured via the API for OAuth, else plain IMAP.
- *  - Folder providers — EVERY host but our own: the "Sarv Inbox/<Category>"
- *    mailbox tree.
- *  - Our own host (sarv.com) — nothing to provision. The category IS the bare
- *    keyword and the sarv webmail team owns the mailboxes that render it, so
- *    `ensure()` is a no-op; `migrate()` only prunes the `Sarv Inbox/*` tree an
- *    earlier scheme created here, and only where the server confirms it empty
- *    (see label-strategy.ts).
- * Idempotent; safe to re-run. Runs when mirroring is enabled and from the
- * "Apply to recent mail" action.
- */
-/**
- * Provision one account's labels. Returns `handled: true` ONLY when the account
- * was actually online and its labels were ensured (idempotent — a re-run that
- * creates nothing is still handled). `handled: false` means the account wasn't
- * connected/ready, so a caller tracking "provisioned this session" must NOT mark
- * it done (it needs to retry on a later connect). Never throws.
+ * Bring one account's EXISTING category labels up to date: their colours on a
+ * Gmail account connected over OAuth, and on our own server the removal of the
+ * empty `Sarv Inbox/*` folders an earlier version made there. It creates
+ * nothing: a category's label or folder is created with the first mail filed
+ * into it (applyEmailLabels, label-strategy.ts), so connecting an account or
+ * adding a category leaves the user's mail server as it was.
+ *
+ * Returns `handled: true` ONLY when the account was actually online, so a caller
+ * tracking "done this session" retries on a later connect otherwise. `updated`
+ * counts the labels that were recoloured. Idempotent; never throws.
  */
 async function provisionAccountLabels(
   accountId: string,
   rt: { storage: any; syncEngine: any } | undefined,
-): Promise<{ handled: boolean; created: number }> {
+): Promise<{ handled: boolean; updated: number }> {
   try {
     const storage: any = rt?.storage;
     const engine: any = rt?.syncEngine;
-    if (!storage || !engine?.isConnected?.() || !engine.operationQueue) return { handled: false, created: 0 };
+    if (!storage || !engine?.isConnected?.() || !engine.operationQueue) return { handled: false, updated: 0 };
     const defs = (storage.getCategoryDefinitions?.() ?? []).filter(
       (d: any) => d.isEnabled !== 0 && d.isEnabled !== false,
     );
-    const bySlug = new Map<string, { name?: string; color?: string }>(defs.map((d: any) => [d.slug, d]));
-    const cats = defs.map((d: any) => ({ slug: d.slug, name: d.name || d.slug }));
-    if (cats.length === 0) return { handled: true, created: 0 };
-    const folders = await storage.getFolders();
-    const isGmail = engine.operationQueue.isGmailCapable?.() ?? isGmailAccount(folders);
-    const token = isGmail ? await resolveGmailToken(accountId) : null;
-    let created = 0;
-    if (isGmail && token) {
-      // Count only labels we ACTUALLY created/recoloured (ensureGmailLabelColor
-      // returns false when the label already exists with the right colour), so a
-      // repeat provisioning pass is a no-op that reports created=0 and stays
-      // quiet — no re-hitting the Gmail API to recolour what's already correct.
-      if (await ensureGmailLabelColor(token, SARV_LABEL_PARENT)) created++; // parent so children nest
-      for (const c of cats) {
-        if (await ensureGmailLabelColor(token, folderPathForCategory(c, '/'), bySlug.get(c.slug)?.color)) created++;
-      }
-    } else {
-      created = await engine.operationQueue.ensureCategoryLabelsExist(cats, categoryLabelConfig.folderMode);
+    const cats = defs.map((d: any) => ({ slug: d.slug, name: d.name || d.slug, color: d.color }));
+    if (cats.length === 0) return { handled: true, updated: 0 };
+    if (!engine.operationQueue.isGmailCapable?.()) {
+      await engine.operationQueue.migrateOldCategoryLabels(cats);
+      return { handled: true, updated: 0 };
     }
-    return { handled: true, created };
+    const existing = new Set<string>(await engine.operationQueue.existingLabelPaths());
+    const toColour = cats.filter((c: { slug: string; name: string }) => existing.has(folderPathForCategory(c, '/')));
+    const token = toColour.length > 0 ? await resolveGmailToken(accountId) : null;
+    let updated = 0;
+    if (token) {
+      for (const c of toColour) {
+        // False when the label already has the right colour, so a repeat stays quiet.
+        if (await ensureGmailLabelColor(token, folderPathForCategory(c, '/'), c.color)) updated++;
+      }
+    }
+    return { handled: true, updated };
   } catch (e) {
-    logger.warn('[Pipeline] provision (one account) failed:', failureCause(e));
-    return { handled: false, created: 0 };
+    logger.warn('[Pipeline] label update (one account) failed:', failureCause(e));
+    return { handled: false, updated: 0 };
   }
 }
 
@@ -2642,25 +3016,24 @@ async function provisionAccountLabels(
 // schedule + category-change all call this). Without this, two overlapping runs
 // each walk every account and hit the Gmail API in parallel — the doubled
 // "colored"/"provisioned" logs. Overlapping callers share the one in-flight run.
-let provisionInFlight: Promise<{ accounts: number; created: number }> | null = null;
-export async function provisionCategoryLabels(): Promise<{ accounts: number; created: number }> {
+let provisionInFlight: Promise<{ accounts: number; updated: number }> | null = null;
+export async function provisionCategoryLabels(): Promise<{ accounts: number; updated: number }> {
   if (provisionInFlight) return provisionInFlight;
   provisionInFlight = (async () => {
-    let accounts = 0, created = 0;
+    let accounts = 0, updated = 0;
     for (const [accountId, rt] of getAllAccountRuntimes()) {
-      const { handled, created: n } = await provisionAccountLabels(accountId, rt);
-      if (handled) { accounts++; created += n; }
+      const { handled, updated: n } = await provisionAccountLabels(accountId, rt);
+      if (handled) { accounts++; updated += n; }
     }
-    // Only log when something actually changed — a repeat pass that finds every
-    // label already present + correctly coloured stays silent.
-    if (created > 0) logger.info(`[Pipeline] provisioned ${created} category label(s) across ${accounts} account(s)`);
-    return { accounts, created };
+    // Only log when something actually changed — a repeat pass stays silent.
+    if (updated > 0) logger.info(`[Pipeline] coloured ${updated} category label(s) across ${accounts} account(s)`);
+    return { accounts, updated };
   })();
   try { return await provisionInFlight; } finally { provisionInFlight = null; }
 }
 
 /**
- * Provision now, then retry a couple of times — background accounts (e.g. a
+ * Update the existing labels now, then a couple of times more — background accounts (e.g. a
  * Gmail account while sarv is active) connect AFTER the on-enable trigger fires,
  * so a single immediate pass misses them. Idempotent, so the retries are safe.
  */
@@ -2672,9 +3045,8 @@ export function scheduleProvisionCategoryLabels(): void {
 
 /**
  * Call when a category DEFINITION is added/changed. When mirroring is on, this
- * (re)provisions labels across every connected account so a new category's label
- * shows up everywhere. Idempotent — existing labels are skipped; only the new
- * one gets created. No-op when mirroring is off.
+ * brings the existing labels' colours up to date on every connected account. A
+ * new category's label comes with its first mail. No-op when mirroring is off.
  */
 export function onCategoryDefinitionsChanged(): void {
   if (categoryLabelConfig.enabled) void provisionCategoryLabels();
@@ -2688,9 +3060,8 @@ const provisionedThisSession = new Set<string>();
 const provisioningNow = new Set<string>();
 
 /**
- * Provision labels once an account has actually CONNECTED. This is the reliable
- * trigger (event-driven, not timing-based): each account gets its blank labels
- * created the moment it comes online, no matter how late that is. Guarded so it
+ * Bring an account's existing labels up to date once it has actually CONNECTED
+ * (event-driven, not timing-based), no matter how late that is. Guarded so it
  * runs at most once per account per session.
  */
 export function provisionCategoryLabelsOnConnect(accountId: string | null | undefined): void {
@@ -2749,8 +3120,8 @@ export async function renameCategoryLabelEverywhere(oldName: string, newName: st
 
 /**
  * Called after a category definition is upserted. When mirroring is on: if the
- * display name changed, rename the server label in place; then (re)provision so
- * a brand-new category's label is created everywhere. No-op when mirroring off.
+ * display name changed, rename the server label in place; then bring the colours
+ * of the existing labels up to date. No-op when mirroring off.
  */
 export async function onCategoryDefinitionUpserted(oldName: string | undefined, newName: string | undefined): Promise<void> {
   if (!categoryLabelConfig.enabled) return;
@@ -2760,92 +3131,125 @@ export async function onCategoryDefinitionUpserted(oldName: string | undefined, 
   void provisionCategoryLabels();
 }
 
+/** What "Remove labels and stop mirroring" did. Addresses and folder names are for the window, never for a log. */
+export interface CategoryLabelRemoval {
+  /** Accounts that were handled. */
+  accounts: number;
+  /** Labels or folders the servers deleted. */
+  removed: number;
+  /** Messages that existed only in one of our folders and are in the Inbox now. */
+  movedToInbox: number;
+  /** Folders left in place because they could not be emptied or deleted safely, by account address. */
+  kept: Array<{ account: string; folders: string[] }>;
+  /** Addresses of the accounts nothing was done for, because they were not connected. */
+  notReached: string[];
+  /** Addresses of the connected accounts where the clean-up failed as a whole. */
+  failed: string[];
+}
+
+let removalInFlight: Promise<CategoryLabelRemoval> | null = null;
+
 /**
- * The "Remove all Sarv Inbox labels" cleanup: delete the whole `Sarv Inbox`
- * label/folder subtree on every connected account (Gmail via the API, others
- * via IMAP). Keyword providers (sarv) are left as-is — a keyword isn't
- * bulk-removable here; the user clears those in webmail. Returns the count.
+ * "Remove labels and stop mirroring": mirroring goes off first, so nothing
+ * creates a label again behind the clean-up, and then every account's
+ * `Sarv Inbox` labels go. Our own server has none (a category is a mark on the
+ * message there), Gmail loses the labels and keeps the mail, and a server with
+ * folders gets each folder emptied safely first (label-cleanup.ts in core).
+ * An account that is not connected is named, never passed over in silence.
  */
-export async function removeAllCategoryLabels(): Promise<{ accounts: number; removed: number }> {
-  let accounts = 0, removed = 0;
-  for (const [accountId, rt] of getAllAccountRuntimes()) {
+export function removeAllCategoryLabels(): Promise<CategoryLabelRemoval> {
+  setCategoryLabelConfig({ ...categoryLabelConfig, enabled: false });
+  removalInFlight ??= removeLabelsOnEveryAccount().finally(() => { removalInFlight = null; });
+  return removalInFlight;
+}
+
+async function removeLabelsOnEveryAccount(): Promise<CategoryLabelRemoval> {
+  const result: CategoryLabelRemoval = { accounts: 0, removed: 0, movedToInbox: 0, kept: [], notReached: [], failed: [] };
+  // The throwing read: an unreadable registry must not pass for "no other accounts".
+  const addresses = new Map(readRegistryAccounts().map((account) => [account.id, account.email]));
+  const runtimes = new Map(getAllAccountRuntimes());
+  for (const accountId of new Set([...addresses.keys(), ...runtimes.keys()])) {
+    const account = addresses.get(accountId) ?? '';
+    const engine: any = runtimes.get(accountId)?.syncEngine;
+    // Two reasons with two remedies, so the user is told which one it was.
+    const notDone = () => (engine?.isConnected?.() ? result.failed : result.notReached).push(account);
     try {
-      const engine: any = rt.syncEngine;
-      const queue = engine?.operationQueue;
-      if (!engine?.isConnected?.() || !queue) continue;
-      accounts++;
-      const isGmail = queue.isGmailCapable?.();
-      const token = isGmail ? await resolveGmailToken(accountId) : null;
-      if (isGmail && token) {
-        removed += await deleteGmailLabelsUnder(token, SARV_LABEL_PARENT);
-      } else {
-        removed += await queue.removeSarvInboxLabels(categoryLabelConfig.folderMode);
+      const report = engine?.isConnected?.() ? await engine.operationQueue?.removeSarvInboxLabels() : null;
+      if (!report || report.kind === 'unavailable') {
+        notDone();
+        continue;
+      }
+      // Gmail can hide a label from IMAP; its own API sees that one too.
+      const token = report.kind === 'gmail' ? await resolveGmailToken(accountId) : null;
+      const viaApi = token ? await deleteGmailLabelsUnder(token, SARV_LABEL_PARENT) : 0;
+      result.accounts++;
+      result.removed += report.removed + viaApi;
+      result.movedToInbox += report.movedToInbox;
+      if (report.kept.length > viaApi) result.kept.push({ account, folders: report.kept });
+      if (report.kind === 'folder' && (report.removed > 0 || report.movedToInbox > 0)) {
+        sendToWindow('folders:updated', { accountId, folderPath: 'INBOX' });
       }
     } catch (e) {
-      logger.warn('[Pipeline] remove labels (one account) failed:', failureCause(e));
+      logger.warn(`[Pipeline] remove labels failed for acct=${accountLogLabel(accountId)}: ${failureCause(e)}`);
+      notDone();
     }
   }
-  logger.info(`[Pipeline] removed ${removed} Sarv Inbox label(s) across ${accounts} account(s)`);
-  return { accounts, removed };
+  logger.info(`[Pipeline] removed ${result.removed} Sarv Inbox label(s) across ${result.accounts} account(s); ${result.movedToInbox} message(s) back in the Inbox, ${result.kept.length} account(s) with folders kept, ${result.notReached.length} not connected, ${result.failed.length} failed`);
+  return result;
 }
 
 // ========== Action Execution ==========
 
-async function executeAgentAction(emailId: string, action: UserActionType, _value?: string): Promise<void> {
-  const storage = getStorage();
-  if (!storage) return;
-  const email = await storage.getEmail(emailId);
-  if (!email) return;
-
-  const testMode = serviceConfig.testMode || false;
-  const tags = email.tags || '||';
-
-  // Update local DB. The read flip goes through the shared helper so the sidebar
-  // badge is decremented with it: writing the `|read|` tag here and leaving
-  // `folders.unread_count` alone is what left INBOX showing 7 over an empty
-  // unread list after the pipeline auto-read seven promotional messages.
-  if (action === 'read') {
-    await setEmailReadFlag(storage, emailId, true, 'pipeline auto-read');
-  } else if (action === 'star' && !tags.includes('|starred|')) {
-    const tl = tags.split('|').filter((t: string) => t.length > 0); tl.push('starred');
-    await storage.updateEmail(emailId, { tags: '|' + tl.join('|') + '|' });
-  } else if (action === 'archive') {
-    const folders = await storage.getFolders();
-    const af = folders.find((f: any) => f.path === '[Gmail]/All Mail' || f.path.toLowerCase().includes('archive'));
-    if (af) await storage.updateEmail(emailId, { folderId: af.id });
-  } else if (action === 'spam') {
-    const folders = await storage.getFolders();
-    const sf = folders.find((f: any) => f.path.toLowerCase().includes('spam') || f.path === '[Gmail]/Spam');
-    if (sf) await storage.updateEmail(emailId, { folderId: sf.id });
-  }
-
-  // IMAP sync (skip in testMode)
-  if (!testMode) {
-    const syncEngine = getSyncEngine();
-    // NOT gated on isConnected(). These calls go through the operation queue,
-    // which exists to persist an op while offline and replay it on reconnect —
-    // the same path a user-initiated mark-read takes. Checking isConnected()
-    // first threw that away: the local `|read|` tag was applied unconditionally
-    // above, and when IMAP happened to be down the IMAP half was silently
-    // dropped instead of queued. Nothing ever retried it, so the message stayed
-    // read here and unread on the server forever. Observed in the field on mail
-    // the Activity log showed as auto-read by the agent.
-    if (syncEngine && email.uid) {
-      const folder = await storage.getFolder(email.folderId);
-      if (folder) {
-        // Failures are logged, never swallowed to console (CLAUDE.md: always the
-        // shared logger). A dropped line here is a divergence nobody can see.
-        const onFail = (what: string) => (err: unknown) =>
-          logger.error(`[Pipeline] agent ${what} did not reach IMAP for ${emailId}:`, errorDiagnostic(err));
-        if (action === 'read') syncEngine.markAsRead(folder.path, email.uid).catch(onFail('mark-read'));
-        else if (action === 'star') syncEngine.markAsStarred(folder.path, email.uid, true).catch(onFail('star'));
-        else if (action === 'archive') (syncEngine as any).operationQueue?.archive(folder.path, email.uid, emailId).catch(onFail('archive'));
-      }
+/**
+ * Carry out one automatic action (mark read, archive) on the email's OWN account,
+ * through the same queued path the user's own actions take, so the server and the
+ * folder counts follow and an offline change is replayed. The mail the Inbox Agent
+ * may not hide without the user ticking it (changeProtection, the conversation
+ * guard) is not touched here either. Resolves whether the email really changed;
+ * only then is it logged, and only then does the pipeline record it as done.
+ */
+async function executeAgentAction(storage: any, emailId: string, action: UserActionType): Promise<boolean> {
+  if (!storage || (action !== 'read' && action !== 'archive')) return false;
+  try {
+    const email = await storage.getEmail(emailId);
+    if (!email) return false;
+    const change = action === 'read' ? 'mark_read' : 'archive';
+    const reason = changeProtection(change, email, email.cleanBody || '')
+      ?? await createConversationGuard({ storage, ownAddresses: [...readOwnAddresses()], nowMs: Date.now() })(change, email);
+    if (reason) {
+      logger.info(`[Pipeline] left ${emailId} alone instead of an automatic ${action}: protected mail`);
+      return false;
     }
-  }
 
-  logUserAction(emailId, action, { threadId: email.threadId, senderAddress: email.fromAddress, source: 'agent_auto' });
-  logger.info(`[Pipeline] Executed ${action} on ${emailId} ${testMode ? '(testMode)' : '(+IMAP)'}`);
+    let changed = false;
+    const testMode = pipeline?.getConfig().testMode === true;
+    if (testMode) {
+      changed = await changeLocallyOnly(storage, email, action);
+    } else {
+      const engine = getSyncEngineForStorage(storage) as any;
+      const target = { storage, engine, assertCurrent: async () => {}, onChanged: async () => { changed = true; } };
+      if (action === 'read') await changeAssistantReadFlags(target, [emailId], true);
+      else await changeAssistantMailLocation(target, [emailId], 'archive');
+    }
+    if (!changed) return false;
+    await logUserAction(emailId, action, {
+      threadId: email.threadId, senderAddress: email.fromAddress, source: 'agent_auto', ...(testMode ? { actionValue: TEST_MODE_ACTION } : {}),
+    }, storage);
+    logger.info(`[Pipeline] Executed ${action} on ${emailId} ${testMode ? '(testMode)' : '(+IMAP)'}`);
+    return true;
+  } catch (error) {
+    logger.error(`[Pipeline] automatic ${action} on ${emailId} did not happen:`, errorDiagnostic(error));
+    return false;
+  }
+}
+
+/** Test mode: the local row only, never the server. */
+async function changeLocallyOnly(storage: any, email: any, action: 'read' | 'archive'): Promise<boolean> {
+  if (action === 'read') return setEmailReadFlag(storage, email.id, true, 'pipeline auto-read');
+  const archive = await resolveStandardFolder(storage, 'archive');
+  if (!archive || archive.id === email.folderId) return false;
+  await storage.updateEmail(email.id, { folderId: archive.id });
+  return true;
 }
 
 // ========== Event Trigger ==========
@@ -2871,7 +3275,12 @@ async function triggerCategorizeFor(emailId: string, hintAccountId?: string, sou
   if (!email) return;
 
   const hasBody = (email.cleanBody && email.cleanBody.length > 0) || (email.rawBody && email.rawBody.length > 0);
-  if (!hasBody) return; // body-less at sync time — the body-ready event re-fires when it lands
+  if (!hasBody) {
+    // Body-less at sync time — the body-ready event re-fires when it lands. A notice
+    // that waits for no verdict does not wait for the body either.
+    if (noVerdictWillCome() && !await isStoredSpam(storage, email)) announceNewMail(storage, email);
+    return;
+  }
 
   const isRead = (email.tags || '').includes('|read|');
   if (isRead) {
@@ -2903,7 +3312,8 @@ async function triggerCategorizeFor(emailId: string, hintAccountId?: string, sou
 
   const threadId = email.threadId;
   if (!threadId) return;
-  logger.info(`[Pipeline:Event] ${source} → ${emailId} thread=${threadId} acct=${accountLogLabel(getAccountIdForStorage(storage), 'active')}`);
+  // Once per email that arrives: thousands on a first sync.
+  if (traceEnabled()) logger.trace(`[Pipeline:Event] ${source} → ${emailId} thread=${messageIdForLog(threadId)} acct=${accountLogLabel(getAccountIdForStorage(storage), 'active')}`);
   processEmail(emailId, threadId, storage);
 }
 
@@ -2930,8 +3340,54 @@ function startEventTrigger(): void {
 
 // ========== Polling Trigger (Fallback) ==========
 
+/** Every open mailbox once: the active one (the slot before any account included) and each account's. */
+function openStorages(): any[] {
+  return [...new Set<any>([getStorage(), ...[...getAllAccountRuntimes()].map(([, rt]) => rt.storage)])].filter(Boolean);
+}
+
+/** Start on one mailbox's waiting mail, newest first, within the window of recent mail. */
+function startWaitingMail(storage: any, agentRepo: any): void {
+  // Phase 1: Pending extraction — bounded to the recent-mail window so the
+  // background pipeline never chews through the whole historical mailbox.
+  const pendingExt = agentRepo.getEmailsPendingExtraction(5, AUTO_BACKLOG_RECENT_CAP());
+  for (const e of pendingExt) {
+    if (!processingLock.has(e.id)) {
+      if (traceEnabled()) logger.trace(`[Pipeline:Poll] P1 start: ${e.id} thread=${messageIdForLog(e.threadId)}`);
+      processEmail(e.id, e.threadId, storage);
+    }
+  }
+
+  // Phase 2: Pending agent (extraction done) — same recent-window cap.
+  const pendingAgent = agentRepo.getEmailsPendingAgent(10, AUTO_BACKLOG_RECENT_CAP());
+  for (const e of pendingAgent) {
+    if (!processingLock.has(e.id)) {
+      // Per-email, every tick: TRACE only (SARV_LOG_LEVEL=trace), never an
+      // INFO line naming each sender (CASA L-7), and the id only: not the
+      // sender's address even at TRACE, which a user can switch on and then
+      // attach. With no live provider this is a local-score-only finalize
+      // pass, not an AI run.
+      if (traceEnabled()) logger.trace(`[Pipeline:Poll] P2 start${aiConfig ? '' : ' (no-AI finalize)'}: ${e.id}`);
+      processingLock.add(e.id);
+      runPipeline2(e.id, storage).finally(() => processingLock.delete(e.id));
+    }
+  }
+}
+
+/** The same in every open mailbox at once, without waiting for the next poll. */
+function startAllWaitingMail(): void {
+  if (!pollingTimer) return;
+  for (const storage of openStorages()) {
+    try {
+      startWaitingMail(storage, storage.getRepositories().agent);
+    } catch (error) {
+      logger.warn('[Pipeline] could not start on an account\'s waiting mail:', failureCause(error));
+    }
+  }
+}
+
 function startPollingTrigger(): void {
   if (pollingTimer) return;
+  setPipelineSignals({ providerAnswered: noteAnswerElsewhere, sortWaitingMail: sortWaitingMailNow });
 
   pollingTimer = setInterval(async () => {
     // Surface the pipeline's real AI availability to the renderer once per tick.
@@ -2944,13 +3400,7 @@ function startPollingTrigger(): void {
     // from all initialized account runtimes plus the active account (covers the
     // pre-account default slot), deduped by storage instance. Each account is
     // processed against its OWN db so categories land in the right place.
-    const seen = new Set<any>();
-    const storages: any[] = [];
-    const active = getStorage();
-    if (active) { storages.push(active); seen.add(active); }
-    for (const [, rt] of getAllAccountRuntimes()) {
-      if (rt.storage && !seen.has(rt.storage)) { storages.push(rt.storage); seen.add(rt.storage); }
-    }
+    const storages = openStorages();
 
     // Non-essential per-account maintenance (stuck-row heal + read/spam sweep +
     // UI stats) runs on a slower cadence than the 30s work-fetch, so it doesn't
@@ -2992,7 +3442,7 @@ function startPollingTrigger(): void {
         // is never arriving — a recent one is left alone for phase 1 to pick up
         // when the download lands. Idempotent, so re-running is a no-op.
         try {
-          const healed = repos.agent.healStuckPipelineRows(STUCK_AGENT_MAX_AGE_SECONDS);
+          const healed = await runSteps((repos.agent as AgentRepository).healStuckPipelineRowSteps(STUCK_AGENT_MAX_AGE_SECONDS));
           if (healed.disqualified > 0 || healed.abandoned > 0 || healed.extractionAbandoned > 0) {
             logger.info('[Pipeline:Poll] healed stuck rows — ' +
               `disqualified=${healed.disqualified} abandoned=${healed.abandoned} ` +
@@ -3001,10 +3451,11 @@ function startPollingTrigger(): void {
           // Anything still stuck is a NEW shape we have not accounted for.
           // Name it rather than let it silently park the progress bar again.
           const stillStuck = repos.agent.getStuckPipelineRows(3, AUTO_BACKLOG_RECENT_CAP());
-          if (stillStuck.length > 0) {
-            logger.warn(`[Pipeline:Poll] ${stillStuck.length} row(s) still stuck after heal: ` +
-              stillStuck.map((r: { id: string; reason: string }) => `${r.id}(${r.reason})`).join(', '));
+          const named = stillStuck.map((r: { id: string; reason: string }) => `${r.id}(${r.reason})`).join(', ');
+          if (named && named !== namedStuckRows.get(storage)) {
+            logger.warn(`[Pipeline:Poll] ${stillStuck.length} row(s) still stuck after heal: ${named}`);
           }
+          namedStuckRows.set(storage, named);
         } catch (e) {
           logger.warn('[Pipeline:Poll] stuck-row heal failed:', failureCause(e));
         }
@@ -3023,30 +3474,8 @@ function startPollingTrigger(): void {
         }
       }
 
-      // Phase 1: Pending extraction — bounded to the recent-mail window so the
-      // background pipeline never chews through the whole historical mailbox.
-      const pendingExt = repos.agent.getEmailsPendingExtraction(5, AUTO_BACKLOG_RECENT_CAP());
-      for (const e of pendingExt) {
-        if (!processingLock.has(e.id)) {
-          if (traceEnabled()) logger.trace(`[Pipeline:Poll] P1 start: ${e.id} thread=${e.threadId}`);
-          processEmail(e.id, e.threadId, storage);
-        }
-      }
-
-      // Phase 2: Pending agent (extraction done) — same recent-window cap.
-      const pendingAgent = repos.agent.getEmailsPendingAgent(10, AUTO_BACKLOG_RECENT_CAP());
-      for (const e of pendingAgent) {
-        if (!processingLock.has(e.id)) {
-          // Per-email, every tick: TRACE only (SARV_LOG_LEVEL=trace), never an
-          // INFO line naming each sender (CASA L-7), and the id only: not the
-          // sender's address even at TRACE, which a user can switch on and then
-          // attach. With no live provider this is a local-score-only finalize
-          // pass, not an AI run.
-          if (traceEnabled()) logger.trace(`[Pipeline:Poll] P2 start${aiConfig ? '' : ' (no-AI finalize)'}: ${e.id}`);
-          processingLock.add(e.id);
-          runPipeline2(e.id, storage).finally(() => processingLock.delete(e.id));
-        }
-      }
+      // Phases 1 and 2: the mail that waits.
+      startWaitingMail(storage, repos.agent);
 
       // Phase 3: Drain pending category-label mirroring. Durable per-email
       // label_status means a burst/restart eventually labels ALL categorized mail
@@ -3058,7 +3487,7 @@ function startPollingTrigger(): void {
         const labelEngine: any = getSyncEngineForStorage(storage);
         if (labelEngine?.isConnected?.() && labelEngine.operationQueue) {
           const slugSet = getCategorySlugSet(storage);
-          const pendingLabel = repos.agent.getEmailsPendingLabel(LABEL_DRAIN_BATCH, AUTO_BACKLOG_RECENT_CAP());
+          const pendingLabel = labelsDue<any>(storage, LABEL_DRAIN_BATCH, (limit) => repos.agent.getEmailsPendingLabel(limit, AUTO_BACKLOG_RECENT_CAP()));
           for (const e of pendingLabel) {
             if (automaticCategorizationDeferred(e) || await isStoredSpam(storage, e)) continue;
             const authority = existingCategoryClassification(e);
@@ -3078,8 +3507,8 @@ function startPollingTrigger(): void {
             // An EMPTY verdict still reconciles — that is how a mail the AI
             // cleared gets its stale account label STRIPPED (mirrorCategoryLabels
             // handles both apply and removal). It flips label_status → 'done'
-            // only on a confirmed apply; a deferred/queued one stays 'pending'
-            // for the next tick.
+            // only on a confirmed apply, or when the message is gone; any other
+            // stays 'pending' and is asked for again later, less and less often.
             await mirrorCategoryLabels(storage, e, decision.categories);
           }
         }
@@ -3090,6 +3519,8 @@ function startPollingTrigger(): void {
        logger.warn('[Pipeline:Poll] account tick failed (isolated):', failureCause(e));
      }
     }
+
+    void draftWaitingReplies();
 
     // Periodic cross-account reconciliation (~5 min; first poll runs it): copy
     // each account's existing categories onto the same message in other
@@ -3156,39 +3587,63 @@ function registerPipelineIPC(): void {
   if (pipelineIpcRegistered) return; // idempotent — init runs on every setConfig
   pipelineIpcRegistered = true;
   ipcMain.handle('pipeline:setCategoryLabels', async (_e, cfg: { enabled: boolean; folderMode: FolderLabelMode }) => {
+    const before = categoryLabelConfig;
     setCategoryLabelConfig(cfg || { enabled: false, folderMode: 'copy' });
-    logger.info('[Pipeline] category-label mirroring:', cfg?.enabled ? `on (folders=${cfg.folderMode})` : 'off');
-    // When turned on, proactively create the blank labels on providers that
-    // support them (Gmail / folder), retrying so background accounts that
-    // connect a bit later (e.g. Gmail while sarv is active) still get them.
-    if (cfg?.enabled) scheduleProvisionCategoryLabels();
+    const { enabled, folderMode } = categoryLabelConfig;
+    // Sent again with every change of an AI setting, and dragging a slider sends many.
+    if (enabled !== before.enabled || folderMode !== before.folderMode) {
+      logger.info('[Pipeline] category-label mirroring:', enabled ? `on (folders=${folderMode})` : 'off');
+    }
+    // When turned on, bring the labels that already exist up to date, retrying
+    // for accounts that connect a bit later. Nothing is created here.
+    if (enabled && !before.enabled) scheduleProvisionCategoryLabels();
     return { success: true };
   });
 
-  /** "Apply to recent mail": provision the blank labels, then backfill labels
-   *  onto the most recent already-categorized mail. Manual — see
+  /** "Apply to recent mail": put labels on the most recent already-categorized
+   *  mail, then colour the ones that existed before. Manual — see
    *  backfillCategoryLabels for why it isn't automatic on folder providers. */
   ipcMain.handle('pipeline:syncCategoryLabels', async (_e, limit?: number) => {
     try {
-      const prov = await provisionCategoryLabels();
       const back = await backfillCategoryLabels(typeof limit === 'number' ? limit : 50);
-      // Rich diagnostic so the UI can show exactly what happened without the
-      // terminal: how many accounts we SAW, how many are Gmail with a token,
-      // labels provisioned, mail labeled.
+      const prov = await provisionCategoryLabels();
       const diag = getCategoryLabelDiag();
-      return { success: true, data: { provisioned: prov.created, labeled: back.labeled, accounts: back.accounts || prov.accounts, ...diag } };
+      return { success: true, data: { provisioned: prov.updated, labeled: back.labeled, accounts: back.accounts || prov.accounts, ...diag } };
     } catch (error) {
       return ipcFailure('pipeline:syncCategoryLabels', error, 'Could not label your recent mail.');
     }
   });
 
-  /** "Remove all Sarv Inbox labels": delete the whole subtree on every account. */
+  /** "Remove labels and stop mirroring". See removeAllCategoryLabels. */
   ipcMain.handle('pipeline:removeCategoryLabels', async () => {
     try {
       const data = await removeAllCategoryLabels();
       return { success: true, data };
     } catch (error) {
       return ipcFailure('pipeline:removeCategoryLabels', error, 'Could not remove the Sarv Inbox labels.');
+    }
+  });
+
+  /** "Show the mails AI marked as read", for the account on screen. */
+  ipcMain.handle('pipeline:listAiMarkedRead', async () => {
+    try {
+      return { success: true, data: aiMarkedReadMail(requireStorage() as any) };
+    } catch (error) {
+      return ipcFailure('pipeline:listAiMarkedRead', error, 'Could not load the emails the AI marked as read.');
+    }
+  });
+
+  /** Whether the AI thought this email is spam, and nobody has decided it yet: the hint above the email. */
+  ipcMain.handle('pipeline:aiSpamOpinion', async (_e, emailId: string, accountId?: string) => {
+    try {
+      const storage = await requireNamedOrActiveStorage(accountId) as any;
+      // Asked for every message of an open conversation: nearly all end here, without reading the email.
+      const row = storage.db.prepare('SELECT ai_categories AS verdict FROM emails WHERE id = ?').get(emailId) as { verdict: string | null } | undefined;
+      if (!aiThinksSpam(row?.verdict)) return { success: true, data: false };
+      const email = await storage.getEmail(emailId);
+      return { success: true, data: !!email && !email.spamUserVerdict && !await isStoredSpam(storage, email) };
+    } catch (error) {
+      return ipcFailure('pipeline:aiSpamOpinion', error, 'Could not read the AI verdict for this email.');
     }
   });
 

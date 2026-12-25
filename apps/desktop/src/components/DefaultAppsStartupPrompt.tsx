@@ -1,6 +1,7 @@
 import { CalendarDays, Check, ExternalLink, Loader2, Mail, X } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 
+import { useUnsentMessages } from '../store/unsent-messages';
 import type { DefaultAppsState } from '../types/default-apps';
 import { trapDialogTab } from '../utils/modal-focus';
 
@@ -33,7 +34,9 @@ export function DefaultAppsStartupPrompt({ suppressed = false, onOpenChange }: D
   const heading = useRef<HTMLHeadingElement>(null);
   const openChange = useRef(onOpenChange);
   openChange.current = onOpenChange;
-  const open = eligible && !dismissed && !suppressed;
+  // This one lay over the card that offers an unsent message, at every start.
+  const unsentFirst = useUnsentMessages((s) => s.onOffer);
+  const open = eligible && !dismissed && !suppressed && !unsentFirst;
 
   useEffect(() => {
     mounted.current = true;

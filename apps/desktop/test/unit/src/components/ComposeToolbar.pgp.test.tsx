@@ -8,7 +8,8 @@ import { fire, render, type Mounted } from '../../../helpers/render';
 // toggles shown to users who cannot use them, a lock whose state is invisible
 // to a screen reader, or an encrypted send that will be refused with nothing
 // on the lock to warn about it.
-vi.mock('../../../../src/components/Tooltip', () => ({
+vi.mock('../../../../src/components/Tooltip', async (original) => ({
+  ...await original<object>(),
   Tooltip: ({ children, content, delayMs }: { children: React.ReactNode; content: string; delayMs?: number }) => (
     <span data-tooltip={content} data-tooltip-delay={delayMs}>
       {children}
@@ -22,7 +23,7 @@ const props = {
   sending: false,
   hasAIProvider: false,
   plainBody: 'hello',
-  hasRecipients: true,
+  sendProblem: null,
   onSend: vi.fn(),
   onAttach: vi.fn(),
   onPolish: vi.fn(),
@@ -30,9 +31,16 @@ const props = {
 };
 
 const controls = (over: Partial<PgpComposeControls['state']> = {}): PgpComposeControls => ({
-  state: { available: true, encrypt: false, sign: false, missing: [], resolving: false, request: { encrypt: false, sign: false }, downgrade: false, ...over },
+  state: { available: true, encrypt: false, sign: false, missing: [], resolving: false, request: { encrypt: false, sign: false }, downgrade: false, unsettled: false, meantEncrypted: false, ...over },
   toggleEncrypt: vi.fn(),
   toggleSign: vi.fn(),
+  settled: async () => true,
+  waiting: null,
+  keepWaiting: vi.fn(),
+  cancelSend: vi.fn(),
+  plainChosen: false,
+  choice: {},
+  sendUnencrypted: vi.fn(),
 });
 
 let mounted: Mounted | null = null;

@@ -109,7 +109,7 @@ describe('Inbox Agent visible review Stop', () => {
     expect(workBar.querySelectorAll('button')).toHaveLength(1);
     fire(stopping, 'click');
     expect(api.cancel).toHaveBeenCalledOnce();
-    expect((view.find('#inbox-assistant-question') as HTMLTextAreaElement).readOnly).toBe(true);
+    expect((view.find('#inbox-assistant-question') as HTMLTextAreaElement).readOnly).toBe(false);
 
     await act(async () => cancellation.resolve(ok({ requestId, cancelled: true })));
     expect(view.byLabel('Stop answering')).toBeNull();

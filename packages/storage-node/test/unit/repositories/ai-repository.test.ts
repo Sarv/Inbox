@@ -9,10 +9,12 @@
 //
 // Read-side counting lives in ai-repository-counts.test.ts.
 
+import { getLogLevel, setLogLevel, setLogSink } from '@sarvinbox/core';
 import type Database from 'better-sqlite3';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 
+import { captureLogs } from '../../../../core/src/test-support/log-capture';
 import { AIRepository } from '../../../src/repositories/ai-repository';
 import { EmailRepository } from '../../../src/repositories/email-repository';
 import { newMigratedDb } from '../../../src/test-support/test-db';
@@ -224,6 +226,132 @@ describe('AIRepository', () => {
       expect(() => repo.toggleCategoryDefinition('nope', false)).not.toThrow();
       // v102 adds Forums, Updates and Primary to the eight existing categories.
       expect(repo.getCategoryDefinitions()).toHaveLength(11);
+    });
+  });
+
+  // ==========================================================================
+  // Adding, deleting and restoring a category (Settings, AI, Categorization).
+  // ==========================================================================
+  describe('createCategoryDefinition', () => {
+    const add = (name: string, prompt = 'my prompt') => repo.createCategoryDefinition({ name, prompt, icon: 'Heart', color: 'red' });
+    const slugOf = (name: string) => (add(name) as { created: { slug: string } }).created.slug;
+
+    // Breaks: adding a category called "Important" silently replaces the built-in one: its
+    // instructions are gone, and mail is sorted by the new ones.
+    it.each(['Important', '  important ', 'IMPORTANT!', 'Needs-Response'])('leaves the built-in category alone when %j is taken', (name) => {
+      const before = repo.getCategoryDefinitions();
+      const taken = before.find((d) => d.slug === (name === 'Needs-Response' ? 'needs_response' : 'important'))!;
+      expect(add(name)).toEqual({ takenBy: taken.name });
+      expect(repo.getCategoryDefinitions()).toEqual(before);
+    });
+
+    it('adds one with the look it was given, enabled, and last in the list', () => {
+      const last = Math.max(...repo.getCategoryDefinitions().map((d) => d.sortOrder));
+      expect(add(' Réunion  de travail ')).toMatchObject({ created: {
+        slug: 'reunion_de_travail', name: 'Réunion  de travail', prompt: 'my prompt', icon: 'Heart', color: 'red',
+        description: null, isSystem: false, isEnabled: true, sortOrder: last + 1,
+      } });
+      expect(add('Réunion  de travail')).toEqual({ takenBy: 'Réunion  de travail' });
+    });
+
+    // Breaks: a category with a Hindi or Arabic name cannot be added at all, or a second
+    // one with another such name replaces the first.
+    it('gives a name without Latin letters a tag of its own', () => {
+      const [hindi, arabic] = [slugOf('यात्रा'), slugOf('سفر')];
+      expect(hindi).toMatch(/^category_[0-9a-f]{8}$/);
+      expect(arabic).toMatch(/^category_[0-9a-f]{8}$/);
+      expect(arabic).not.toBe(hindi);
+      expect(add('यात्रा')).toEqual({ takenBy: 'यात्रा' });
+      expect(repo.getCategoryDefinitions().find((d) => d.slug === hindi)!.name).toBe('यात्रा');
+    });
+
+    // Breaks: a category called "Read" holds all read mail, one named like a label or a
+    // folder takes its mail over, and one added again after a deletion comes back with the
+    // mail of the old one.
+    it('never uses a tag that already means something on the mail', () => {
+      db.prepare("INSERT INTO labels (id, name) VALUES ('l1', 'work')").run();
+      db.prepare("INSERT INTO folders (id, path, name) VALUES ('f-travel', 'travel', 'travel')").run();
+      insertEmail(db, { id: 'e1', tags: '|INBOX|leftover|' });
+      for (const name of ['Read', 'Spam', 'Bulk', 'Was snoozed', 'Uncategorized', 'Work', 'Travel', 'Leftover']) {
+        expect(slugOf(name), name).toMatch(/^category_/);
+      }
+    });
+  });
+
+  describe('deleteCategoryDefinition', () => {
+    const mail = (id: string) => db.prepare('SELECT tags, ai_categories AS ai, manual_categories AS manual FROM emails WHERE id = ?').get(id);
+
+    // Breaks: the question says the category is taken off the mail, yet the mail keeps it:
+    // a category of the same name added later shows up on the old mail.
+    it('takes the category off every email that has it, and nothing else', () => {
+      repo.createCategoryDefinition({ name: 'Travel', prompt: 'p' });
+      insertEmail(db, { id: 'both', tags: '|INBOX|read|travel|important|' });
+      insertEmail(db, { id: 'only', tags: '|travel|' });
+      insertEmail(db, { id: 'other', tags: '|INBOX|travel_plans|' });
+      db.prepare("UPDATE emails SET ai_categories = '|important|travel|', manual_categories = '[\"travel\",\"important\"]' WHERE id = 'both'").run();
+      db.prepare("UPDATE emails SET ai_categories = '|travel|', manual_categories = '[\"travel\"]' WHERE id = 'only'").run();
+
+      expect(repo.deleteCategoryDefinition('travel')).toBe(true);
+      expect(mail('both')).toEqual({ tags: '|INBOX|read|important|', ai: '|important|', manual: '["important"]' });
+      expect(mail('only')).toEqual({ tags: '||', ai: '||', manual: '[]' });
+      expect(mail('other')).toEqual({ tags: '|INBOX|travel_plans|', ai: null, manual: null });
+      expect(db.prepare("SELECT COUNT(*) AS n FROM email_tags WHERE tag = 'travel'").get()).toEqual({ n: 0 });
+    });
+
+    // Breaks: deleting a category an older version let be called "Read", or like a label,
+    // turns all mail unread or takes the label off it.
+    it('leaves a tag that is a flag, a folder or a label on the mail', () => {
+      db.prepare("INSERT INTO labels (id, name) VALUES ('l1', 'work')").run();
+      for (const slug of ['read', 'work']) repo.upsertCategoryDefinition({ slug, name: slug });
+      insertEmail(db, { id: 'e1', tags: '|INBOX|read|work|' });
+      expect(repo.deleteCategoryDefinition('read')).toBe(true);
+      expect(repo.deleteCategoryDefinition('work')).toBe(true);
+      expect(mail('e1')).toMatchObject({ tags: '|INBOX|read|work|' });
+    });
+
+    // Breaks: a built-in category loses its mail although it cannot be deleted.
+    it('changes nothing for a built-in category', () => {
+      insertEmail(db, { id: 'e1', tags: '|INBOX|important|' });
+      expect(repo.deleteCategoryDefinition('important')).toBe(false);
+      expect(mail('e1')).toMatchObject({ tags: '|INBOX|important|' });
+    });
+  });
+
+  describe('restoreCategoryDefinition', () => {
+    // Breaks: someone whose built-in category an older version overwrote has no way back.
+    it('puts every built-in category back as a new mailbox has it, and keeps the switch', () => {
+      const original = repo.getCategoryDefinitions();
+      for (const def of original) repo.upsertCategoryDefinition({ slug: def.slug, name: 'Mine', description: 'mine', prompt: 'mine', icon: 'Heart', color: 'red', sortOrder: 99, isEnabled: !def.isEnabled });
+      for (const def of original) {
+        const { createdAt: _a, updatedAt: _b, ...shipped } = def;
+        expect(repo.restoreCategoryDefinition(def.slug)).toMatchObject({ ...shipped, isEnabled: !def.isEnabled });
+        expect(repo.getCategoryDefinitions().find((d) => d.slug === def.slug)).toMatchObject({ ...shipped, isEnabled: !def.isEnabled });
+      }
+    });
+
+    // Breaks: one click writes some two hundred lines about a database that does not exist
+    // into app.log; or, from then on, the log says nothing any more.
+    it('leaves the log alone', () => {
+      const logs = captureLogs({ setLogSink, setLogLevel, getLogLevel });
+      try {
+        for (const level of ['debug', 'error'] as const) {
+          setLogLevel(level);
+          expect(repo.restoreCategoryDefinition('important')).not.toBeNull();
+          expect(getLogLevel()).toBe(level);
+        }
+        expect(logs.lines).toEqual([]);
+      } finally { logs.stop(); }
+    });
+
+    it('does nothing for a category of the user\'s own, or one that does not exist', () => {
+      repo.createCategoryDefinition({ name: 'Travel', prompt: 'p' });
+      const before = repo.getCategoryDefinitions();
+      expect(repo.restoreCategoryDefinition('travel')).toBeNull();
+      expect(repo.restoreCategoryDefinition('gone')).toBeNull();
+      // Marked built in, but this version ships no such category.
+      repo.upsertCategoryDefinition({ slug: 'retired', name: 'Retired', isSystem: true });
+      expect(repo.restoreCategoryDefinition('retired')).toBeNull();
+      expect(repo.getCategoryDefinitions().filter((d) => d.slug !== 'retired')).toEqual(before);
     });
   });
 

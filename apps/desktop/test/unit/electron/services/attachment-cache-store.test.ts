@@ -595,6 +595,15 @@ describe('cleanupOrphanedAttachmentStores', () => {
     expect(await readEntry('acct-b', 'email-1', 'b.pdf')).toBe('B');
   });
 
+  // Breaks: an account the restored list has lost loses the files of its unsynced drafts.
+  it('keeps the folders it is told to, whoever they belong to', async () => {
+    await seed('acct-lost', 'email-1', 'l.pdf', 'L');
+    await seed('acct-gone', 'email-1', 'g.pdf', 'G');
+    const keepFolders = [accountAttachmentDir('acct-lost').split(/[\\/]/).at(-1)!];
+    await expect(cleanupOrphanedAttachmentStores(['acct-a'], { staleAfterMs: 0, keepFolders })).resolves.toBe(1);
+    expect(await readEntry('acct-lost', 'email-1', 'l.pdf')).toBe('L');
+  });
+
   // Breaks: the startup sweep races an account added moments ago in another
   // window (its registry row not yet visible) and deletes its fresh cache.
   it('keeps a folder touched within the stale window', async () => {

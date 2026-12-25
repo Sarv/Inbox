@@ -29,7 +29,6 @@ import {
   effectiveSmtpConfig,
   extractSecrets,
   fetchAICategoryTotal,
-  fetchVirtualFolderTotal,
   vaultEntryFor,
   vaultHasPassword,
   findAccountByEmailHost,
@@ -41,7 +40,6 @@ import {
   getPageSizeForView,
   isThreadPagedView,
   getPageSizeForState,
-  mergePageWindow,
   isAccountEmailDuplicated,
   isFolderInView,
   findFolderPathById,
@@ -66,6 +64,7 @@ import {
   SECTION_RELOAD_MAX_ITEMS,
   sectionDataSignature,
   sectionDataUnchanged,
+  listenForRefusedAccounts,
   saveAccounts,
   saveActiveAccountId,
   saveCredentials,
@@ -79,6 +78,7 @@ import {
   stripSecrets,
   upsertAccount,
 } from '../../../../src/store/helpers';
+import { fetchVirtualFolderTotal, listRowsPatch } from '../../../../src/store/list-rows';
 import type { StoredAccount } from '../../../../src/store/types';
 
 // CategoryBadges owns the per-email category cache the categorization
@@ -219,12 +219,21 @@ describe('page size selection', () => {
     expect(getEmailsPerPage()).toBe(25);
   });
 
-  it('pages the firehose views at a FIXED 100, ignoring emailsPerPage', () => {
-    // "All Email" / "All Inboxes" are deliberate exceptions — they span every
-    // folder and account, and a 25-row page over that makes the view unusable.
+  it('pages the firehose view at a FIXED 100, ignoring emailsPerPage', () => {
+    // "All Email" is a deliberate exception — it spans every folder, and a
+    // 25-row page over that makes the view unusable.
     writeSettings({ emailsPerPage: 25 });
     expect(getPageSizeForView({ virtualFolder: 'virtual-all' })).toBe(ALL_MAIL_PAGE_SIZE);
-    expect(getPageSizeForView({ virtualFolder: 'virtual-unified' })).toBe(100);
+  });
+
+  // Breaks: the same inbox type shows 25 rows a page in Inbox and 100 in All
+  // Inboxes, so the two views disagree about what is on page 1.
+  it('pages All Inboxes like Inbox, by the user\'s setting', () => {
+    for (const emailsPerPage of [25, 50]) {
+      writeSettings({ emailsPerPage });
+      expect(getPageSizeForView({ virtualFolder: 'virtual-unified' })).toBe(emailsPerPage);
+      expect(getPageSizeForView({ folder: { path: 'INBOX' } })).toBe(emailsPerPage);
+    }
   });
 
   it('pages the account\'s own standard mailboxes at 50', () => {
@@ -345,91 +354,17 @@ describe('isThreadPagedView', () => {
     expect(isThreadPagedView({ snoozed: false })).toBe(false);
   });
 
-  it('leaves ordinary folders message-paged when no conversation view is active', () => {
+  // Breaks: a folder or a label is read a page of conversations at a time while
+  // its label counts messages: "1-60 of 90" over 25 rows.
+  it('is true for every folder and label', () => {
+    expect(isThreadPagedView({ folder: { path: 'INBOX' } })).toBe(true);
+    expect(isThreadPagedView({ folder: { path: 'Projects' } })).toBe(true);
+    expect(isThreadPagedView({ virtualFolder: 'label:Bills' })).toBe(true);
+  });
+
+  it('is false where no list of mail is open', () => {
     expect(isThreadPagedView({})).toBe(false);
     expect(isThreadPagedView()).toBe(false);
-  });
-});
-
-describe('mergePageWindow', () => {
-  // A background refresh (sync completion / IDLE flush) folds a re-read of the
-  // CURRENT page into the rows on screen. Every assertion here is a symptom that
-  // was live: a 25-row page that grew to 100, a page-4 reader whose rows were
-  // replaced by page 1, and a deleted mail that would not go away.
-  const row = (id: string, date: number, over: Record<string, unknown> = {}) =>
-    ({ id, date, tags: '', subject: id, ...over }) as any;
-
-  it('never returns more rows than the page holds', () => {
-    const current = [row('a', 3), row('b', 2)];
-    const fresh = [row('z', 9), row('y', 8), row('a', 3), row('b', 2)];
-    const merged = mergePageWindow(current, fresh, 2);
-    expect(merged.emails.map((e) => e.id)).toEqual(['z', 'y']);
-    expect(merged.added).toBe(2);
-    expect(merged.changed).toBe(true);
-  });
-
-  it('takes the fresh row when a tracked field changed, and counts it', () => {
-    const current = [row('a', 3, { tags: '|unread|' })];
-    const fresh = [row('a', 3, { tags: '' })];
-    const merged = mergePageWindow(current, fresh, 25);
-    expect(merged.emails[0].tags).toBe('');
-    expect(merged.updated).toBe(1);
-  });
-
-  it('drops a row the window no longer carries (a delete the realtime path missed)', () => {
-    const merged = mergePageWindow([row('a', 3), row('b', 2)], [row('a', 3)], 25);
-    expect(merged.emails.map((e) => e.id)).toEqual(['a']);
-    expect(merged.removed).toBe(1);
-  });
-
-  it('does not re-add a row inside the delete-undo window', () => {
-    // It is still in the DB for 5s, so it comes back in every refetch; adding it
-    // makes the deleted mail reappear until the user switches folders.
-    const merged = mergePageWindow([row('a', 3)], [row('a', 3), row('ghost', 4)], 25, new Set(['ghost']));
-    expect(merged.emails.map((e) => e.id)).toEqual(['a']);
-    expect(merged.added).toBe(0);
-    expect(merged.changed).toBe(false);
-  });
-
-  // A thread-paged window holds pageSize CONVERSATIONS, so capping by message
-  // would lop the tail off a thread — the row would render with some of its
-  // mail missing, and the next page would show the rest as a second row.
-  it('caps a thread-paged window by conversation, keeping every message of the ones it keeps', () => {
-    const keyOf = (r: any) => r.threadId as string;
-    const current: any[] = [];
-    const fresh = [
-      row('a1', 9, { threadId: 't1' }),
-      row('b1', 8, { threadId: 't2' }),
-      row('a2', 7, { threadId: 't1' }), // older message of the FIRST thread
-      row('c1', 6, { threadId: 't3' }),
-    ];
-    const merged = mergePageWindow(current, fresh, 2, new Set(), keyOf);
-    expect(merged.emails.map((e) => e.id)).toEqual(['a1', 'b1', 'a2']);
-  });
-
-  // Without a key function the cap stays message-grained, so every existing
-  // (message-paged) caller keeps its old behaviour.
-  it('still caps by message when no conversation key is given', () => {
-    const fresh = [row('a1', 9, { threadId: 't1' }), row('b1', 8, { threadId: 't2' }), row('a2', 7, { threadId: 't1' })];
-    expect(mergePageWindow([], fresh, 2).emails.map((e) => e.id)).toEqual(['a1', 'b1']);
-  });
-
-  it('reports no change when the window came back identical', () => {
-    // The caller skips `set` on this — a new array identity re-renders every row
-    // and rebuilds every thread on each sync tick.
-    const current = [row('a', 3), row('b', 2)];
-    const merged = mergePageWindow(current, [row('a', 3), row('b', 2)], 25);
-    expect(merged.changed).toBe(false);
-  });
-
-  it('shrinks a page that an older build had already over-filled', () => {
-    // Upgrade path: the 100 rows a previous merge left in memory must collapse
-    // back to the page window on the next refresh, not stay until a folder switch.
-    const current = Array.from({ length: 100 }, (_, i) => row(`e${i}`, 100 - i));
-    const fresh = current.slice(0, 25);
-    const merged = mergePageWindow(current, fresh, 25);
-    expect(merged.emails).toHaveLength(25);
-    expect(merged.changed).toBe(true);
   });
 });
 
@@ -474,17 +409,42 @@ describe('resolveFolderTotal', () => {
   });
 });
 
+// What breaks if this goes red: the number above a list disagrees with the list
+// from the user's own delete until the next read, so a full page says "1-25 of
+// 24", or Older stays off with more mail behind it.
+describe('listRowsPatch', () => {
+  const row = (id: string, threadId = id) => ({ id, threadId }) as never;
+  const list = [row('a1', 'a'), row('a2', 'a'), row('b1', 'b')];
+  const found = [row('a1', 'a'), row('c1', 'c')];
+  const state = { emails: list, searchResults: found, emailsTotal: 60, searchTotal: 2 };
+  const totals = ({ emailsTotal, searchTotal }: ReturnType<typeof listRowsPatch>) => [emailsTotal, searchTotal];
+
+  it('counts a conversation, not the messages of it that left', () => {
+    expect(totals(listRowsPatch(state, { emails: [list[1], list[2]], searchResults: found }))).toEqual([60, 2]);
+    expect(totals(listRowsPatch(state, { emails: [list[2]], searchResults: [found[1]] }))).toEqual([59, 1]);
+  });
+
+  it('counts the conversations that come back', () => {
+    const without = { ...state, emails: [list[2]], searchResults: [], emailsTotal: 59, searchTotal: 0 };
+    // 0 results is "not known": the next read says how many there are.
+    expect(totals(listRowsPatch(without, { emails: list, searchResults: found }))).toEqual([60, 0]);
+  });
+
+  it('leaves a number nobody knows alone, and never goes below nothing', () => {
+    expect(totals(listRowsPatch({ emails: list, searchResults: found }, { emails: [], searchResults: [] }))).toEqual([0, 0]);
+    expect(totals(listRowsPatch({ ...state, emailsTotal: 1 }, { emails: [], searchResults: found }))).toEqual([0, 2]);
+  });
+});
+
 describe('fetchAICategoryTotal', () => {
   // The category paginator's "of N" denominator = the category TOTAL, so it must
-  // call the count query in 'total' mode (getCategoryCounts / unifiedCategoryCounts
-  // on All Inboxes) — a DIFFERENT number from the chip, which uses the default
-  // 'unread' mode. It must also degrade to 0 (never throw) so a flaky count IPC
-  // can't break the view.
+  // call the count query in 'total' mode — a DIFFERENT number from the chip, which
+  // uses the default 'unread' mode. It must also degrade to 0 (never throw) so a
+  // flaky count IPC can't break the view. (All Inboxes takes its total from the
+  // same read as its rows: category-view-query.test.ts.)
   const base = {
     category: 'promotions',
     selectedFolderId: 'f-inbox' as string | null,
-    selectedVirtualFolder: null as string | null,
-    unifiedAccountIds: [] as string[],
   };
 
   it('non-unified: reads getCategoryCounts(folderId) and returns THIS category count', async () => {
@@ -499,17 +459,6 @@ describe('fetchAICategoryTotal', () => {
     installElectronAPI({ ai: { getCategoryCounts } });
     await fetchAICategoryTotal({ ...base, selectedFolderId: null });
     expect(getCategoryCounts).toHaveBeenCalledWith(undefined, 'total');
-  });
-
-  it('unified: sums across accounts via unifiedCategoryCounts and ignores the folder path', async () => {
-    const unifiedCategoryCounts = vi.fn().mockResolvedValue({ success: true, data: { promotions: 20 } });
-    const getCategoryCounts = vi.fn();
-    installElectronAPI({ accounts: { unifiedCategoryCounts }, ai: { getCategoryCounts } });
-    await expect(
-      fetchAICategoryTotal({ ...base, selectedVirtualFolder: 'virtual-unified', unifiedAccountIds: ['a', 'b'] }),
-    ).resolves.toBe(20);
-    expect(unifiedCategoryCounts).toHaveBeenCalledWith(['a', 'b'], 'total');
-    expect(getCategoryCounts).not.toHaveBeenCalled(); // unified must NOT hit the single-account source
   });
 
   it('returns 0 when the category is absent from the map (chip would show nothing)', async () => {
@@ -1544,11 +1493,34 @@ describe('loadAccounts / saveAccounts', () => {
       account({
         imapConfig: { host: 'h', username: 'u', password: 'imap-pw' },
         smtpConfig: { host: 'h', port: 465, secure: true, username: 'u', password: 'smtp-pw' },
+        // Sending settings that have not worked yet are kept as well, never their password.
+        smtpDraft: { host: 'typed', port: 465, secure: true, username: 'u', password: 'draft-pw' } as never,
       }),
     ]);
     const raw = localStorage.getItem('sarvinbox-accounts')!;
+    expect(raw).toContain('"typed"');
     expect(raw).not.toContain('imap-pw');
     expect(raw).not.toContain('smtp-pw');
+    expect(raw).not.toContain('draft-pw');
+  });
+
+  // Breaks (LT-007): an account main does not take over stays in the window, over another account's mail.
+  it('passes on which accounts main left out, and only then', async () => {
+    const told = vi.fn();
+    listenForRefusedAccounts(told);
+    try {
+      const save = vi.fn(async (): Promise<unknown> => ({ success: true }));
+      installElectronAPI({ accounts: { save } });
+      const answers = [{ success: true }, { success: true, refused: [] }, undefined, { success: false, refused: ['a1'] }];
+      for (const answer of answers) { save.mockResolvedValueOnce(answer); saveAccounts([account({ id: 'a1' })]); }
+      save.mockRejectedValueOnce(new Error('gone'));
+      saveAccounts([account({ id: 'a1' })]);
+      await vi.waitFor(() => expect(told).toHaveBeenCalled());
+      expect(told.mock.calls).toEqual([[['a1']]]);
+    } finally { listenForRefusedAccounts(null); }
+    // Nobody listens any more: nothing to go wrong.
+    installElectronAPI({ accounts: { save: vi.fn(async () => ({ success: false, refused: ['a1'] })) } });
+    expect(() => saveAccounts([account({ id: 'a1' })])).not.toThrow();
   });
 
   it('mirrors the stripped snapshot into the durable DB registry', () => {
@@ -2126,6 +2098,17 @@ describe('setupAICategorizationListeners', () => {
     }
   });
 
+  // Breaks: one failed Polish leaves "AI is inactive" up (and the background split paused)
+  // for as long as the user does not dismiss it, while mail is being sorted all the time; or
+  // mail closed without the AI takes a true warning down.
+  it('takes the AI banner down when the provider answered in main, and only then', () => {
+    const { handlers } = setup();
+    handlers.emailProcessed({ emailId: 'local-only', categories: [], aiAnswered: false });
+    expect(reportAIHealthy).not.toHaveBeenCalled();
+    handlers.emailProcessed({ emailId: 'sorted', categories: ['work'], aiAnswered: true });
+    expect(reportAIHealthy).toHaveBeenCalledOnce();
+  });
+
   it('ignores a live categorization event with no email id', () => {
     const { handlers } = setup();
     handlers.emailProcessed({});
@@ -2190,49 +2173,37 @@ describe('setupAICategorizationListeners', () => {
     expect(state._reloadCurrentView).toHaveBeenCalled();
   });
 
-  it('drops removed drafts from every open view, by message-id AND by thread', () => {
-    // The stale draft must not linger in the Drafts list / thread until a refresh.
+  // Breaks: a draft that main deleted stays in Drafts, in the conversation or in a
+  // search until the next sync; or, worse, the long answer the user has saved
+  // beside it leaves the screen with it, as if it had been deleted too.
+  it('drops removed drafts from every open view by Message-ID, and no other draft of the conversation', () => {
     const { handlers, state } = setup();
     state.emails = [{ id: 'r1', messageId: '<m1>', threadId: 't1', tags: '|Drafts|draft|' }];
-    state.threadEmails = [{ id: 'r2', messageId: '<other>', threadId: 't1', tags: '|Drafts|' }];
-    state.searchResults = [{ id: 'r3', messageId: '<other2>', threadId: 't1', tags: '|INBOX|read|' }];
+    state.threadEmails = [{ id: 'r2', messageId: '<m2>', threadId: 't1', tags: '|Drafts|draft|' }, { id: 'saved', messageId: '<other>', threadId: 't1', tags: '|Drafts|draft|' }];
+    state.searchResults = [{ id: 'r3', messageId: '<m3>', threadId: 't1', tags: '|INBOX.Drafts|' }, { id: 'sent', messageId: '<other2>', threadId: 't1', tags: '|Sent|draft|' }];
 
-    handlers.draftsRemoved({ threadId: 't1', messageIds: ['<m1>'] });
+    handlers.draftsRemoved({ threadId: 't1', messageIds: ['<m1>', '<m2>', '<m3>'] });
 
-    expect(state.removeDraftFromViews).toHaveBeenCalledWith('r1'); // message-id hit
-    expect(state.removeDraftFromViews).toHaveBeenCalledWith('r2'); // same thread + draft row
-    expect(state.removeDraftFromViews).not.toHaveBeenCalledWith('r3'); // same thread, NOT a draft
+    expect(state.removeDraftFromViews.mock.calls.map((call: unknown[]) => call[0])).toEqual(['r1', 'r2', 'r3']);
     expect(state.loadFolders).toHaveBeenCalled();
   });
 
-  // Decision 6 — one draft predicate everywhere: a sent copy that kept a
-  // stale `|draft|` tag (`|Sent|draft|`, or the account's own `INBOX.Sent`
-  // path) is the reader's reply; a hand-rolled `|draft|` check dropped it from
-  // the open thread on every post-send cleanup. A provider-path draft
-  // (`|INBOX.Drafts|`, only the folder roles say it is one) IS dropped.
-  it('keeps a sent copy with a stale draft tag, and drops a provider-path draft', () => {
+  // Breaks: the event without ids is read as "all of this conversation".
+  it('drops nothing when no message is named', () => {
     const { handlers, state } = setup();
-    state.folders = [
-      { id: 'f1', path: 'INBOX', name: 'INBOX', specialUse: null },
-      { id: 'f2', path: 'INBOX.Drafts', name: 'Drafts', specialUse: '\\Drafts' },
-      { id: 'f3', path: 'INBOX.Sent', name: 'Sent', specialUse: '\\Sent' },
-    ];
-    state.threadEmails = [
-      { id: 'sent-std', messageId: '<s1>', threadId: 't1', tags: '|Sent|draft|' },
-      { id: 'sent-gmail', messageId: '<s2>', threadId: 't1', tags: '|[Gmail]/Sent Mail|draft|' },
-      { id: 'sent-path', messageId: '<s3>', threadId: 't1', tags: '|INBOX.Sent|draft|' },
-      { id: 'synced-draft', messageId: '<d1>', threadId: 't1', tags: '|INBOX.Drafts|' },
-      { id: 'other-thread', messageId: '<d2>', threadId: 't2', tags: '|draft|' },
-    ];
-    handlers.draftsRemoved({ threadId: 't1', messageIds: [] });
-    expect(state.removeDraftFromViews.mock.calls.map((call: unknown[]) => call[0])).toEqual(['synced-draft']);
+    state.emails = [{ id: 'r1', messageId: '<m1>', threadId: 't1', tags: '|[Gmail]/Drafts|' }, { id: 'r2', threadId: 't1', tags: '|draft|' }];
+    handlers.draftsRemoved({ threadId: 't1' });
+    expect(state.removeDraftFromViews).not.toHaveBeenCalled();
   });
 
-  it('handles a drafts-removed event with no message ids', () => {
+  // Breaks: a draft edited offline stands in Drafts as "Draft (2)" for a minute: the
+  // list was read while the older version still counted, and never again.
+  it('reads the Drafts list again, so a row does not count a version that is gone', () => {
     const { handlers, state } = setup();
-    state.emails = [{ id: 'r1', messageId: '<m1>', threadId: 't1', tags: '|[Gmail]/Drafts|' }];
-    handlers.draftsRemoved({ threadId: 't1' });
-    expect(state.removeDraftFromViews).toHaveBeenCalledWith('r1');
+    state.folders = [{ id: 'f3', path: 'Entwürfe', specialUse: '\\Drafts' }];
+    state.selectedFolderId = 'f3';
+    handlers.draftsRemoved({ threadId: '', messageIds: ['<older>'] });
+    expect(state._reloadCurrentView).toHaveBeenCalledTimes(1);
   });
 
   it('mirrors main-process categorization logs at the matching console level in a dev build', () => {
@@ -2326,6 +2297,25 @@ describe('sectionDataUnchanged / sectionDataSignature', () => {
     // Regression: marking a mail read must still re-render (drop the bold) —
     // the guard must not swallow a read-state flip.
     expect(sectionDataUnchanged(snap([row()]), snap([row({ flags: ['\\Seen'], updatedAt: 101 })]))).toBe(false);
+  });
+
+  // Breaks: a reply arrived or was sent, a draft was started, the snooze time was
+  // changed: the row goes on saying "(3)" with the old sender, and Refresh does
+  // not help. None of it changes the message the row is made of.
+  it.each([
+    ['the number of messages', { threadMessageCount: 4 }],
+    ['who wrote last', { threadLastSender: 'Bo' }],
+    ['who began it', { threadFirstSender: 'Cy' }],
+    ['a star elsewhere in it', { threadIsStarred: true }],
+    ['importance elsewhere in it', { threadIsImportant: true }],
+    ['a draft in it', { threadHasDraft: true }],
+    ['when it comes back', { snoozeUntil: 5_000 }],
+    ['an attachment', { hasAttachments: true }],
+    ['what the AI did to it', { aiActions: [{}] }],
+  ])('reports CHANGED when the conversation behind a row changes: %s', (_name, over) => {
+    const before = row({ threadMessageCount: 3, threadFirstSender: 'Al', threadLastSender: 'Al', threadIsStarred: false, threadIsImportant: false, threadHasDraft: false });
+    expect(sectionDataUnchanged(snap([before]), snap([{ ...before, ...over }]))).toBe(false);
+    expect(sectionDataUnchanged(snap([before]), snap([{ ...before }]))).toBe(true);
   });
 
   it('reports CHANGED when a row is starred/categorized (tags change)', () => {

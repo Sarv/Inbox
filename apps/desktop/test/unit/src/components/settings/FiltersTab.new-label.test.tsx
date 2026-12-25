@@ -10,7 +10,7 @@ import { cleanup, fire, render, settle, typeInto, type Mounted } from '../../../
 // Settings → Labels, a filter saved with the menu entry's placeholder value as
 // its label, or the new label landing on the wrong action row.
 
-const store = vi.hoisted(() => ({ labels: [] as Label[], loadLabels: async () => {} }));
+const store = vi.hoisted(() => ({ labels: [] as Label[], loadLabels: async () => {}, accounts: [] as unknown[] }));
 vi.mock('../../../../../src/store/email-store', () => ({
   useEmailStore: (select: (state: unknown) => unknown) => select({ folders: [], ...store }),
 }));
@@ -41,7 +41,8 @@ function choose(select: HTMLSelectElement, value: string): void {
 /** The "Then" rows' action-type dropdowns, and the label dropdown beside each. */
 const actionTypes = (view: Mounted) => (view.all('select') as HTMLSelectElement[]).filter(select => [...select.options].some(option => option.value === 'markRead'));
 const labelSelects = (view: Mounted) => (view.all('select') as HTMLSelectElement[]).filter(select => [...select.options].some(option => option.textContent === 'Select label…'));
-const dialog = (view: Mounted) => view.container.ownerDocument.querySelector('[role="dialog"]');
+// CHANGED: the filter form is a dialog of its own now (named, unlike "New label").
+const dialog = (view: Mounted) => view.container.ownerDocument.querySelector('[role="dialog"]:not([aria-label])');
 const button = (view: Mounted, text: string) => view.all('button').find(item => item.textContent?.trim() === text || item.textContent?.trim().endsWith(text))!;
 
 /** Open "New filter" with a name, a condition and its first action set to "Apply label". */
@@ -137,4 +138,17 @@ describe('"Create new label" in the Apply label action', () => {
     await createLabel(view, 'Later');
     expect(labelSelects(view).map(select => select.value)).toEqual(['Work', 'Later']);
   });
+});
+
+// Breaks: a screen reader says "all conditions, Subject, contains, Archive" with no word of what each one is.
+it('has a name for every choice in the form', async () => {
+  const view = await newLabelFilter();
+  store.labels = [label('Work')];
+  choose(actionTypes(view)[0]!, 'moveToFolder');
+  fire(button(view, 'Add condition'), 'click');
+  fire(button(view, 'Add action'), 'click');
+  choose(actionTypes(view)[1]!, 'applyLabel');
+  const names = view.all('select, input[placeholder="value"]').map((field) => field.getAttribute('aria-label'));
+  expect(names).toEqual(['How many conditions must match', 'Condition 1: where to look', 'Condition 1: how to compare', 'Condition 1: value',
+    'Condition 2: where to look', 'Condition 2: how to compare', 'Condition 2: value', 'Action 1', 'Action 1: folder', 'Action 2', 'Action 2: label']);
 });

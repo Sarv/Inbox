@@ -112,6 +112,7 @@ describe('partial failures', () => {
     const res = await fs.syncFolder(server, imapFolder(INBOX), db.asStorage(), { maxMessages: 250 });
 
     expect(res.success).toBe(true);
+    expect(res.incomplete).toBe(true);            // ...and the gap is not hidden
     expect(res.messagesInserted).toBe(200);       // the batch that DID land
     expect(db.folder(INBOX).lastSyncUid).toBe(250); // progress persisted
   });
@@ -137,15 +138,15 @@ describe('partial failures', () => {
     expect(db.allRows()).toHaveLength(2);
   });
 
-  it('falls back to a folder-wide delete when the storage cannot unlink-or-delete', async () => {
-    // Mobile storage lacks invalidateFolderMembership; a UIDVALIDITY change must
-    // still re-key rather than silently doing nothing.
+  it('falls back to a folder-wide delete when the storage cannot release the UIDs', async () => {
+    // A storage without releaseFolderUids: a UIDVALIDITY change must still re-key
+    // rather than silently doing nothing.
     const { server, db, fs } = setup();
     server.addMessages(INBOX, 2);
     await fs.syncFolder(server, imapFolder(INBOX), db.asStorage());
     server.bumpUidValidity(INBOX, 5);
-    const legacy = Object.create(db) as FakeEmailStorage & { invalidateFolderMembership?: undefined };
-    legacy.invalidateFolderMembership = undefined;
+    const legacy = Object.create(db) as Omit<FakeEmailStorage, 'releaseFolderUids'> & { releaseFolderUids?: unknown };
+    legacy.releaseFolderUids = undefined;
     const deleteSpy = vi.spyOn(db, 'deleteEmailsByFolder');
 
     const res = await fs.syncFolder(server, imapFolder(INBOX), legacy as unknown as IEmailStorage);

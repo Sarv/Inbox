@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 
-import { insertVerifiedMeetingTimes, isMeetingDraft, MEETING_AVAILABILITY_MARKER, meetingAvailabilityRequests, meetingDraftInstructions, recheckMeetingAvailability } from '../../../../electron/services/assistant-calendar';
+import { followsMeetingQuestion, insertVerifiedMeetingTimes, isMeetingDraft, mayOfferTimes, MEETING_AVAILABILITY_MARKER, meetingAvailabilityRequests, meetingDraftInstructions, meetingSubject, recheckMeetingAvailability, refuseInventedTimes, refuseUncheckedTimes } from '../../../../electron/services/assistant-calendar';
 import type { InboxAssistantChat, InboxAssistantExchange } from '../../../../src/types/inbox-assistant';
 import type { LocalCalendarAvailability, LocalCalendarPreferences } from '../../../../src/types/local-calendar';
 import { instantToWallClock } from '../../../../src/utils/local-calendar';
@@ -88,6 +88,54 @@ describe('user-authored meeting date planning', () => {
     expect(meetingAvailabilityRequests(value, 'Draft a polite reply', prefs, undefined, NOW)).toBeUndefined();
     expect(meetingAvailabilityRequests(value, 'Draft a meeting reply', prefs, undefined, NOW)).toEqual([{ startMs: Date.parse('2026-10-21T00:00Z'), endMs: Date.parse('2026-10-28T00:00Z'), timeZone: 'UTC', durationMinutes: 30, limit: 3 }]);
   });
+  // Breaks: after a question about meetings, every email drafted in that chat is made a
+  // meeting proposal, and a plain thank-you is refused however often the user tries.
+  it.each(['Tell Rahul thanks for his help with the contract', 'Thank Rahul for the invitation', 'Reply that Friday is a holiday', 'Danke ihm f\u00fcr die Hilfe'])('lets instructions with a subject of their own decide: %s', instructions => {
+    for (const question of ['What meetings do I have tomorrow?', 'Arrange a meeting next Tuesday at 3pm']) {
+      expect(isMeetingDraft(chat(question), instructions)).toBe(false);
+      expect(meetingAvailabilityRequests(chat(question), instructions, prefs, undefined, NOW)).toBeUndefined();
+    }
+  });
+  // Breaks: the calendar is not read for "suggest three times next week" after a question about
+  // meetings, or is read for the wrong week.
+  it('still finds the time to check for a draft that may offer one', () => {
+    const value = chat('When can I meet Rahul next Tuesday?');
+    expect([followsMeetingQuestion(value), followsMeetingQuestion(chat('What quote did I send?')), followsMeetingQuestion({ ...value, exchanges: [] })]).toEqual([true, false, false]);
+    const starts = (instructions: string) => meetingAvailabilityRequests(value, instructions, prefs, undefined, NOW, true)!.map(window => instantToWallClock(window.startMs, 'UTC'));
+    expect(starts('Reply to Rahul')).toEqual(['2026-10-27T00:00']);
+    expect(starts('Offer Rahul two slots on Thursday')).toEqual(['2026-10-22T00:00']);
+    expect(starts('Schreibe eine kurze Antwort')).toEqual(['2026-10-27T00:00']);
+  });
+  // Breaks: "Offer him two slots" after a question about lunch reads no calendar, and the times
+  // the AI makes up are sent (LT-030).
+  it.each(['Offer him two slots', 'Suggest three times next week', 'Propose some dates', 'Offer a few other times', 'Give him two dates', 'Schlage ihm zwei Termine vor', 'Schlag einen neuen Termin vor', 'Mach Terminvorschl\u00E4ge', 'Do time suggest karo', '\u0926\u094B \u0938\u092E\u092F \u0938\u0941\u091D\u093E\u090F\u0902'])('reads the calendar for instructions that ask for times: %s', instructions => {
+    const lunch = chat('Which lunch place does Tom like?');
+    expect(isMeetingDraft(lunch, instructions)).toBe(false);
+    expect(mayOfferTimes(lunch, instructions)).toBe(true);
+    expect(meetingAvailabilityRequests(lunch, instructions, prefs, undefined, NOW, true)).toHaveLength(1);
+  });
+  // Breaks: the calendar is read, and its free times are sent to the AI, for mail that has nothing to do with it.
+  it.each(['Thank him for the tip', 'Say the slot machine is broken', 'Offer him a refund this time', 'Suggest the same place as last time', 'Best\u00E4tige den Liefertermin', 'Danke ihm f\u00FCr die Hilfe'])('reads no calendar for: %s', instructions => {
+    expect(mayOfferTimes(chat('Which lunch place does Tom like?'), instructions)).toBe(false);
+  });
+  // Breaks: a question about something else decides the week ("the lunch on 5 December" would
+  // offer times in December), or a day named in German or Hindi is quietly read as this week.
+  it('takes the days to offer only from what is about meeting', () => {
+    const windows = (question: string, instructions: string) => meetingAvailabilityRequests(chat(question), instructions, prefs, undefined, NOW, true)!.map(window => instantToWallClock(window.startMs, 'UTC').slice(0, 10));
+    expect(windows('Which lunch place did Tom name on 28 October?', 'Offer him two slots')).toEqual(['2026-10-21']);
+    expect(windows('Which lunch place did Tom name on 28 October?', 'Offer him two slots on Thursday')).toEqual(['2026-10-22']);
+    for (const instructions of ['Schlage ihm zwei Termine n\u00E4chste Woche vor', 'Schlage ihm zwei Termine am Dienstag vor', '\u0909\u0938\u0947 \u0915\u0932 \u0915\u0947 \u0926\u094B \u0938\u092E\u092F \u092C\u0924\u093E\u0913']) {
+      expect(() => windows('Which lunch place does Tom like?', instructions)).toThrow('exact meeting date/time range');
+    }
+  });
+  // Breaks: "feel free" or "call him" in the instructions makes every draft a meeting proposal.
+  it.each(['Tell him to feel free to write', 'Say I will call him back', 'Say the slot machine is broken'])('takes no meeting from the instructions: %s', instructions => {
+    expect(isMeetingDraft(chat('When am I free next week?'), instructions)).toBe(false);
+    expect(isMeetingDraft(chat('What quote did I send?'), instructions)).toBe(false);
+  });
+  it.each(['', 'Draft a polite reply.', 'Friday at 3pm.', 'Only on 23 October, 45 minutes', 'At 4pm Europe/London instead', 'Ask Rahul for a meeting'])('still follows the meeting question for: %j', instructions => {
+    expect(isMeetingDraft(chat('Arrange a meeting next Tuesday'), instructions)).toBe(true);
+  });
   it.each(['Schedule a meeting tomorrow at 3', 'Schedule a meeting tomorrow at three', 'Schedule a meeting next month', 'Schedule a meeting Friday around 3pm', 'Schedule a meeting after lunch', 'Schedule a meeting early morning', 'Schedule a meeting Friday at 3pm IST', 'Schedule a meeting 10/11/2026', 'Schedule a meeting Monday morning and Tuesday afternoon', 'Schedule a meeting next week at 3pm or 4pm or 5pm', 'Schedule a meeting in 30 minutes', 'Schedule a meeting in January', 'Schedule a meeting by Friday', 'Schedule a meeting tomorrow not at 3pm', 'Schedule a meeting next week except Monday and Tuesday', 'Schedule a meeting next week not in the morning', 'Schedule no meetings before 3pm tomorrow'])('fails clearly instead of guessing unsupported constraints: %s', question => {
     expect(() => windows(question)).toThrow('exact meeting date/time range');
   });
@@ -151,15 +199,70 @@ describe('verified meeting times stay under application control', () => {
     expect(body).not.toContain(MEETING_AVAILABILITY_MARKER);
   });
   it('rejects absent or duplicated placeholders and unavailable calendar state', () => {
-    expect(() => insertVerifiedMeetingTimes('No marker', availability())).toThrow('placeholder');
-    expect(() => insertVerifiedMeetingTimes(`${MEETING_AVAILABILITY_MARKER}\n${MEETING_AVAILABILITY_MARKER}`, availability())).toThrow('placeholder');
+    expect(() => insertVerifiedMeetingTimes('No marker', availability())).toThrow('Say in the instructions what the email should ask');
+    expect(() => insertVerifiedMeetingTimes(`${MEETING_AVAILABILITY_MARKER}\n${MEETING_AVAILABILITY_MARKER}`, availability())).toThrow('Say in the instructions what the email should ask');
     expect(() => insertVerifiedMeetingTimes(MEETING_AVAILABILITY_MARKER, { ...availability(), status: 'no_calendars' })).toThrow('Select at least one');
+  });
+  // Breaks: "Contract meeting" becomes "Meeting availability", or a subject promises a day
+  // or an hour nobody checked.
+  it('keeps the subject the AI wrote unless it could name a time', () => {
+    for (const subject of ['Contract meeting', 'Q3 review: can we meet?', 'Treffen wegen des Vertrags']) expect(meetingSubject(subject)).toBe(subject);
+    for (const subject of ['Meeting tomorrow', 'Meeting on Tuesdays', 'Call at 15:00', 'Treffen 14 Uhr', 'Meeting 23 October', 'Meeting confirmed', 'Lunch at noon']) expect(meetingSubject(subject)).toBe('Meeting availability');
   });
   it('does not turn no matching slots into an invented commitment', () => {
     expect(insertVerifiedMeetingTimes(MEETING_AVAILABILITY_MARKER, { ...availability(), slots: [] })).toContain('could not find a suitable opening');
   });
-  it.each(['Let us meet Tuesday at 3pm.', 'I am available tomorrow at 15:00.', 'Tuesday at 3pm works for me.', 'I can do 3pm tomorrow.', 'Tuesday 15:00.', 'I confirmed the meeting.', 'October 23 works for me.'])('rejects provider-authored unverified time claims: %s', body => {
+  it.each(['Let us meet Tuesday at 3pm.', 'I am available tomorrow at 15:00.', 'Tuesday at 3pm works for me.', 'I can do 3pm tomorrow.', 'Tuesday 15:00.', 'I confirmed the meeting.', 'October 23 works for me.', '23 October works for me.'])('rejects provider-authored unverified time claims: %s', body => {
     expect(() => insertVerifiedMeetingTimes(`${body}\n\n${MEETING_AVAILABILITY_MARKER}`, availability())).toThrow('unverified meeting time');
+  });
+  // Breaks: a draft after a meeting question offers a time the user is busy, in whatever wording,
+  // and nothing on screen says that nobody checked it.
+  it.each(['I am free on Tuesday 27 October at 10:00 or 15:00.', 'I am free on Friday afternoon.', 'Tuesday works for me.', 'Does Friday suit you?', 'How about Thursday?', 'Would Monday work for you?',
+    'Shall we meet on Monday?', "Let's talk tomorrow.", 'I would be happy to meet you on Tuesday.', 'I suggest a call on 27 October.', 'Our meeting is confirmed.', 'I have booked the call.',
+    'The options are:\n\n\u2022 27 October, 10:00\n\u2022 27 October, 15:00', 'Come at half past ten.', 'See you at noon.', 'Ich habe am Dienstag um 10 Uhr Zeit.', 'Je suis libre mardi \u00e0 10 h.', '\u706b\u66dc\u65e5\u306e15\u6642\u306f\u3044\u304b\u304c\u3067\u3059\u304b'])('refuses a time nobody checked: %s', body => {
+    expect(() => refuseUncheckedTimes(`Hello Rahul,\n\n${body}\n\nRegards`, 'Reply to Rahul')).toThrow('was not checked against your calendar');
+    expect(() => refuseUncheckedTimes(body, 'Reply to Rahul', 'The calendar is locked.')).toThrow('The calendar is locked.');
+  });
+  // Breaks: an ordinary thank-you after a question about meetings is refused, however often the user tries.
+  it.each([['Thank you for your work on the contract last Tuesday.', 'Thank Rahul'], ['Thank you for meeting with me on Tuesday.', 'Thank Rahul'], ['Feel free to write to me on Monday.', 'Thank Rahul'],
+    ['Friday is a holiday.', 'Reply that Friday is a holiday'], ['The contract is due on Friday at 5pm.', 'Tell him the contract is due at 17:00 on Friday'], ['Please call me at noon.', 'Ask him to call me at noon'],
+    ['I accepted the offer. The contract took 3 hours, or 3\u6642\u9593.', 'Say I accepted the offer']])('lets an ordinary email through: %s', (body, instructions) => {
+    expect(() => refuseUncheckedTimes(`Contract\n\nHello Rahul,\n\n${body}\n\nRegards`, instructions)).not.toThrow();
+  });
+  // Breaks: a draft about something else names an hour the AI made up, and the user sends it (LT-030).
+  it.each(['Would Monday at 10:00 work for you?', 'Come at 5pm.', 'See you at noon.', 'Ich komme um 14 Uhr.', 'I will be there at half past ten.', '\u706b\u66dc\u65e5\u306e15\u6642\u306f\u3044\u304b\u304c\u3067\u3059\u304b'])('refuses an hour that is nowhere in the conversation: %s', body => {
+    expect(() => refuseInventedTimes(body, 'Thank Tom', ['Which lunch place does Tom like?', 'Tom likes the Corner Cafe, 3 courses for 12 euros.'])).toThrow('a time of day that is in neither this conversation nor your instructions');
+  });
+  // Breaks: a draft that repeats the hour of the mail it answers is refused, whatever way the hour is written.
+  it.each([
+    ['The train leaves at 17:00.', 'Tom: the train leaves at 5pm'], ['The train leaves at 5 pm.', 'Der Zug f\u00E4hrt um 17 Uhr'], ['The shop is open from 9:00 to 17:00.', 'Open from 9 to 5'],
+    ['They serve lunch between 2 pm and 4 pm.', 'Lunch 2-4 pm'], ['The gate opens at 10:30.', 'Einlass 10.30 Uhr'], ['Einlass ist um 10.30 Uhr.', 'The gate opens at 10:30'], ['See you at noon.', 'Lunch is at 12:00'],
+    ['It ends at midnight.', 'It ends at midnight'], ['The contract took 3 hours and cost 12.50.', 'Nothing about hours'],
+  ])('lets an hour of the conversation through: %s', (body, source) => {
+    expect(() => refuseInventedTimes(body, 'Reply to Tom', ['When does it start?', source])).not.toThrow();
+    // The user may name one, too.
+    expect(() => refuseInventedTimes(body, source, [])).not.toThrow();
+  });
+  // Breaks: whoever asked for times is told to ask for times, in the words they have just written.
+  it('tells the user how to ask for times only when they did not', () => {
+    for (const asked of ['Suggest two dates next week', 'Offer him two times on Tuesday', 'Schlage einen Termin vor']) {
+      expect(() => refuseUncheckedTimes('I am free on Tuesday at 10:00.', asked)).toThrow(/^The AI wrote a time that was not checked against your calendar, so this draft was not used\. Try again\.$/);
+      expect(() => refuseUncheckedTimes('I am free on Tuesday at 10:00.', asked, 'The calendar is locked.')).toThrow('The calendar is locked.');
+    }
+    expect(() => refuseUncheckedTimes('I am free on Tuesday at 10:00.', 'Thank Rahul')).toThrow('To offer times, say so in the instructions');
+  });
+  // Breaks: a time the user typed for something else is accepted as a time to meet.
+  it('does not take a typed time as an offer the calendar allows', () => {
+    expect(() => refuseUncheckedTimes('I am free at 5pm.', 'Tell Rahul I am free at 5pm')).toThrow('was not checked');
+    expect(() => refuseUncheckedTimes('The contract is due at 6pm.', 'Tell him the contract is due at 5pm')).toThrow('was not checked');
+  });
+  // Breaks: the AI is told to put meeting times into every email of the chat, or offers some
+  // although the calendar could not be read.
+  it('asks for the times only when the email needs them', () => {
+    expect(meetingDraftInstructions(availability(), true)).toContain('Only if the drafting instructions want this email to offer');
+    expect(meetingDraftInstructions(availability(), true)).toContain('VERIFIED_LOCAL_AVAILABILITY_JSON');
+    expect(meetingDraftInstructions(availability())).toContain('Write the normal reply and place the literal');
+    expect(meetingDraftInstructions(undefined, true)).toBe('CALENDAR RULE: The calendar was not checked. Do NOT offer, accept or name a date or time to meet.');
   });
   it('rechecks every exact slot and fails if any time is no longer free', async () => {
     const proposal = availability();

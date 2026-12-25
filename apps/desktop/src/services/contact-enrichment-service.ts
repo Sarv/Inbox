@@ -65,6 +65,8 @@ export interface EnrichContactResult {
   mobileE164: string | null;
   enrichedThroughEmailAt: number;
   scannedEmailCount: number;
+  /** Whether the profile says anything it did not say before. */
+  changed: boolean;
 }
 
 export interface EnrichContactSkipped {
@@ -73,6 +75,13 @@ export interface EnrichContactSkipped {
     | 'no_contact'
     | 'no_provider'
     | 'no_inbound_mail'
+    // Main's word on why there is nothing to read (`NoInboundMail`).
+    | 'own_address'
+    | 'unverified_mail'
+    // A filter with "Skip AI checks" matches all of it.
+    | 'kept_from_ai'
+    // The emails could not be read: not the same as there being none.
+    | 'mail_unavailable'
     | 'no_signals'
     | 'llm_failed'
     | 'cadence_not_due'
@@ -83,6 +92,10 @@ export interface EnrichContactSkipped {
     // Automatic batches remain retryable; no watermark is advanced.
     | 'ai_disabled';
   detail?: string;
+  /** What was found could not be written down. */
+  saveFailed?: true;
+  /** `no_provider` only: the signature alone added something to the profile, and it is saved. */
+  changed?: boolean;
 }
 
 const MAX_EMAILS_TO_SCAN = 20;
@@ -153,6 +166,12 @@ function preserveProfile(contact: any, next: ContactEnrichment): ContactEnrichme
     if (contact.organization) merged.companyName = contact.organization;
   }
   return merged;
+}
+/** Does `next` say anything that `prior` does not? Empty facts say nothing. */
+function addsToProfile(prior: ContactEnrichment | null | undefined, next: ContactEnrichment): boolean {
+  const before = (prior ?? {}) as Record<string, unknown>;
+  return Object.entries(next).some(([fact, value]) =>
+    !(value == null || value === '' || (Array.isArray(value) && value.length === 0)) && JSON.stringify(before[fact]) !== JSON.stringify(value));
 }
 const inFlightContacts = new Map<string, Promise<EnrichContactResult | EnrichContactSkipped>>();
 
@@ -240,7 +259,7 @@ async function runEnrichment(opts: EnrichContactOptions): Promise<EnrichContactR
   // gives us the watermark + name; the emails give us signatures.
   const [contactRes, emailsRes] = await Promise.all([
     api.contacts.get(opts.contactId, opts.accountId),
-    api.contacts.recentInbound(opts.contactId, MAX_EMAILS_TO_SCAN, opts.accountId),
+    api.contacts.recentInbound(opts.contactId, MAX_EMAILS_TO_SCAN, opts.accountId, opts.automatic === true),
   ]);
 
   if (!contactRes?.success || !contactRes.data) {
@@ -254,14 +273,15 @@ async function runEnrichment(opts: EnrichContactOptions): Promise<EnrichContactR
   // "personal" phones. Bumping the watermark prevents the scheduler
   // from re-queuing these on every tick.
   if (isLikelyAutomatedSender(contact.email)) {
-    if (!await bumpEnrichmentWatermark(api, opts.contactId, Math.floor(Date.now() / 1000), opts.accountId)) return { ok: false, reason: 'llm_failed', detail: 'Could not record signature review' };
+    if (!await bumpEnrichmentWatermark(api, opts.contactId, Math.floor(Date.now() / 1000), opts.accountId)) return { ok: false, reason: 'llm_failed', detail: 'Could not record signature review', saveFailed: true };
     return { ok: false, reason: 'automated_sender' };
   }
 
-  const received = emailsRes?.success && Array.isArray(emailsRes.data) ? emailsRes.data : [];
+  if (!emailsRes?.success) return { ok: false, reason: 'mail_unavailable' };
+  const received = Array.isArray(emailsRes.data) ? emailsRes.data : [];
 
   if (received.length === 0) {
-    return { ok: false, reason: 'no_inbound_mail' };
+    return { ok: false, reason: emailsRes.none ?? 'no_inbound_mail' };
   }
   // Never consume header-only mail: its signature can arrive after sync.
   const emails = received.filter((email: any) =>
@@ -282,13 +302,15 @@ async function runEnrichment(opts: EnrichContactOptions): Promise<EnrichContactR
     const body: string = e.miningText || e.cleanBody || e.plainBody || e.textBody || '';
     // The HTML body as text — the same conversion that fills `cleanBody` for
     // an HTML-only mail, so the miner reads what a stored body would hold.
-    const htmlFallback = body.length < 50 && e.htmlBody ? htmlToPlainText(e.htmlBody) : '';
+    // `miningText` already is that text; converting a plain text body once more
+    // would put a short signature on one line.
+    const htmlFallback = !e.miningText && body.length < 50 && e.htmlBody ? htmlToPlainText(e.htmlBody) : '';
     // Prefer the HTML fallback whenever the plain body is too short to
     // carry a signature (< 50 chars) — `body || htmlFallback` only used
     // the fallback when body was the empty string exactly.
     const text = body.length >= 50 ? body : (htmlFallback || body);
     if (!text) continue;
-    perEmail.push(extractSignals(text, e.fromAddress || contact.email));
+    perEmail.push(extractSignals(text, e.fromAddress || contact.email, e.signatureContext));
   }
   const signals = mergeSignals(perEmail);
   // The newest usable signature defines the revision. Older signatures falling
@@ -301,7 +323,7 @@ async function runEnrichment(opts: EnrichContactOptions): Promise<EnrichContactR
   const needsRecovery = (previousReview?.version ?? 0) < CONTACT_ENRICHMENT_REVIEW_VERSION && isIncompleteContactProfile(contact.enrichment);
   if (!opts.force) {
     if (previousReview?.version === review.version && previousReview.signatureFingerprint === review.signatureFingerprint) {
-      if (!await bumpEnrichmentWatermark(api, opts.contactId, Math.max(watermark, newestEmailAt), opts.accountId, review)) return { ok: false, reason: 'llm_failed', detail: 'Could not record signature review' };
+      if (!await bumpEnrichmentWatermark(api, opts.contactId, Math.max(watermark, newestEmailAt), opts.accountId, review)) return { ok: false, reason: 'llm_failed', detail: 'Could not record signature review', saveFailed: true };
       return { ok: false, reason: 'unchanged_signature' };
     }
     const changedSignature = !!previousReview?.signatureFingerprint && newestEmailAt > (previousReview.throughEmailAt ?? watermark);
@@ -319,7 +341,7 @@ async function runEnrichment(opts: EnrichContactOptions): Promise<EnrichContactR
   if (!hasAnySignal) {
     // Nothing to enrich from; still bump the watermark so we don't
     // keep re-scanning the same emails.
-    if (!await bumpEnrichmentWatermark(api, opts.contactId, newestEmailAt, opts.accountId, review)) return { ok: false, reason: 'llm_failed', detail: 'Could not record signature review' };
+    if (!await bumpEnrichmentWatermark(api, opts.contactId, newestEmailAt, opts.accountId, review)) return { ok: false, reason: 'llm_failed', detail: 'Could not record signature review', saveFailed: true };
     return { ok: false, reason: 'no_signals' };
   }
 
@@ -332,25 +354,25 @@ async function runEnrichment(opts: EnrichContactOptions): Promise<EnrichContactR
     // deterministically — otherwise a contact stays on its email local part
     // ("Pkh") forever purely because no provider is set up.
     const fallback = profileFields(signals, contact.email);
+    const found = preserveProfile(contact, fallback);
     if (Object.values(fallback).some(value => Array.isArray(value) ? value.length : Boolean(value))) {
       const applied = await api.contacts.applyEnrichment({
         contactId: opts.contactId,
         accountId: opts.accountId,
-        enrichment: preserveProfile(contact, fallback),
+        enrichment: found,
         mobileE164: null, // phones stay owned by the deterministic classifier
         enrichedThroughEmailAt: contact.enrichedThroughEmailAt ?? 0,
         sourceEmailId: emails[0]?.id || null,
         source: 'llm',
       });
-      if (applied?.success) {
-        try {
-          if (typeof document !== 'undefined') {
-            document.dispatchEvent(new CustomEvent('sarvinbox:contact-enriched', { detail: { contactId: opts.contactId } }));
-          }
-        } catch { /* non-DOM context */ }
-      }
+      if (!applied?.success) return { ok: false, reason: 'no_provider', saveFailed: true };
+      try {
+        if (typeof document !== 'undefined') {
+          document.dispatchEvent(new CustomEvent('sarvinbox:contact-enriched', { detail: { contactId: opts.contactId } }));
+        }
+      } catch { /* non-DOM context */ }
     }
-    return { ok: false, reason: 'no_provider' };
+    return { ok: false, reason: 'no_provider', changed: addsToProfile(contact.enrichment, found) };
   }
 
   const userMessage = buildEnrichmentUserMessage({
@@ -377,7 +399,10 @@ async function runEnrichment(opts: EnrichContactOptions): Promise<EnrichContactR
     return { ok: false, reason: 'llm_failed', detail: (err as Error).message };
   }
 
-  const parsed = parseEnrichmentResponse(raw, signals);
+  // Absent only when main is older than this window (a dev reload); main holds
+  // whatever is written to the same rules again.
+  const ownDomains: string[] = emails[0]?.signatureContext?.ownDomains ?? [];
+  const parsed = parseEnrichmentResponse(raw, signals, { address: contact.email, ownDomains });
   if (!parsed) {
     return { ok: false, reason: 'llm_failed', detail: 'unparseable LLM response' };
   }
@@ -419,7 +444,7 @@ async function runEnrichment(opts: EnrichContactOptions): Promise<EnrichContactR
     review,
   });
   if (!applyRes?.success) {
-    return { ok: false, reason: 'llm_failed', detail: applyRes?.error || 'apply failed' };
+    return { ok: false, reason: 'llm_failed', detail: applyRes?.error || 'apply failed', saveFailed: true };
   }
 
   // Tell the Contacts UI a contact was enriched so it refreshes without a
@@ -436,6 +461,7 @@ async function runEnrichment(opts: EnrichContactOptions): Promise<EnrichContactR
     mobileE164,
     enrichedThroughEmailAt: newestEmailAt,
     scannedEmailCount: emails.length,
+    changed: addsToProfile(contact.enrichment, enrichment),
   };
 }
 

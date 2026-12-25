@@ -35,7 +35,9 @@ import {
   cleanEmailHtmlForLLM,
   htmlToPlainText,
   isUsableSplit,
+  namesBeside,
   parseFirstSplitParts,
+  quotedListParts,
   stripQuotedTail,
   type EmailRecord,
   type FirstSplitPart,
@@ -60,15 +62,16 @@ export interface BuildThreadMessagesOptions {
   userAliases?: readonly string[];
 }
 
-const splitList = (value: string | null | undefined): string[] =>
-  (value || '').split(',').map((item) => item.trim()).filter(Boolean);
-
-/** `Name <addr>` per recipient, zipping the stored address and name lists. */
+/**
+ * `Name <addr>` per recipient: as it is stored in a message the user sent, which has
+ * the names in the list of addresses, else with the name from the list beside it.
+ */
 function labelRecipients(addresses: string | null | undefined, names: string | null | undefined): string[] {
-  const nameList = splitList(names);
-  return splitList(addresses).map((address, i) => {
-    const name = (nameList[i] || '').replace(/^["']|["']$/g, '').trim();
-    return name ? `${name} <${address}>` : address;
+  const people = quotedListParts(addresses ?? '').filter(Boolean);
+  const nameList = namesBeside(people.length, names);
+  return people.map((address, i) => {
+    const name = nameList?.[i];
+    return name ? `${name.includes(',') ? `"${name}"` : name} <${address}>` : address;
   });
 }
 

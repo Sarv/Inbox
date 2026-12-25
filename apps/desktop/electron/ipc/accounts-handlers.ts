@@ -6,31 +6,36 @@
  * creating that account's runtime (its own DB) on first use and re-pointing the
  * outbox at it. The renderer then drives connect/sync through the existing IPC.
  *
- * `accounts:unifiedInbox` / `accounts:unreadSummary` fan a READ across accounts
- * for the unified "All Inboxes" view + per-account badges. They read each
+ * `accounts:unifiedSection` / `accounts:unifiedInbox` / `accounts:unreadSummary`
+ * fan a READ across accounts for the unified "All Inboxes" view + per-account
+ * badges. They read each
  * account's own SQLite DB (no IMAP connection needed) and never mutate anything.
  * Each id goes through `ensureAccountRuntime`, which opens only accounts the
- * registry lists: a stale id reads as an empty account, never a new blank DB.
+ * registry lists: a stale id is an account that could not be read, never a new
+ * blank DB.
  *
  * DB ownership is deterministic (see ensureAccountRuntime): the persisted PRIMARY
  * account owns the legacy `sarvinbox.db`; every other account gets its own
  * `sarvinbox-<id>.db`. This holds across restarts even when a secondary account
  * is active on launch, so no account can grab the primary's database.
  */
-import type { EmailRecord, SearchQuery, ViewFilter } from '@sarvinbox/core';
-import { accountLogLabel, createLogger, errorDiagnostic, failureCause, redactAccountIds } from '@sarvinbox/core';
-import { ipcMain } from 'electron';
+import type { EmailRecord, SearchQuery, SearchRange, ViewFilter } from '@sarvinbox/core';
+import { accountLogLabel, createLogger, errorDiagnostic, failureCause, findInboxFolder, redactAccountIds } from '@sarvinbox/core';
+import { ipcMain, type IpcMainInvokeEvent } from 'electron';
 
 import { isManagedAppSettingKey } from '../../src/config/managed-app-settings';
 import { hasVerifiedAccount, settleVerifiedAccount, takeVerifiedAccount } from '../services/account-add-proof';
+import { accountRemovalImpact } from '../services/account-removal-impact';
 import type { AccountRevocation } from '../services/account-revocation';
 import { AccountUnavailableError } from '../services/account-target';
 import {
   clearAccountRemoved,
+  forgetRekeyedAliases,
   isRegisteredAccountId,
   listRegistryAccounts,
   markAccountRemoved,
   oauthIdentityOf,
+  readAccountAliases,
   readRegistryAccounts,
   readRegistryActiveAccountId,
   upsertRegistryAccounts,
@@ -42,14 +47,18 @@ import {
   writeAppSetting,
   type RegistryAccount,
 } from '../services/accounts-registry';
-import { ensureAccountRuntime, loadPrimaryAccountId, savePrimaryAccountId, clearPrimaryAccountId, accountInboxUnread, rekeyAccount, deleteAccountData, legacyDbExists, cleanupOrphanedAccountDbs, quiesceAccountRuntime } from '../services/accounts-runtime';
+import { ensureAccountRuntime, loadPrimaryAccountId, savePrimaryAccountId, clearPrimaryAccountId, accountInboxUnread, rekeyAccount, deleteAccountData, legacyDbExists, cleanupOrphanedAccountDbs, keptAttachmentFolders, quiesceAccountRuntime } from '../services/accounts-runtime';
 import { peekAntivirusScanService } from '../services/antivirus-scan-service';
 import { cleanupOrphanedAttachmentStores, removeAllCachedAttachments } from '../services/attachment-cache';
 import { clearUnscannedWarningPreference } from '../services/attachment-warning-preferences';
+import { backupCoreDb, backupCoreDbSoon } from '../services/core-db';
 import { clearEmailContentData } from '../services/email-content-cookies';
+import { remindAboutMailbox } from '../services/mailbox-recovery';
 import { signOutGrantUnlessInUse } from '../services/oauth-grant-sign-out';
 import { rebindOutboxStorage } from '../services/outbox-service';
 import { noteAppSettingChanged } from '../services/reputation-service';
+import { resolveSearchPlace, sharedSearchRange } from '../services/search-place';
+import { unifiedCategoryCounts, unifiedCategoryPage, unifiedSectionCounts, unifiedSectionPage } from '../services/unified-inbox';
 import { disablePipelineAIIfProviderRemoved } from '../services/unified-pipeline-service';
 import { setCurrentAccount, hasAccountRuntime, getCurrentAccountId } from '../shared';
 import { ipcFailure } from '../utils/ipc-failure';
@@ -57,10 +66,22 @@ import { pageThreadMatches } from '../utils/thread-page';
 
 const logger = createLogger('accounts-handlers');
 
-/** Resolve an account's INBOX folder (by canonical path, then name fallback). */
-async function findInbox(storage: { getFolders: () => Promise<any[]> }): Promise<any | null> {
-  const folders = await storage.getFolders();
-  return folders.find((f) => f.path === 'INBOX' || f.name?.toLowerCase() === 'inbox') ?? null;
+/** What the window says when no account of All Inboxes could be read. */
+const ALL_INBOXES_UNREADABLE = 'Could not load All Inboxes.';
+const CATEGORY_COUNTS_UNREADABLE = 'Could not count the emails in each category.';
+
+/**
+ * An account as the window reads it, with its send-as aliases, so a window that
+ * lost its own copy gets them back. One whose aliases cannot be read has no
+ * `identities` at all, which is not the same as having none.
+ */
+function withAliases(account: RegistryAccount): RegistryAccount {
+  try {
+    return { ...account, identities: readAccountAliases(account.id) };
+  } catch (error) {
+    logger.warn(`[Accounts] the send-as addresses of ${accountLogLabel(account.id)} could not be read:`, errorDiagnostic(error));
+    return account;
+  }
 }
 
 /**
@@ -143,10 +164,12 @@ export function registerAccountsHandlers(): void {
   // change back via `accounts:save`, keeping the DB complete.
 
   // Full account list (secrets excluded) — the renderer merges these into its
-  // in-memory registry so an account the DB knows about is never lost.
+  // in-memory registry so an account the DB knows about is never lost, and sets
+  // aside the ones this list lacks. So it is read with the THROWING reader: a
+  // list that could not be read must answer `success: false`, never "no accounts".
   ipcMain.handle('accounts:list', async () => {
     try {
-      return { success: true, data: listRegistryAccounts() };
+      return { success: true, data: readRegistryAccounts().map(withAliases) };
     } catch (error) {
       return ipcFailure('accounts:list', error, 'Could not load your accounts.');
     }
@@ -165,13 +188,18 @@ export function registerAccountsHandlers(): void {
   // configured and open (create) a database for it.
   //
   // `success: false` when the write failed or any row was left out; the rows
-  // that were admitted are written either way.
+  // that were admitted are written either way. `refused` names the ones left
+  // out: the window stops showing them as accounts and asks to add them again.
   ipcMain.handle('accounts:save', async (_event, accounts: RegistryAccount[]) => {
     try {
+      const couldNotSend = new Set(readRegistryAccounts().filter((a) => !a.smtpConfigured).map((a) => a.id));
       const { added, refused } = upsertRegistryAccounts(accounts ?? [], (id) => hasVerifiedAccount(id));
       for (const id of added) settleVerifiedAccount(id);
+      // The copy made at the start of this run does not have the new account, or not
+      // how it sends: a core DB damaged before the next start would come back so.
+      if (added.length || accounts?.some((a) => a?.smtpConfigured && couldNotSend.has(a.id))) backupCoreDbSoon();
       if (refused.length) {
-        return { success: false, error: 'An account that has not signed in was not saved. Add it again.' };
+        return { success: false, error: 'An account that has not signed in was not saved. Add it again.', refused };
       }
       return { success: true };
     } catch (error) {
@@ -218,6 +246,19 @@ export function registerAccountsHandlers(): void {
     }
   });
 
+  // At the next start the window's own copy of a setting wins over the one
+  // stored here, and Chromium writes that copy to disk seconds later: after a
+  // crash in between, the old value came back over the new one. So it is told
+  // to write now. The setting is stored either way: a flush that fails is not
+  // a setting that was not saved.
+  const flushWindowCopy = (event: IpcMainInvokeEvent): void => {
+    try {
+      event.sender.session.flushStorageData();
+    } catch (error) {
+      logger.warn("[Settings] could not write the window's copy of a setting to disk at once:", errorDiagnostic(error));
+    }
+  };
+
   // Async mirror of a localStorage write (fire-and-forget from the renderer).
   // `success: false` when the setting was not stored (the throwing writer):
   // the window's copy is then the only one until it is written again.
@@ -225,7 +266,7 @@ export function registerAccountsHandlers(): void {
   // list its bootstrap mirrors) and only a text value: any other key — one
   // main writes itself, such as the default-app prompt choice — is refused
   // before the store is touched (CASA 3.1.4).
-  ipcMain.handle('appSettings:set', async (_event, key: unknown, value: unknown) => {
+  ipcMain.handle('appSettings:set', async (event, key: unknown, value: unknown) => {
     if (!isManagedAppSettingKey(key) || typeof value !== 'string') {
       logger.warn('[Settings] refused a setting the app does not keep (or a value that is not text)');
       return { success: false, error: 'The setting could not be saved.' };
@@ -235,6 +276,7 @@ export function registerAccountsHandlers(): void {
       // The blocklist stage is built from this blob; without this a zone the
       // user just added would not be queried until the next app start.
       noteAppSettingChanged(key);
+      flushWindowCopy(event);
       return { success: true };
     } catch (error) {
       logger.warn('[Settings] storing a setting failed:', errorDiagnostic(error));
@@ -244,7 +286,7 @@ export function registerAccountsHandlers(): void {
 
   // Async mirror of a localStorage.removeItem. `success: false` when the stored
   // copy could not be deleted. The same keys as appSettings:set, and no other.
-  ipcMain.handle('appSettings:delete', async (_event, key: unknown) => {
+  ipcMain.handle('appSettings:delete', async (event, key: unknown) => {
     if (!isManagedAppSettingKey(key)) {
       logger.warn('[Settings] refused to delete a setting the app does not keep');
       return { success: false, error: 'The setting could not be deleted.' };
@@ -252,6 +294,7 @@ export function registerAccountsHandlers(): void {
     try {
       writeAppSetting(key, null);
       noteAppSettingChanged(key);
+      flushWindowCopy(event);
       return { success: true };
     } catch (error) {
       logger.warn('[Settings] deleting a setting failed:', errorDiagnostic(error));
@@ -272,11 +315,21 @@ export function registerAccountsHandlers(): void {
         return { success: false, error: 'oldId + newId required' };
       }
       await rekeyAccount(oldId, newId);
+      if (oldId !== newId) forgetRekeyedAliases(oldId);
       return { success: true };
     } catch (error) {
       // A refusal (rekeySourceAccount / rekeyAccount) is a UserFacingError and
       // keeps its sentence; anything else reads as the fallback.
       return ipcFailure(`accounts:rekey ${accountLogLabel(oldId)}`, error, 'The account could not be updated.');
+    }
+  });
+
+  // What a removal would delete, for the dialog that asks. Reads only.
+  ipcMain.handle('accounts:removalImpact', async (_event, accountId: string) => {
+    try {
+      return { success: true, data: await accountRemovalImpact(accountId) };
+    } catch (error) {
+      return ipcFailure('accounts:removalImpact', error, 'Could not check what removing this account deletes.');
     }
   });
 
@@ -337,8 +390,9 @@ export function registerAccountsHandlers(): void {
       // names no account.
       if (keepAccountIds) {
         try {
-          if (keepAccountIds.length) await cleanupOrphanedAttachmentStores(keepAccountIds, { staleAfterMs: 0 });
-          else if (wasRegistered) await removeAllCachedAttachments();
+          const keepFolders = keptAttachmentFolders();
+          if (keepAccountIds.length) await cleanupOrphanedAttachmentStores(keepAccountIds, { staleAfterMs: 0, keepFolders });
+          else if (wasRegistered && !keepFolders.length) await removeAllCachedAttachments();
         } catch (e) {
           logger.warn('[Accounts] attachment cleanup after removal failed:', failureCause(e));
         }
@@ -373,6 +427,10 @@ export function registerAccountsHandlers(): void {
 
       try { await disablePipelineAIIfProviderRemoved(); }
       catch (e) { logger.warn('[Accounts] AI provider revalidation after removal failed:', failureCause(e)); }
+
+      // The backups of the core DB still list this account and hold its sign-in:
+      // restored, they would bring it back. Renewed now, while the tokens are gone.
+      backupCoreDb({ forgetOlder: true });
 
       // Cookies and cached images that remote content in its mail left (CASA
       // 6.6.1). One jar and one cache serve every account, so both are cleared
@@ -457,9 +515,14 @@ export function registerAccountsHandlers(): void {
       // sarvinbox-<id>.db otherwise), point second. The membership was decided
       // above, so the registry is not read again.
       if (!hasAccountRuntime(accountId)) {
-        if (!(await ensureAccountRuntime(accountId, { registryChecked: true }))) {
-          throw new AccountUnavailableError('That account could not be opened right now. Try again in a moment.');
+        let runtime: Awaited<ReturnType<typeof ensureAccountRuntime>> = null;
+        try {
+          runtime = await ensureAccountRuntime(accountId, { registryChecked: true });
+        } finally {
+          // Refused or thrown: when the file is why, the user is told so again.
+          if (!runtime) remindAboutMailbox(accountId);
         }
+        if (!runtime) throw new AccountUnavailableError('That account could not be opened right now. Try again in a moment.');
         opened = true;
       }
       setCurrentAccount(accountId);
@@ -489,92 +552,54 @@ export function registerAccountsHandlers(): void {
     return { success: true };
   });
 
-  // Merged INBOX across the given accounts, tagged with accountId and sorted
-  // newest-first. Reads each account's own DB — cheap, connection-free. Uses
-  // offset-based over-fetch (fetch offset+limit per account, merge, slice) so no
-  // message is ever dropped across the merge boundary; bounded by `limit`.
+  // The sections of All Inboxes: the twins of `emails:listBySection` and
+  // `emails:sectionCounts` for the INBOX of several accounts (services/unified-inbox).
+  ipcMain.handle('accounts:unifiedSection', async (
+    _event, opts: { accountIds: string[]; filter: string; limit?: number; offset?: number; viewFilter?: ViewFilter },
+  ) => {
+    try {
+      const page = await unifiedSectionPage({ ...opts, accountIds: opts?.accountIds ?? [] });
+      return page ? { success: true, ...page } : { success: false, error: ALL_INBOXES_UNREADABLE };
+    } catch (error) {
+      return ipcFailure('accounts:unifiedSection', error, ALL_INBOXES_UNREADABLE);
+    }
+  });
+
+  ipcMain.handle('accounts:unifiedSectionCounts', async (
+    _event, opts: { accountIds: string[]; filters: string[]; viewFilter?: ViewFilter },
+  ) => {
+    try {
+      const counts = await unifiedSectionCounts({ ...opts, accountIds: opts?.accountIds ?? [] });
+      return counts ? { success: true, ...counts } : { success: false, error: ALL_INBOXES_UNREADABLE };
+    } catch (error) {
+      return ipcFailure('accounts:unifiedSectionCounts', error, ALL_INBOXES_UNREADABLE);
+    }
+  });
+
+  // One AI category across the accounts' INBOXes, newest first (services/unified-inbox).
   ipcMain.handle(
     'accounts:unifiedInbox',
     async (_event, opts: { accountIds: string[]; limit?: number; offset?: number; filter?: ViewFilter; aiCategory?: string }) => {
       try {
-        const accountIds = opts?.accountIds ?? [];
-        const limit = Math.max(1, Math.min(opts?.limit ?? 100, 500));
-        const offset = Math.max(0, opts?.offset ?? 0);
-        // An active view filter (unread/starred/attachment) and/or category tab
-        // is applied per account in SQL so All-Inboxes honors where the user is —
-        // each result still carries its accountId for the per-account color.
-        const filter = opts?.filter;
-        const categoryTag = opts?.aiCategory;
-        const fetchPerAccount = offset + limit;
-
-        // Parallel + per-account try/catch: one unreadable account never breaks
-        // the whole view or stalls the others.
-        const perAccount = await Promise.all(
-          accountIds.map(async (accountId): Promise<{ emails: EmailRecord[]; total: number }> => {
-            try {
-              const rt = await ensureAccountRuntime(accountId);
-              if (!rt?.storage) return { emails: [], total: 0 };
-              const inbox = await findInbox(rt.storage);
-              if (!inbox) return { emails: [], total: 0 };
-              const query: SearchQuery = {
-                query: '', scope: 'folder', folderPath: inbox.path,
-                collapseThreads: true, limit: fetchPerAccount, offset: 0,
-                ...(categoryTag ? { aiCategory: categoryTag } : {}),
-                ...(filter?.isUnread !== undefined ? { isUnread: filter.isUnread } : {}),
-                ...(filter?.isFlagged ? { isFlagged: true } : {}),
-                ...(filter?.hasAttachments ? { hasAttachments: true } : {}),
-                ...(filter?.noCategory ? { noCategory: true } : {}),
-              };
-              const [emails, total] = await Promise.all([
-                rt.storage.searchEmails(query),
-                // The "of N" for All Inboxes. `merged.length` can't be it: each
-                // account is only over-fetched to offset+limit, so the merged
-                // array is a page window, not the mailbox. Counted per account
-                // under the SAME filter, so the denominator matches the list.
-                rt.storage.searchEmailsCount(query),
-              ]);
-              return { emails: emails.map((e) => ({ ...e, accountId })), total };
-            } catch (e) {
-              logger.warn('[Accounts] unifiedInbox: skipping account', accountLogLabel(accountId), failureCause(e));
-              return { emails: [], total: 0 };
-            }
-          }),
-        );
-
-        const merged = perAccount.flatMap((a) => a.emails);
-        const total = perAccount.reduce((sum, a) => sum + a.total, 0);
-        const page = pageThreadMatches(merged, limit, offset);
-        return { success: true, data: { emails: page, total, hasMore: offset + limit < total } };
+        const page = await unifiedCategoryPage({ ...opts, accountIds: opts?.accountIds ?? [] });
+        if (!page) return { success: false, error: ALL_INBOXES_UNREADABLE };
+        const { data, failedAccountIds } = page;
+        return { success: true, data, ...(failedAccountIds.length > 0 ? { failedAccountIds } : {}) };
       } catch (error) {
-        return ipcFailure('accounts:unifiedInbox', error, 'Could not load All Inboxes.');
+        return ipcFailure('accounts:unifiedInbox', error, ALL_INBOXES_UNREADABLE);
       }
     },
   );
 
-  // Merged AI-category counts across accounts (INBOX-scoped per account), so the
-  // category tabs on All Inboxes show totals that match the unified list rather
-  // than only the active account's numbers.
+  // The numbers on the category tabs of All Inboxes: the sum of the accounts'
+  // INBOXes, not the account on screen. With no account readable there is no
+  // number to show, which is not zero.
   ipcMain.handle('accounts:unifiedCategoryCounts', async (_event, accountIds: string[], mode: 'unread' | 'total' = 'unread') => {
     try {
-      const perAccount = await Promise.all(
-        (accountIds ?? []).map(async (accountId): Promise<Record<string, number>> => {
-          try {
-            const rt = await ensureAccountRuntime(accountId);
-            if (!rt?.storage) return {};
-            const inbox = await findInbox(rt.storage);
-            return inbox ? rt.storage.getDynamicCategoryCounts(inbox.id, mode) as Record<string, number> : {};
-          } catch {
-            return {};
-          }
-        }),
-      );
-      const merged: Record<string, number> = {};
-      for (const counts of perAccount) {
-        for (const [slug, n] of Object.entries(counts)) merged[slug] = (merged[slug] ?? 0) + (n ?? 0);
-      }
-      return { success: true, data: merged };
+      const counts = await unifiedCategoryCounts(accountIds ?? [], mode);
+      return counts ? { success: true, data: counts.data } : { success: false, error: CATEGORY_COUNTS_UNREADABLE };
     } catch (error) {
-      return ipcFailure('accounts:unifiedCategoryCounts', error, 'Could not count the emails in each category.');
+      return ipcFailure('accounts:unifiedCategoryCounts', error, CATEGORY_COUNTS_UNREADABLE);
     }
   });
 
@@ -592,22 +617,24 @@ export function registerAccountsHandlers(): void {
       // pattern as unifiedInbox, so paging never drops a row at the merge boundary.
       const fetchPerAccount = offset + limit;
       const perAccount = await Promise.all(
-        accountIds.map(async (accountId): Promise<{ emails: EmailRecord[]; total: number }> => {
+        accountIds.map(async (accountId): Promise<{ emails: EmailRecord[]; total: number; range?: SearchRange; failed?: string }> => {
           try {
             const rt = await ensureAccountRuntime(accountId);
-            if (!rt?.storage) return { emails: [], total: 0 };
-            const inbox = await findInbox(rt.storage);
+            if (!rt?.storage) return { emails: [], total: 0, failed: accountId };
+            const inbox = findInboxFolder(await rt.storage.getFolders());
             if (!inbox) return { emails: [], total: 0 };
+            // Each account resolves in:, label: and `me` to its own folders and labels.
+            const { filter: place, range } = await resolveSearchPlace(rt.storage, sq, inbox);
+            if (!place) return { emails: [], total: 0, range };
             const query: SearchQuery = {
               query: sq.textQuery || '',
               collapseThreads: true,
-              folderPath: inbox.path,
-              scope: 'folder',
+              ...place,
               aiCategory: sq.aiCategory,
               noCategory: sq.noCategory,
-              from: sq.from, to: sq.to, subject: sq.subject,
+              subject: sq.subject,
               hasAttachments: sq.hasAttachments, isUnread: sq.isUnread, isFlagged: sq.isFlagged,
-              dateFrom: sq.dateFrom, dateTo: sq.dateTo, labels: sq.labels, tags: sq.tags,
+              dateFrom: sq.dateFrom, dateTo: sq.dateTo,
               doesntHave: sq.doesntHave,
               sizeMin: sq.sizeMin, sizeMax: sq.sizeMax, cc: sq.cc,
               limit: fetchPerAccount, offset: 0,
@@ -619,17 +646,24 @@ export function registerAccountsHandlers(): void {
               rt.storage.searchEmails(query),
               rt.storage.searchEmailsCount(query),
             ]);
-            return { emails: emails.map((e) => ({ ...e, accountId })), total };
+            return { emails: emails.map((e) => ({ ...e, accountId })), total, range };
           } catch (e) {
             // Class and code only: a search error can name the query's words.
             logger.warn('[Accounts] unifiedSearch: skipping account', accountLogLabel(accountId), errorDiagnostic(e));
-            return { emails: [], total: 0 };
+            return { emails: [], total: 0, failed: accountId };
           }
         }),
       );
+      // An account that could not be searched is not an account without a match:
+      // the window names it, and with none searched at all the search failed.
+      const failedAccountIds = perAccount.flatMap((account) => account.failed ?? []);
+      if (failedAccountIds.length > 0 && failedAccountIds.length === accountIds.length) {
+        return { success: false, error: 'Could not search All Inboxes.' };
+      }
       const merged = pageThreadMatches(perAccount.flatMap((account) => account.emails), limit, offset);
       const total = perAccount.reduce((sum, account) => sum + account.total, 0);
-      return { success: true, data: merged, total };
+      const range = sharedSearchRange(perAccount.flatMap((account) => account.range ?? []));
+      return { success: true, data: merged, total, range, ...(failedAccountIds.length > 0 ? { failedAccountIds } : {}) };
     } catch (error) {
       return ipcFailure('accounts:unifiedSearch', error, 'Could not search All Inboxes.');
     }

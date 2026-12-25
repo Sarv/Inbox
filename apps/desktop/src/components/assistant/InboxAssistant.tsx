@@ -1,5 +1,5 @@
 import { Activity, AlertCircle, ArrowUp, Bot, Check, ChevronDown, Circle, FileText, Inbox, LayoutDashboard, ListFilter, Loader2, Mail, MailCheck, MailPlus, Menu, Pencil, Plus, RotateCcw, Search, Square, X } from 'lucide-react';
-import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
+import { useCallback, useEffect, useEffectEvent, useRef, useState, type FormEvent, type ReactNode } from 'react';
 
 import '../../styles/assistant-theme.css';
 import './assistant-composer.css';
@@ -19,7 +19,8 @@ import type {
 } from '../../types/inbox-assistant';
 import type { InboxAgentChangeSet, InboxAgentChangeSetRequest, InboxAgentSettingChange, InboxAgentUndoRequest } from '../../types/inbox-assistant-changes';
 import type { LocalCalendarAvailabilityRequest, LocalCalendarOpenEvent } from '../../types/local-calendar';
-import { ACTION_MODE_DESCRIPTION, mailDecisionLabel } from '../../utils/inbox-assistant-approval';
+import { formatDateTime } from '../../utils/clock';
+import { ACTION_MODE_DESCRIPTION, mailDecisionLabel, waitingApproval } from '../../utils/inbox-assistant-approval';
 import { AccountSelectorTrigger } from '../AccountSelectorTrigger';
 
 import { AssistantChangeSetCard } from './AssistantChangeSetCard';
@@ -38,7 +39,16 @@ export interface InboxAssistantViewState {
   status: string;
   /** A live user decision, never inferred from saved recommendations. */
   attentionId?: string | null;
+  /** Every card that waits, the one above included: ids joined by a space. */
+  waiting?: string;
+  /** The chats are read: `waiting` names every card there is. False while that is not known. */
+  loaded?: boolean;
+  /** How the last work of this window ended ("Request failed"), whichever chat it was in; null when that is not known. */
+  ended?: string | null;
 }
+
+/** A chat to bring up, and the card in it to bring into view. A new `turn` asks again. */
+export interface AssistantReveal { turn: number; chatId: string | null; cardId: string | null }
 
 export interface InboxAssistantProps {
   onNavigateToSource?: (source: InboxAssistantSource) => void;
@@ -52,18 +62,22 @@ export interface InboxAssistantProps {
   initialView?: 'overview' | 'conversation';
   compact?: boolean;
   visible?: boolean;
+  /** Asked for from outside: this chat, at this card. */
+  reveal?: AssistantReveal | null;
+  /** Changes when an account is added to the app or removed from it. */
+  accountKey?: string;
   onStateChange?: (state: InboxAssistantViewState) => void;
 }
 
 const starterQuestions = [
-  'What quote did I send to TCS?',
+  'How much was the last invoice I received?',
   'Find the latest quotation I sent and any revisions.',
   'What did I agree with this customer?',
 ];
 const starterActions = [
   { title: 'Review unread', description: 'Find low-value mail to mark as read.', question: 'Review my unread emails and mark low-value conversations as read.', Icon: MailCheck },
   { title: 'Review uncategorized', description: 'Suggest what to mark as read in mail that sorting missed.', question: 'Review my uncategorized unread emails.', Icon: ListFilter },
-  { title: 'Find an answer', description: 'Search emails and attachments across accounts.', question: 'What quote did I send to TCS?', Icon: Search },
+  { title: 'Find an answer', description: 'Search emails and attachments across accounts.', question: 'How much was the last invoice I received?', Icon: Search },
   { title: 'Find what needs a reply', description: 'Locate customer requests and open conversations.', question: 'Which recent customer emails need a response?', Icon: Inbox },
 ];
 
@@ -141,6 +155,13 @@ function workFromRun(run: InboxAssistantRunRecord): WorkInspection {
     coverage: [], warnings: [], ...(run.error ? { error: run.error } : {}) };
 }
 
+/** How work ended, for a panel that was closed meanwhile. */
+function endOfWork({ stopping, work }: Pick<ChatWork, 'stopping' | 'work'>): string {
+  if (stopping || work.status === 'cancelled') return 'Stopped';
+  if (work.status === 'error') return 'Request failed';
+  return work.kind === 'draft' ? 'Draft ready' : work.kind === 'action' ? 'Done' : 'Answer ready';
+}
+
 function ActivitySidebar({ inspection, accounts, onClose, compact, visible, stopButton }: { inspection: WorkInspection; accounts: InboxAssistantAccount[]; onClose: () => void; compact: boolean; visible: boolean; stopButton?: ReactNode }) {
   const closeButton = useRef<HTMLButtonElement>(null);
   const timelineEnd = useRef<HTMLDivElement>(null);
@@ -175,7 +196,7 @@ function ActivitySidebar({ inspection, accounts, onClose, compact, visible, stop
                     {activity.detail && <p className="whitespace-pre-wrap break-words text-xs text-muted-foreground">{activity.detail}</p>}
                     {accountEmail && <p className="break-words text-xs text-muted-foreground">{accountEmail}</p>}
                     {activity.filename && !activity.detail?.includes(activity.filename) && <p className="break-words text-xs text-muted-foreground">{activity.filename}</p>}
-                    <time className="block text-[11px] text-muted-foreground">{new Date(activity.at).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit', second: '2-digit' })}</time>
+                    <time className="block text-[11px] text-muted-foreground">{formatDateTime(activity.at, { hour: 'numeric', minute: '2-digit', second: '2-digit' })}</time>
                   </div>
                 </li>
               );
@@ -306,6 +327,9 @@ function Answer({ exchange, onNavigateToSource, onViewActivity, activityExpanded
   const failureMessage = exchange.status === 'failed'
     ? exchange.error?.trim() || exchange.answer.text.trim() || 'Request failed. Your question and activity have been saved.' : null;
   // A review saved by the retired unread review: its text stays, its actions went with it.
+  // Whatever the AI's text says about it ("Done, I added the label"), a card that waits did nothing yet.
+  const waits = waitingApproval([...(exchange.changeSets ?? []), ...(exchange.settingChanges ?? [])], Date.now());
+  const hasCards = !!(exchange.changeSets?.length || exchange.settingChanges?.length || undo.length);
   const reviewCard = exchange.review && <p role="note" className="assistant-review-notice text-xs leading-5 text-muted-foreground">Made by an earlier version of Inbox Agent. Its buttons are no longer available: ask again to review your mail.</p>;
   if (exchange.reviewBatch && exchange.review) return <article aria-label={`Automatic review batch ${exchange.reviewBatch.number}`} className="assistant-surface rounded-xl border border-border">
     <button type="button" aria-expanded={batchExpanded} onClick={() => setBatchExpanded(value => !value)} className="flex w-full flex-wrap items-center justify-between gap-2 rounded-xl p-3 text-left text-xs hover:bg-accent">
@@ -324,6 +348,11 @@ function Answer({ exchange, onNavigateToSource, onViewActivity, activityExpanded
           </div>
       {/* Mail and model output are untrusted text. Never interpret HTML here. */}
       {(!failureMessage || (exchange.answer.text.trim() && exchange.answer.text.trim() !== failureMessage)) && <div className={`whitespace-pre-wrap break-words text-sm ${compact ? 'leading-6' : 'leading-7'}`}><AnswerText text={exchange.answer.text} sources={exchange.answer.sources} onNavigate={onNavigateToSource} /></div>}
+      {waits && <p className="text-xs font-medium">What waits for your approval below has not changed anything yet.</p>}
+      {/* What the AI claims ("Ich habe die Mail gesendet") is checked in English only; what the app did holds in every language. */}
+      {!failureMessage && exchange.answer.unsourced && <p className="text-xs text-muted-foreground">{hasCards
+        ? 'The text above is the AI\u2019s own. The cards below show what was really done.'
+        : 'Not from your mail: the AI wrote this without a source. Nothing in your mail was changed or sent with it.'}</p>}
       {failureMessage && <p role="alert" className={`whitespace-pre-wrap break-words rounded-lg border border-destructive/20 bg-destructive/5 p-3 text-sm ${compact ? 'leading-6' : 'leading-7'}`}>{failureMessage}</p>}
       {(relatedSources || missingBodies > 0 || skippedAttachments > 0 || unavailableAccounts > 0 || searchLimited || omittedStatements) && <div role="status" aria-label="Answer reading status" className="rounded-xl border border-border bg-muted/30 px-3 py-2 text-xs leading-5 text-muted-foreground">
         {relatedSources && <p className="font-medium text-foreground">Needs verification</p>}
@@ -384,7 +413,7 @@ function mergeChatExchanges(saved: InboxAssistantExchange[], cached?: Map<string
   return [...merged.values()].sort((a, b) => a.createdAt - b.createdAt);
 }
 
-export function InboxAssistant({ onNavigateToSource, onReplyToSource, sourcePane, onCloseSourcePane, onOpenDraft, defaultDraftAccountId, onMailChanged, onOpenCalendarEvent, initialView, compact = false, visible = true, onStateChange }: InboxAssistantProps) {
+export function InboxAssistant({ onNavigateToSource, onReplyToSource, sourcePane, onCloseSourcePane, onOpenDraft, defaultDraftAccountId, onMailChanged, onOpenCalendarEvent, initialView, compact = false, visible = true, reveal, accountKey, onStateChange }: InboxAssistantProps) {
   // A saved split layout can mount the assistant compact before its section is
   // opened. Presentation size must not make that first visit restore a chat.
   const [view, setView] = useState<'overview' | 'conversation'>(() => initialView ?? 'overview');
@@ -431,7 +460,6 @@ export function InboxAssistant({ onNavigateToSource, onReplyToSource, sourcePane
   const [activitySelection, setActivitySelection] = useState('live');
   const generation = useRef(0);
   const viewRef = useRef(view);
-  const overviewScopeInitialized = useRef(false);
   const metadataGeneration = useRef(0);
   const modeGeneration = useRef(0);
   const mounted = useRef(false);
@@ -460,6 +488,7 @@ export function InboxAssistant({ onNavigateToSource, onReplyToSource, sourcePane
   const mailChangeListener = useRef(onMailChanged);
   const completedExchanges = useRef(new Map<string, Map<string, InboxAssistantExchange>>());
   const [workRevision, setWorkRevision] = useState(0);
+  const [lastEnd, setLastEnd] = useState<string | null>(null);
   useEffect(() => { visibleRef.current = visible; stateListener.current = onStateChange; }, [visible, onStateChange]);
   useEffect(() => { mailChangeListener.current = onMailChanged; }, [onMailChanged]);
   useEffect(() => {
@@ -536,6 +565,20 @@ export function InboxAssistant({ onNavigateToSource, onReplyToSource, sourcePane
     setSelectedAccountIds((draft?.accountIds ?? last?.accountIds ?? knownAccounts.map(account => account.id)).filter(id => knownIds.has(id)));
   }, [acknowledgeSavedQuestions, showWork]);
 
+  const accountsRef = useRef(accounts);
+  useEffect(() => { accountsRef.current = accounts; }, [accounts]);
+  /** Take over the accounts as they are now. Whoever searched all of them searches all of them still. */
+  const keepAccounts = useCallback((now: InboxAssistantAccount[]) => {
+    const before = accountsRef.current.map(account => account.id);
+    const next = now.map(account => account.id);
+    const follow = (chosen: string[]) => next.filter(id => chosen.includes(id) || before.every(known => chosen.includes(known)));
+    accountsRef.current = now;
+    setAccounts(now);
+    setOverviewAccountIds(follow);
+    setSelectedAccountIds(follow);
+    for (const [chatId, draft] of drafts.current) drafts.current.set(chatId, { ...draft, accountIds: follow(draft.accountIds) });
+  }, []);
+
   const load = useCallback(async () => {
     const version = ++generation.current;
     setLoading(true);
@@ -547,14 +590,7 @@ export function InboxAssistant({ onNavigateToSource, onReplyToSource, sourcePane
       if (version !== generation.current) return;
       if (!accountResult.success) throw new Error(accountResult.error);
       if (!listResult.success) throw new Error(listResult.error);
-      setAccounts(accountResult.data);
-      if (!overviewScopeInitialized.current) {
-        overviewScopeInitialized.current = true;
-        setOverviewAccountIds(accountResult.data.map(account => account.id));
-      } else {
-        const known = new Set(accountResult.data.map(account => account.id));
-        setOverviewAccountIds(current => current.filter(id => known.has(id)));
-      }
+      keepAccounts(accountResult.data);
       setChats(listResult.data.chats);
       restoreExternalRuns(listResult.data.chats);
       const targetId = listResult.data.chats.some(chat => chat.id === listResult.data.activeChatId)
@@ -570,7 +606,7 @@ export function InboxAssistant({ onNavigateToSource, onReplyToSource, sourcePane
     } finally {
       if (version === generation.current) setLoading(false);
     }
-  }, [applyChat, restoreExternalRuns]);
+  }, [applyChat, keepAccounts, restoreExternalRuns]);
 
   useEffect(() => {
     mounted.current = true;
@@ -596,6 +632,17 @@ export function InboxAssistant({ onNavigateToSource, onReplyToSource, sourcePane
     };
   }, [acknowledgeQuestion, load, showWork]);
 
+  // An account added or removed while the app runs. When it cannot be read, what is known stays.
+  const refreshAccounts = useEffectEvent(async () => {
+    if (loading || loadError) return; // the first reading brings them, or Try again does
+    const result = await window.electronAPI.inboxAssistant.accounts().catch(() => null);
+    if (!mounted.current || !result?.success) return;
+    if (JSON.stringify(result.data) !== JSON.stringify(accountsRef.current)) keepAccounts(result.data);
+  });
+  useEffect(() => { if (visible) void refreshAccounts(); }, [visible, accountKey]);
+
+  const followsEnd = useRef(true);
+  const leaveEnd = () => { followsEnd.current = false; };
   useEffect(() => { if (sourcePane) setActivityOpen(false); }, [sourcePane]);
   useEffect(() => {
     if (visible && !rewinding && !creating && activeChatId && focusQuestionWhenReady.current) {
@@ -604,18 +651,25 @@ export function InboxAssistant({ onNavigateToSource, onReplyToSource, sourcePane
     }
   }, [rewinding, visible, creating, activeChatId]);
   useEffect(() => {
-    if (visible && messages.current) messages.current.scrollTop = messages.current.scrollHeight;
+    if (!visible || !messages.current) return;
+    followsEnd.current = true;
+    messages.current.scrollTop = messages.current.scrollHeight;
   }, [activeChatId, chatLoading, exchanges.length, pendingQuestion, compact, visible]);
+  // The end stays in view until the user scrolls or clicks in the messages: a new card gets
+  // its full height, and the bars around the messages come and go, after the answer is there,
+  // which left Approve behind the question box.
   useEffect(() => {
     if (!visible || !messages.current || typeof ResizeObserver === 'undefined') return;
     const pane = messages.current;
     const observer = new ResizeObserver(() => {
-      if (request.current && visibleRef.current) pane.scrollTop = pane.scrollHeight;
+      if (followsEnd.current && visibleRef.current) pane.scrollTop = pane.scrollHeight;
     });
     observer.observe(pane);
+    if (pane.firstElementChild) observer.observe(pane.firstElementChild);
     return () => observer.disconnect();
-  }, [visible]);
+  }, [visible, view]);
 
+  const overview = view === 'overview';
   const saveDraft = () => {
     if (activeChatId && !chatLoading) drafts.current.set(activeChatId, { question, accountIds: [...selectedAccountIds] });
   };
@@ -627,6 +681,7 @@ export function InboxAssistant({ onNavigateToSource, onReplyToSource, sourcePane
   const startWork = (chatId: string, requestId: string, work: WorkInspection) => {
     const run: ChatWork = { chatId, requestId, work: { ...work, requestId }, sequence: 0, stopping: false, stopFailed: false };
     chatWork.current.set(chatId, run);
+    setLastEnd(null);
     setWorkRevision(value => value + 1);
     if (activeChatRef.current === chatId) showWork(run);
     return run;
@@ -637,12 +692,15 @@ export function InboxAssistant({ onNavigateToSource, onReplyToSource, sourcePane
     const cached = completedExchanges.current.get(chatId) ?? new Map<string, InboxAssistantExchange>();
     cached.set(exchange.id, acknowledged);
     completedExchanges.current.set(chatId, cached);
+    // Whatever waited there may just have been decided; the list, read again next, says what still does.
+    setChats(current => current.map(chat => chat.id === chatId && chat.waitingApproval ? { ...chat, waitingApproval: undefined } : chat));
     if (activeChatRef.current === chatId) setExchanges(current => [...current.filter(item => item.id !== acknowledged.id), acknowledged].sort((a, b) => a.createdAt - b.createdAt));
   };
   const isVisibleRequest = (chatId: string, requestId: string) => mounted.current && activeChatRef.current === chatId && request.current === requestId;
   const releaseRequest = (requestId: string) => {
     const run = [...chatWork.current.values()].find(value => value.requestId === requestId);
     if (run) chatWork.current.delete(run.chatId);
+    if (run && mounted.current) setLastEnd(endOfWork(run));
     if (mounted.current) setWorkRevision(value => value + 1);
     if (request.current !== requestId) return;
     request.current = null;
@@ -739,9 +797,26 @@ export function InboxAssistant({ onNavigateToSource, onReplyToSource, sourcePane
     }
   };
 
+  const [cardToShow, setCardToShow] = useState<string | null>(null);
+  const showAsked = useEffectEvent(async ({ chatId, cardId }: AssistantReveal) => {
+    if (!chatId) return;
+    await selectChat(chatId);
+    if (activeChatRef.current === chatId) setCardToShow(cardId);
+  });
+  useEffect(() => { if (reveal) void showAsked(reveal); }, [reveal]);
+  // After the effect that goes to the end of a chat, which this takes back.
+  useEffect(() => {
+    if (!cardToShow || !visible || chatLoading || overview) return;
+    const card = [...messages.current?.querySelectorAll('[data-approval-card]') ?? []].find(shown => shown.getAttribute('data-approval-card') === cardToShow);
+    if (card) { followsEnd.current = false; card.scrollIntoView?.({ block: 'start' }); }
+    setCardToShow(null);
+  }, [cardToShow, visible, chatLoading, overview, exchanges]);
+
   const newChat = async (seed?: { question: string; accountIds: string[] }) => {
     if (loading || creating) return;
-    const selectedScope = seed?.accountIds ?? (viewRef.current === 'overview' ? overviewAccountIds : undefined);
+    // The accounts chosen where the user is now: a new chat does not quietly search the others again.
+    const chosen = viewRef.current === 'overview' ? overviewAccountIds : selectedAccountIds;
+    const selectedScope = seed?.accountIds ?? (chosen.length ? chosen : undefined);
     viewRef.current = 'conversation';
     setView('conversation');
     saveDraft();
@@ -913,6 +988,7 @@ export function InboxAssistant({ onNavigateToSource, onReplyToSource, sourcePane
       if (cancelledRequests.current.has(requestId)) return;
       acknowledgeQuestion(chatId, requestId);
       const completed = { ...result.data, requestId: result.data.requestId ?? requestId, status: result.data.status ?? 'completed' as const, updatedAt: result.data.updatedAt ?? Date.now(), activities: result.data.activities ?? run.work.activities };
+      run.work = { ...run.work, status: completed.status === 'failed' ? 'error' : completed.status === 'stopped' ? 'cancelled' : 'done' };
       cacheExchange(chatId, completed, chatRevision);
       if (!isVisibleRequest(chatId, requestId)) return;
       setLiveWork(null);
@@ -921,9 +997,9 @@ export function InboxAssistant({ onNavigateToSource, onReplyToSource, sourcePane
       // A run that failed or was stopped after the agent changed mail returns
       // no exchange: main saved it, so read it back for the mail list.
       if (!mailNotified) void refreshMailAfterFailure(chatId, requestId);
+      const message = cause instanceof Error ? cause.message : 'Could not answer this question. Please try again.';
+      run.work = { ...run.work, status: 'error', error: message };
       if (isVisibleRequest(chatId, requestId) && !cancelledRequests.current.has(requestId)) {
-        const message = cause instanceof Error ? cause.message : 'Could not answer this question. Please try again.';
-        run.work = { ...run.work, status: 'error', error: message };
         setError(message, requestId);
         setLiveWork(current => current ? { ...current, status: 'error', error: message } : current);
       }
@@ -1011,9 +1087,9 @@ export function InboxAssistant({ onNavigateToSource, onReplyToSource, sourcePane
       if (!isVisibleRequest(chatId, requestId) || cancelledRequests.current.has(requestId)) return;
       setLiveWork(null);
     } catch (cause) {
+      const failure = cause instanceof Error ? cause.message : 'Could not change these emails.';
+      run.work = { ...run.work, status: 'error', error: failure };
       if (isVisibleRequest(chatId, requestId) && !cancelledRequests.current.has(requestId)) {
-        const failure = cause instanceof Error ? cause.message : 'Could not change these emails.';
-        run.work = { ...run.work, status: 'error', error: failure };
         setError(failure);
         setLiveWork(current => current ? { ...current, status: 'error', error: failure } : current);
       }
@@ -1070,9 +1146,9 @@ export function InboxAssistant({ onNavigateToSource, onReplyToSource, sourcePane
       setLiveWork(current => current ? { ...current, status: 'done' } : current);
       onOpenDraft(result.data);
     } catch (cause) {
+      const message = cause instanceof Error ? cause.message : 'Could not prepare this draft.';
+      run.work = { ...run.work, status: 'error', error: message };
       if (isVisibleRequest(chatId, requestId) && !cancelledRequests.current.has(requestId)) {
-        const message = cause instanceof Error ? cause.message : 'Could not prepare this draft.';
-        run.work = { ...run.work, status: 'error', error: message };
         setError(message);
         setLiveWork(current => current ? { ...current, status: 'error', error: message } : current);
       }
@@ -1138,7 +1214,6 @@ export function InboxAssistant({ onNavigateToSource, onReplyToSource, sourcePane
   // Other action/connection errors retain their own banner.
   const errorInSavedAnswer = !!errorState?.requestId && exchanges.some(exchange => exchange.status === 'failed'
     && exchange.requestId === errorState.requestId);
-  const overview = view === 'overview';
   const scopeAccountIds = overview ? overviewAccountIds : selectedAccountIds;
   const setScopeAccountIds = overview ? setOverviewAccountIds : setSelectedAccountIds;
   const allAccountsSelected = accounts.length > 0 && scopeAccountIds.length === accounts.length;
@@ -1173,17 +1248,33 @@ export function InboxAssistant({ onNavigateToSource, onReplyToSource, sourcePane
   const backgroundRequestId = backgroundRuns[0]?.requestId ?? null;
   const backgroundChatId = backgroundRuns[0]?.chatId ?? null;
   const backgroundTitle = chats.find(chat => chat.id === backgroundChatId)?.title ?? 'Inbox Agent';
-  const reportedChatId = runningRequest ? activeChatId : backgroundChatId ?? pendingApproval?.chatId ?? activeChatId;
-  const reportedTitle = runningRequest ? activeTitle : backgroundChatId ? backgroundTitle : pendingApproval?.title ?? activeTitle;
+  // Cards the user has not answered: of this chat as it stands on screen, of the others as main lists them.
+  const waitingHere = waitingApproval(exchanges.flatMap(exchange => [...(exchange.changeSets ?? []), ...(exchange.settingChanges ?? [])]), Date.now());
+  const waitingElsewhere = chats.filter(chat => chat.id !== activeChatId && !chatWork.current.has(chat.id) && (chat.waitingApproval?.until ?? 0) > Date.now());
+  const waitingChat = waitingHere ? { chatId: activeChatId, title: activeTitle, ...waitingHere } : waitingElsewhere[0]
+    && { chatId: waitingElsewhere[0].id, title: waitingElsewhere[0].title, ...waitingElsewhere[0].waitingApproval! };
+  const attention = pendingApproval ?? waitingChat;
+  // Work that runs is shown first; the card is still there when it ends.
+  const attentionId = pendingApproval?.id ?? (runningRequest || backgroundRunCount ? null : waitingChat?.id ?? null);
+  const waiting = [pendingApproval?.id, waitingHere?.id, ...chats.map(chat => chat.id !== activeChatId && (chat.waitingApproval?.until ?? 0) > Date.now() ? chat.waitingApproval!.id : '')].filter(Boolean).join(' ');
+  const waitingUntil = waitingChat?.until;
+  const [, setExpired] = useState(0);
+  useEffect(() => {
+    if (!waitingUntil) return;
+    const timer = setTimeout(() => setExpired(value => value + 1), Math.max(0, waitingUntil - Date.now()) + 50);
+    return () => clearTimeout(timer);
+  }, [waitingUntil]);
+  const reportedChatId = runningRequest ? activeChatId : backgroundChatId ?? attention?.chatId ?? activeChatId;
+  const reportedTitle = runningRequest ? activeTitle : backgroundChatId ? backgroundTitle : attention?.title ?? activeTitle;
   const runningChatIds = new Set(chatWork.current.keys());
   const displayedExchanges = exchanges.filter(exchange => !runningRequest || exchange.requestId !== runningRequest || (exchange.status !== 'pending' && exchange.status !== 'running'));
   const workStatus = stoppingRequestId ? 'Stopping…' : workRunning ? liveWork?.activities.at(-1)?.message || (liveWork?.kind === 'draft' ? 'Preparing draft from conversation' : liveWork?.kind === 'action' ? liveWork.question : 'Preparing email search')
     : liveWork?.status === 'error' ? 'Request failed' : liveWork?.status === 'cancelled' ? 'Stopped' : 'Ready';
   useEffect(() => {
     stateListener.current?.({ chatId: reportedChatId, title: reportedTitle, requestId: runningRequest ?? backgroundRequestId, running: !!runningRequest || backgroundRunCount > 0,
-      status: runningRequest ? workStatus : backgroundRunCount ? `${backgroundRunCount} ${backgroundRunCount === 1 ? 'chat working' : 'chats working'} in background` : pendingApproval ? 'Awaiting your approval' : workStatus,
-      attentionId: pendingApproval?.id ?? null });
-  }, [reportedChatId, reportedTitle, runningRequest, workStatus, backgroundRequestId, backgroundRunCount, pendingApproval]);
+      status: runningRequest ? workStatus : backgroundRunCount ? `${backgroundRunCount} ${backgroundRunCount === 1 ? 'chat working' : 'chats working'} in background` : attentionId ? 'Awaiting your approval' : workStatus,
+      attentionId, waiting, loaded: !loading && !loadError, ended: lastEnd });
+  }, [reportedChatId, reportedTitle, runningRequest, workStatus, backgroundRequestId, backgroundRunCount, attentionId, waiting, loading, loadError, lastEnd]);
 
   useEffect(() => {
     if (!activeChatId || !chatWork.current.has(activeChatId)) return;
@@ -1208,6 +1299,8 @@ export function InboxAssistant({ onNavigateToSource, onReplyToSource, sourcePane
           showWork(local);
         } else {
           chatWork.current.delete(chatId);
+          const saved = result.data.runs?.find(run => run.requestId === local.requestId);
+          setLastEnd(saved ? endOfWork({ stopping: local.stopping, work: workFromRun(saved) }) : null);
           showWork();
           setWorkRevision(value => value + 1);
         }
@@ -1232,6 +1325,8 @@ export function InboxAssistant({ onNavigateToSource, onReplyToSource, sourcePane
         for (const run of chatWork.current.values()) {
           if (run.external && run.chatId !== activeChatRef.current && !result.data.chats.some(chat => chat.id === run.chatId && chat.activeRun?.requestId === run.requestId)) {
             chatWork.current.delete(run.chatId); changed = true;
+            // Its answer is not read here: the note says that it ended, not how.
+            setLastEnd(null);
           }
         }
         restoreExternalRuns(result.data.chats);
@@ -1277,33 +1372,34 @@ export function InboxAssistant({ onNavigateToSource, onReplyToSource, sourcePane
         <ChatSidebar chats={chats} activeChatId={overview ? null : activeChatId} pendingChatIds={pendingChatIds} runningChatIds={runningChatIds} deletePending={deletePending} error={chatListError} onSelect={chatId => void selectChat(chatId)} onTogglePinned={chat => void togglePinned(chat)} onDelete={chat => void deleteChat(chat)} />
       </nav>
 
-      <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+      <div className="flex min-h-0 min-w-0 flex-1 flex-col [container-type:inline-size]">
         {overview ? <header className="assistant-chrome relative flex shrink-0 flex-wrap items-center gap-3 border-b border-border/70 px-5 py-4">
           <button type="button" onClick={() => setChatListOpen(open => !open)} aria-label="Show conversations" aria-expanded={chatListOpen} className={`${compactButton} ${compact ? '' : 'md:hidden'}`}><Menu className="h-4 w-4" /></button>
           <h1 className="min-w-0 flex-1 text-base font-semibold">Inbox overview</h1>
           {compact && renderAccountPicker(true)}
           <button type="button" disabled={loading || creating} onClick={() => activeChatId ? void selectChat(activeChatId) : void newChat()} aria-label="Open conversations" className="rounded-lg border border-border px-3 py-2 text-xs font-medium hover:bg-accent disabled:opacity-50">Conversations</button>
-        </header> : <header className={`assistant-chrome flex shrink-0 items-center border-b border-border/70 ${compact ? 'gap-1 px-3 py-2' : 'relative gap-3 px-5 py-3'}`}>
+        </header> : <header className={`assistant-chrome flex shrink-0 items-center border-b border-border/70 ${compact ? 'gap-1 px-3 py-2' : 'relative flex-wrap gap-x-3 gap-y-2 px-5 py-3'}`}>
           <button type="button" onClick={() => setChatListOpen(open => !open)} aria-label="Show conversations" title="Conversations" aria-expanded={chatListOpen} className={`${compactButton} ${compact ? '' : 'md:hidden'}`}><Menu className="h-4 w-4" /></button>
           <button type="button" onClick={showOverview} aria-label="Open Inbox overview" title="Overview" className={compactButton}><LayoutDashboard className="h-4 w-4" /></button>
-          <div className="min-w-0 flex-1">
-            {!compact && <p className="mb-1 text-[11px] font-medium uppercase tracking-wide text-muted-foreground">Inbox Agent</p>}
+          <div className={compact ? 'min-w-0 flex-1' : 'min-w-40 flex-1'}>
+            {!compact && <p className="mb-1 truncate text-[11px] font-medium uppercase tracking-wide text-muted-foreground">Inbox Agent</p>}
             {renaming ? <form onSubmit={event => void renameChat(event)} className="flex flex-wrap items-center gap-2"><input autoFocus={visible} aria-label="Conversation name" value={renameDraft} onChange={event => setRenameDraft(event.target.value)} onKeyDown={event => { if (event.key === 'Escape') setRenaming(false); }} maxLength={120} disabled={renameSaving} className="min-w-0 flex-1 rounded border border-border bg-background px-2 py-1 text-sm" /><button type="submit" disabled={!renameDraft.trim() || renameSaving} className="rounded px-2 py-1 text-xs font-medium text-primary hover:bg-accent disabled:opacity-50">{renameSaving ? 'Saving…' : 'Save name'}</button><button type="button" onClick={() => setRenaming(false)} className="rounded px-2 py-1 text-xs hover:bg-accent">Cancel</button></form> : <div className="flex min-w-0 items-center gap-1"><h1 title={activeTitle} className={`truncate font-semibold ${compact ? 'text-sm' : 'text-base'}`}>{activeTitle}</h1><button type="button" onClick={() => { setRenameDraft(activeTitle); setRenaming(true); }} disabled={busy || !activeChatId} aria-label="Rename conversation" title="Rename conversation" className="shrink-0 rounded-lg p-1.5 text-muted-foreground/70 hover:bg-accent hover:text-foreground disabled:opacity-40"><Pencil className="h-3 w-3" /></button></div>}
           </div>
           {(chats.find(chat => chat.id === activeChatId)?.rewindAvailable ?? activeChat?.rewindAvailable) && <button type="button" disabled={busy || !!pendingQuestion} onClick={() => void restoreRewind()} title="Restore the previous conversation. Mail changes are preserved." aria-label="Restore previous conversation" className={compact ? compactButton : 'rounded-lg border border-border px-3 py-2 text-xs font-medium hover:bg-accent disabled:opacity-40'}>{compact ? <RotateCcw className="h-4 w-4" /> : 'Restore previous conversation'}</button>}
           {!compact && modeControl}
-          <button type="button" disabled={busy || !!pendingQuestion || !exchanges.length || !accounts.length || !onOpenDraft} onClick={() => { const from = accounts.find(account => account.id === defaultDraftAccountId) ?? singleAccount ?? accounts[0]; setDraftAccountId(from?.id ?? ''); setDraftFormOpen(open => !open); }} aria-label="Draft email" title="Draft email from this conversation" aria-expanded={draftFormOpen} aria-controls="assistant-draft-form" className={compact ? compactButton : 'flex h-9 shrink-0 items-center gap-2 rounded-lg border border-border px-3 text-xs font-medium hover:bg-accent disabled:opacity-40'}><MailPlus className="h-4 w-4" />{!compact && <span>Draft email</span>}</button>
+          <button type="button" disabled={busy || !!pendingQuestion || !exchanges.length || !accounts.length || !onOpenDraft} onClick={() => { const from = accounts.find(account => account.id === defaultDraftAccountId) ?? singleAccount ?? accounts[0]; setDraftAccountId(from?.id ?? ''); setDraftFormOpen(open => !open); }} aria-label="Draft email" title="Draft email from this conversation" aria-expanded={draftFormOpen} aria-controls="assistant-draft-form" className={compact ? compactButton : 'flex h-9 shrink-0 items-center gap-2 rounded-lg border border-border px-3 text-xs font-medium hover:bg-accent disabled:opacity-40'}><MailPlus className="h-4 w-4" />{!compact && <span className="[@container_(max-width:30rem)]:hidden">Draft email</span>}</button>
           {compact && <button type="button" onClick={() => void newChat()} disabled={loading || creating || deletePending} aria-label="New conversation" title="New conversation" className={compactButton}>{creating ? <Loader2 className="h-4 w-4 animate-spin" /> : <Plus className="h-4 w-4" />}</button>}
           {draftFormOpen && <form id="assistant-draft-form" aria-label="Draft from conversation" onSubmit={event => void createEmailDraft(event)} onKeyDown={event => { if (event.key === 'Escape') setDraftFormOpen(false); }} className={`assistant-raised absolute z-20 mt-2 space-y-4 overflow-y-auto rounded-xl border border-border bg-background p-4 shadow-xl ${compact ? 'left-3 right-3 top-12 max-h-[calc(100%-5rem)]' : 'right-4 top-full max-h-[calc(100vh-12rem)] w-96 max-w-[calc(100vw-3rem)]'}`}><h2 className="text-sm font-semibold">Draft from conversation</h2><label className="block space-y-1 text-xs font-medium"><span>From</span><select autoFocus={visible} aria-label="Draft sending account" value={draftAccountId} onChange={event => setDraftAccountId(event.target.value)} className="block w-full rounded-md border border-border bg-background px-2 py-2 text-sm">{accounts.map(account => <option key={account.id} value={account.id}>{account.email}</option>)}</select></label><label className="block space-y-1 text-xs font-medium"><span>Instructions (optional)</span><textarea aria-label="Draft instructions" value={draftInstructions} onChange={event => setDraftInstructions(event.target.value)} maxLength={4000} rows={3} placeholder="For example, summarize the quotation and ask for feedback." className="max-h-40 w-full resize-none rounded-md border border-border bg-background px-2 py-2 text-sm font-normal" /></label><MeetingDraftFields value={draftMeeting} onChange={setDraftMeeting} /><div className="flex justify-end gap-2"><button type="button" onClick={() => setDraftFormOpen(false)} className="rounded-md px-3 py-2 text-xs hover:bg-accent">Cancel</button><button type="submit" disabled={!!draftMeeting && (!Number.isFinite(draftMeeting.startMs) || !Number.isFinite(draftMeeting.endMs))} className="assistant-primary-action rounded-md bg-primary px-3 py-2 text-xs font-medium text-primary-foreground hover:bg-primary/90 disabled:opacity-50">Create draft</button></div></form>}
         </header>}
 
         {workActive && renderWorkBar()}
+        {waitingElsewhere.length > 0 && <div aria-label="Approvals in other conversations" className="flex shrink-0 flex-wrap gap-2 border-b border-border px-4 py-2">{waitingElsewhere.map(chat => <button key={chat.id} type="button" onClick={() => void selectChat(chat.id)} className="flex min-w-0 items-center gap-2 rounded-lg px-2 py-1 text-xs text-muted-foreground hover:bg-accent hover:text-foreground"><Bot aria-hidden="true" className="h-3 w-3 shrink-0 text-primary" /><span className="truncate">{chat.title} · Awaiting your approval</span></button>)}</div>}
         {backgroundRuns.length > 0 && <div aria-label="Background agent work" className="flex shrink-0 flex-wrap gap-2 border-b border-border px-4 py-2">{backgroundRuns.map(run => <button key={run.requestId} type="button" onClick={() => void selectChat(run.chatId)} className="flex min-w-0 items-center gap-2 rounded-lg px-2 py-1 text-xs text-muted-foreground hover:bg-accent hover:text-foreground"><Loader2 aria-hidden="true" className="h-3 w-3 shrink-0 animate-spin text-primary" /><span className="truncate">{chats.find(chat => chat.id === run.chatId)?.title ?? 'Another conversation'} · Working in background</span></button>)}</div>}
         {!overview && !!activeChat?.usage?.calls.length && <div className="shrink-0 border-b border-border px-4 py-2"><AssistantUsage usage={activeChat?.usage} variant="conversation" compact={compact} /></div>}
 
         {overview ? <div aria-label="Overview content" className="min-h-0 min-w-0 flex-1 overflow-y-auto overscroll-contain">
           {loading ? <p role="status" className="flex items-center gap-2 p-5 text-sm text-muted-foreground"><Loader2 className="h-4 w-4 animate-spin" />Loading overview…</p> : loadError ? <div role="alert" className="m-5 rounded-lg border border-destructive/30 bg-destructive/5 p-4 text-sm"><p>{loadError}</p><button type="button" onClick={() => void load()} className="mt-3 font-medium underline">Try again</button></div> : <AssistantDashboard accountIds={overviewAccountIds} chats={chats} visible={visible} compact={compact} currentConversationUsage={activeChat?.usage} currentConversationTitle={activeTitle} onChoosePrompt={text => void newChat({ question: text, accountIds: [...overviewAccountIds] })} onOpenConversation={chatId => void selectChat(chatId)} onNewConversation={() => void newChat()} onNavigateToSource={onNavigateToSource} onReplyToSource={onReplyToSource} onOpenCalendarEvent={onOpenCalendarEvent} />}
-        </div> : <div ref={messages} aria-label="Conversation messages" className={`min-h-0 flex-1 overflow-y-auto overscroll-contain ${compact ? 'space-y-6 px-4 py-5' : 'space-y-8 px-5 py-6'}`} aria-live="polite" aria-busy={busy || !!pendingQuestion}>
+        </div> : <div ref={messages} aria-label="Conversation messages" onWheel={leaveEnd} onTouchMove={leaveEnd} onPointerDown={leaveEnd} onKeyDown={leaveEnd} className={`min-h-0 flex-1 overflow-y-auto overscroll-contain ${compact ? 'px-4 py-5' : 'px-5 py-6'}`} aria-live="polite" aria-busy={busy || !!pendingQuestion}><div className={compact ? 'space-y-6' : 'space-y-8'}>
           {loading ? <p role="status" className="flex items-center gap-2 text-sm text-muted-foreground"><Loader2 className="h-4 w-4 animate-spin" />Loading conversations…</p> : loadError ? <div role="alert" className="rounded-lg border border-destructive/30 bg-destructive/5 p-4 text-sm"><p>{loadError}</p><button onClick={() => void load()} className="mt-3 font-medium underline">Try again</button></div> : chatLoading ? <p role="status" className="flex items-center gap-2 text-sm text-muted-foreground"><Loader2 className="h-4 w-4 animate-spin" />{creating ? 'Creating conversation…' : 'Loading conversation…'}</p> : chatError ? <div role="alert" className="rounded-lg border border-destructive/30 bg-destructive/5 p-4 text-sm"><p>{chatError}</p><button type="button" onClick={() => activeChatId ? void selectChat(activeChatId, true) : void newChat()} className="mt-3 font-medium underline">Try again</button></div> : <>
             {accounts.length === 0 && <p role="status" className="text-sm text-muted-foreground">Connect an email account to ask Inbox Agent about your mail.</p>}
             {exchanges.length === 0 && !liveWork && <div className={`mx-auto flex w-full max-w-3xl flex-col justify-center ${compact ? 'space-y-5 py-3' : 'space-y-6 py-10'}`}><div className="space-y-3"><span className="inline-flex h-11 w-11 items-center justify-center rounded-2xl bg-primary/10 text-primary"><Bot className="h-6 w-6" /></span><h2 className={`${compact ? 'text-xl' : 'text-2xl'} font-semibold tracking-tight`}>Work on your inbox</h2><p className="text-sm text-muted-foreground">Search your mail, review unread conversations, and catch messages that missed categorization.</p></div><div className={`grid gap-2 ${compact ? 'grid-cols-1' : 'sm:grid-cols-2'}`}>{starterActions.map(({ title, description, question: text, Icon }) => <button key={title} type="button" disabled={!accounts.length || !activeChatId} onClick={() => { changeQuestion(text); if (visibleRef.current) questionInput.current?.focus(); }} className={`assistant-surface flex items-start gap-3 rounded-lg border border-border text-left hover:bg-accent disabled:opacity-50 ${compact ? 'p-3' : 'p-4'}`}><Icon className="mt-0.5 h-5 w-5 shrink-0 text-primary" /><span className="space-y-1"><span className="block text-sm font-medium">{title}</span><span className="block text-xs leading-5 text-muted-foreground">{description}</span></span></button>)}</div><div className="flex flex-wrap gap-2">{starterQuestions.map(text => <button key={text} type="button" disabled={!accounts.length || !activeChatId} onClick={() => { changeQuestion(text); if (visibleRef.current) questionInput.current?.focus(); }} className="rounded-full border border-border px-3 py-1.5 text-left text-xs text-muted-foreground hover:bg-accent hover:text-foreground disabled:opacity-50">{text}</button>)}</div></div>}
@@ -1311,16 +1407,18 @@ export function InboxAssistant({ onNavigateToSource, onReplyToSource, sourcePane
             {!!activeChat?.runs?.some(run => run.kind !== 'question' && run.requestId !== runningRequest) && <details aria-label="Drafts and mail actions" className="assistant-surface rounded-xl border border-border p-3"><summary className="cursor-pointer text-xs font-medium text-muted-foreground">Drafts and mail actions</summary><div className="mt-3 space-y-4">{activeChat.runs.filter(run => run.kind !== 'question' && run.requestId !== runningRequest).map(run => <article key={run.requestId} aria-label={`Work record: ${run.question}`} className="space-y-2 border-t border-border pt-3"><p className="text-sm font-medium">{run.question}</p><p className="text-xs text-muted-foreground">{run.status === 'completed' ? 'Completed' : run.status === 'stopped' ? 'Stopped' : run.status === 'failed' ? 'Failed' : 'In progress'}</p>{run.error && <p className="text-xs text-destructive">{run.error}</p>}<div className="flex flex-wrap gap-3"><button type="button" onClick={event => viewActivity(`run:${run.requestId}`, event.currentTarget)} className="text-xs text-primary hover:underline">View activity</button>{run.draft && onOpenDraft && <button type="button" onClick={() => onOpenDraft(run.draft!)} className="text-xs text-primary hover:underline">Open draft</button>}</div><AssistantUsage usage={run.usage} compact={compact} /></article>)}</div></details>}
             {liveWork && <div className="space-y-5" role={workRunning ? 'status' : undefined}>{liveWork.kind !== 'draft' && liveWork.kind !== 'action' && <UserMessage question={liveWork.question} visible={visible} onEdit={!workRunning && !stoppingRequestId ? () => { changeQuestion(liveWork.question); if (visibleRef.current) questionInput.current?.focus(); } : undefined} />}{!workActive && <button type="button" onClick={event => viewActivity('live', event.currentTarget)} aria-label={workRunning ? 'View current activity' : liveWork.status === 'stopping' ? 'View stopping activity' : liveWork.status === 'done' ? 'View draft activity' : liveWork.status === 'error' ? 'View failed activity' : 'View stopped activity'} aria-expanded={activityOpen && activitySelection === 'live'} aria-controls="assistant-activity-panel" className="flex max-w-full items-center gap-2 rounded-lg border border-border px-3 py-2 text-left text-xs text-muted-foreground hover:bg-accent hover:text-foreground">{workRunning ? <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" /> : <Activity className="h-3.5 w-3.5 shrink-0" />}<span className="truncate">{liveWork.status === 'running' ? workStatus : liveWork.status === 'done' ? 'Draft ready · View activity' : liveWork.status === 'stopping' ? 'Stopping… · View activity' : liveWork.status === 'cancelled' ? 'Stopped · View activity' : 'Failed · View activity'}</span><ChevronDown className="h-3.5 w-3.5 shrink-0 -rotate-90" /></button>}</div>}
           </>}
-        </div>}
+        </div></div>}
         {!overview && error && !errorInSavedAnswer && <p role="alert" className="mx-5 mb-3 shrink-0 rounded-lg bg-destructive/5 p-3 text-sm text-destructive">{error}</p>}
         {!overview && <form onSubmit={event => void ask(event)} className={`assistant-composer ${compact ? 'assistant-composer-compact' : ''}`}>
           <label htmlFor="inbox-assistant-question" className="sr-only">Message Inbox Agent</label>
           <div className="assistant-raised assistant-composer-input">
-            <textarea ref={questionInput} id="inbox-assistant-question" value={question} maxLength={4000} readOnly={!!pendingQuestion || busy} aria-busy={!!pendingQuestion || busy} disabled={!!editingExchangeId || !!loadError || !!chatError || !accounts.length || !activeChatId} onChange={event => changeQuestion(event.target.value)} onKeyDown={event => { if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); event.currentTarget.form?.requestSubmit(); } }} rows={1} placeholder="Message Inbox Agent…" className="assistant-composer-textarea" />
+            <textarea ref={questionInput} id="inbox-assistant-question" value={question} maxLength={4000} readOnly={loading || chatLoading || creating || rewinding} aria-busy={!!pendingQuestion || busy} disabled={!!editingExchangeId || !!loadError || !!chatError || !accounts.length || !activeChatId} onChange={event => changeQuestion(event.target.value)} onKeyDown={event => { if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); event.currentTarget.form?.requestSubmit(); } }} rows={1} placeholder="Message Inbox Agent…" className="assistant-composer-textarea" />
             {workActive ? renderStopButton(stoppingRequestId ? stopFailed ? 'Retry stop' : 'Stopping request' : draftCreating ? 'Stop drafting' : 'Stop answering', true) : <button type="submit" disabled={!question.trim() || selectedAccountIds.length === 0 || busy || !!editingExchangeId || !!loadError || !!chatError || !activeChatId} aria-label="Ask Inbox Agent" title="Send message" className="assistant-primary-action assistant-composer-action assistant-composer-send"><ArrowUp aria-hidden="true" className="h-4 w-4" /></button>}
           </div>
           {compact && <div className="assistant-composer-options">{renderAccountPicker()}{modeControl}</div>}
           {selectedAccountIds.length === 0 && !loading && <p className="text-xs text-muted-foreground">Choose at least one account.</p>}
+          {/* The question just sent stays in the box until it is saved: that one is on its way. */}
+          {workActive && !!question.trim() && question.trim() !== pendingQuestion?.trim() && <p role="status" className="pl-4 text-xs text-muted-foreground">You can send this when the answer is ready.</p>}
         </form>}
       </div>
       {sourcePane ? <div aria-label="Assistant email source" data-assistant-source="true" className={`inset-y-0 right-0 z-40 flex min-h-0 flex-col border-l border-border bg-background shadow-xl ${compact ? 'absolute w-full' : 'fixed w-[min(56rem,100vw)] lg:static lg:z-auto lg:h-full lg:w-1/2 lg:shrink-0 lg:shadow-none'}`}>{workActive && renderWorkBar(true)}<div className="relative min-h-0 min-w-0 flex-1 overflow-hidden">{sourcePane}</div></div> : activityOpen && inspection && <ActivitySidebar inspection={inspection} accounts={accounts} onClose={closeActivity} compact={compact} visible={visible} stopButton={workActive ? renderStopButton('Stop work from activity') : undefined} />}

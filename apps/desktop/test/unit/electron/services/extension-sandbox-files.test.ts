@@ -4,6 +4,7 @@ import { join } from 'path';
 
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
+import { heavyTestTimeout } from '../../../../../../packages/core/src/test-support/heavy-test-timeout';
 import {
   listModuleFiles,
   MAX_MODULE_BYTES,
@@ -82,7 +83,7 @@ describe('listModuleFiles', () => {
     for (let i = 0; i < 5_002; i += 1) writeFileSync(join(root, 'many', `${i}.js`), '');
 
     await expect(listModuleFiles(root)).rejects.toThrow('more than 5000 code files');
-  });
+  }, heavyTestTimeout(700)); // 5002 files written one by one: see heavy-test-timeout.ts
 
   // A folder that cannot be read has to fail, not read as an extension with no code.
   it('fails on a folder that does not exist', async () => {

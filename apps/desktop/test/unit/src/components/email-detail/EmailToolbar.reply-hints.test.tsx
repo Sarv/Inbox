@@ -50,6 +50,7 @@ const context = (overrides: Record<string, unknown> = {}) =>
   new Proxy(
     {
       displayEmail: email({ id: 'm1', date: TEN_AM }),
+      threadEmails: [],
       latestThreadEmail: undefined,
       isRead: true,
       isInTrash: false,
@@ -59,8 +60,7 @@ const context = (overrides: Record<string, unknown> = {}) =>
       aiBoxActiveTab: null,
       hasNextEmail: false,
       hasPreviousEmail: false,
-      currentEmailPosition: 0,
-      totalEmailCount: 0,
+      listPosition: null,
       ...overrides,
     } as Record<string, unknown>,
     { get: (target, key) => (key in target ? target[key as string] : vi.fn()) },
@@ -72,6 +72,7 @@ afterEach(() => {
   mounted = undefined;
   menuProps.current = undefined;
   vi.useRealTimers();
+  localStorage.clear();
 });
 
 /** Hover the toolbar button named `name`; the keys its tooltip shows. */
@@ -90,14 +91,23 @@ const hintsFor = (name: string) => {
 };
 
 describe('EmailToolbar — reply shortcut hints', () => {
-  // THE regression: Reply showed "Shift+R popup" / "Shift+A popup".
-  it('shows Reply its own key and no popup variant', () => {
-    expect(hintsFor('Reply')).toEqual(['1']);
+  // THE regression: Reply showed "Shift+A popup", which answers everyone. And r and
+  // Shift+R stand on the button that answers whom they answer.
+  it.each([
+    [undefined, 'Reply', ['r', '1', 'Shift+R popup']],
+    [undefined, 'Reply all', ['a', 'Shift+A popup']],
+    ['reply', 'Reply', ['r', '1', 'Shift+R popup']],
+    ['replyAll', 'Reply', ['1']],
+    ['replyAll', 'Reply all', ['r', 'a', 'Shift+R popup', 'Shift+A popup']],
+  ])('with "Default reply behavior" %s, %s shows %j', (choice, name, hints) => {
+    localStorage.setItem('sarvinbox-settings', JSON.stringify({ defaultReplyBehavior: choice }));
+    expect(hintsFor(name)).toEqual(hints);
   });
 
-  // Unchanged, pinned: Reply all keeps its inline keys, then its popup keys.
-  it('shows Reply all its inline keys, then its popup keys marked as such', () => {
-    expect(hintsFor('Reply all')).toEqual(['r', 'a', 'Shift+R popup', 'Shift+A popup']);
+  // Breaks: a user who uses r for something else is told that it replies.
+  it('leaves out a key the user gave to something else', () => {
+    localStorage.setItem('sarvinbox-keyboard-shortcuts', JSON.stringify({ shortcuts: { STAR_TOGGLE: ['r', 'R'] } }));
+    expect(hintsFor('Reply')).toEqual(['1']);
   });
 });
 

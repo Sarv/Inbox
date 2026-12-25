@@ -37,6 +37,10 @@ export function storedEncryptionProtection(version: string): 'encrypted' | 'unpr
   return version === 'v11' ? 'encrypted' : version === 'v10' ? 'unprotected' : 'unknown';
 }
 
+/** What keeps this app's secrets, as the user knows it. For the middle of a sentence. */
+export const keyStoreName = (platform: NodeJS.Platform = process.platform): string =>
+  platform === 'darwin' ? 'your Mac’s keychain' : platform === 'win32' ? 'your Windows sign-in' : 'your system keyring';
+
 /** One-word description of where secrets are kept, for the startup log. */
 export function secretStorageDescription(): string {
   if (!safeStorage.isEncryptionAvailable()) return 'unavailable (saved protection checked separately)';

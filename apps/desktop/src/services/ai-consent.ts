@@ -31,10 +31,17 @@ export function setAiConsent(value: AiConsent): void {
   } catch { /* storage unavailable: the user is simply asked again next time */ }
 }
 
+/**
+ * What else is sent, in both texts: switching AI on also sorts the unread mail that is
+ * already there, a draft looks up earlier mail, and signatures fill in contact details.
+ */
+const ALSO_SENT = "Recent unread mail already in your Inbox, the earlier mail a reply needs and senders' signatures are sent too. ";
+
 /** The disclosure shown wherever the user turns Sarv AI on. */
 export const SARV_AI_DISCLOSURE =
-  'Sarv AI sorts your inbox, drafts replies and pulls out conversations by sending new messages — sender, ' +
-  'recipients, subject and text — to Sarv AI as they arrive, for every connected account. Sarv does not use ' +
+  'Sarv AI sorts your inbox, drafts replies, pulls out conversations and fills in contact details by sending new ' +
+  'messages — sender, recipients, subject and text — to Sarv AI as they arrive, for every connected account. ' +
+  `${ALSO_SENT}Sarv does not use ` +
   'your mail to train AI models. You can turn this off at any time in AI → Email Agent.';
 
 /**
@@ -46,8 +53,9 @@ export const SARV_AI_DISCLOSURE =
 export function providerAIDisclosure(name: string, endpoint?: string): string {
   const host = aiEndpointHost(endpoint);
   const destination = host && host !== name ? `${name} (${host})` : name;
-  return 'AI sorts your inbox, drafts replies and pulls out conversations by sending new messages — sender, ' +
-    `recipients, subject and text — to ${destination} as they arrive, for every connected account. Your ` +
+  return 'AI sorts your inbox, drafts replies, pulls out conversations and fills in contact details by sending new ' +
+    `messages — sender, recipients, subject and text — to ${destination} as they arrive, for every connected account. ` +
+    `${ALSO_SENT}Your ` +
     "provider's terms and data policy apply. You can turn this off at any time in AI → Email Agent.";
 }
 

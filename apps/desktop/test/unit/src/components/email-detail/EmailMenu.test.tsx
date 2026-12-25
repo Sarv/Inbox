@@ -1,4 +1,6 @@
 // @vitest-environment happy-dom
+import { readFileSync } from 'node:fs';
+
 import { Copy } from 'lucide-react';
 import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from 'vitest';
 
@@ -9,7 +11,7 @@ import {
   EmailMenuPopover,
   type EmailMenuHandlers,
 } from '../../../../../src/components/email-detail/EmailMenu';
-import type { MenuAnchor } from '../../../../../src/utils/menu-placement';
+import { MENU_WIDTH, type MenuAnchor } from '../../../../../src/utils/menu-placement';
 import { act, fire, render, settle, toggle, type Mounted } from '../../../../helpers/render';
 
 /**
@@ -163,7 +165,7 @@ describe('EmailMenu — the three-dot button', () => {
     expect(itemLabels()).toEqual([
       'Reply', 'Reply all', 'Forward',
       'Delete', 'Archive', 'Mark as unread',
-      'Report spam', 'Report phishing',
+      'Report spam',
       'Filter messages like this', 'Translate', 'Print', 'Download message', 'Show original', 'Detect Signature',
     ]);
     expect(menu()!.querySelectorAll('[role="separator"]')).toHaveLength(3);
@@ -249,13 +251,52 @@ describe('EmailMenu — the three-dot button', () => {
     expect(menu()).toBeNull();
   });
 
-  // KNOWN GAP, pinned so it is not mistaken for a wiring bug: "Report phishing"
-  // has never been connected to anything. It closes the menu and does nothing.
-  it('known gap: Report phishing runs no handler', () => {
+  // CHANGED: this pinned "Report phishing", which was connected to nothing, as
+  // a known gap. Breaks: someone who chose it believes they reported a fraud.
+  it('offers nothing that does nothing', () => {
     const { handlers } = openAt(box(100, 600));
-    toggle(item('Report phishing'));
-    for (const fn of Object.values(handlers)) expect(fn).not.toHaveBeenCalled();
-    expect(menu()).toBeNull();
+    const labels = [...menu()!.querySelectorAll('[role="menuitem"]')].map((el) => el.textContent);
+    expect(labels).not.toContain('Report phishing');
+    expect(labels).toHaveLength(Object.keys(handlers).length);
+  });
+});
+
+describe('EmailMenu — room for what it says', () => {
+  // THE regression (LT-088): "Mark conversation as unread" and "Report conversation as spam" took
+  // two lines, with smaller icons. The menu is placed by MENU_WIDTH and drawn by its class: apart,
+  // it runs off the window's edge.
+  it('is as wide as it is placed for, and its icons keep their size', () => {
+    openAt({ top: 100, bottom: 120, left: 600, right: 620 } as DOMRect);
+    const menu = document.querySelector<HTMLElement>('[role="menu"]')!;
+    const width = /(?:^| )w-(\d+)(?: |$)/.exec(menu.className)![1];
+    expect(Number(width) * 4).toBe(MENU_WIDTH);
+    expect(MENU_WIDTH).toBeGreaterThanOrEqual(264);
+    const icons = [...menu.querySelectorAll('[role="menuitem"] > svg')];
+    expect(icons.length).toBeGreaterThan(5);
+    expect(icons.every((icon) => icon.classList.contains('flex-shrink-0'))).toBe(true);
+  });
+
+  // THE regression (LT-087): the Attachments panel lay over the open menu, and a click on
+  // "Show original" landed on the panel. Every menu of the app opens at z-[100].
+  it('lies above the Attachments panel, which stays above a composer', () => {
+    openAt({ top: 100, bottom: 120, left: 600, right: 620 } as DOMRect);
+    const menu = Number(/z-\[(\d+)\]/.exec(document.querySelector('[role="menu"]')!.className)![1]);
+    const css = readFileSync('src/components/attachment-viewer/attachment-transfer.css', 'utf8');
+    const panel = Number(/\.attachment-transfers \{[^}]*z-index: (\d+);/.exec(css)![1]);
+    expect(panel).toBeLessThan(menu);
+    expect(panel).toBeGreaterThan(50);
+  });
+});
+
+describe('EmailMenu — other words for an item', () => {
+  // Breaks: "Delete" on a conversation's first card looks like it takes one message, and takes them all.
+  it('shows the words it is given, and the item still does what it did', () => {
+    const handlers = newHandlers();
+    const view = mount(<EmailMenu email={{ id: 'm1' }} labels={{ Delete: 'Delete conversation' }} {...handlers} />);
+    toggle(trigger(view));
+    expect(itemLabels().slice(3, 5)).toEqual(['Delete conversation', 'Archive']);
+    toggle(item('Delete conversation'));
+    expect(handlers.onDelete).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -463,7 +504,7 @@ describe('EmailMenu — keyboard', () => {
     openAt(box(100, 600));
     const list = menu()!;
     const items = [...list.querySelectorAll<HTMLElement>('[role="menuitem"]')];
-    // 14 items, 36px each, in a 200px window onto them.
+    // 13 items, 36px each, in a 200px window onto them.
     items.forEach((each, index) => {
       Object.defineProperty(each, 'offsetTop', { configurable: true, value: 4 + index * 36 });
       Object.defineProperty(each, 'offsetHeight', { configurable: true, value: 36 });
@@ -472,8 +513,8 @@ describe('EmailMenu — keyboard', () => {
 
     keydown(document.activeElement!, 'End');
     expect(document.activeElement).toBe(item('Detect Signature'));
-    // Its bottom edge (4 + 13 * 36 + 36 = 508) is the view's.
-    expect(list.scrollTop).toBe(508 - 200);
+    // Its bottom edge (4 + 12 * 36 + 36 = 472) is the view's.
+    expect(list.scrollTop).toBe(472 - 200);
 
     // Wrapping to the first item scrolls back up to it.
     keydown(document.activeElement!, 'ArrowDown');
@@ -483,11 +524,11 @@ describe('EmailMenu — keyboard', () => {
     // ArrowUp from the first wraps to the last, and follows it down again.
     keydown(document.activeElement!, 'ArrowUp');
     expect(document.activeElement).toBe(item('Detect Signature'));
-    expect(list.scrollTop).toBe(308);
+    expect(list.scrollTop).toBe(272);
 
     // A step that stays in view leaves the scroll where it is.
     keydown(document.activeElement!, 'ArrowUp');
-    expect(list.scrollTop).toBe(308);
+    expect(list.scrollTop).toBe(272);
     // ...and the menu's own scrolling does not close it.
     expect(menu()).not.toBeNull();
   });

@@ -9,7 +9,7 @@
 [![CI](https://github.com/Sarv/Inbox/actions/workflows/ci.yml/badge.svg)](https://github.com/Sarv/Inbox/actions/workflows/ci.yml)
 
 A source-available, privacy-first email client with AI-powered features —
-semantic search, smart labeling, and a conversation view that turns long threads
+smart labeling, reply drafts, and a conversation view that turns long threads
 into a readable chat. Your mail is stored on your device, encrypted, and Sarv
 runs no server that keeps a copy; the
 [privacy policy](https://inbox.sarv.com/privacy-policy.html) lists everything
@@ -36,7 +36,7 @@ product, or removing the Sarv branding needs our written permission — see
 - **Local-first storage** — all mail lives in a local SQLite database.
 - **Thread & conversation view** — automatic threading plus an AI-extracted,
   chat-style reading mode for deep Outlook/Gmail quote chains.
-- **Fast search** — full-text (SQLite FTS5) and AI-powered semantic search.
+- **Fast search** — full-text (SQLite FTS5), on your computer.
 - **Smart categorization** — AI labels (Important, Needs Response, Meetings,
   Invoices, …) with a customizable, section-based inbox.
 - **Privacy-first** — mail is stored encrypted on your device, message text
@@ -142,7 +142,7 @@ Sarv Inbox loads extensions from a folder: a manifest, a bundled entry point,
 and a list of permissions the user sees before installing. They are published
 to their own repository,
 [Sarv/SarvInbox-extensions](https://github.com/Sarv/SarvInbox-extensions),
-and installed from **Settings → Extensions → Browse**: the app reads that
+and installed from the **Browse** tab of the Extensions page: the app reads that
 registry over HTTPS, shows you the permissions an extension asks for, and
 refuses the download unless it hashes to the SHA-256 the registry pinned. That
 checksum comes from the same registry; there is no publisher signature yet.

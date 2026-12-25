@@ -55,7 +55,9 @@ describe('validated incoming iTIP invitations', () => {
     { name: 'unsupported timezone', text: ics({ times: ['DTSTART;TZID=Custom/Zone:20260105T100000', 'DTEND;TZID=Custom/Zone:20260105T110000'] }) },
     { name: 'duplicate UID', text: ics({ extra: ['UID:different-uid'] }) },
     { name: 'unsupported recurrence', text: ics({ extra: ['RRULE:FREQ=YEARLY'] }) },
-    { name: 'partial recurring request', text: ics({ extra: ['RECURRENCE-ID:20260106T100000Z'] }) },
+    // Changed deliberately (audit calendar-3): a request for one meeting of a series is read now, see
+    // local-calendar-moved-meetings.test.ts. One for a meeting "and all following" still is not.
+    { name: 'range request', text: ics({ extra: ['RECURRENCE-ID;RANGE=THISANDFUTURE:20260106T100000Z'] }) },
     { name: 'range cancellation', text: ics({ method: 'CANCEL', extra: ['RECURRENCE-ID;RANGE=THISANDFUTURE:20260106T100000Z'] }) },
   ])('rejects $name before any calendar mutation', ({ text }) => {
     expect(() => ingest('bad', text)).toThrow(CalendarInvitationValidationError);
@@ -286,11 +288,95 @@ describe('explicit local invitation responses', () => {
   });
 });
 
+// Breaks: a long title keeps a real meeting off the calendar, or a name on it reads backwards.
+it('adds a meeting with a long title and hidden direction signs', () => {
+  const text = ics().replace('SUMMARY:Team planning', `SUMMARY:\u202E${'Long '.repeat(80)}`).replace('CN=Organizer', 'CN=\u202EOlga\u202C');
+  expect(ingest('long', text).status).toBe('added');
+  expect(lookup('long')!.title).toHaveLength(300); expect(lookup('long')!.title.startsWith('Long')).toBe(true);
+  expect(lookup('long')!.organizerName).toBe('Olga');
+  expect(invitations.prepareResponse({ accountId: 'account-1', emailId: 'long', response: 'accepted' }).subject).not.toContain('\u202E');
+});
+
+describe('what the calendar says about an answered meeting', () => {
+  const answer = (response: 'accepted' | 'tentative' | 'declined', emailId = 'email-1') => invitations.commitResponse(invitations.prepareResponse({ accountId: 'account-1', emailId, response }));
+  const later = (sequence: number, hour = 14 + sequence) => ics({ sequence, times: [`DTSTART:20260105T${hour}0000Z`, `DTEND:20260105T${hour + 1}0000Z`] });
+  const source = () => [...invitations.eventSources().values()][0]!;
+
+  // Breaks: the organizer moves an accepted meeting, and it reads as one the user never answered.
+  it('remembers the answer given to the old time until the next one', () => {
+    ingest(); answer('accepted');
+    expect(lookup()).not.toHaveProperty('answerBeforeChange');
+    // Another title is not another time: the answer stands.
+    ingest('title', ics({ sequence: 1 }).replace('Team planning', 'Team planning (new room)'));
+    expect(lookup()).toMatchObject({ response: 'accepted' }); expect(lookup()).not.toHaveProperty('answerBeforeChange');
+    ingest('moved', later(2));
+    for (const said of [lookup('moved'), source()]) expect(said).toMatchObject({ response: 'needs-action', answerBeforeChange: 'accepted' });
+    // Moved once more before they answer: still the answer to the first time. After a restart too.
+    ingest('moved-again', later(3)); invitations = new LocalCalendarInvitationService(db, () => NOW);
+    expect(lookup()).toMatchObject({ response: 'needs-action', answerBeforeChange: 'accepted' });
+    answer('tentative');
+    for (const said of [lookup(), source()]) { expect(said).toMatchObject({ response: 'tentative' }); expect(said).not.toHaveProperty('answerBeforeChange'); }
+    ingest('moved-third', later(4)); expect(lookup()?.answerBeforeChange).toBe('tentative');
+  });
+
+  // Breaks: the user accepted offline; the new time makes that answer void, and nothing says so.
+  // Only the Outbox knows whether it was discarded since: calendar-response-outbox.test.ts.
+  it('keeps an answer that had not been sent yet apart, and makes up none', () => {
+    ingest();
+    ingest('moved', later(1)); expect(lookup()).not.toHaveProperty('answerBeforeChange');
+    const prepared = invitations.prepareResponse({ accountId: 'account-1', emailId: 'email-1', response: 'accepted' });
+    invitations.reserveResponseDelivery(prepared);
+    ingest('moved-again', later(2));
+    for (const said of [lookup(), source()]) {
+      expect(said).toMatchObject({ response: 'needs-action', unsentBeforeChange: { response: 'accepted' } });
+      expect(said).not.toHaveProperty('answerBeforeChange'); expect(said).not.toHaveProperty('unsentAnswer');
+    }
+    answer('declined');
+    expect(lookup()).not.toHaveProperty('unsentBeforeChange');
+  });
+
+  // Breaks: one unreadable note takes the whole meeting away from its email.
+  it('leaves out a damaged note', () => {
+    ingest(); answer('accepted'); ingest('moved', later(1));
+    db.prepare("UPDATE local_calendar_invitations SET data = json_set(data, '$.answerBeforeChange', 'sometimes')").run();
+    expect(lookup()).toMatchObject({ response: 'needs-action' }); expect(lookup()).not.toHaveProperty('answerBeforeChange');
+    for (const damaged of ['null', '7', '{"response":"accepted"}', '{"response":"sometimes","deliveryToken":"x"}']) {
+      db.prepare("UPDATE local_calendar_invitations SET data = json_set(data, '$.unsentBeforeChange', json(?))").run(damaged);
+      expect(lookup()).toMatchObject({ response: 'needs-action' }); expect(lookup()).not.toHaveProperty('unsentBeforeChange');
+    }
+  });
+
+  // Breaks: a meeting the user declined reads as cancelled by its organizer, or a cancelled one as declined.
+  it('tells a cancelled meeting from a declined one', () => {
+    ingest(); answer('declined');
+    expect(calendar.getEvent(lookup()!.eventId!)!.status).toBe('cancelled');
+    expect(source()).toMatchObject({ response: 'declined' }); expect(source()).not.toHaveProperty('cancelled');
+    ingest('cancel', ics({ method: 'CANCEL', sequence: 1, times: [] }));
+    expect(source()).toMatchObject({ response: 'declined', cancelled: true });
+  });
+
+  // The same for one meeting of a series that was sent to the user on its own.
+  it('knows a single meeting that was cancelled', () => {
+    const one = (options: Parameters<typeof ics>[0] = {}) => ics({ ...options, extra: ['RECURRENCE-ID:20260105T100000Z'] });
+    ingest('one', one()); expect(source()).not.toHaveProperty('cancelled');
+    ingest('gone', one({ method: 'CANCEL', sequence: 1 }));
+    expect(calendar.snapshot(range).occurrences[0]!.event.status).toBe('cancelled');
+    expect(source()).toMatchObject({ cancelled: true });
+  });
+
+  // Breaks: a whole series reads as cancelled because one meeting of it was.
+  it('does not call a series cancelled for one meeting', () => {
+    ingest('series', ics({ extra: ['RRULE:FREQ=DAILY;COUNT=3'] }));
+    ingest('gone', ics({ method: 'CANCEL', sequence: 1, times: ['DTSTART:20260106T100000Z', 'DTEND:20260106T110000Z'], extra: ['RECURRENCE-ID:20260106T100000Z'] }));
+    expect(calendar.snapshot(range).occurrences).toHaveLength(2);
+    expect(source()).not.toHaveProperty('cancelled');
+  });
+});
 
 describe('send-time RSVP revision guard', () => {
   function guard() {
     const added = ingest();
-    return { accountId: 'account-1', accountEmail: 'me@example.com', invitationId: added.invitation.id, sequence: added.invitation.sequence, dtstampMs: added.invitation.dtstampMs, organizer: 'organizer@example.com', deliveryToken: invitations.reserveResponseDelivery({ invitationId: added.invitation.id, versionToken: added.invitation.versionToken }) };
+    return { accountId: 'account-1', accountEmail: 'me@example.com', invitationId: added.invitation.id, sequence: added.invitation.sequence, dtstampMs: added.invitation.dtstampMs, organizer: 'organizer@example.com', deliveryToken: invitations.reserveResponseDelivery({ invitationId: added.invitation.id, versionToken: added.invitation.versionToken, response: 'accepted' }) };
   }
 
   it('permits the current invitation before and after its local response is queued', () => {

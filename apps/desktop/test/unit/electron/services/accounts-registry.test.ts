@@ -78,11 +78,15 @@ import {
   markAccountRemoved,
   getRegistryActiveAccountId,
   listRegistryAccounts,
+  readAccountAliases,
   readOwnAddresses,
   readOwnAddressNames,
   readRegistryAccounts,
+  readSenderName,
+  forgetRekeyedAliases,
   registerRekeyedAccount,
   registryAccountEmail,
+  savedImapServer,
   rekeySourceAccount,
   removeRegistryAccount,
   resolveAccountEmail,
@@ -856,6 +860,145 @@ describe('readOwnAddresses / readOwnAddressNames', () => {
   });
 });
 
+// What breaks if this block fails: main does not know the user's send-as
+// addresses, so mail may name them, the AI takes the user's own message for a
+// stranger's, and an address of a removed account stays "theirs".
+describe('send-as aliases', () => {
+  const save = (over: Partial<RegistryAccount> = {}) => upsertRegistryAccounts([account(over)], unproven);
+  const fields = (id = 'acct-a') => dbState.meta.get(`send_as_aliases:${id}`);
+
+  beforeEach(() => upsertRegistryAccount(account()));
+
+  it('are kept from the window\'s list, without the account\'s own address, bad ones or repeats', () => {
+    expect(readAccountAliases('acct-a')).toEqual([]);
+    save({ identities: ['a@example.com', ' Sales@Example.com ', 'sales@example.com', 'not an address', 7 as never, 'hr@example.com'] });
+    expect(readAccountAliases('acct-a')).toEqual(['Sales@Example.com', 'hr@example.com']);
+  });
+
+  it('follow a removed alias, and are left alone by a list that does not carry them', () => {
+    save({ identities: ['sales@example.com', 'hr@example.com'] });
+    save({ identities: undefined });
+    expect(readAccountAliases('acct-a')).toHaveLength(2);
+    save({ identities: ['a@example.com', 'hr@example.com'] });
+    expect(readAccountAliases('acct-a')).toEqual(['hr@example.com']);
+    save({ identities: ['a@example.com'] });
+    expect(fields()).toBeUndefined();
+  });
+
+  // Breaks: a window that lost its copy, and added the account again, clears the
+  // name recipients see. Clearing it on purpose still works.
+  it('and the name survive a list that says nothing about them; an empty name clears it', () => {
+    save({ name: 'Asha' });
+    save({ name: undefined, color: '#123456' });
+    expect(listRegistryAccounts()[0]).toMatchObject({ name: 'Asha', color: '#123456' });
+    save({ name: '' });
+    expect(listRegistryAccounts()[0]!.name).toBeUndefined();
+  });
+
+  it('count as the user\'s own addresses, each account\'s of its own', () => {
+    upsertRegistryAccount(account({ id: 'acct-b', email: 'b@example.com', imapConfig: null }));
+    save({ identities: ['Sales@Example.com'] });
+    expect([...readOwnAddresses()]).toEqual(['a@example.com', 'sales@example.com', 'b@example.com']);
+    expect(readAccountAliases('acct-b')).toEqual([]);
+  });
+
+  // Unreadable is not "has none": mail must not name an address on a guess, and
+  // nothing may be written over what could not be read.
+  it('THROW when they cannot be read or stored, and nothing is overwritten', () => {
+    save({ identities: ['sales@example.com'] });
+    dbState.fail.add('meta-read');
+    expect(() => readAccountAliases('acct-a')).toThrow();
+    expect(() => readOwnAddresses()).toThrow();
+    expect(() => save({ identities: ['a@example.com'] })).toThrow();
+    dbState.fail.clear();
+    dbState.fail.add('meta-write');
+    expect(() => save({ identities: ['hr@example.com'] })).toThrow();
+    dbState.fail.clear();
+    expect(readAccountAliases('acct-a')).toEqual(['sales@example.com']);
+  });
+
+  it.each(['{broken', '{"a":1}', 'null'])('read as none when the stored value is %s, which the next list replaces', (value) => {
+    dbState.meta.set('send_as_aliases:acct-a', value);
+    expect(readAccountAliases('acct-a')).toEqual([]);
+    save({ identities: ['sales@example.com'] });
+    expect(readAccountAliases('acct-a')).toEqual(['sales@example.com']);
+  });
+
+  it('are gone once the account is removed, and no late list brings them back', () => {
+    save({ identities: ['sales@example.com'] });
+    markAccountRemoved('acct-a');
+    removeRegistryAccount('acct-a');
+    save({ identities: ['sales@example.com'] });
+    expect(fields()).toBeUndefined();
+    expect([...readOwnAddresses()]).toEqual([]);
+  });
+
+  it('go along with an id change, joined with those the new id had', () => {
+    const source = account({ identities: ['sales@example.com'] });
+    const newId = accountIdFor('a@example.com', 'imap.example.com');
+    upsertRegistryAccounts([source], unproven);
+    upsertRegistryAccount(account({ id: newId }));
+    dbState.meta.set(`send_as_aliases:${newId}`, '["hr@example.com"]');
+    registerRekeyedAccount(source, newId);
+    expect(readAccountAliases(newId)).toEqual(['hr@example.com', 'sales@example.com']);
+    // Kept until the mail has moved: a change that fails leaves the old id the account.
+    expect(readAccountAliases(source.id)).toEqual(['sales@example.com']);
+    forgetRekeyedAliases(source.id);
+    expect(fields()).toBeUndefined();
+    expect(readAccountAliases(newId)).toEqual(['hr@example.com', 'sales@example.com']);
+  });
+
+  // Breaks: an id change that is already done is reported as failed, and the
+  // window goes back to an id with no mail.
+  it('forgetting those of a former id never throws', () => {
+    save({ identities: ['sales@example.com'] });
+    dbState.fail.add('meta-write');
+    expect(() => forgetRekeyedAliases('acct-a')).not.toThrow();
+    dbState.fail.delete('meta-write');
+    expect(readAccountAliases('acct-a')).toEqual(['sales@example.com']);
+  });
+
+  // An address no account can send as must never look configured.
+  it('have none for an id that is not one', () => {
+    expect(readAccountAliases('')).toEqual([]);
+    expect(readAccountAliases('acct-unknown')).toEqual([]);
+  });
+});
+
+// What breaks if this block fails: the wrong name (another mailbox's, or a
+// person's on a shared address) goes out beside the address.
+describe('readSenderName', () => {
+  beforeEach(() => { dbState.settings.set('sarvinbox-settings', JSON.stringify({ profileName: 'Asha Rao' })); });
+
+  it('is the sending account\'s own name, also on its aliases', () => {
+    upsertRegistryAccount(account({ name: 'Asha at Work' }));
+    upsertRegistryAccount(account({ id: 'acct-b', name: 'Asha at Home' })); // the same address on another server
+    expect(readSenderName('acct-b', 'a@example.com')).toBe('Asha at Home');
+    expect(readSenderName('acct-a', 'support@example.com')).toBe('Asha at Work');
+  });
+
+  it('is the Full Name on a personal address, and none on a shared one', () => {
+    upsertRegistryAccount(account());
+    expect(readSenderName('acct-a', 'a@example.com')).toBe('Asha Rao');
+    expect(readSenderName('acct-a', 'support@example.com')).toBeNull();
+  });
+
+  it('asks every own address when the account is not known, and never names a stranger\'s', () => {
+    upsertRegistryAccount(account({ name: 'Asha' }));
+    expect(readSenderName(null, ' A@Example.com ')).toBe('Asha');
+    expect(readSenderName(null, 'boss@bank.example')).toBeNull();
+  });
+
+  it('THROWS when the accounts or the settings cannot be read', () => {
+    upsertRegistryAccount(account());
+    dbState.fail.add('settings');
+    expect(() => readSenderName('acct-a', 'a@example.com')).toThrow();
+    dbState.fail.clear();
+    dbState.fail.add('select');
+    expect(() => readSenderName('acct-a', 'a@example.com')).toThrow();
+  });
+});
+
 describe('resolveAccountIdentity', () => {
   it('prefers the account that OWNS this storage', () => {
     upsertRegistryAccount(account({ id: 'acct-a', email: 'a@Example.com', name: 'A' }));
@@ -866,7 +1009,27 @@ describe('resolveAccountIdentity', () => {
       email: 'b@Example.com',
       name: 'B',
       aliases: ['a@example.com', 'b@example.com'],
+      sendAs: [],
     });
+  });
+
+  // The AI, the "from yourself" checks and image trust ask who the user is here.
+  // Without the send-as addresses an AI reply went to the user's own alias.
+  it('knows the send-as aliases of every account, each address once', () => {
+    const a = own('a@example.com', 'imap.x.com', { identities: ['a@example.com', 'Sales@Example.com', 'b@example.com'] });
+    const b = own('b@example.com', 'imap.x.com', { identities: ['b@example.com', 'help@example.com'] });
+    upsertRegistryAccounts([a, b], proven);
+    const storage = {};
+    h.storageIds.set(storage, b.id);
+    expect(resolveAccountIdentity(storage)).toMatchObject({
+      email: 'b@example.com',
+      aliases: ['a@example.com', 'b@example.com', 'sales@example.com', 'help@example.com'],
+      // Its own alone: mail to another account's alias is not written to this one.
+      sendAs: ['help@example.com'],
+    });
+    // Unreadable: the account itself is still known, or no mail would be sorted at all.
+    dbState.fail.add('meta-read');
+    expect(resolveAccountIdentity(storage)).toMatchObject({ email: 'b@example.com', aliases: ['a@example.com', 'b@example.com'], sendAs: null });
   });
 
   it('falls back to the ACTIVE account when the storage maps to nothing', () => {
@@ -903,7 +1066,7 @@ describe('resolveAccountIdentity', () => {
     // The blank-email row is filtered out of the alias list, leaving only the
     // resolved account's own (lowercased) address.
     expect(resolveAccountIdentity()).toEqual({
-      email: 'Solo@X.com', name: '', aliases: ['solo@x.com'],
+      email: 'Solo@X.com', name: '', aliases: ['solo@x.com'], sendAs: [],
     });
   });
 
@@ -977,6 +1140,21 @@ describe('registryAccountEmail (strict: this account id, nothing else)', () => {
     upsertRegistryAccount(account({ id: 'acct-a', email: 'a@gmail.com' }));
     dbState.fail.add('select');
     expect(registryAccountEmail('acct-a')).toBe('');
+  });
+});
+
+// Decides, before the first connection, whether a category chosen by hand stays here or
+// waits for the server. Breaks: another account's server, or none, is taken for this one's.
+describe('savedImapServer (this account id, nothing else)', () => {
+  it('is the server the account was saved with, and null when that is not known', () => {
+    upsertRegistryAccount(account({ id: 'acct-a', imapConfig: { host: 'imap.example.com', authMethod: 'oauth2', username: 'a@example.com' } }));
+    upsertRegistryAccount(account({ id: 'acct-b', email: 'b@example.com', imapConfig: { host: 'mail.example.com' } }));
+    upsertRegistryAccount(account({ id: 'acct-c', email: 'c@example.com', imapConfig: null }));
+    expect(savedImapServer('acct-a')).toEqual({ host: 'imap.example.com', authMethod: 'oauth2' });
+    expect(savedImapServer('acct-b')).toEqual({ host: 'mail.example.com' });
+    for (const unknown of ['acct-c', 'acct-gone', '', null, undefined]) expect(savedImapServer(unknown)).toBeNull();
+    dbState.fail.add('select');
+    expect(savedImapServer('acct-a')).toBeNull();
   });
 });
 

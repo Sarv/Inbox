@@ -38,10 +38,20 @@ describe('AI feature toggles', () => {
       { id: 'auto-chat-extract', enabled: false },
     ]);
     expect(isConversationModeEnabled()).toBe(false);
-    expect(isAutoChatViewEnabled()).toBe(true);
     expect(isAutoChatExtractEnabled()).toBe(false);
     store([{ id: 'auto-chat-view', enabled: false }]);
     expect(isAutoChatViewEnabled()).toBe(false);
+    expect(isAutoChatExtractEnabled()).toBe(true);
+  });
+
+  // Breaks: conversation mode is off, its two switches are not on the page any more, and
+  // conversations still open in the chat view and are still split by paid AI.
+  it('holds the two switches under conversation mode off with it, whatever they store', () => {
+    const under = [{ id: 'auto-chat-view', enabled: true }, { id: 'auto-chat-extract', enabled: true }];
+    store([{ id: 'conversation-mode', enabled: false }, ...under]);
+    expect([isAutoChatViewEnabled(), isAutoChatExtractEnabled(), isBackgroundSplitEnabled()]).toEqual([false, false, false]);
+    store([{ id: 'conversation-mode', enabled: true }, ...under]);
+    expect([isAutoChatViewEnabled(), isAutoChatExtractEnabled(), isBackgroundSplitEnabled()]).toEqual([true, true, true]);
   });
 });
 

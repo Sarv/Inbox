@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { AntivirusTab } from '../../../../../src/components/security/AntivirusTab';
 import type { AttachmentScannerSummary, ScannerConnectionTest } from '../../../../../src/utils/attachment-scan-failures';
+import { dateAndTime } from '../../../../../src/utils/clock';
 import { cleanup, fire, render, settle, type Mounted } from '../../../../helpers/render';
 
 /**
@@ -163,6 +164,7 @@ it('shows the last failed scan in words, with its time and whether it can clear 
   await mount();
   const failure = mounted.find('[data-last-failure]');
   expect(failure?.getAttribute('data-last-failure')).toBe('sign-in-rejected');
-  expect(failure?.textContent).toContain(`Last failed scan, ${new Date(at).toLocaleString()}:`);
+  // On the clock the computer is set to, without seconds (LT-121).
+  expect(failure?.textContent).toContain(`Last failed scan, ${dateAndTime(at)}:`);
   expect(failure?.textContent).toContain('This needs your attention');
 });

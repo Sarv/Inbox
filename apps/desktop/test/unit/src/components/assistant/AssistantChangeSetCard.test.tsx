@@ -59,6 +59,17 @@ describe('Inbox Agent change set card', () => {
     expect(mount().view.container.textContent).not.toContain('Also');
   });
 
+  // Breaks: a spam report that was undone, cancelled or never approved still says it sends
+  // the senders' future mail to Spam.
+  it.each([
+    ['applied', {}, true], ['partial', {}, true],
+    ['undone', {}, false], ['cancelled', {}, false], ['expired', {}, false],
+    ['pending', { approveBy: NOW - 1 }, false],
+  ] as const)('says it only while it is true: %s %o', (status, over, shown) => {
+    const { view } = mount(set({ action: 'spam', standing: true, note: 'Also sends these senders\' future mail to Spam.', status, ...over }));
+    expect(view.container.textContent!.includes('future mail to Spam')).toBe(shown);
+  });
+
   // Breaks: Approve sends rows the user unticked, or misses one they ticked.
   it('approves exactly the rows the user selected', () => {
     const { view, props } = mount();

@@ -1,8 +1,8 @@
-import type { FetchLike } from '@sarvinbox/core';
+import { TimeoutError, type FetchLike } from '@sarvinbox/core';
 import { generateKeyPair, keyserverUrl, readAnyKey, wkdUrls } from '@sarvinbox/core/pgp';
 import { beforeAll, describe, expect, it } from 'vitest';
 
-import { MAX_KEY_BYTES, lookupPublicKey } from '../../../../electron/services/pgp-key-lookup';
+import { MAX_KEY_BYTES, isNoSuchHost, lookupPublicKey } from '../../../../electron/services/pgp-key-lookup';
 
 /**
  * Network key discovery. What this protects: mail encrypted to a key a
@@ -103,6 +103,32 @@ describe('lookupPublicKey', () => {
     });
   });
 
+  // Breaks (gaps-2): a key server that is overloaded or broken is remembered as
+  // "no key" for an hour, and the message goes out in the clear.
+  it.each([429, 500, 503])('reports failed when a server answers %i', async (status) => {
+    for (const url of [wkd().advanced, wkd().direct]) {
+      expect(await lookupPublicKey(EMAIL, { wkd: true, keyserver: false }, fakeFetch({ [url]: status }))).toEqual({ key: null, failed: true });
+    }
+  });
+
+  // Breaks: a recipient's own key host that is there but silent counts as "this
+  // domain has no key", because the main host answers "not found".
+  it.each([
+    ['our own limit', new TimeoutError('Timed out')], ["Chromium's", new Error('net::ERR_CONNECTION_TIMED_OUT')],
+  ])('reports failed when the advanced host gives no answer in time (%s)', async (_name, silence) => {
+    expect(await lookupPublicKey(EMAIL, { wkd: true, keyserver: false }, fakeFetch({ [wkd().advanced]: silence }))).toEqual({ key: null, failed: true });
+    // Found at the direct URL all the same: a key is a key.
+    expect(await lookupPublicKey(EMAIL, { wkd: true, keyserver: false }, fakeFetch({ [wkd().advanced]: silence, [wkd().direct]: aliceBinary })))
+      .toMatchObject({ failed: false, key: { fingerprint: aliceFingerprint } });
+  });
+
+  // Breaks: everyone writing to an ordinary domain, which has no such host, is
+  // asked about every message.
+  it.each(['net::ERR_NAME_NOT_RESOLVED', 'net::ERR_CONNECTION_REFUSED', 'net::ERR_CERT_COMMON_NAME_INVALID'])(
+    'is a plain "no key" when the advanced host is just not there (%s)', async (cause) => {
+      expect(await lookupPublicKey(EMAIL, { wkd: true, keyserver: false }, fakeFetch({ [wkd().advanced]: new Error(cause) }))).toEqual({ key: null, failed: false });
+    });
+
   // Breaks: a malformed address (no @) produced a request to a nonsense URL.
   it('asks nobody for an address without a domain, or with lookups off', async () => {
     const calls: string[] = [];
@@ -110,4 +136,33 @@ describe('lookupPublicKey', () => {
     expect(await lookupPublicKey(EMAIL, { wkd: false, keyserver: false }, fakeFetch({}, calls))).toEqual({ key: null, failed: false });
     expect(calls).toEqual([]);
   });
+
+  // Breaks (EXT-P8): a company without a web server for its mail domain counts as
+  // "cannot say", so "Keep waiting" waits for an answer that never comes.
+  it('reads a WKD host that does not exist, or turns the connection down, as no key', async () => {
+    const wkdOnly = { wkd: true, keyserver: false };
+    const asked: string[] = [];
+    const gone = async (host: string) => { asked.push(host); return true; };
+    const everywhere = (error: Error) => fakeFetch({ [wkd().advanced]: error, [wkd().direct]: error });
+
+    expect(await lookupPublicKey(EMAIL, wkdOnly, everywhere(new Error('net::ERR_NAME_NOT_RESOLVED')), gone)).toEqual({ key: null, failed: false });
+    expect(asked).toEqual(['openpgpkey.example.org', 'example.org']);
+    expect(await lookupPublicKey(EMAIL, wkdOnly, everywhere(new Error('net::ERR_CONNECTION_REFUSED')), async () => false)).toEqual({ key: null, failed: false });
+    expect(await lookupPublicKey(EMAIL, wkdOnly, everywhere(Object.assign(new Error('x'), { code: 'ECONNREFUSED' })), async () => false)).toEqual({ key: null, failed: false });
+  });
+
+  // Breaks: offline, or with DNS down, everybody "has no key" and automatic encryption sends in the clear.
+  it('still cannot say while DNS gives no answer, offline, or without the key server', async () => {
+    const unresolved = new Error('net::ERR_NAME_NOT_RESOLVED');
+    expect((await lookupPublicKey(EMAIL, { wkd: true, keyserver: false }, fakeFetch({ [wkd().direct]: unresolved }), async () => false)).failed).toBe(true);
+    expect((await lookupPublicKey(EMAIL, { wkd: true, keyserver: false }, fakeFetch({ [wkd().direct]: new Error('net::ERR_INTERNET_DISCONNECTED') }), async () => true)).failed).toBe(true);
+    expect((await lookupPublicKey(EMAIL, { wkd: false, keyserver: true }, fakeFetch({ [keyserverUrl(EMAIL)]: unresolved }), async () => true)).failed).toBe(true);
+  });
+});
+
+describe('isNoSuchHost', () => {
+  const answering = (code?: string) => async () => { if (code) throw Object.assign(new Error(code), { code }); return ['192.0.2.1']; };
+  // Breaks: a resolver that is down reads as "nobody lives there".
+  it.each([[undefined, false], ['ENOTFOUND', true], ['ENODATA', true], ['ETIMEOUT', false], ['ESERVFAIL', false], ['ECONNREFUSED', false]])(
+    'DNS says %s: %s', async (code, gone) => { expect(await isNoSuchHost('example.org', answering(code))).toBe(gone); });
 });

@@ -103,6 +103,11 @@ describe('describeInstallAction', () => {
     expect(describeInstallAction('update-available')).toEqual({ label: 'Update', disabled: false });
   });
 
+  // Regression: a copy missing one of its files is offered as "Update" to the version it is.
+  it('offers to install again when a file of the installed copy is missing', () => {
+    expect(describeInstallAction('update-available', undefined, true)).toEqual({ label: 'Install again', disabled: false });
+  });
+
   it('locks the button for something already installed', () => {
     expect(describeInstallAction('installed').disabled).toBe(true);
   });
@@ -425,6 +430,12 @@ describe('findAvailableUpdates', () => {
     ).toEqual([
       { id: 'otp-code', version: '1.1.0', permissions: ['email:read'], newPermissions: [] },
     ]);
+  });
+
+  // Regression: a copy that lost its panel page is announced as a new version.
+  it('tells a repair from an update', () => {
+    const found = findAvailableUpdates([{ id: 'otp-code', grantedPermissions: ['email:read'] }], [offer({ incomplete: true })]);
+    expect(found).toEqual([{ id: 'otp-code', version: '1.1.0', permissions: ['email:read'], newPermissions: [], repair: true }]);
   });
 
   // Regression: an update that quietly gained a permission must not install

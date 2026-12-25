@@ -1,5 +1,5 @@
 import type { DomainAgeLookup } from '@sarv-in/mailguard';
-import { ReputationStage, setSarvBaseUrl, type FolderRecord, type ItemReputation, type ReputationProvider, type ReputationResult } from '@sarvinbox/core';
+import { ReputationStage, accountLogLabel, getLogLevel, setLogLevel, setLogSink, setSarvBaseUrl, type EmailRecord, type FolderRecord, type ItemReputation, type ReputationProvider, type ReputationResult } from '@sarvinbox/core';
 import Database from 'better-sqlite3';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -8,6 +8,7 @@ const h = vi.hoisted(() => ({
   settingsUnreadable: false,
   runtimes: [] as unknown[],
   sent: [] as Array<{ c: string; p: unknown }>,
+  meta: new Map<string, string>(),
   coreDb: null as unknown,
   accounts: [] as Array<{ provider: string; email: string }>,
   fetchCalls: [] as Array<{ url: string; init: unknown }>,
@@ -15,11 +16,12 @@ const h = vi.hoisted(() => ({
   /** When set, the fake Sarv fetch waits on this before answering. */
   fetchGate: null as Promise<void> | null,
   /** RDAP answers by URL for the domain-age wiring. IANA's bootstrap defaults to an empty registry: every TLD unsupported, nothing scored. */
-  rdap: {} as Record<string, { status: number; body: string }>,
+  rdap: {} as Record<string, { status: number; body: string; throws?: string }>,
 }));
 vi.mock('../../../../electron/shared', () => ({
   getAllAccountRuntimes: () => h.runtimes,
   getMainWindow: () => ({ isDestroyed: () => false, webContents: { send: (c: string, p: unknown) => h.sent.push({ c, p }) } }),
+  sendToWindow: (c: string, p: unknown) => { h.sent.push({ c, p }); return true; },
 }));
 vi.mock('../../../../electron/services/core-db', () => ({
   getCoreDb: () => { if (!h.coreDb) throw new Error('the core DB is not opened in tests'); return h.coreDb; },
@@ -27,12 +29,15 @@ vi.mock('../../../../electron/services/core-db', () => ({
     if (h.settingsUnreadable) throw new Error('file is not a database');
     return h.settings.get(key) ?? null;
   },
+  readMeta: (key: string) => h.meta.get(key) ?? null,
+  writeMeta: (key: string, value: string) => { h.meta.set(key, value); },
 }));
 vi.mock('../../../../electron/services/net-fetch', () => ({
   chromiumFetch: async (url: string, init: unknown) => {
     h.fetchCalls.push({ url, init });
     if (h.fetchGate) await h.fetchGate;
     const rdap = h.rdap[url] ?? (url === 'https://data.iana.org/rdap/dns.json' ? { status: 200, body: '{"services":[]}' } : undefined);
+    if (rdap?.throws) throw new Error(rdap.throws);
     if (rdap) {
       const bytes = new TextEncoder().encode(rdap.body);
       return {
@@ -62,6 +67,8 @@ vi.mock('node:dns', () => ({
   },
 }));
 
+import { captureLogs } from '../../../../../../packages/core/src/test-support/log-capture';
+import { isSettled, settle } from '../../../../electron/services/late-spam-filing';
 import {
   DEFAULT_REPUTATION_SETTINGS,
   ReputationCache,
@@ -79,6 +86,7 @@ import {
   DOMAIN_AGE_CACHE_ERROR_TTL_S,
   DOMAIN_AGE_CACHE_TTL_S,
   ageSourceForSettings,
+  getDomainAgeCache,
   resetRdapBootstrapCache,
   type AgeSource,
   getSpamReputationState,
@@ -134,6 +142,13 @@ function fakeStorage(rows: Row[], withSpamFolder = true, bodyRows: BodyRow[] = [
   const linkStamped: Array<{ id: string; spamScore: number; spamReasons: string; at: number }> = [];
   const updates: Array<{ id: string; tags?: string; folderId?: string }> = [];
   const storage: ReputationStorage = {
+    // Filing what a body made spam has its own tests (late-spam-filing.test.ts).
+    getEmail: async (id) => {
+      const found = [...pending.values(), ...pendingBodies.values()].find((r) => r.id === id);
+      return found ? ({ ...found, messageId: `<${id}@sender.example>` } as unknown as EmailRecord) : null;
+    },
+    isTrustedSender: async () => false,
+    recalculateFolderCounts: async () => {},
     getEmailsPendingReputation: (limit) => [...pending.values()].slice(0, limit),
     countEmailsPendingReputation: () => pending.size,
     applyReputationBatch: (batch, at) => { let n = 0; for (const b of batch) { if (pending.delete(b.id)) { stamped.push({ ...b, at }); n++; } } return n; },
@@ -184,7 +199,7 @@ const store = (settings: Partial<ReputationSettings>): void => {
 beforeEach(() => {
   resetReputationForTests();
   h.settings.clear(); h.settingsUnreadable = false; h.runtimes = []; h.sent = []; h.accounts = []; h.fetchCalls = []; h.dnsQueries = [];
-  h.fetchGate = null; h.rdap = {}; h.coreDb = new Database(':memory:');
+  h.meta.clear(); h.fetchGate = null; h.rdap = {}; h.coreDb = new Database(':memory:');
   resetRdapBootstrapCache();
 });
 afterEach(() => { vi.restoreAllMocks(); });
@@ -249,7 +264,7 @@ describe('runReputationPass — the sender stage', () => {
     const s = await runReputationPass(deps([t], brandNew().source, engine));
     expect(s).toMatchObject({ judged: 1, scored: 1, filed: 1 });
     expect(t.updates).toEqual([{ id: 'a', tags: '|spam|Spam|', folderId: 'f-spam' }]);
-    expect(engine.moveToSpam).toHaveBeenCalledWith('INBOX', 42, 'a'); // CHANGED: + the row's id (re-filed before the move; how the queue knows the message)
+    expect(engine.moveToSpam).toHaveBeenCalledWith('INBOX', 42, 'a', { file: expect.any(Function) }); // CHANGED: + the row's id (re-filed before the move; how the queue knows the message)
     const stamped = t.stamped[0];
     expect(stamped.spamScore).toBe(6);
     expect(JSON.parse(stamped.spamReasons).map((r: { id: string }) => r.id)).toEqual(['auth-failed', 'reputation-domain-new']);
@@ -273,6 +288,17 @@ describe('runReputationPass — the sender stage', () => {
     expect(t.updates).toEqual([]);
     expect(engine.moveToSpam).not.toHaveBeenCalled();
     expect(t.stamped[0].spamScore).toBe(8);
+  });
+
+  // Breaks: a mail the user has deleted goes from Trash to Spam, here and on the server, once its domain is judged (LT-057).
+  it('leaves mail in Trash where it is', async () => {
+    const t = fakeStorage([row({ id: 'a', spamScore: 3, tags: '|Papierkorb|', folderId: 'f-bin', folderPath: 'Papierkorb' })]);
+    t.storage.getFolders = async () => [...folders, { ...folders[0], id: 'f-bin', name: 'Papierkorb', path: 'Papierkorb', specialUse: '\\Trash' }];
+    const engine = { moveToSpam: mover() };
+    const s = await runReputationPass(deps([t], brandNew().source, engine));
+    expect(s.filed).toBe(0);
+    expect(t.updates).toEqual([]);
+    expect(engine.moveToSpam).not.toHaveBeenCalled();
   });
 
   // With registration dates off there is nothing to judge a sender row by:
@@ -328,7 +354,7 @@ describe('runReputationPass — the body stage (link domains)', () => {
     expect(t.linkStamped[0].spamScore).toBe(5);
     expect(JSON.parse(t.linkStamped[0].spamReasons)).toEqual([{ id: 'reputation-link-listed', points: 5, detail: expect.stringContaining('evil.example') }]);
     expect(t.updates).toEqual([{ id: 'a', tags: '|spam|Spam|', folderId: 'f-spam' }]);
-    expect(engine.moveToSpam).toHaveBeenCalledWith('INBOX', 9, 'a'); // CHANGED: + the row's id (re-filed before the move; how the queue knows the message)
+    expect(engine.moveToSpam).toHaveBeenCalledWith('INBOX', 9, 'a', { file: expect.any(Function) }); // CHANGED: + the row's id (re-filed before the move; how the queue knows the message)
   });
 
   it("does not look up the sender's own domain among the links, and stamps a link-free body without asking", async () => {
@@ -477,6 +503,30 @@ describe('the scheduler', () => {
 });
 
 describe('edges', () => {
+  // Regression: every pass over a locked mailbox wrote the user's address (an account id
+  // spells it out) and the database's own words into app.log, which goes into bug reports.
+  it('names an account that cannot be read or stamped by its label, and the failure by its kind', async () => {
+    const accountId = 'acct-sentinel.person-example.com--imap.example.com';
+    const fails = () => { throw Object.assign(new Error('SENTINEL text of the row'), { code: 'SQLITE_BUSY' }); };
+    const unreadable: ReputationStorage = { ...fakeStorage([]).storage, getEmailsPendingReputation: fails, getEmailsPendingLinkReputation: fails };
+    const unwritable: ReputationStorage = {
+      ...fakeStorage([row({ id: 'a' })], true, [bodyRow({ id: 'b' })]).storage, applyReputationBatch: fails, applyLinkReputationBatch: fails,
+    };
+    const logs = captureLogs({ setLogSink, setLogLevel, getLogLevel });
+    try {
+      await runReputationPass({
+        targets: () => [unreadable, unwritable].map((storage) => ({ storage, engine: null, label: accountId })),
+        links: () => null, age: () => sourceOf({}).source, now: () => T0,
+      });
+    } finally { logs.stop(); }
+    for (const what of ['could not list pending rows', 'stamping failed', 'could not list rows awaiting the body stage', 'stamping the body stage failed']) {
+      const [line] = logs.containing(what);
+      expect(line).toContain(accountLogLabel(accountId));
+      expect(line).toContain('SQLITE_BUSY');
+    }
+    expect([...logs.containing('sentinel'), ...logs.containing('SENTINEL')]).toEqual([]);
+  });
+
   it('a stamping failure is isolated to its account', async () => {
     const t = fakeStorage([row({ id: 'a' })]);
     t.storage.applyReputationBatch = () => { throw new Error('db locked'); };
@@ -486,14 +536,23 @@ describe('edges', () => {
     expect(s.judged).toBe(0);
   });
 
-  it('the scheduler treats a disconnected engine as no engine, and survives a window that is gone', async () => {
+  // Regression: judged while the account was offline, a message was moved to Spam here only.
+  // The next sync put it back in the Inbox, over the line already, and nothing filed it again.
+  it('the scheduler queues the server move of a disconnected account too, and has the list read again', async () => {
     vi.useFakeTimers();
     try {
       const t = fakeStorage([row({ id: 'a', spamScore: 4 })]);
-      h.runtimes = [['acct-1', { storage: t.storage, syncEngine: { isConnected: () => false, moveToSpam: vi.fn() } }]];
+      const moveToSpam = vi.fn(async () => undefined);
+      h.runtimes = [['acct-1', { storage: t.storage, syncEngine: { isConnected: () => false, moveToSpam } }]];
+      const nowSec = Math.floor(Date.now() / 1000);
+      getDomainAgeCache().set('sender.example', dated('sender.example', 0, { registered: nowSec }), nowSec);
       startSpamReputationScheduler();
       await vi.advanceTimersByTimeAsync(REPUTATION_FIRST_TICK_MS + 10);
       expect(getSpamReputationState().judged).toBeGreaterThan(0);
+      expect(moveToSpam).toHaveBeenCalledWith('INBOX', 1, 'a', { file: expect.any(Function) });
+      expect(h.sent).toContainEqual({ c: 'folders:updated', p: { accountId: 'acct-1', folderPath: 'INBOX' } });
+      // Remembered with what the body stage's filing files: taken back out of Spam, it stays out.
+      expect(isSettled('acct-1', { id: 'came-back', messageId: '<a@sender.example>' })).toBe(true);
     } finally {
       stopSpamReputationScheduler();
       vi.useRealTimers();
@@ -520,7 +579,7 @@ describe('more edges', () => {
     const s1 = await runReputationPass(deps(fakeStorage([], true, [bodyRow({ id: 'c', spamScore: 4 })]), stageOf(unknownNote)));
     expect(s1).toMatchObject({ linkJudged: 1, scored: 0, notes: ['URIBL refused the query'] });
 
-    const throwingProvider: ReputationProvider = { name: 'broken', lookup: async () => { throw new Error('ECONNRESET'); } };
+    const throwingProvider: ReputationProvider = { name: 'broken', lookup: async () => { throw Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET' }); } };
     const t = fakeStorage([], true, [bodyRow({ id: 'd', spamScore: 4 })]);
     const s2 = await runReputationPass(deps(t, stageOf(throwingProvider)));
     expect(s2).toMatchObject({ linkJudged: 1, scored: 0, notes: ['Lookup failed: ECONNRESET'] });
@@ -528,7 +587,7 @@ describe('more edges', () => {
 
     const throwingLookup: LinkLookup = { providerName: 'odd', lookup: async () => { throw new Error('boom'); } };
     const s3 = await runReputationPass(deps(fakeStorage([], true, [bodyRow({ id: 'e' })]), throwingLookup));
-    expect(s3).toMatchObject({ linkJudged: 1, notes: ['Lookup failed: boom'] });
+    expect(s3).toMatchObject({ linkJudged: 1, notes: ['Lookup failed: Error'] }); // changed deliberately (1.5.5, CASA 6.2.1): the class, never the message
 
     const t2 = fakeStorage([], true, [bodyRow({ id: 'f' })]);
     t2.storage.applyLinkReputationBatch = () => { throw new Error('db locked'); };
@@ -546,6 +605,31 @@ describe('more edges', () => {
     const s = await runReputationPass(deps(failing, null, brandNew().source));
     expect(s.filed).toBe(0);
     expect(failing.stamped).toHaveLength(1); // scored and stamped all the same
+  });
+
+  // Regression: mail the user moved out of Spam (or that was filed before and came back) went
+  // to Spam again as soon as a link in it was listed.
+  it('does not file what the user put into the Inbox, or what was filed before', async () => {
+    const t = fakeStorage([row({ id: 'kept', spamScore: 3 }), row({ id: 'new', spamScore: 3 })]);
+    settle('acct', [{ id: 'kept', messageId: '<kept@sender.example>' }]);
+    const s = await runReputationPass(deps(t, null, brandNew().source));
+    expect(t.updates.map((u) => u.id)).toEqual(['new']);
+    expect(s).toMatchObject({ filed: 1, scored: 2 });
+    expect(isSettled('acct', { id: 'other-row', messageId: '<new@sender.example>' })).toBe(true);
+  });
+
+  // Regression: the lookups take seconds; what the user did with the message in them (star,
+  // move, "Not spam", delete) was written over from the copy read before.
+  it('keeps what the user did while the lookups ran', async () => {
+    const ids = ['starred', 'moved', 'cleared', 'gone'];
+    const t = fakeStorage(ids.map((id) => row({ id, spamScore: 3 })));
+    const now: Record<string, Partial<EmailRecord>> = {
+      starred: { tags: '|INBOX|starred|' }, moved: { folderId: 'f-work', tags: '|Work|' }, cleared: { spamUserVerdict: 'ham' },
+    };
+    const read = t.storage.getEmail;
+    t.storage.getEmail = async (id) => (id === 'gone' ? null : { ...(await read(id))!, ...now[id] });
+    await runReputationPass(deps(t, null, brandNew().source));
+    expect(t.updates).toEqual([{ id: 'starred', tags: '|starred|spam|Spam|', folderId: 'f-spam' }]);
   });
 
   it('the scheduler skips a runtime whose storage predates the stage, logs notes, and does not re-arm after a stop mid-pass', async () => {
@@ -818,7 +902,7 @@ describe('domain age', () => {
     const t = fakeStorage([row({ id: 'a', fromAddress: 'x@boom.example', originIp: null }), row({ id: 'b', fromAddress: 'x@nordap.example', originIp: null })]);
     const { cache, source } = sourceOf({ 'boom.example': new Error('socket hang up') });
     const s = await runReputationPass(ageDeps([t], source));
-    expect(s).toMatchObject({ judged: 2, scored: 0, ageLookups: 2, notes: ['Domain age: socket hang up'] });
+    expect(s).toMatchObject({ judged: 2, scored: 0, ageLookups: 2, notes: ['Domain age: The RDAP lookup failed: Error'] }); // changed deliberately (1.5.5, CASA 6.2.1): never the message
     expect(cache.get('boom.example', T0)?.status).toBe('error');
     expect(cache.get('nordap.example', T0)?.status).toBe('unsupported');
   });
@@ -851,5 +935,62 @@ describe('domain age', () => {
     h.rdap['https://data.iana.org/rdap/dns.json'] = { status: 200, body: JSON.stringify({ services: [[['top'], ['https://rdap.zdnsgtld.com/top/']]] }) };
     h.rdap['https://rdap.zdnsgtld.com/top/domain/kuaiyudh.top'] = { status: 200, body: JSON.stringify({ events: [{ eventAction: 'registration', eventDate: '2026-09-17T23:11:55Z' }] }) };
     expect((await source.lookup('kuaiyudh.top')).status).toBe('ok');
+  });
+});
+
+/**
+ * CASA 6.2.1: the notes on Security -> Overview used to carry the caught error's
+ * text (the library's "The RDAP lookup failed: <message>", an unreadable date the
+ * registry sent, a throwing link lookup), and the same line went to app.log.
+ */
+describe('what a failed lookup tells the Security page', () => {
+  const SENTINEL = 'SENTINEL-10.9.8.7';
+  const TOP = 'https://rdap.zdnsgtld.com/top/';
+  afterEach(() => { stopSpamReputationScheduler(); vi.useRealTimers(); });
+
+  // Breaks: a host name, a registry's own text or an error message reaches the
+  // window, the stored cache row or the log; or a failure the library words
+  // itself (a busy registry, no network) is no longer told apart.
+  it('names each failure by a fixed sentence or a code: window, cache and log', async () => {
+    vi.useFakeTimers();
+    h.rdap['https://data.iana.org/rdap/dns.json'] = { status: 200, body: JSON.stringify({ services: [[['top'], [TOP]]] }) };
+    h.rdap[`${TOP}domain/boom.top`] = { status: 0, body: '', throws: `getaddrinfo ENOTFOUND ${SENTINEL}` };
+    h.rdap[`${TOP}domain/offline.top`] = { status: 0, body: '', throws: 'net::ERR_NAME_NOT_RESOLVED' };
+    h.rdap[`${TOP}domain/date.top`] = { status: 200, body: JSON.stringify({ events: [{ eventAction: 'registration', eventDate: SENTINEL }] }) };
+    h.rdap[`${TOP}domain/busy.top`] = { status: 429, body: SENTINEL };
+    h.rdap[`${TOP}domain/page.top`] = { status: 200, body: `<html>${SENTINEL}` };
+    const t = fakeStorage(['boom', 'offline', 'date', 'busy', 'page'].map((name) => row({ id: name, fromAddress: `x@${name}.top`, originIp: null })));
+    h.runtimes = [['acct-1', { storage: t.storage, syncEngine: null }]];
+    const logs = captureLogs({ setLogSink, setLogLevel, getLogLevel });
+    try {
+      startSpamReputationScheduler();
+      await vi.advanceTimersByTimeAsync(REPUTATION_FIRST_TICK_MS + 10);
+
+      expect([...getSpamReputationState().notes].sort()).toEqual([
+        'Domain age: The RDAP lookup failed: net::ERR_NAME_NOT_RESOLVED',
+        'Domain age: The RDAP lookup gave no usable answer',
+        'Domain age: The RDAP record is not JSON',
+        'Domain age: The RDAP server answered 429',
+      ]);
+      expect(JSON.stringify(h.sent)).not.toContain('SENTINEL');
+      const { cache } = ageSourceForSettings(DEFAULT_REPUTATION_SETTINGS)!;
+      const stored = ['boom.top', 'date.top'].map((domain) => cache.get(domain, Math.floor(Date.now() / 1000))?.detail);
+      expect(stored).toEqual(['The RDAP lookup gave no usable answer', 'The RDAP lookup gave no usable answer']);
+      expect(logs.containing('SENTINEL')).toEqual([]);
+      expect(logs.containing('Domain age: The RDAP server answered 429')).not.toEqual([]);
+    } finally { logs.stop(); }
+  });
+
+  // Breaks: a lookup that throws (rather than answering "error") puts its
+  // message in the notes. Its code still says what it was.
+  it('names a lookup that throws by its code, for links and for domain age', async () => {
+    const thrown = Object.assign(new Error(`connect ETIMEDOUT ${SENTINEL}`), { code: 'ETIMEDOUT' });
+    const t = fakeStorage([row({ id: 'a', fromAddress: 'x@boom.example', originIp: null })], true, [bodyRow({ id: 'b' })]);
+    const s = await runReputationPass({
+      targets: () => [{ storage: t.storage, engine: null, label: 'acct' }],
+      links: () => ({ providerName: 'odd', lookup: async () => { throw thrown; } }),
+      age: () => sourceOf({ 'boom.example': thrown }).source, now: () => T0,
+    });
+    expect(s.notes).toEqual(['Domain age: The RDAP lookup failed: ETIMEDOUT', 'Lookup failed: ETIMEDOUT']);
   });
 });

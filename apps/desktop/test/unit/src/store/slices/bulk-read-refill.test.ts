@@ -1,8 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { toldInNotices } from '../../../../helpers/action-notices';
+
 type Row = { id: string; accountId: string; threadId: string; date: number; tags: string };
 type BulkResponse = { success: boolean; data?: { processedIds: string[]; failedIds: string[] } };
-type ViewFilter = { isUnread?: boolean };
+type ViewFilter = { isUnread?: boolean; sections?: string[] };
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -37,7 +39,7 @@ async function loadReadStore(view: Record<string, any> = {}, initialRead = false
   const patchBackendTags = (id: string, tags: string) => {
     backend = backend.map((row) => row.id === id ? { ...row, tags } : row);
   };
-  const query = (section?: string, filter?: ViewFilter) => backend.filter((row) => {
+  const query = (section?: string, filter?: ViewFilter): Row[] => backend.filter((row) => {
     const read = isRead(row);
     if (typeof filter?.isUnread === 'boolean' && !read !== filter.isUnread) return false;
     if (section === 'unread') return !read;
@@ -45,7 +47,8 @@ async function loadReadStore(view: Record<string, any> = {}, initialRead = false
     if (section === 'important_unread') return row.tags.includes('|important|') && !read;
     if (section === 'important') return row.tags.includes('|important|');
     if (section === 'starred') return row.tags.includes('|starred|');
-    if (section === 'everything_else') return !(row.tags.includes('|important|') && !read) && !row.tags.includes('|starred|');
+    // The rest of the list: what no other section of this inbox takes.
+    if (section === 'everything_else') return !(filter?.sections ?? []).some((other) => other !== section && query(other).includes(row));
     return true;
   });
   const list = vi.fn(async (_folderId: string, limit: number, offset = 0) => ({ success: true, data: query().slice(offset, offset + limit) }));
@@ -59,8 +62,7 @@ async function loadReadStore(view: Record<string, any> = {}, initialRead = false
     changeBackendRead(selected, action === 'markRead');
     return { success: true, data: { processedIds: selected, failedIds: [] } };
   });
-  const alert = vi.fn();
-  (globalThis as any).window = { alert, electronAPI: { emails: { list, listBySection, sectionCounts, bulkAction } } };
+  (globalThis as any).window = { electronAPI: { emails: { list, listBySection, sectionCounts, bulkAction } } };
   const store = createStore<any>((set, get, api) => ({
     ...createEmailsSlice(set, get, api),
     ...createEmailActionsSlice(set, get, api),
@@ -74,12 +76,12 @@ async function loadReadStore(view: Record<string, any> = {}, initialRead = false
     ...view,
   }));
   const get = store.getState;
-  if (get().inboxType !== 'default' && !get().viewingSection) await get().loadAllSections('INBOX');
+  if (get().inboxType !== 'default' && !get().viewingSection) await get().loadAllSections();
   else await get().goToEmailPage(0);
   list.mockClear();
   listBySection.mockClear();
   sectionCounts.mockClear();
-  return { get, set: store.setState, original, bulkAction, list, listBySection, sectionCounts, changeBackendRead, patchBackendTags, alert };
+  return { get, set: store.setState, original, bulkAction, list, listBySection, sectionCounts, changeBackendRead, patchBackendTags, told: await toldInNotices() };
 }
 
 beforeEach(() => {
@@ -113,9 +115,9 @@ describe('bulkMarkRead refills read-sensitive views', () => {
   });
 
   it.each([
-    { inboxType: 'unread_first', source: 'unread', destination: 'read' },
-    { inboxType: 'priority_first', source: 'important_unread', destination: 'everything_else' },
-  ])('reloads source and destination preview buckets in $inboxType', async ({ inboxType, source, destination }) => {
+    { inboxType: 'unread_first', source: 'unread' },
+    { inboxType: 'priority_first', source: 'important_unread' },
+  ])('reloads source and destination preview buckets in $inboxType', async ({ inboxType, source }) => {
     const { get, original, listBySection } = await loadReadStore({
       inboxType,
       inboxSections: [
@@ -132,8 +134,9 @@ describe('bulkMarkRead refills read-sensitive views', () => {
       expect(ids(get().sectionData.source.emails)).toEqual(ids(original.slice(25, 50)));
       expect(ids(get().sectionData.destination.emails)).toEqual(ids(original.slice(0, 25)));
     });
-    expect(listBySection).toHaveBeenCalledWith(source, 25, 0, 'INBOX', undefined);
-    expect(listBySection).toHaveBeenCalledWith(destination, 25, 0, 'INBOX', undefined);
+    const sections = [source, 'everything_else'];
+    expect(listBySection).toHaveBeenCalledWith(source, 25, 0, 'INBOX', { sections });
+    expect(listBySection).toHaveBeenCalledWith('everything_else', 25, 0, 'INBOX', { sections });
     expect(get().sectionData.source.total).toBe(35);
     expect(get().sectionData.destination.total).toBe(33);
     expect(get().sectionData.destination.emails.every(isRead)).toBe(true);
@@ -147,7 +150,7 @@ describe('bulkMarkRead refills read-sensitive views', () => {
         { id: 'destination', filter: 'everything_else', maxItems: 25 },
       ],
     });
-    await get().goToSectionPage('source', 'unread', 1, 'INBOX');
+    await get().goToSectionPage('source', 1);
     listBySection.mockClear();
 
     get().bulkMarkRead(ids(get().sectionData.source.emails), true);
@@ -159,8 +162,9 @@ describe('bulkMarkRead refills read-sensitive views', () => {
     expect(get().sectionData.source.page).toBe(1);
     expect(get().sectionData.source.total).toBe(35);
     expect(get().sectionData.destination.total).toBe(33);
-    expect(listBySection).toHaveBeenCalledWith('unread', 25, 25, 'INBOX', undefined);
-    expect(listBySection).toHaveBeenCalledWith('read', 25, 0, 'INBOX', undefined);
+    const sections = ['unread', 'everything_else'];
+    expect(listBySection).toHaveBeenCalledWith('unread', 25, 25, 'INBOX', { sections });
+    expect(listBySection).toHaveBeenCalledWith('everything_else', 25, 0, 'INBOX', { sections });
   });
 
   it('waits for an older page read before requesting the post-mutation unread page', async () => {
@@ -194,7 +198,7 @@ describe('bulkMarkRead refills read-sensitive views', () => {
   });
 
   it('rolls back only failed read bits while preserving concurrent star and category tags', async () => {
-    const { get, set, bulkAction, changeBackendRead, patchBackendTags, alert } = await loadReadStore();
+    const { get, set, bulkAction, changeBackendRead, patchBackendTags, told } = await loadReadStore();
     const response = deferred<BulkResponse>();
     bulkAction.mockReturnValueOnce(response.promise);
     get().bulkMarkRead(['e0', 'e1'], true);
@@ -206,7 +210,7 @@ describe('bulkMarkRead refills read-sensitive views', () => {
 
     response.resolve({ success: false, data: { processedIds: ['e0'], failedIds: ['e1'] } });
 
-    await vi.waitFor(() => expect(alert).toHaveBeenCalledWith('Could not mark as read 1 message. Check your connection and try again.'));
+    await vi.waitFor(() => expect(told).toHaveBeenCalledWith('Could not mark as read 1 message. Try again.'));
     expect(isRead(get().emails.find((row: Row) => row.id === 'e0'))).toBe(true);
     expect(get().emails.find((row: Row) => row.id === 'e1').tags).toBe('|INBOX|important|starred|finance|');
     expect(get().emails).toHaveLength(25);

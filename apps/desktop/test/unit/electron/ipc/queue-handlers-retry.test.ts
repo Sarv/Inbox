@@ -1,3 +1,4 @@
+import { ACTION_NOT_PLACED_MESSAGE, SEND_MAYBE_SENT_MESSAGE } from '@sarvinbox/core';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 // What breaks if this file fails:
@@ -14,7 +15,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 //     (the lists hand it out with each row), resolved strictly; none named is
 //     refused.
 
-type Row = { id: number; status: string; lastError?: string | null; smtpAccepted?: boolean };
+type Row = { id: number; status: string; lastError?: string | null; smtpAccepted?: boolean; createdAt?: number; payload?: Record<string, unknown> };
 
 const h = vi.hoisted(() => {
   /** One account's outbox: its rows, failed IMAP operations and drain. */
@@ -22,12 +23,18 @@ const h = vi.hoisted(() => {
     rows: new Map<number, Row>(),
     /** IMAP operations; `status` 'pending' is one re-armed (retried) and not failed any more. */
     ops: new Map<number, {
-      id: number; type: string; status?: 'failed' | 'pending';
-      lastError?: string; attemptedCommand?: string; serverResponse?: string;
+      id: number; type: string; status?: 'failed' | 'pending'; folderPath?: string; uid?: number; messageId?: string;
+      data?: Record<string, unknown> | null; lastError?: string; attemptedCommand?: string; serverResponse?: string;
     }>(),
+    folders: [] as Array<{ id: string; name: string; path: string; specialUse?: string }>,
+    emails: [] as Array<{ id: string; messageId: string; subject: string | null; fromName: string | null; fromAddress: string }>,
     drain: vi.fn(async () => ({ sent: 0, queued: 0, failed: 0 })),
     reset: vi.fn(),
     retryOp: vi.fn(async (_id: number) => true),
+    /** Retry all of this account's failed actions; how many there were. */
+    retryOps: vi.fn(async () => 0),
+    /** The account's own queue discards: the emails go back to how the server has them. */
+    discardOps: vi.fn(async (_id?: number): Promise<number> => 0),
     connected: true,
     /** False: this account has no SMTP client at all yet. */
     hasClient: true,
@@ -64,15 +71,15 @@ const storageOf = (id: string) => {
     },
     resetPendingSend: async (rowId: number) => { a.reset(rowId); const row = a.rows.get(rowId); if (row) row.status = 'pending'; },
     deletePendingSend: async (rowId: number) => { a.rows.delete(rowId); },
-    getFailedOperations: async () => [...a.ops.values()].filter((op) => op.status !== 'pending'),
-    deletePendingOperation: async (rowId: number) => { a.ops.delete(rowId); },
-    // As SQLite's: one statement, and only while the row is still failed.
-    deleteFailedOperation: async (rowId: number) => {
-      const op = a.ops.get(rowId);
-      if (!op || op.status === 'pending') return false;
-      a.ops.delete(rowId);
-      return true;
+    getFailedOperations: async () => { readable(); return [...a.ops.values()].filter((op) => op.status !== 'pending'); },
+    getPendingOperationCounts: async () => {
+      readable();
+      const pending = [...a.ops.values()].filter((op) => op.status === 'pending').length;
+      return { pending, failed: a.ops.size - pending };
     },
+    getFolders: async () => a.folders,
+    getRowIdentities: async ({ messageIds }: { messageIds: string[] }) => a.emails.filter((email) => messageIds.includes(email.messageId)),
+    getEmailTitles: async (ids: string[]) => a.emails.filter((email) => ids.includes(email.id)),
   });
   return storages.get(a) as any;
 };
@@ -85,7 +92,15 @@ const sendingConnected = (id: string | null) => {
   const a = id ? h.accounts.get(id) : undefined;
   return !!a && a.hasClient !== false && a.connected;
 };
-const queueOf = (id: string) => ({ isInitialized: () => true, processQueue: () => h.accounts.get(id)!.drain() });
+const queueOf = (id: string) => ({
+  isInitialized: () => true,
+  processQueue: () => h.accounts.get(id)!.drain(),
+  // As the send queue's: not a send that is being transmitted.
+  discard: async (rowId: number) => {
+    const { rows } = h.accounts.get(id)!;
+    return rows.get(rowId)?.status === 'executing' ? false : (rows.delete(rowId), true);
+  },
+});
 
 vi.mock('electron', () => ({
   ipcMain: { handle: (name: string, fn: (...a: unknown[]) => unknown) => h.handlers.set(name, fn) },
@@ -129,7 +144,7 @@ vi.mock('../../../../electron/services/account-target', async () => {
     requireAccountStorage: vi.fn(async (id: string) => strict(id)),
     resolveNamedOrActiveAccountTarget: vi.fn(async (id: string) => ({
       storage: strict(id),
-      syncEngine: { retryFailedOperation: (opId: number) => h.accounts.get(id)!.retryOp(opId) },
+      syncEngine: h.accounts.get(id)!.retryOps === null ? null : { discardFailedOperations: (opId?: number) => h.accounts.get(id)!.discardOps(opId), retryFailedOperation: (opId: number) => h.accounts.get(id)!.retryOp(opId), retryFailedOperations: () => h.accounts.get(id)!.retryOps() },
       accountId: id,
     })),
   };
@@ -143,7 +158,7 @@ vi.mock('../../../../electron/shared', () => ({
   getCurrentAccountId: () => h.current,
 }));
 
-import { ACTION_NOT_ACCEPTED_MESSAGE, failedActionText, registerQueueHandlers, RETRY_NOT_IN_OUTBOX_MESSAGE } from '../../../../electron/ipc/queue-handlers';
+import { ACTION_NOT_ACCEPTED_MESSAGE, DISCARD_TOO_LATE_MESSAGE, failedActionText, registerQueueHandlers, RETRY_NOT_IN_OUTBOX_MESSAGE } from '../../../../electron/ipc/queue-handlers';
 import { OUTBOX_ACCOUNT_REQUIRED_MESSAGE, OUTBOX_ACCOUNT_UNAVAILABLE_MESSAGE } from '../../../../electron/services/outbox-target';
 import { FAILURE_MESSAGES } from '../../../../electron/utils/ipc-failure';
 
@@ -215,6 +230,21 @@ describe('outbox:retry', () => {
     expect(acct('acct-1').rows.get(5)!.status).toBe('executing');
   });
 
+  // Breaks: the same for one the server has and has not confirmed yet.
+  it('never re-arms a send that waits for the server\'s word', async () => {
+    acct('acct-1').rows.set(5, { id: 5, status: 'handed_over' });
+    expect(await retry(5)).toMatchObject({ success: true, data: { outcome: 'queued' } });
+    expect(acct('acct-1').reset).not.toHaveBeenCalled();
+  });
+
+  // Breaks: the user cannot send it again at all, although only they can decide it.
+  it('sends one that may have been sent again when the user asks for that one', async () => {
+    acct('acct-1').rows.set(6, { id: 6, status: 'failed', lastError: SEND_MAYBE_SENT_MESSAGE });
+    acct('acct-1').drain.mockImplementationOnce(async () => { acct('acct-1').rows.delete(6); return { sent: 1, queued: 0, failed: 0 }; });
+    expect(await retry(6)).toMatchObject({ success: true, data: { outcome: 'sent' } });
+    expect(acct('acct-1').reset).toHaveBeenCalledWith(6);
+  });
+
   // Multi-account: a NON-active account's failed send is retried in, and
   // drained by, that account's own outbox — with its own connection state.
   it('retries the named account\'s row through that account\'s own queue', async () => {
@@ -268,7 +298,47 @@ describe('what the Failed actions list is told', () => {
     });
     expect(failedActionText({ lastError: SERVER_TEXT, serverResponse: `NO ${SERVER_TEXT} [ALERT]` })).toEqual({ lastError: ACTION_NOT_ACCEPTED_MESSAGE });
     expect(failedActionText({ lastError: 'x', serverResponse: 'NO [not an atom] y' })).toEqual({ lastError: ACTION_NOT_ACCEPTED_MESSAGE });
+    // The message was not found: the server refused nothing, and the Outbox says what happened.
+    expect(failedActionText({ lastError: ACTION_NOT_PLACED_MESSAGE, serverResponse: null })).toEqual({ lastError: ACTION_NOT_PLACED_MESSAGE });
     expect(failedActionText({ lastError: null, serverResponse: null })).toEqual({ lastError: null });
+  });
+});
+
+describe('which email a failed action is about', () => {
+  const FOLDERS = [
+    { id: 'f1', name: 'INBOX', path: 'INBOX' },
+    { id: 'f2', name: 'Bin', path: 'INBOX.Bin', specialUse: '\\Trash' },
+    { id: 'f3', name: 'Fairs', path: 'INBOX.Fairs' },
+  ];
+  const listed = async () => (await call('opqueue:failed')).data;
+
+  // Breaks (LT-060): THE regression. The Outbox says "moveToTrash in INBOX ·
+  // UID 4282 · 0 retries", and nobody can tell which email that is.
+  it('names its subject, its sender and the folders as the app does', async () => {
+    acct('acct-1').folders = FOLDERS;
+    acct('acct-1').emails = [
+      { id: 'e1', messageId: '<fair@x.example>', subject: 'Fair 3', fromName: 'Mia', fromAddress: 'mia@x.example' },
+      { id: 'e2', messageId: '<bare@x.example>', subject: null, fromName: null, fromAddress: 'leo@x.example' },
+    ];
+    acct('acct-1').ops.set(1, { id: 1, type: 'move', folderPath: 'INBOX', uid: 12, data: { destPath: 'INBOX.Fairs', emailIdsByUid: { 12: 'e1' } } });
+    // Only its Message-ID is on record, as other programs write it.
+    acct('acct-1').ops.set(2, { id: 2, type: 'moveToTrash', folderPath: 'INBOX', uid: 13, messageId: '<bare@x.example>', data: { destPath: 'INBOX.Bin' } });
+    expect(await listed()).toMatchObject([
+      { id: 1, subject: 'Fair 3', sender: 'Mia', folderName: 'Inbox', destinationName: 'Fairs' },
+      { id: 2, subject: '', sender: 'leo@x.example', folderName: 'Inbox', destinationName: 'Trash' },
+    ]);
+  });
+
+  // Breaks: an action on an email that is gone from this computer, or in a
+  // folder that is, empties the whole list or borrows another email's subject.
+  it('lists an action whose email or folder is not here any more, without a subject', async () => {
+    acct('acct-1').folders = FOLDERS;
+    acct('acct-1').ops.set(1, { id: 1, type: 'setLabel', folderPath: 'Old', uid: 9, messageId: '', data: { label: 'Club' } });
+    acct('acct-1').ops.set(2, { id: 2, type: 'markRead', folderPath: 'INBOX', uid: 9, data: null });
+    const [labelled, read] = await listed();
+    expect(labelled).toMatchObject({ folderName: 'Old', destinationName: 'Club' });
+    expect(read).not.toHaveProperty('destinationName');
+    for (const op of [labelled, read]) expect(op).not.toHaveProperty('subject');
   });
 });
 
@@ -350,42 +420,31 @@ describe('every Outbox row action names its account', () => {
     await call('opqueue:delete', 1, 'acct-1');
 
     expect(acct('acct-1').rows.has(1)).toBe(false);
-    expect(acct('acct-1').ops.has(1)).toBe(false);
+    expect(acct('acct-1').discardOps).toHaveBeenCalledWith(1);
     expect(acct('acct-2').rows.get(1)).toEqual({ id: 1, status: 'failed' });
-    expect(acct('acct-2').ops.has(1)).toBe(true);
+    expect(acct('acct-2').discardOps).not.toHaveBeenCalled();
     expect(acct('acct-2').retryOp).not.toHaveBeenCalled();
   });
 
-  // Breaks (g5, CASA 1.5.4): "Discard" on a failed action deleted the row
-  // whatever its state — a stale Outbox tab, or a Retry that re-armed it a
-  // moment before, removed a PENDING server change for good (the move, the
-  // delete, the flag never reached the server). Like opqueue:retryOne, it acts
-  // only on an action that is still failed; anything else is left alone and
-  // answered as "nothing discarded", so a second click is a harmless no-op.
-  it('opqueue:delete discards a failed action only, never a pending one, and is idempotent', async () => {
-    acct('acct-1').ops.set(1, { id: 1, type: 'move', status: 'failed' });
-    acct('acct-1').ops.set(2, { id: 2, type: 'flag', status: 'pending' });
-
-    expect(await call('opqueue:delete', 2, 'acct-1')).toEqual({ success: true, data: { deleted: 0 } });
-    expect(acct('acct-1').ops.has(2)).toBe(true);
-
+  // Changed on purpose (LT-026): the account's own queue discards the action, so
+  // the email goes back to how the server has it. That it touches a failed action
+  // only, never a pending one, and nothing twice, is tested where it is decided
+  // (discarded-actions.test.ts). Breaks: a second click is reported as a success
+  // that did something, or the row goes and the email stays as it was changed.
+  it('opqueue:delete lets the account\'s queue discard it, and says how many that were', async () => {
+    acct('acct-1').discardOps.mockResolvedValueOnce(1);
     expect(await call('opqueue:delete', 1, 'acct-1')).toEqual({ success: true, data: { deleted: 1 } });
-    expect(acct('acct-1').ops.has(1)).toBe(false);
-    // The re-run (a double click, a second window) finds nothing and says so.
     expect(await call('opqueue:delete', 1, 'acct-1')).toEqual({ success: true, data: { deleted: 0 } });
+    expect(acct('acct-1').discardOps.mock.calls).toEqual([[1], [1]]);
   });
 
   // Breaks (transient): a database that fails mid-discard is answered with its
   // text (a path, SQL), or throws at the renderer, instead of a fixed sentence.
-  it('opqueue:delete answers a storage failure with a fixed sentence', async () => {
-    acct('acct-1').ops.set(1, { id: 1, type: 'move', status: 'failed' });
-    const storage = (await import('../../../../electron/services/account-target')).requireAccountStorage as unknown as ReturnType<typeof vi.fn>;
-    storage.mockResolvedValueOnce({ deleteFailedOperation: async () => { throw new Error('SQLITE_BUSY SENTINEL /Users/someone/db'); } });
-
-    const res = await call('opqueue:delete', 1, 'acct-1');
-
-    expect(res).toEqual({ success: false, error: 'Could not discard this action.' });
-    expect(acct('acct-1').ops.has(1)).toBe(true);
+  it('opqueue:delete answers a storage failure with a fixed sentence, and a missing engine too', async () => {
+    acct('acct-1').discardOps.mockRejectedValueOnce(new Error('SQLITE_BUSY SENTINEL /Users/someone/db'));
+    expect(await call('opqueue:delete', 1, 'acct-1')).toEqual({ success: false, error: 'Could not discard this action.' });
+    (acct('acct-1') as { retryOps: unknown }).retryOps = null; // its engine is not there yet
+    expect(await call('opqueue:delete', 1, 'acct-1')).toEqual({ success: false, error: 'Sync engine not available' });
   });
 });
 
@@ -454,6 +513,19 @@ describe('the Outbox covers every open account', () => {
     expect(acct('acct-2').drain).toHaveBeenCalledTimes(1);
   });
 
+  // Breaks: Retry all, pressed for the mail that did not leave, sends people a second time
+  // what they may already have.
+  it('Retry all leaves what may have been sent alone, and says how many', async () => {
+    acct('acct-1').rows.set(1, { id: 1, status: 'failed', lastError: '550 no such user' });
+    acct('acct-1').rows.set(2, { id: 2, status: 'failed', lastError: SEND_MAYBE_SENT_MESSAGE });
+    acct('acct-2').rows.set(1, { id: 1, status: 'failed', lastError: SEND_MAYBE_SENT_MESSAGE });
+    acct('acct-2').connected = false; // nothing of it was re-armed, so that it cannot send matters to nobody
+    expect((await call('outbox:retryAll')).data).toMatchObject({ retried: 1, maybeSent: 2, connected: true });
+    expect(acct('acct-1').reset.mock.calls).toEqual([[1]]);
+    expect(acct('acct-2').reset).not.toHaveBeenCalled();
+    expect(acct('acct-2').rows.get(1)!.status).toBe('failed');
+  });
+
   // Transient: an account it re-armed that still cannot send makes the batch
   // "offline"; one with nothing to retry does not.
   it('Retry all reports offline only when an account it re-armed cannot send', async () => {
@@ -473,5 +545,121 @@ describe('the Outbox covers every open account', () => {
     expect(await call('outbox:discardAll')).toEqual({ success: true, data: { removed: 2 } });
     expect([...acct('acct-2').rows.keys()]).toEqual([2]);
     expect(acct('acct-1').rows.size).toBe(0);
+  });
+});
+
+// Breaks: THE regression. An email of another account that was
+// archived in All Inboxes, and that the server never took: the Outbox said "No
+// failed actions", no number appeared beside it, and Retry all did not reach it.
+describe('the failed actions cover every open account', () => {
+  const failedIn = (id: string, opId: number, status?: 'pending') => acct(id).ops.set(opId, { id: opId, type: 'move', ...(status && { status }) });
+
+  it('lists them, the active account\'s first, each naming its account', async () => {
+    failedIn('acct-2', 1);
+    failedIn('acct-1', 1);
+    failedIn('acct-2', 2, 'pending'); // still on its way: not a failed one
+    expect((await call('opqueue:failed')).data).toEqual([
+      expect.objectContaining({ id: 1, accountId: 'acct-1', otherAccount: false, accountEmail: '' }),
+      expect.objectContaining({ id: 1, accountId: 'acct-2', otherAccount: true, accountEmail: 'two@example.test' }),
+    ]);
+  });
+
+  it('counts them beside the Outbox, but none that is still on its way', async () => {
+    failedIn('acct-1', 1);
+    failedIn('acct-2', 1);
+    failedIn('acct-2', 2, 'pending');
+    acct('acct-2').rows.set(1, { id: 1, status: 'failed' });
+    expect(await call('outbox:counts')).toEqual({ success: true, data: { pending: 0, failed: 3 } });
+  });
+
+  // An account whose database cannot be read is left out; the active one's is an error, never "none".
+  it('leaves out another account it cannot read, and fails on the active one', async () => {
+    failedIn('acct-1', 1);
+    acct('acct-2').unreadable = true;
+    expect((await call('opqueue:failed')).data).toHaveLength(1);
+    acct('acct-1').unreadable = true;
+    expect(await call('opqueue:failed')).toEqual({ success: false, error: 'Could not load the actions that failed on the server.' });
+  });
+
+  it('"Retry all" reaches each account that has any, and tells the number', async () => {
+    const { notifyOutboxChanged } = await import('../../../../electron/services/outbox-service');
+    vi.mocked(notifyOutboxChanged).mockClear();
+    failedIn('acct-2', 1);
+    acct('acct-2').retryOps.mockResolvedValue(1);
+    expect(await call('opqueue:retry')).toEqual({ success: true, data: { retried: 1 } });
+    expect(acct('acct-1').retryOps).not.toHaveBeenCalled();
+    expect(notifyOutboxChanged).toHaveBeenCalled();
+  });
+
+  // Breaks: one account's failure keeps the others from being retried, or is reported as done.
+  it('"Retry all" tries every account and says when one could not be', async () => {
+    failedIn('acct-1', 1);
+    failedIn('acct-2', 1);
+    acct('acct-1').retryOps.mockRejectedValue(new Error('SENTINEL'));
+    expect(await call('opqueue:retry')).toEqual({ success: false, error: 'Could not retry the failed actions.' });
+    expect(acct('acct-2').retryOps).toHaveBeenCalledOnce();
+    (acct('acct-1') as { retryOps: unknown }).retryOps = null; // its engine is not there yet
+    expect(await call('opqueue:retry')).toEqual({ success: false, error: 'Could not retry the failed actions.' });
+  });
+
+  // Breaks: "Discard all" leaves another account's failed ones, or one account
+  // that cannot do it keeps the others from it or is reported as done.
+  it('"Discard all" reaches each account that has any, and says when one could not', async () => {
+    failedIn('acct-1', 1);
+    failedIn('acct-2', 1);
+    acct('acct-1').discardOps.mockResolvedValue(1);
+    acct('acct-2').discardOps.mockResolvedValue(2);
+    expect(await call('opqueue:discardAll')).toEqual({ success: true, data: { removed: 3 } });
+    expect(acct('acct-2').discardOps).toHaveBeenCalledWith(undefined);
+    acct('acct-1').discardOps.mockRejectedValue(new Error('SENTINEL'));
+    expect(await call('opqueue:discardAll')).toEqual({ success: false, error: 'Could not discard the failed actions.' });
+    expect(acct('acct-2').discardOps).toHaveBeenCalledTimes(2);
+  });
+
+  // Breaks: the number beside the Outbox stays for a minute after the last one is gone.
+  it.each([['opqueue:retryOne'], ['opqueue:delete']])('%s tells the number', async (channel) => {
+    const { notifyOutboxChanged } = await import('../../../../electron/services/outbox-service');
+    vi.mocked(notifyOutboxChanged).mockClear();
+    failedIn('acct-2', 1);
+    expect(await call(channel, 1, 'acct-2')).toMatchObject({ success: true });
+    expect(notifyOutboxChanged).toHaveBeenCalledOnce();
+  });
+});
+
+describe('a message in the Outbox, as it is', () => {
+  beforeEach(() => { h.accounts.clear(); h.accounts.set('acct-1', h.account()); h.current = 'acct-1'; });
+  const rows = () => h.accounts.get('acct-1')!.rows;
+  const list = async () => (await call('outbox:list')).data as Record<string, unknown>[];
+
+  // Breaks (W20): THE regression. Discard while the message is being sent
+  // answers that it will not go out, and it is delivered.
+  it('is not discarded while it is being sent, and the window is told', async () => {
+    rows().set(1, { id: 1, status: 'executing' });
+    expect(await call('outbox:delete', 1, 'acct-1')).toEqual({ success: false, sending: true, error: DISCARD_TOO_LATE_MESSAGE });
+    expect(rows().has(1)).toBe(true);
+    rows().get(1)!.status = 'failed';
+    expect(await call('outbox:delete', 1, 'acct-1')).toEqual({ success: true });
+    expect(rows().has(1)).toBe(false);
+  });
+
+  // Breaks (W29): a message to people in Cc and Bcc only shows no recipient at
+  // all; Retry gives a message a new time and moves it to the end.
+  it('is listed with everybody on it, at the time it was sent', async () => {
+    rows().set(1, { id: 1, status: 'pending', createdAt: 900, payload: { cc: ['c@x.example'], bcc: ['b@x.example'], queued: { at: 100 } } });
+    rows().set(2, { id: 2, status: 'pending', createdAt: 200, payload: { to: ['a@x.example', 'd@x.example'] } });
+    expect(await list()).toMatchObject([
+      { id: 1, to: '', cc: 'c@x.example', bcc: 'b@x.example', createdAt: 100 },
+      { id: 2, to: 'a@x.example, d@x.example', cc: '', bcc: '', createdAt: 200 },
+    ]);
+    expect((await call('outbox:get', 1, 'acct-1')).data).toMatchObject({ to: [], cc: ['c@x.example'], bcc: ['b@x.example'], createdAt: 100 });
+  });
+
+  // Breaks (W1): the message kept for one refused person looks unsent for
+  // everybody, and the user writes to all of them again.
+  it('names only those who did not get it', async () => {
+    const payload = { to: ['a@x.example'], cc: ['c@x.example'], bcc: ['gone@x.example'], queued: { at: 1, onlyTo: ['gone@x.example'] } };
+    rows().set(1, { id: 1, status: 'failed', payload });
+    expect(await list()).toMatchObject([{ to: 'gone@x.example', cc: '', bcc: '' }]);
+    expect((await call('outbox:get', 1, 'acct-1')).data).toMatchObject({ to: ['gone@x.example'], cc: [], bcc: [] });
   });
 });

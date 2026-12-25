@@ -78,6 +78,7 @@ vi.mock('../../../../electron/shared', () => {
     getAccountIdForStorage: (s: any) => h.accounts.find((a) => a.storage === s)?.id ?? null,
     getMainWindow: () => null,
     getSmtpClient: () => null,
+    getSystemSuspended: () => false,
     findStorageForEmail: (emailId: string, hint?: string) => {
       if (hint && holds(byId(hint), emailId)) return byId(hint);
       return h.accounts.find((a) => holds(a.storage, emailId))?.storage ?? null;
@@ -114,6 +115,8 @@ vi.mock('../../../../electron/services/accounts-registry', () => ({
   registryAccountEmail: () => 'me@example.test',
   resolveAccountEmail: () => 'me@example.test',
   resolveAccountIdentity: () => ({ email: 'me@example.test', name: 'Me' }),
+  // Another domain than the senders here: a colleague's mail is never changed by itself.
+  readOwnAddresses: () => new Set(['me@own.test']),
 }));
 // account-target loads for real (the agent handlers' per-account backfill goes
 // through openAccountStorages, which reads the faked shared runtimes); only its
@@ -310,6 +313,32 @@ describe('AI Assist off: new mail is not sent to the AI provider', () => {
   });
 });
 
+describe('closing the mail no sorting will ever pick up', () => {
+  // Breaks (LT-072): the first check of a large mailbox closes tens of thousands of rows in
+  // one statement, and every click that needs the main process waits half a second for it.
+  it('lets the rest of the app run in between', async () => {
+    seedMirror(established(true));
+    await launch();
+    const { storage } = h.accounts[0];
+    await storage.insertEmail({ ...mail('read', 'Read already'), tags: '|INBOX|read|' });
+    const columns = (storage.db.prepare('PRAGMA table_info(emails)').all() as Array<{ name: string }>).map(({ name }) => `"${name}"`);
+    const copies = columns.map((name) => (name === '"id"' || name === '"message_id"' ? `${name} || '-' || n` : name));
+    storage.db.exec(`WITH RECURSIVE copy(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM copy WHERE n < 1100)
+      INSERT INTO emails (${columns.join(', ')}) SELECT ${copies.join(', ')} FROM emails, copy WHERE id = 'read'`);
+    const left = () => storage.db.prepare("SELECT COUNT(*) FROM emails WHERE agent_status = 'pending'").pluck().get() as number;
+    expect(left()).toBe(1101);
+    const seen: number[] = [];
+    let watching = true;
+    const watch = () => { if (!watching) return; seen.push(left()); setImmediate(watch); };
+    setImmediate(watch);
+    await pollTick();
+    await until(() => left() === 0, 'every read mail to be closed');
+    watching = false;
+    expect(seen).toEqual(expect.arrayContaining([601, 101]));
+    expect(h.sent).toEqual([]);
+  });
+});
+
 describe('provider and manual classification avoids redundant AI', () => {
   // Regression: realtime events must honor provider Spam even when the polling SQL already excludes it.
   it('keeps provider Spam out of event categorization and still checks the next ordinary email', async () => {
@@ -328,8 +357,9 @@ describe('provider and manual classification avoids redundant AI', () => {
     expect(row('acct-a', spam.id).ai_categories).toBeNull();
   });
 
-  // Regression: the current model's own Spam verdict must finalize, without relabeling or notifying Junk.
-  it('finalizes ordinary mail newly classified as Spam by the current AI call', async () => {
+  // Regression: the model's own Spam verdict must finalize the email without filing it. The
+  // tag hid Inbox mail as spam on this device only; the opinion is now shown above the email.
+  it('keeps ordinary mail the current AI call thinks is Spam where it is, with the opinion recorded', async () => {
     seedMirror(established(true));
     const s = await launch();
     const storage = h.accounts[0].storage;
@@ -347,7 +377,8 @@ describe('provider and manual classification avoids redundant AI', () => {
       await deliver(s, 'acct-a', 'new-ai-spam', 'event');
       await until(() => done.mock.calls.some(([id]) => id === 'new-ai-spam'), 'the current Spam verdict to finalize');
       expect(wasSent('Subject of new-ai-spam')).toBe(true);
-      expect((await storage.getEmail('new-ai-spam')).tags).toContain('|spam|');
+      expect(storage.db.prepare('SELECT tags, ai_categories FROM emails WHERE id = ?').get('new-ai-spam'))
+        .toEqual({ tags: '|INBOX|', ai_categories: '|ai-spam-opinion|' });
     } finally { provider.mockRestore(); done.mockRestore(); }
   });
 
@@ -539,10 +570,11 @@ describe('provider and manual classification avoids redundant AI', () => {
   it('drains AI labels while retiring manual/provider mirrors and waiting for unknown native state', async () => {
     seedMirror(established(true));
     const s = await launch();
+    s.svc.setCategoryLabelConfig({ enabled: true, folderMode: 'copy' }); // off until the window says so
     const storage = h.accounts[0].storage;
     const apply = vi.fn(async (_path: string, _uid: number, _data: { categories: Array<{ slug: string }> }) => 'success');
     h.accounts[0].engine = { isConnected: () => true, operationQueue: {
-      applyCategoryLabels: apply, ensureCategoryLabelsExist: vi.fn(async () => 0), isGmailCapable: () => false,
+      applyCategoryLabels: apply, migrateOldCategoryLabels: vi.fn(async () => undefined), isGmailCapable: () => false,
     } };
     for (const id of ['manual-label', 'manual-important', 'provider-label', 'unknown-label', 'ai-label']) {
       await storage.insertEmail(mail(id, id));
@@ -742,26 +774,39 @@ describe('the poll’s per-email line (CASA L-7)', () => {
 });
 
 // CLAUDE.md, Logging: the owner's address is not log text. Breaks: the startup
-// line (`userEmail="<address>"`) or the post-sync backfill line (`Post-sync
-// userEmail: <address>`) writes it to app.log again, at INFO, on every launch.
+// line (`userEmail="<address>"`) or the line of the daily learning run (which
+// replaced the post-sync backfill) writes it to app.log again, at INFO.
 describe('the pipeline does not log the user\'s address', () => {
-  it('says only whether it is known, at startup and after the first sync', async () => {
+  it('says only whether it is known, at startup and when it learns from stored mail', async () => {
     seedMirror(established(true));
     let logs: ReturnType<typeof captureLogs> | null = null;
     try {
       await launch((core) => { logs = captureLogs(core, { level: 'trace' }); });
       const s = running!;
       await deliver(s, 'acct-a', 'a-learn', 'poll');
-      // The one-time learning pass (3 s) and the post-sync backfill check (10 s).
-      await vi.advanceTimersByTimeAsync(10_000);
+      // The learning run starts a minute after the pipeline, and rests in between.
+      await vi.advanceTimersByTimeAsync(70_000);
+      await until(() => logs!.containing('Learned from stored mail').length > 0, 'the learning run');
       const captured = logs!;
       expect(captured.containing('[Pipeline] Initialized')).toEqual([expect.stringContaining('userEmail=known')]);
-      expect(captured.containing("Post-sync: the account's address is known now")).toHaveLength(1);
       expect(captured.containing(ME)).toEqual([]);
       expect(captured.containing('@example.test')).toEqual([]);
     } finally {
       (logs as ReturnType<typeof captureLogs> | null)?.stop();
     }
+  });
+});
+
+// Breaks: an account that was added after the settings were read has no address
+// in the pipeline, so its drafts have no From until it reconnects.
+describe('the address the pipeline drafts as', () => {
+  it('is looked up when the settings did not have it, and otherwise kept', async () => {
+    seedMirror(established(false));
+    const { svc } = await launch();
+    svc.initializeUnifiedPipeline({ userEmail: 'other@example.test' });
+    expect(svc.getPipelineUserEmail()).toBe('other@example.test');
+    svc.initializeUnifiedPipeline({ userEmail: '' });
+    expect(svc.getPipelineUserEmail()).toBe(ME);
   });
 });
 
@@ -938,14 +983,15 @@ describe('sorting one email does not read the whole mailbox', () => {
   // re-read the whole mailbox (twice per category) to learn the user's habits, and
   // every window stood still for up to a second. Counts statements, not time.
   it('learns the habit for the verdict\'s category from the index, and still acts on it', async () => {
-    seedMirror(JSON.stringify({ enabled: true, autoRead: true, backfillRequeuedAccounts: h.accounts.map((a) => a.id) }));
+    // The change itself (server queue, protections) is pipeline-truth.test.ts; here only what it was learned from.
+    seedMirror(JSON.stringify({ enabled: true, autoRead: true, autoReadChosen: true, testMode: true, backfillRequeuedAccounts: h.accounts.map((a) => a.id) }));
     const storage = h.accounts[0].storage;
-    // The user always marks promotions read, and always deletes social mail.
-    for (const [category, action] of [['promotions', 'read'], ['social', 'delete']]) {
+    // The user always archives promotions unopened, and always replies to social mail.
+    for (const [category, action] of [['promotions', 'archive'], ['social', 'reply']]) {
       for (let i = 0; i < 6; i++) {
         const past = mail(`past-${category}-${i}`, `Past ${category} ${i}`);
-        past.tags = `|INBOX|read|${category}|`;
-        await storage.insertEmail(past);
+        past.tags = `|INBOX|${category}|`;
+        await storage.insertEmailBatch([past]);
         await storage.getRepositories().agent.logAction({
           id: `act-${category}-${i}`, emailId: past.id, threadId: null, actionType: action, actionValue: null, source: 'user',
           senderAddress: past.fromAddress, timestamp: past.date, createdAt: past.date,
@@ -974,5 +1020,43 @@ describe('sorting one email does not read the whole mailbox', () => {
     expect(habits[0]).not.toMatch(/\bemails\b/);
     // The habit still drives the automatic action, for this category and not the other.
     expect((await storage.getEmail('fresh')).tags).toBe('|INBOX|promotions|read|');
+  });
+});
+
+// The window's switch for labels on the mail server, over the calls Settings makes.
+describe('labels on the mail server, as Settings switches them', () => {
+  // Breaks if every push of the settings (one per start, one per change of any AI
+  // setting) sets the label pass off again or writes to the log, or if "Remove
+  // labels" comes back as a bare error.
+  it('looks at the existing labels once when turned on, and says what a removal did', async () => {
+    const migrate = vi.fn(async () => {});
+    const engine = {
+      isConnected: () => true,
+      operationQueue: {
+        isGmailCapable: () => false,
+        migrateOldCategoryLabels: migrate,
+        removeSarvInboxLabels: async () => ({ kind: 'keyword', removed: 0, movedToInbox: 0, kept: [] }),
+      },
+    };
+    h.accounts[0].engine = engine;
+    const s = await launch();
+    const logs = captureLogs({ setLogSink: s.core.setLogSink, setLogLevel: s.core.setLogLevel, getLogLevel: s.core.getLogLevel });
+    await s.ipc('pipeline:setCategoryLabels', { enabled: false, folderMode: 'copy' });
+    await s.ipc('pipeline:setCategoryLabels', { enabled: true, folderMode: 'copy' });
+    await until(() => migrate.mock.calls.length > 0, 'the label pass');
+    await s.ipc('pipeline:setCategoryLabels', { enabled: true, folderMode: 'copy' });
+    for (let i = 0; i < 20; i++) await new Promise((r) => setImmediate(r));
+    expect(migrate).toHaveBeenCalledTimes(1);
+    await s.ipc('pipeline:setCategoryLabels', { enabled: true, folderMode: 'move' });
+    expect(migrate).toHaveBeenCalledTimes(1);
+    logs.stop();
+    expect(logs.containing('category-label mirroring').map((line) => line.split('mirroring: ')[1]))
+      .toEqual(['on (folders=copy)', 'on (folders=move)']);
+
+    await expect(s.ipc('pipeline:removeCategoryLabels')).resolves.toMatchObject({ success: true, data: { accounts: 1, removed: 0, kept: [] } });
+    // A window that sends nothing means "off", never "on".
+    await expect(s.ipc('pipeline:setCategoryLabels', undefined)).resolves.toEqual({ success: true });
+    await expect(s.ipc('pipeline:syncCategoryLabels', 5)).resolves.toMatchObject({ success: true });
+    expect(migrate).toHaveBeenCalledTimes(2); // the sync the user asked for by hand
   });
 });

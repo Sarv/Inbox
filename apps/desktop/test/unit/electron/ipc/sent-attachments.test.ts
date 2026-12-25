@@ -2,7 +2,7 @@ import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 
-import { isSealedBytes, type SendEmailOptions } from '@sarvinbox/core';
+import { getLogLevel, isSealedBytes, setLogLevel, setLogSink, type SendEmailOptions } from '@sarvinbox/core';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const h = vi.hoisted(() => ({ userData: '', storageAccounts: new WeakMap<object, string>() }));
@@ -34,6 +34,7 @@ vi.mock('../../../../electron/services/unified-pipeline-service', () => ({ getPi
 vi.mock('../../../../electron/ipc/draft-handlers', () => ({ deleteDraftsForThread: vi.fn() }));
 vi.mock('../../../../electron/ipc/follow-up-handlers', () => ({ recordFollowUpForSend: vi.fn() }));
 
+import { captureLogs } from '../../../../../../packages/core/src/test-support/log-capture';
 import { newMigratedDb } from '../../../../../../packages/storage-node/src/test-support/test-db';
 import { sendEmailFromMain } from '../../../../electron/ipc/smtp-handlers';
 import { accountAttachmentDir, getOrCacheAttachment, readCachedAttachment, resetAttachmentStoreKeys } from '../../../../electron/services/attachment-cache';
@@ -122,6 +123,21 @@ describe('sent attachment mirror before the Sent folder sync', () => {
     expect(sealed.includes(DOCUMENT)).toBe(false);
     expect((await mirroredFile('account-a', SENT_ID, 'notes.txt')).content.toString('utf8')).toBe('café');
     expect((await mirroredFile('account-a', SENT_ID, 'binary.dat')).content).toEqual(Buffer.from([0, 255, 3]));
+  });
+
+  // Breaks: the line about the copy of every mail sent names the user's mail domain.
+  it('names the copy in the log without the domain in its Message-ID', async () => {
+    vi.mocked(getStorage).mockReturnValue(newStorage() as never);
+    const logs = captureLogs({ setLogSink, setLogLevel, getLogLevel });
+    try {
+      await sendEmailFromMain(options());
+      await sendEmailFromMain(options()); // the retry finds the row
+      expect(logs.containing('Wrote local sent mirror row sent-forward thread sent-forward')).toHaveLength(1);
+      expect(logs.containing('Sent mirror already exists for message-id sent-forward')).toHaveLength(1);
+      expect(logs.containing('example.test')).toEqual([]);
+    } finally {
+      logs.stop();
+    }
   });
 
   it('writes attachment metadata to the sending account when that account is not active', async () => {

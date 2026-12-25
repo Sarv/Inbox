@@ -25,9 +25,9 @@ vi.mock('electron', () => ({
 let panelDir: string;
 let allowed: Set<string>;
 
-async function load() {
+async function load(appUrl = 'http://localhost:5173') {
   const module = await import('../../../../electron/services/extension-panel-protocol');
-  module.registerPanelProtocol('http://localhost:5173', (id) =>
+  module.registerPanelProtocol(appUrl, (id) =>
     allowed.has(id) ? join(panelDir, id) : undefined
   );
   return module;
@@ -82,6 +82,51 @@ describe('extension panel protocol', () => {
     expect(csp).toContain("script-src 'self'");
     expect(csp).toContain('frame-ancestors');
     expect(csp).not.toMatch(/connect-src[^;]*https?:/);
+  });
+
+  // Breaks (LT-015): a release loads its window from a file, and every extension panel in it is an
+  // empty area. The whole policy is compared: this one opening, and nothing beside it.
+  it.each([
+    ['a release window', 'file:///Applications/Sarv%20Inbox.app/Contents/Resources/app.asar/dist/index.html', " file:"],
+    ['a release window on Windows', 'file:///C:/Program%20Files/Sarv%20Inbox/resources/app.asar/dist/index.html', " file:"],
+    ['the dev server', 'http://localhost:5173', ' http://localhost:5173'],
+    ['a page nobody can name', 'data:text/html,x', ''],
+    ['no address at all', 'not a url', ''],
+  ])('lets %s show a panel, and nothing else', async (_who, appUrl, ancestor) => {
+    const { handlePanelRequest } = await load(appUrl);
+    const page = await handlePanelRequest(get('sarv-extension://demo/panels/summary.html'));
+    expect(page.headers.get('Content-Security-Policy')).toBe([
+      "default-src 'none'",
+      "script-src 'self' sarv-extension://sdk",
+      "style-src 'self' 'unsafe-inline'",
+      "img-src 'self' data:",
+      "font-src 'self'",
+      "connect-src 'self'",
+      "media-src 'self'",
+      "form-action 'none'",
+      "base-uri 'none'",
+      `frame-ancestors 'self'${ancestor}`,
+    ].join('; '));
+    // A file that is not a page, and another origin's request, get nothing new either.
+    expect((await handlePanelRequest(get('sarv-extension://ghost/index.html'))).status).toBe(403);
+    const asset = await handlePanelRequest(get('sarv-extension://demo/panels/app.js', { Origin: 'https://evil.example' }));
+    expect(asset.headers.get('Access-Control-Allow-Origin')).toBeNull();
+  });
+
+  // Breaks: a panel that cannot be loaded is an empty area without a word; or the word appears for a
+  // panel that was only closed, or for something in the window that is no panel.
+  it('reports a panel that did not load, by its extension', async () => {
+    const { watchPanelLoads } = await load();
+    let fail = (..._args: unknown[]) => { /* set below */ };
+    const report = vi.fn();
+    watchPanelLoads({ on: (event: string, listener: typeof fail) => { expect(event).toBe('did-fail-load'); fail = listener; } } as never, report);
+    fail({}, -27, 'ERR_BLOCKED_BY_RESPONSE', 'sarv-extension://demo/panels/summary.html', false);
+    expect(report.mock.calls).toEqual([['demo']]);
+    fail({}, -3, 'ERR_ABORTED', 'sarv-extension://demo/panels/summary.html', false);
+    fail({}, -27, 'ERR_BLOCKED_BY_RESPONSE', 'sarv-extension://demo/panels/summary.html', true);
+    fail({}, -27, 'ERR_BLOCKED_BY_RESPONSE', 'https://demo.example/', false);
+    fail({}, -27, 'ERR_BLOCKED_BY_RESPONSE', 'sarv-extension://sdk/sarv.js', false);
+    expect(report).toHaveBeenCalledTimes(1);
   });
 
   // The SDK lives on its own host, so the panel's `'self'` does not cover it.

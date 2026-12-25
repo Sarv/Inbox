@@ -71,7 +71,12 @@ vi.mock('../../../../electron/services/accounts-registry', () => {
     if (h.registryError) throw h.registryError;
     return h.registry.map((id) => ({ id, email: `${id}@x.test` }));
   };
-  return { readRegistryAccounts, isRegisteredAccountId: (id: string) => readRegistryAccounts().some((a) => a.id === id) };
+  return {
+    readRegistryAccounts, isRegisteredAccountId: (id: string) => readRegistryAccounts().some((a) => a.id === id),
+    readOwnAddresses: () => new Set(readRegistryAccounts().map((a) => a.email)),
+    // As the real one: '' for an account it cannot find, or a registry it cannot read.
+    registryAccountEmail: (id: string) => (h.registryError ? '' : readRegistryAccounts().find((a) => a.id === id)?.email ?? ''),
+  };
 });
 vi.mock('../../../../electron/services/reputation-service', () => ({ reportSenderVerdict: vi.fn() }));
 vi.mock('../../../../electron/services/spam-reputation-service', () => ({ getSpamReputationState: vi.fn(), kickSpamReputation: vi.fn() }));
@@ -82,14 +87,17 @@ vi.mock('../../../../electron/services/pgp-service', () => ({ getPgpKeyring: vi.
 
 import { captureLogs } from '../../../../../../packages/core/src/test-support/log-capture';
 import { deleteDraftsForThread, registerDraftHandlers } from '../../../../electron/ipc/draft-handlers';
+import { registerFilterHandlers } from '../../../../electron/ipc/filter-handlers';
 import { registerLabelHandlers } from '../../../../electron/ipc/label-handlers';
 import { registerSpamHandlers } from '../../../../electron/ipc/spam-handlers';
 import { ACCOUNT_UNAVAILABLE_MESSAGE } from '../../../../electron/services/account-target';
 import { ensureAccountRuntime } from '../../../../electron/services/accounts-runtime';
 import { openTestAccount, type TestAccount } from '../../../helpers/account-storage';
+import { recordAgentDraft } from '../../../helpers/agent-drafts';
 
 registerSpamHandlers();
 registerLabelHandlers();
+registerFilterHandlers();
 registerDraftHandlers();
 
 type Envelope = { success: boolean; data?: any; error?: string; results?: any[] };
@@ -120,6 +128,11 @@ const draftRows = (account: TestAccount['storage']) =>
     .prepare("SELECT message_id AS messageId, subject FROM emails WHERE instr(tags, '|draft|') > 0 ORDER BY subject").all()) as Array<{ messageId: string; subject: string }>;
 const saveDraft = (subject: string, accountId?: string) =>
   call('drafts:save', { subject, to: 'them@shared.example', body: subject, threadId: THREAD, inReplyTo: PARENT, accountEmail: 'me@x.test', accountId });
+/** The same, written by the AI: the only drafts a delete by conversation takes. */
+const saveAiDraft = async (subject: string, account: TestAccount['storage'], accountId?: string) => {
+  const { messageId } = await saveDraft(subject, accountId) as unknown as { messageId: string };
+  await recordAgentDraft(account, THREAD, account === a ? 'a1' : 'b1', messageId);
+};
 
 beforeEach(async () => {
   dir = mkdtempSync(join(tmpdir(), 'strict-account-targets-'));
@@ -268,6 +281,15 @@ describe('a named account that cannot be resolved is never named by its id', () 
 });
 
 describe('spam:listJudged / setUserVerdict — strict too', () => {
+  // THE regression (EXT-S10): the open mail never learns that its spam tag is gone, so
+  // its pictures stay blocked after "I trust this sender".
+  it('answers "Not spam" with the tags the message has now', async () => {
+    await b.updateEmail('b1', { tags: '|INBOX|spam|read|' });
+    const answer = await call('spam:setUserVerdict', 'b1', 'ham', 'acct-b');
+    expect(answer).toEqual({ success: true, data: { moved: false, tags: (await b.getEmail('b1'))!.tags } });
+    expect(answer.data.tags).not.toContain('|spam|');
+  });
+
   // Breaks: the Spam tab of an unavailable account shows the ACTIVE
   // account's judged mail under its name.
   it('refuses an unavailable named account rather than listing the active one', async () => {
@@ -323,6 +345,66 @@ describe('labels:list / labels:create / emails:setLabel — the named account on
   });
 });
 
+describe('filters:* — the named account only', () => {
+  const matching = { matchType: 'all' as const, conditions: [{ field: 'from' as const, operator: 'contains' as const, value: SENDER }] };
+  const RULE = { name: 'Newsletter', ...matching, actions: [{ type: 'markRead' as const }] };
+  const unread = async (account: TestAccount['storage'], id: string) => !(await account.getEmail(id))!.tags!.includes('|read|');
+  beforeEach(() => {
+    accountA.run("UPDATE emails SET tags = '|INBOX|'");
+    accountB.run("UPDATE emails SET tags = '|INBOX|'");
+    h.engines = new Map(['acct-a', 'acct-b'].map((id) => [id, { isConnected: () => false, bulkMarkAsRead: vi.fn(async () => 'queued') }]));
+  });
+
+  // THE regression of FILTER-SAVED-IN-WRONG-ACCOUNT: "Filter messages like this" on
+  // mail of account B, with A active, saved the filter in A and marked A's mail
+  // read. B's went on coming in unfiltered, and nothing said so.
+  it('counts, saves and applies in the named account, and leaves the active one as it was', async () => {
+    await accountA.add('other', { id: 'a2', fromAddress: SENDER, tags: '|INBOX|' });
+    expect(await call('filters:countMatches', matching, 'acct-b')).toEqual({ success: true, data: { count: 1 } });
+    expect(await call('filters:countMatches', matching)).toEqual({ success: true, data: { count: 2 } });
+    const { data: { id } } = await call('filters:create', RULE, 'acct-b');
+    expect(await call('filters:applyToExisting', id, 'acct-b')).toEqual({ success: true, data: { count: 1, failed: 0 } });
+    const told = (account: string) => (h.engines.get(account) as { bulkMarkAsRead: ReturnType<typeof vi.fn> }).bulkMarkAsRead.mock.calls.length;
+    expect([told('acct-a'), told('acct-b')]).toEqual([0, 1]);
+    expect(await unread(b, 'b1')).toBe(false);
+    expect([await unread(a, 'a1'), await unread(a, 'a2')]).toEqual([true, true]);
+    expect((await call('filters:list', 'acct-b')).data.map((rule: { id: string }) => rule.id)).toEqual([id]);
+    expect((await call('filters:list')).data).toEqual([]);
+  });
+
+  // Breaks: switched off, sorted or deleted on another account's page, the filter
+  // goes on working there, or the active account's filter of the same id goes.
+  it('changes, sorts and deletes there too', async () => {
+    const first = (await call('filters:create', RULE, 'acct-b')).data.id;
+    const second = (await call('filters:create', { ...RULE, name: 'Second' }, 'acct-b')).data.id;
+    expect(await call('filters:update', first, { enabled: false }, 'acct-b')).toMatchObject({ success: true, data: { enabled: false } });
+    expect(await call('filters:reorder', [second, first], 'acct-b')).toEqual({ success: true });
+    expect((await b.getFilterRules()).map((rule) => rule.id)).toEqual([second, first]);
+    expect(await call('filters:update', first, { enabled: true })).toMatchObject({ success: false });
+    expect(await call('filters:applyToExisting', first)).toEqual({ success: false, error: 'Filter not found' });
+    await call('filters:delete', first);
+    expect(await b.getFilterRules()).toHaveLength(2);
+    expect(await call('filters:delete', first, 'acct-b')).toEqual({ success: true });
+    expect((await b.getFilterRules()).map((rule) => rule.id)).toEqual([second]);
+  });
+
+  // Breaks: the account is removed, or held, while its filter is being written: the
+  // filter lands in the active mailbox, or that one's filters are shown as its own.
+  it.each([['removed', removeB], ['held', holdB]])('refuses a %s account instead of using the active one', async (_what, away) => {
+    const { id } = await a.createFilterRule(RULE as never);
+    away();
+    for (const [channel, ...args] of [
+      ['filters:list'], ['filters:countMatches', matching], ['filters:create', RULE], ['filters:update', id, { enabled: false }],
+      ['filters:reorder', [id]], ['filters:applyToExisting', id], ['filters:delete', id],
+    ] as [string, ...unknown[]][]) {
+      expect(await call(channel, ...args, 'acct-b'), channel).toMatchObject({ success: false, error: ACCOUNT_UNAVAILABLE_MESSAGE });
+    }
+    expect(await a.getFilterRules()).toEqual([expect.objectContaining({ id, enabled: true })]);
+    expect(await unread(a, 'a1')).toBe(true);
+    expect(h.created).toEqual([]);
+  });
+});
+
 describe('drafts — thread id and Message-ID keys, the named account only (F3)', () => {
   // Breaks: a draft saved for account B's conversation is written into the
   // ACTIVE account's copy of the same thread when B is unavailable.
@@ -351,13 +433,13 @@ describe('drafts — thread id and Message-ID keys, the named account only (F3)'
   // Breaks: discarding account B's draft deletes the ACTIVE account's draft of
   // the same thread — the user's own unsent reply in the other mailbox.
   it("drafts:delete by thread removes only the named account's draft, and refuses an unavailable one", async () => {
-    await saveDraft('reply from A');
-    await saveDraft('reply from B', 'acct-b');
+    await saveAiDraft('reply from A', a);
+    await saveAiDraft('reply from B', b, 'acct-b');
     expect(await call('drafts:delete', { threadId: THREAD, accountId: 'acct-b' })).toMatchObject({ success: true });
     expect(draftRows(b)).toEqual([]);
     expect(draftRows(a).map((r) => r.subject)).toEqual(['reply from A']);
 
-    await saveDraft('another from B', 'acct-b');
+    await saveAiDraft('another from B', b, 'acct-b');
     removeB();
     const res = await call('drafts:delete', { threadId: THREAD, accountId: 'acct-b' });
     expect(res).toMatchObject({ success: false, error: ACCOUNT_UNAVAILABLE_MESSAGE });
@@ -367,7 +449,7 @@ describe('drafts — thread id and Message-ID keys, the named account only (F3)'
   // Breaks: drafts:delete used to resolve OUTSIDE its try, so a refusal would
   // reject the invoke instead of answering — the renderer saw an exception.
   it('drafts:delete answers a held account with a refusal, not a rejected promise', async () => {
-    await saveDraft('reply from A');
+    await saveAiDraft('reply from A', a);
     holdB();
     await expect(call('drafts:delete', { threadId: THREAD, accountId: 'acct-b' })).resolves.toMatchObject({ success: false });
     expect(draftRows(a).map((r) => r.subject)).toEqual(['reply from A']);
@@ -379,7 +461,7 @@ describe('drafts — thread id and Message-ID keys, the named account only (F3)'
   // Breaks: after a reply sent from account B, the send path's cleanup
   // deletes the ACTIVE account's drafts of that thread when B is unavailable.
   it('deleteDraftsForThread (send path) refuses an unavailable account, deleting nothing', async () => {
-    await saveDraft('reply from A');
+    await saveAiDraft('reply from A', a);
     removeB();
     await expect(deleteDraftsForThread('acct-b', THREAD)).rejects.toThrow(ACCOUNT_UNAVAILABLE_MESSAGE);
     expect(draftRows(a).map((r) => r.subject)).toEqual(['reply from A']);
@@ -387,7 +469,7 @@ describe('drafts — thread id and Message-ID keys, the named account only (F3)'
     // And with the account available, only its own drafts go.
     h.registry = ['acct-a', 'acct-b'];
     h.byId.set('acct-b', b);
-    await saveDraft('reply from B', 'acct-b');
+    await saveAiDraft('reply from B', b, 'acct-b');
     await deleteDraftsForThread('acct-b', THREAD);
     expect(draftRows(b)).toEqual([]);
     expect(draftRows(a).map((r) => r.subject)).toEqual(['reply from A']);
@@ -396,8 +478,8 @@ describe('drafts — thread id and Message-ID keys, the named account only (F3)'
   // Breaks: the single-account path (no account named) stops reaching the
   // active account's drafts.
   it('uses the active account when no account is named', async () => {
-    await saveDraft('reply from A');
-    await saveDraft('reply from B', 'acct-b');
+    await saveAiDraft('reply from A', a);
+    await saveAiDraft('reply from B', b, 'acct-b');
     expect(await call('drafts:delete', { threadId: THREAD })).toMatchObject({ success: true });
     expect(draftRows(a)).toEqual([]);
     expect(draftRows(b).map((r) => r.subject)).toEqual(['reply from B']);

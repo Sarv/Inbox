@@ -1,4 +1,5 @@
-import { validateTimeZone } from './local-calendar';
+import { instantToWallClock, validateTimeZone } from './local-calendar';
+import { timeZoneNames } from './time-zone-names';
 
 /**
  * Windows time zone names, which Outlook, Teams and Exchange write in an
@@ -151,7 +152,59 @@ const WINDOWS_TIME_ZONES = new Map(Object.entries({
   'Yukon Standard Time': 'America/Whitehorse',
 }));
 
+/** What Outlook calls a zone in its list when the name holds no city that names one. */
+const OUTLOOK_REGIONS = new Map(Object.entries({
+  'eastern time': 'America/New_York',
+  'central time': 'America/Chicago',
+  'mountain time': 'America/Denver',
+  'pacific time': 'America/Los_Angeles',
+  'atlantic time': 'America/Halifax',
+  alaska: 'America/Anchorage',
+  arizona: 'America/Phoenix',
+  brasilia: 'America/Sao_Paulo',
+  'central america': 'America/Guatemala',
+  hawaii: 'Pacific/Honolulu',
+  indiana: 'America/Indianapolis',
+  newfoundland: 'America/St_Johns',
+  saskatchewan: 'America/Regina',
+  'sri jayawardenepura': 'Asia/Colombo',
+  'west central africa': 'Africa/Lagos',
+}));
+
+let zonesByCity: Map<string, string> | undefined;
+function zoneOfPlace(place: string): string | undefined {
+  // "Yangon (Rangoon)", "City of Buenos Aires", "Pacific Time (US & Canada)".
+  const name = place.replace(/\(.*$/, '').trim().toLowerCase().replace(/^city of /, '');
+  zonesByCity ??= new Map(timeZoneNames().map(zone => [zone.slice(zone.lastIndexOf('/') + 1).replace(/_/g, ' ').toLowerCase(), zone]));
+  return OUTLOOK_REGIONS.get(name) ?? zonesByCity.get(name);
+}
+
+/** A winter and a summer day of these years: the label states the offset without summer time. */
+const LABEL_DAYS = [Date.UTC(2026, 0, 1, 12), Date.UTC(2026, 6, 1, 12)];
+
+/**
+ * The zone behind the name Outlook shows in its list, which some versions write
+ * as the TZID: "(UTC+05:30) Chennai, Kolkata, Mumbai, New Delhi". The first
+ * place we know whose clock agrees with the offset in front.
+ */
+function outlookListZone(tzid: string): string | undefined {
+  const label = /^\((?:UTC|GMT)(?:([+-])(\d{2}):(\d{2}))?\)([^\r\n]+)$/.exec(tzid);
+  if (!label || tzid.length > 200) return undefined;
+  const offset = label[1] ? (label[1] === '-' ? -1 : 1) * (Number(label[2]) * 60 + Number(label[3])) : 0;
+  if (/^\s*coordinated universal time/i.test(label[4]!)) return offset === 0 ? 'UTC' : undefined;
+  return label[4]!.split(/[,;]/).map(zoneOfPlace).find(zone =>
+    zone && Math.min(...LABEL_DAYS.map(day => (Date.parse(`${instantToWallClock(day, zone)}Z`) - day) / 60_000)) === offset);
+}
+
 /** The IANA zone a calendar file's TZID names. Throws for a zone it cannot place, never guesses. */
 export function calendarTimeZone(tzid: string): string {
-  return validateTimeZone(WINDOWS_TIME_ZONES.get(tzid) ?? tzid);
+  return validateTimeZone(WINDOWS_TIME_ZONES.get(tzid) ?? outlookListZone(tzid) ?? tzid);
 }
+
+/** {@link calendarTimeZone}, or null for a zone it cannot place. */
+export function knownCalendarTimeZone(tzid: string): string | null {
+  try { return calendarTimeZone(tzid); } catch { return null; }
+}
+
+/** The one zone per Windows zone: what to call a zone when several keep the same time. */
+export function commonTimeZones(): string[] { return [...new Set(WINDOWS_TIME_ZONES.values())]; }

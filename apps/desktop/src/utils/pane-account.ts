@@ -39,3 +39,16 @@ export function messageAccountOf(
 ): string | null {
   return email?.accountId ?? paneAccountId ?? null;
 }
+
+/**
+ * The same account by its id, the active one included: for a request that must
+ * name an account, such as answering an invitation. Undefined only while no
+ * account is set up.
+ */
+export function namedAccountOf(
+  email: { accountId?: string | null } | null | undefined,
+  paneAccountId: string | null | undefined,
+  activeAccountId: string | null | undefined,
+): string | undefined {
+  return messageAccountOf(email, paneAccountId) ?? activeAccountId ?? undefined;
+}

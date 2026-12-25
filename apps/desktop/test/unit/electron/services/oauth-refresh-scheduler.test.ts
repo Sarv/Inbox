@@ -155,6 +155,8 @@ const EMAIL = 'me@gmail.com';
 const K = key('gmail', EMAIL);
 
 const transient = (message = 'network blip'): Error => new Error(message);
+/** What the window is told, whatever the provider answered. */
+const SIGN_IN_ENDED = 'The saved sign-in for this account ended. New mail will not arrive until you sign in again.';
 const terminal = (): Error => Object.assign(new Error('invalid_grant'), { terminal: true });
 const gone = (): Error => Object.assign(new Error('ACCOUNT_NOT_FOUND'), { gone: true });
 /** DNS/refused/no route: the token endpoint was never reached. */
@@ -414,7 +416,8 @@ describe('the re-login prompt', () => {
 
     const pushed = h.state.win!.sent.filter((m) => m.channel === 'oauth:reauth-required');
     expect(pushed).toHaveLength(1);
-    expect(pushed[0].payload).toMatchObject({ provider: 'gmail', email: EMAIL, reason: 'invalid_grant' });
+    // Changed deliberately (CASA 6.2.1): the reason was the error's own text ('invalid_grant').
+    expect(pushed[0].payload).toEqual({ provider: 'gmail', email: EMAIL, reason: SIGN_IN_ENDED });
   });
 
   // A platform with no notification daemon (headless Linux, notifications
@@ -816,7 +819,7 @@ describe('what a failed refresh writes to the log', () => {
     { code: 'TOKEN_REFRESH_FAILED', httpStatus: status, oauthError, terminal: terminalVerdict },
   );
 
-  it('logs the re-login with the code, status and OAuth error code; the banner keeps its reason', async () => {
+  it('logs the re-login with the code, status and OAuth error code; the window gets one fixed sentence', async () => {
     h.state.due.set(K, 0);
     h.state.failWith.set(K, refused(400, 'invalid_grant', true));
     await scheduleAccount(GMAIL, EMAIL);
@@ -826,8 +829,10 @@ describe('what a failed refresh writes to the log', () => {
       `ERROR [OAuthRefresh] ${SIGN_IN} needs re-login — TOKEN_REFRESH_FAILED status=400 error=invalid_grant`,
     ]);
     expect(h.state.logLines.filter((line) => line.includes('SENTINEL') || line.includes(EMAIL))).toEqual([]);
-    // What the account's banner says is unchanged: the error's own message.
-    expect(listReauthRequired()[0].reason).toContain('Token refresh failed (400): invalid_grant');
+    // Changed deliberately (CASA 6.2.1): the window used to get the error's own
+    // message, and Settings → Accounts showed it. Breaks if it does again.
+    expect(listReauthRequired()[0].reason).toBe(SIGN_IN_ENDED);
+    expect(JSON.stringify(h.state.win!.sent)).not.toMatch(/SENTINEL|invalid_grant|Token refresh/);
   });
 
   it('logs each transient retry, and the re-login after five, without the message', async () => {
@@ -843,5 +848,9 @@ describe('what a failed refresh writes to the log', () => {
       `ERROR [OAuthRefresh] ${SIGN_IN} needs re-login — 5 consecutive refresh failures — TOKEN_REFRESH_FAILED status=503 error=temporarily_unavailable`,
     ]);
     expect(h.state.logLines.filter((line) => line.includes('SENTINEL') || line.includes(EMAIL))).toEqual([]);
+    // Breaks: after five failed tries the window is handed the server's own reply.
+    const pushed = h.state.win!.sent.filter((m) => m.channel === 'oauth:reauth-required');
+    expect(pushed.map((m) => m.payload)).toEqual([{ provider: 'gmail', email: EMAIL, reason: SIGN_IN_ENDED }]);
+    expect(listReauthRequired()[0].reason).toBe(SIGN_IN_ENDED);
   });
 });

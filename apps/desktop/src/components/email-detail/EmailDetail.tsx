@@ -1,8 +1,11 @@
 import { Mail, Loader2, ArrowDown, X } from 'lucide-react';
+import { useEffect, useLayoutEffect, useRef } from 'react';
 
 import { useEmailStore } from '../../store/email-store';
 import { accountDisplayLabel } from '../../store/helpers';
+import { listsAllInboxes } from '../../store/inbox-scope';
 import { toForwardSource } from '../../utils/forward-quote';
+import { giveReaderTheKeys } from '../../utils/reader-focus';
 import { toReplySource } from '../../utils/reply-source';
 import { InlineForward } from '../InlineForward';
 import { InlineReply } from '../InlineReply';
@@ -31,10 +34,9 @@ const NO_EMAILS: readonly [] = [];
 
 export function EmailDetail(options: EmailReaderOptions = {}) {
   const ctx = useEmailDetail(options);
-  const setEmailLabel = useEmailStore((s) => s.setEmailLabel);
   // Account color dot before the subject — ONLY when the message was opened from
   // the unified "All Inboxes" view, so the reader can tell which account it's in.
-  const isUnifiedView = useEmailStore((s) => s.selectedVirtualFolder === 'virtual-unified');
+  const isUnifiedView = useEmailStore(listsAllInboxes);
   const viewAccountId = useEmailStore((s) => s.viewAccountId);
   const accounts = useEmailStore((s) => s.accounts);
   const selectedEmailId = useEmailStore((s) => s.selectedEmailId);
@@ -66,6 +68,16 @@ export function EmailDetail(options: EmailReaderOptions = {}) {
     !!ctx && !ctx.chatViewActive,
     !!ctx && !ctx.loadingThread,
   );
+
+  // An opened mail takes the keys that scroll. (A click on the row of the mail
+  // that is open already opens nothing: the list asks for it then, EmailList.)
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const openedId = ctx?.displayEmail?.id;
+  useEffect(() => { if (openedId) giveReaderTheKeys(scrollRef.current); }, [openedId]);
+  // It starts at its top. "Older" and "Newer" keep this pane, and the pane kept the
+  // place the conversation before was left at.
+  const openedThread = ctx?.displayEmail?.threadId || openedId;
+  useLayoutEffect(() => { if (scrollRef.current) scrollRef.current.scrollTop = 0; }, [openedThread]);
 
   if (!ctx) {
     return (
@@ -102,6 +114,7 @@ export function EmailDetail(options: EmailReaderOptions = {}) {
     showInlineReply,
     replyingToEmail,
     inlineReplyMode,
+    inlineReplyOpenedItself,
     inlineReplyDraft,
     showInlineForward,
     forwardingEmail,
@@ -127,7 +140,7 @@ export function EmailDetail(options: EmailReaderOptions = {}) {
       <EmailToolbar ctx={ctx} />
 
       {/* Email Content */}
-      <div className="flex-1 overflow-y-auto" data-email-detail-scroll>
+      <div ref={scrollRef} tabIndex={-1} className="flex-1 overflow-y-auto focus:outline-none" data-email-detail-scroll>
         <div className="p-6">
           {/* Subject + applied labels (removable) at the end of the line */}
           <div className="flex items-center flex-wrap gap-x-3 gap-y-2 mb-4">
@@ -151,8 +164,9 @@ export function EmailDetail(options: EmailReaderOptions = {}) {
             </h1>
             <LabelChips
               tags={displayEmail.tags}
+              accountId={displayEmail.accountId ?? viewAccountId}
               variant="solid"
-              onRemove={(name) => setEmailLabel(displayEmail.id, name, false)}
+              onRemove={(name) => void ctx.handleSetLabelThread(name, false)}
             />
           </div>
 
@@ -212,6 +226,7 @@ export function EmailDetail(options: EmailReaderOptions = {}) {
                 mode={inlineReplyMode}
                 onClose={handleCloseInlineReply}
                 onModeChange={setInlineReplyMode}
+                openedItself={inlineReplyOpenedItself}
                 draft={inlineReplyDraft}
                 threadContext={polishThreadContext || undefined}
               />

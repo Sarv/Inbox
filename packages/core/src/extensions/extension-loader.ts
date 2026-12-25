@@ -552,6 +552,10 @@ function validateSettingContribution(
  */
 const IMPLICIT_ENTRY_POINTS = ['index.js', 'dist/index.js', 'src/index.js'];
 
+/** Where the program may be, relative to the extension's folder. */
+const entryPointCandidates = (manifest: ExtensionManifest): string[] =>
+  (manifest.main ? [manifest.main] : IMPLICIT_ENTRY_POINTS).map((candidate) => (candidate.startsWith('./') ? candidate.slice(2) : candidate));
+
 /**
  * Resolve extension entry point to an absolute path.
  *
@@ -564,11 +568,8 @@ function resolveEntryPoint(
   extensionPath: string,
   manifest: ExtensionManifest
 ): string | undefined {
-  const candidates = manifest.main ? [manifest.main] : IMPLICIT_ENTRY_POINTS;
-
-  for (const candidate of candidates) {
-    const relative = candidate.startsWith('./') ? candidate.slice(2) : candidate;
-    const absolutePath = path.join(extensionPath, relative);
+  for (const candidate of entryPointCandidates(manifest)) {
+    const absolutePath = path.join(extensionPath, candidate);
 
     if (fs.existsSync(absolutePath) && fs.statSync(absolutePath).isFile()) {
       return absolutePath;
@@ -591,6 +592,49 @@ function resolveEntryPoint(
   throw new Error(
     `Entry point not found: ${manifest.main ?? IMPLICIT_ENTRY_POINTS.join(', ')} (in ${extensionPath})`
   );
+}
+
+/** Whether a file is certainly not there. One that cannot be looked at right now may well be. */
+function isAbsent(file: string): boolean {
+  try {
+    fs.lstatSync(file);
+    return false;
+  } catch (error) {
+    return ['ENOENT', 'ENOTDIR'].includes((error as NodeJS.ErrnoException).code ?? '');
+  }
+}
+
+/**
+ * Whether the manifest itself says where the program is. Not the place assumed
+ * for a package.json without one, nor its `main`: npm writes that by itself.
+ */
+async function namesItsProgram(extensionPath: string, manifest: ExtensionManifest): Promise<boolean> {
+  if (!isAbsent(path.join(extensionPath, MANIFEST_FILENAME))) return !!manifest.main;
+  const pkg = JSON.parse(await readManifestText(path.join(extensionPath, ALT_MANIFEST_FILENAME)));
+  return !!pkg[PACKAGE_JSON_EXTENSION_KEY].main;
+}
+
+/**
+ * Whether an installed copy lacks the files it needs to run: its folder, its
+ * manifest, the page of a panel, or the program. Installing it again puts them
+ * back. A copy with a panel loads without its program, since one that is only a
+ * panel has none; it lacks one when its manifest says where it should be. False
+ * for anything else that keeps a copy from running, and where the folder cannot
+ * be read, which says nothing about what is in it.
+ */
+export async function lacksProgramFiles(extensionPath: string): Promise<boolean> {
+  try {
+    const lacks = (file: string): boolean => isAbsent(path.join(extensionPath, file));
+    if (isAbsent(extensionPath) || (lacks(MANIFEST_FILENAME) && lacks(ALT_MANIFEST_FILENAME))) return true;
+    const manifest = await loadManifest(extensionPath);
+    const panels = manifest.contributes?.panels ?? [];
+    if (panels.some((panel) => lacks(panel.entry))) return true;
+    if (panels.length > 0 && !(await namesItsProgram(extensionPath, manifest))) return false;
+    return entryPointCandidates(manifest).every((candidate) =>
+      [candidate, `${candidate}.js`, path.join(candidate, 'index.js')].every(lacks));
+  } catch {
+    return false;
+  }
 }
 
 /**

@@ -55,10 +55,11 @@ describe('EmailInput suggestions', () => {
     expect((await pick({ name: 'Pat McDonald' })).header).toBe('Pat McDonald <pat.doe@x.example>');
   });
 
-  // The field is split at commas: "Doe, Pat" would become a second, invalid
-  // recipient, and quotes or brackets would break the address.
-  it('keeps characters that would split the recipient out of the header', async () => {
-    expect((await pick({ displayName: 'Doe, "Pat" <x>' })).header).toBe('Doe Pat x <pat.doe@x.example>');
+  // The field is split at commas that are not quoted: a bare "Doe, Pat" would become a
+  // second, invalid recipient, and quotes or brackets in a name would break the address.
+  // Changed on purpose (LT-064): the comma stays, in quotes, so she is not "Doe Pat".
+  it('keeps the recipient whole whatever the name holds', async () => {
+    expect((await pick({ displayName: 'Doe, "Pat" <x>' })).header).toBe('"Doe, Pat x" <pat.doe@x.example>');
   });
 
   // The user's own address has no name when they gave none: just the address.
@@ -70,6 +71,20 @@ describe('EmailInput suggestions', () => {
 });
 
 describe('AdvancedSearchPanel suggestions', () => {
+  // Breaks: a contact list that cannot be read closes the form, or writes what
+  // was typed into app.log, which users attach to bug reports.
+  it('stays usable when the contacts cannot be read, and logs no typed text', async () => {
+    const written = vi.spyOn(console, 'error').mockImplementation(() => {});
+    list.mockRejectedValue(new Error('no contact like pat'));
+    const view = render(<AdvancedSearchPanel isOpen onClose={vi.fn()} onSearch={vi.fn()} />);
+    await search(view.find('input[type="text"]'));
+    expect((view.find('input[type="text"]') as HTMLInputElement).value).toBe('pat');
+    const logged = JSON.stringify(written.mock.calls);
+    expect(logged).toContain('could not load contact suggestions');
+    expect(logged).not.toContain('pat');
+    written.mockRestore();
+  });
+
   // The search panel listed the mail name even after the user changed it.
   it('shows the name the user typed, else the one from mail, else only the address', async () => {
     const shown = async (over: Parameters<typeof contact>[0]) => {

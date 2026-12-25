@@ -12,6 +12,12 @@ type NodemailerErr = Error & {
   responseCode?: number;
   command?: string;
   response?: unknown;
+  /** nodemailer: which of its timers fired. */
+  timeoutType?: string;
+  /** Node: the system call that failed (`connect`, `read`, `getaddrinfo`). */
+  syscall?: string;
+  /** Node (AggregateError): one failure per address tried. */
+  errors?: unknown;
   /** Set on our own re-worded refusal (SMTPClient.connect), whose message no longer carries nodemailer's text. */
   starttlsRefused?: boolean;
 };
@@ -81,6 +87,61 @@ export function isTransientSendError(error: unknown): boolean {
   // Fall back to the shared network-code classifier (ECONNRESET, ENOTFOUND,
   // "not connected", …) and rate-limit classifier (throttle / try again later).
   return isConnectionError(error) || isRateLimited(error);
+}
+
+/** The `failure` token of a send that never reached the server ({@link isNoConnectionError}). */
+export const NO_CONNECTION_FAILURE = 'no-connection';
+
+/**
+ * True when the failure proves that no connection to the server was made: its
+ * name was not found, it refused, there was no route to it, or it did not
+ * answer the connect. Nothing was sent, so trying again can never deliver a
+ * message twice, and such a try does not count against the outbox's limit.
+ *
+ * Only what the error itself proves. `command` proves nothing: nodemailer
+ * writes 'CONN' on every socket error, close and idle timeout, those after the
+ * message was handed over included. A timeout counts only as nodemailer's
+ * CONNECT_TIMEOUT, a socket error only when the failing call was `connect`.
+ */
+export function isNoConnectionError(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  const e = error as NodemailerErr;
+  if (typeof e.responseCode === 'number') return false; // the server answered
+  if (e.code === 'EDNS' || e.syscall === 'getaddrinfo' || e.syscall === 'connect') return true;
+  if (e.timeoutType === 'CONNECT_TIMEOUT') return true;
+  // A host with several addresses: Node reports one failure for each of them.
+  return Array.isArray(e.errors) && e.errors.length > 0 && e.errors.every(isNoConnectionError);
+}
+
+/**
+ * Whether a failed send's `failure` token says that no connection was made:
+ * the server could not be reached, or there was no sending connection to try.
+ */
+export function neverReachedServer(failure: string | undefined): boolean {
+  return failure === NO_CONNECTION_FAILURE || failure === 'not-connected' || failure === 'not-initialized';
+}
+
+/** The codes of a connection that broke or fell silent once it was made. */
+const NO_ANSWER_CODES: ReadonlySet<string> = new Set(['ETIMEDOUT', 'ECONNECTION', 'ESOCKET', 'ECONNRESET', 'EPIPE', 'ECONNABORTED', 'ENOTCONN']);
+
+/**
+ * Whether a failed send's `failure` token says that the server fell silent,
+ * rather than that it answered no: there is then nothing to wait for but the
+ * connection, and a send that has just gone through proves that is back.
+ */
+export function gotNoAnswer(failure: string | undefined): boolean {
+  return neverReachedServer(failure) || (failure !== undefined && NO_ANSWER_CODES.has(failure));
+}
+
+/**
+ * Whether the message was turned away for its size: by nodemailer, from the
+ * limit the server named, or by the server itself (5.3.4, RFC 3463). A 552
+ * alone does not say so; a full mailbox gets the same number.
+ */
+export function isTooLargeError(error: unknown): boolean {
+  const e = error as NodemailerErr | null | undefined;
+  if (typeof e?.responseCode === 'number') return e.responseCode >= 500 && typeof e.response === 'string' && /\b5\.3\.4\b/.test(e.response);
+  return e?.code === 'EMESSAGE' && /size larger than allowed/i.test(String(e.message));
 }
 
 /**

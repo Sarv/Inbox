@@ -52,3 +52,69 @@ describe('panel antivirus SDK', () => {
     await expect(pending).rejects.toThrow('security:scan-body');
   });
 });
+
+/**
+ * How a panel looks when its author styled nothing.
+ *
+ * Regression: in the dark theme a panel with no colours of its own is black text on a white
+ * page, and a long address in one makes the whole panel scroll sideways.
+ */
+describe('panel default look', () => {
+  interface FakeRule { style?: string[]; cssRules?: FakeRule[]; styleSheet?: { cssRules: FakeRule[] } }
+
+  /** Run the SDK in a page with these stylesheets, and answer with the rules it added. */
+  function look(options: { rules?: FakeRule[]; unreadable?: boolean; markup?: boolean; loaded?: boolean } = {}): string[] {
+    const added: string[] = [];
+    const onLoad: Array<() => void> = [];
+    class CSSStyleSheet {
+      text = '';
+      replaceSync(text: string) { this.text = text; }
+    }
+    const document = {
+      readyState: options.loaded === false ? 'interactive' : 'complete',
+      querySelector: () => (options.markup ? {} : null),
+      styleSheets: [{ get cssRules() { if (options.unreadable) throw new Error('SecurityError'); return options.rules ?? []; } }],
+      get adoptedStyleSheets(): CSSStyleSheet[] { return []; },
+      set adoptedStyleSheets(sheets: CSSStyleSheet[]) { added.push(...sheets.map((sheet) => sheet.text)); },
+    };
+    const window = {
+      addEventListener: (name: string, callback: () => void) => { if (name === 'load') onLoad.push(callback); },
+    };
+    runInNewContext(PANEL_SDK_SOURCE, { window, document, CSSStyleSheet, console, parent: { postMessage: () => {} } });
+    if (options.loaded === false) {
+      expect(added).toEqual([]);
+      onLoad.forEach((callback) => callback());
+    }
+    return added;
+  }
+
+  it('follows the app theme and wraps long words when the page sets no colours', () => {
+    const [css] = look({ rules: [{ style: ['font-size', 'margin'] }] });
+    expect(css).toContain('color-scheme: light dark');
+    expect(css).toContain('background-color: Canvas');
+    expect(css).toContain('overflow-wrap: anywhere');
+    // In a layer: whatever the panel's own stylesheet says wins, without a stronger selector.
+    expect(css).toMatch(/^@layer /);
+  });
+
+  // Regression: a panel written for a white page (dark grey text, no background) becomes dark
+  // grey on black once the default turns its page dark.
+  it.each([
+    ['a colour', { rules: [{ style: ['color'] }] }],
+    ['a background inside a media query', { rules: [{ cssRules: [{ style: ['background-color'] }] }] }],
+    ['a colour in an imported stylesheet', { rules: [{ styleSheet: { cssRules: [{ style: ['color'] }] } }] }],
+    ['a colour in its markup', { markup: true }],
+    ['a stylesheet that cannot be read', { unreadable: true }],
+  ])('leaves the colours alone when the page has %s', (_case, options) => {
+    const [css] = look(options);
+    expect(css).not.toContain('color-scheme');
+    expect(css).not.toContain('Canvas');
+    expect(css).toContain('overflow-wrap: anywhere');
+  });
+
+  // Regression: the SDK runs before the panel's own stylesheet is in, finds no colours, and
+  // turns a page dark that has them.
+  it('decides only once the page has loaded', () => {
+    expect(look({ loaded: false, rules: [{ style: ['color'] }] })[0]).not.toContain('color-scheme');
+  });
+});

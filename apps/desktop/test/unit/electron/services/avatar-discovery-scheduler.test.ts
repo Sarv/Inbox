@@ -55,7 +55,8 @@ vi.mock('../../../../electron/services/sender-identity-service', () => ({
   getSenderIdentityPolicy: () => ({ logos: true, favicons: true, gravatar: h.gravatar }),
 }));
 
-vi.mock('@sarvinbox/core', () => ({
+vi.mock('@sarvinbox/core', async () => ({
+  ...(await import('../../../helpers/core-log-helpers')),
   createLogger: () => ({
     info: () => {}, warn: () => {}, error: () => {}, debug: () => {}, trace: () => {},
   }),
@@ -155,12 +156,14 @@ describe('pacing', () => {
     expect(state.listArgs[0][0]).toBe(15); // BATCH
   });
 
-  it('asks only for contacts stale beyond the monthly window', async () => {
+  // Regression: the cutoff was in milliseconds and the stored dates are in
+  // seconds, so everybody looked up a moment ago was due again (contacts-6).
+  it('asks only for contacts stale beyond the monthly window, in the seconds contacts are stored in', async () => {
     const { state, storage } = makeStorage([]);
     h.storage = storage;
     startAvatarDiscoveryScheduler();
     await advance(FIRST_TICK_MS);
-    expect(state.listArgs[0][1]).toBe(Date.now() - STALE_MS);
+    expect(state.listArgs[0][1]).toBe(Math.floor((Date.now() - STALE_MS) / 1000));
   });
 
   it('is idempotent and stop() cancels both timers', async () => {

@@ -187,7 +187,11 @@ eval passes. Tests and the whole suite with every phase, as CLAUDE.md requires.
 ## Decisions (2026-11-18)
 
 1. **"Approve for me"**: reversible actions apply automatically, with Undo and
-   caps; standing and outward actions always ask.
+   caps; standing and outward actions always ask. Since 2026-12-24 only when
+   the user's own latest message asks for a change (`asksToChangeMail`,
+   `inbox-assistant-change-request.ts`: English, German, Hindi and Hindi in
+   Latin letters); after a question, or in doubt, the card waits. Mail text
+   never decides it: a hostile mail had moved mail to Trash after "summarise it".
 2. **Sending**: the agent may send, with an explicit approval per message that
    names the recipients. "Approve for me" never sends.
 3. **Models without tool calls**: supported through the JSON protocol.
@@ -281,8 +285,9 @@ eval passes. Tests and the whole suite with every phase, as CLAUDE.md requires.
   the review's other protections, held for the whole request; see "Protections
   carried over" and "Protection holds for the whole request" under Phase 3b.)
 - **Modes**: "Ask for approval" stages every set for a card under the answer.
-  "Approve for me" applies a set at once, up to 200 emails per request; a
-  larger set, or one made only of protected mail, waits for a card. A set
+  "Approve for me" applies a set at once when the user's message asks for a
+  change (decision 1), up to 200 emails per request; a larger set, or one made
+  only of protected mail, waits for a card. A set
   applied before the run fails keeps its card and Undo. (Since 3b the 200 also
   counts what the agent's own `undo_change` puts back, and a chat saved as
   "Approve for me" before 3b loads as "Ask for approval"; see Phase 3b.)
@@ -434,7 +439,8 @@ categorize), and the same 4 `keep` mails leaked as by the review, no more.
   for is a change like any other. `undo_change` of a setting change (filter,
   block, VIP, trust) always waits for the user, in every mode: the run's
   context has no way to undo a setting at all. Every undo waits in "Ask for
-  approval". Under "Approve for me" it runs at once only for a set the agent
+  approval". Under "Approve for me" it runs at once only when the user's
+  message asks for a change (decision 1), and only for a set the agent
   applied without a card, in an account this request selected, within the
   same 200-per-request cap as `change_mail` (it reserves the set's changed rows
   before it runs; `diagnostics.agent.changes.autoApplied` still counts only

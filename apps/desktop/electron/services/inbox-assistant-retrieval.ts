@@ -9,6 +9,7 @@ import type { AssistantCalendarEvent } from './assistant-calendar-events';
 import type { AssistantServerSearchResult } from './assistant-server-search';
 import type { InboxAssistantSearchPlan } from './inbox-assistant-answer';
 import { inboxAssistantEventDateMatcher, inboxAssistantMeetingEvidence, inboxAssistantSentNearEvent, inboxAssistantTermWords, isInboxAssistantMeetingGroup, matchesInboxAssistantTerm, meaningfulInboxAssistantTerms } from './inbox-assistant-search-scope';
+import { getsOlderMail } from './older-mail-folders';
 
 export type AssistantResearchStorage = Pick<SQLiteStorage,
   'getFolders' | 'searchEmails' | 'getEmail' | 'getContacts' | 'getAttachments'>
@@ -146,9 +147,9 @@ export function addresses(value: string | null): string[] {
   return parseAddresses(value ?? '').map(address => address.toLowerCase());
 }
 
-/** Whether some synchronized folder has not downloaded its older mail yet, so a search cannot see all of it. */
+/** Whether some folder has not downloaded its older mail yet, so a search cannot see all of it. */
 export function folderSyncIncomplete(folders: FolderRecord[]): boolean {
-  return folders.some(folder => folder.syncEnabled !== false && folder.backfillComplete === false);
+  return folders.some(folder => folder.backfillComplete === false && getsOlderMail(folder));
 }
 
 export function isExcluded(email: EmailRecord, folders: FolderRecord[]): boolean {
@@ -624,7 +625,8 @@ async function researchPass(
         let unavailableOriginal = !email.rawBody?.trim() && email.hasBody === false;
         // A bounded preview is not a downloaded body. Request the original
         // even when the list/search snippet is nonempty.
-        if (!email.rawBody?.trim() && (!body || email.hasBody === false || body.length <= 256) && mailbox.fetchBody) {
+        // Nor is a message that was read and has no text one that is missing.
+        if (!email.rawBody?.trim() && !email.bodyEmpty && (!body || email.hasBody === false || body.length <= 256) && mailbox.fetchBody) {
           const folder = folders.find(item => item.id === email!.folderId);
           if (folder) {
             progress({ stage: 'body', status: 'running', accountId: account.id, emailId: email.id, message: 'Downloading missing email content', detail: email.subject || '(No subject)' });
@@ -638,8 +640,8 @@ async function researchPass(
               // Refresh the authoritative row before selecting attachments.
               const refreshed = await mailbox.storage.getEmail(email.id);
               if (!refreshed && !downloaded) continue;
-              email = refreshed && (refreshed.cleanBody?.trim() || refreshed.rawBody?.trim()) ? refreshed : downloaded ?? refreshed ?? email;
-              unavailableOriginal = !email.rawBody?.trim() && (!downloaded || downloaded.hasBody === false
+              email = refreshed && (refreshed.cleanBody?.trim() || refreshed.rawBody?.trim() || refreshed.bodyEmpty) ? refreshed : downloaded ?? refreshed ?? email;
+              unavailableOriginal = !email.rawBody?.trim() && !email.bodyEmpty && (!downloaded || downloaded.hasBody === false
                 || downloaded.cleanBody === downloadingEmail.cleanBody);
             }
             catch { unavailableOriginal = true; traced.bodyDownloadFailures++; }
@@ -651,7 +653,7 @@ async function researchPass(
         if (score(email, body, expandedThreads.has(email.threadId)) < 0) continue;
         const ics = plan.scope?.invitationIntent ? calendarInvitation(email) : '';
         if (ics) body += `\n\nCalendar invitation captured from this message (untrusted original calendar text):\n${ics}`;
-        if (!body || unavailableOriginal) {
+        if ((!body && !email.bodyEmpty) || unavailableOriginal) {
           covered.missingBodies++;
           progress({ stage: 'body', status: 'warning', accountId: account.id, emailId: email.id, message: 'Email content could not be downloaded', detail: email.subject || '(No subject)' });
         } else {

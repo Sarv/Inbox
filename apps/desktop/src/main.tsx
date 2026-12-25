@@ -16,6 +16,7 @@ import { AttachmentTransferProvider } from './components/attachment-viewer/Attac
 import { SentryErrorBoundary } from './components/SentryErrorBoundary';
 import { initSentryRenderer } from './sentry';
 import { useEmailStore } from './store/email-store';
+import { setSystemClock } from './utils/clock';
 import { installFrameKeyForwarding } from './utils/frame-key-forwarding';
 import './index.css';
 // The chat view's own stylesheet, then the bridge that repoints its `--sec-*`
@@ -27,6 +28,9 @@ import './styles/chat-view-theme.css';
 
 // Initialize crash/error reporting before rendering anything.
 initSentryRenderer();
+
+// 12 or 24 hours, as this computer writes the time. Before the first render, which is full of times.
+setSystemClock(window.electronAPI?.clock);
 
 // Paint the saved theme/accent/font/density/zoom onto <html> BEFORE the first
 // render, or the app shows one frame of the default light theme and then flips.

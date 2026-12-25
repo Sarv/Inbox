@@ -14,6 +14,10 @@
 // from the core barrel for the renderer; this detector lives in utils,
 // which IS exported, so the node storage layer can share it.)
 
+import { getDomainWithoutSuffix } from 'tldts';
+
+import { COMPANY_WORD } from './company-word';
+
 // Two tiers, because "role address" conflates two very different things:
 //
 //  1) NO-REPLY / machine mailboxes — a program sends these and NO human ever
@@ -79,9 +83,34 @@ export function isNoReplyAddress(email: string | null | undefined): boolean {
   return isMachineLocalPart(local);
 }
 
+/** True for the mail system's own mailboxes, which send only delivery reports (RFC 5321 and 3464). */
+export function isBounceAddress(email: string | null | undefined): boolean {
+  return /^(?:mailer-daemon|postmaster)(?:\+.*)?$/.test(localPartOf(email));
+}
+
 /** Machine mailbox by either spelling — `noreply@x` or `drive-shares-noreply@x`. */
 function isMachineLocalPart(local: string): boolean {
   return NOREPLY_LOCAL_PART_RE.test(local) || NOREPLY_LOCAL_PART_SUFFIX_RE.test(local);
+}
+
+/**
+ * Is this the service's own display name ("Shop News" from shop.test, "Client
+ * Billing Team"), rather than the person a notification is about?
+ *
+ * Yes when it names the sending domain, or holds a word no person is called: a
+ * role ("News", "Alerts", "Support") or a company word ("Ltd"). "Priya Rao (via
+ * Google Docs)" names a person and only then the service, so it is not.
+ */
+function isServiceName(name: string, domain: string): boolean {
+  const said = name.replace(/\([^)]*\)/g, ' ').toLowerCase();
+  if (/\bvia\b/.test(said)) return false;
+  const words: string[] = said.match(/[\p{L}\p{N}]+/gu) ?? [];
+  const joined = words.join('').replace(/^the(?=.{5})/, '');
+  const brand = (getDomainWithoutSuffix(domain) ?? '').replace(/[^\p{L}\p{N}]/gu, '');
+  // A short brand ("hp") must be a word of its own; "economictimesnews" may be
+  // cut short to "The Economic Times".
+  if (brand && (words.includes(brand) || (brand.length >= 4 && joined.includes(brand)) || (joined.length >= 5 && brand.startsWith(joined)))) return true;
+  return COMPANY_WORD.test(said) || words.some((word) => isRoleAddress(`${word}@`));
 }
 
 /**
@@ -97,16 +126,17 @@ function isMachineLocalPart(local: string): boolean {
  * each with an address that is not theirs, and searching for that person
  * returns mostly robots.
  *
- * Machine mailboxes are named for the service that sends them — the sending
- * domain, verbatim. Not a prettified brand: guessing one needs a public-suffix
- * list to avoid turning "bbc.co.uk" into "Co", and the domain is already exact,
- * honest and recognisable.
+ * A machine mailbox keeps the display name when that is the service's own name
+ * ("Shop News <news@shop.test>"). Otherwise it is named for the service that
+ * sends it — the sending domain, verbatim. Not a prettified brand: the domain is
+ * already exact, honest and recognisable.
  */
 export function contactNameForAddress(
   email: string | null | undefined,
   fromName: string | null | undefined,
 ): string | null {
   if (!isNoReplyAddress(email)) return fromName || null;
-  const domain = (email || '').split('@')[1]?.toLowerCase().trim() || '';
-  return domain.replace(/^www\./, '') || null;
+  const domain = ((email || '').split('@')[1]?.toLowerCase().trim() || '').replace(/^www\./, '');
+  const name = (fromName || '').trim();
+  return (name && isServiceName(name, domain) ? name : domain) || null;
 }

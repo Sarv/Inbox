@@ -1,16 +1,19 @@
 import type { RealtimeEvent } from '@sarvinbox/core';
 import { sentFolderPathsOf } from '@sarvinbox/core/conversation-membership';
-import { errorDiagnostic } from '@sarvinbox/core/error-diagnostic';
+import { errorDiagnostic, failureCause } from '@sarvinbox/core/error-diagnostic';
 import { isSentMailFolder } from '@sarvinbox/core/folder-mapping';
 import { folderLogLabel } from '@sarvinbox/core/log-labels';
+import { setFieldNamesForLog } from '@sarvinbox/core/log-text';
 import { createLogger } from '@sarvinbox/core/logger';
 import { FAILURE_CODES } from '@sarvinbox/core/user-facing-error';
 import pLimit from 'p-limit';
 
+import { isNotConnected } from '../../components/connection-status';
 import { clearCategoryBadgeCache } from '../../components/email-list/CategoryBadges';
 import { findFolderByType } from '../../config/folder-mapping';
 import { refreshEmailedAddresses } from '../../utils/remote-images';
-import { buildThreads, threadRowCount, threadRowKey } from '../../utils/thread-utils';
+import { buildThreads, threadRowCount } from '../../utils/thread-utils';
+import { NOTHING_FETCHED, showActionNotice } from '../action-notice';
 import {
   getMaxEmailsPerFolder,
   getBodyDownloadLimit,
@@ -18,14 +21,24 @@ import {
   findFolderPathById,
   decideSyncProgressRefresh,
   shouldAdoptSyncFolders,
-  getPageSizeForState,
-  mergePageWindow,
 } from '../helpers';
+import { refreshListView } from '../inbox-loader';
+import { ALL_INBOXES, hasInboxSections, isInboxView } from '../inbox-scope';
+import { listRowsPatch, openLabelFolders } from '../list-rows';
+import { pagedListOf } from '../paged-list';
 import type { SyncSlice, SliceCreator } from '../types';
 
 import { buildEmailReplacementPatch, selectLoadedEmailIds } from './emails-slice';
 
 const log = createLogger('SyncSlice');
+
+/** Main says it has no connection. False when it cannot be asked: then what is on screen stands. */
+const mainHasNoConnection = async (): Promise<boolean> => {
+  try {
+    const answer = await window.electronAPI.imap.isConnected?.();
+    return answer?.success === true && answer.data === false;
+  } catch { return false; }
+};
 
 /**
  * Trailing window for coalescing IMAP realtime (IDLE) events.
@@ -60,6 +73,12 @@ const EMAIL_REFRESH_CONCURRENCY = 8;
  */
 const SYNC_TROUBLE_STREAK = 2;
 
+/** Whether a sync ended while some of the newest mail was still missing: a batch
+ *  that could not be fetched, or a sync that was stopped. The bar must not say
+ *  "Live" then; the next sync that gets everything clears it. */
+export const leftMailOut = (answer: { incomplete?: boolean; timedOut?: boolean }): boolean =>
+  answer.incomplete === true || answer.timedOut === true;
+
 /**
  * Whether a sync answer is main's "a sync is already running" no-op rather
  * than a failure: told by its stable code, never by its words. Changed
@@ -80,6 +99,9 @@ export function isSyncAlreadyRunning(result: { success: boolean; code?: string }
  */
 const BODY_BATCH_THRESHOLD = 4;
 
+/** A Sent folder: one of the account's `own`, or one named like it. */
+const isSentPath = (path: string, own: readonly string[]): boolean => own.includes(path) || isSentMailFolder({ path });
+
 /**
  * A Sent copy was stored: the account wrote to someone, possibly someone new,
  * and remote images "From trusted senders" should know before that person's
@@ -96,7 +118,6 @@ const BODY_BATCH_THRESHOLD = 4;
  * reports) both count.
  */
 function refreshEmailedAfterSent(get: StoreGet, pending: RealtimeBatch): void {
-  const isSentPath = (path: string, own: readonly string[]) => own.includes(path) || isSentMailFolder({ path });
   const activeSent = sentFolderPathsOf(get().folders);
   if ([...pending.newByFolder.keys(), ...pending.staleFolders].some((path) => isSentPath(path, activeSent))) {
     refreshEmailedAddresses();
@@ -106,18 +127,40 @@ function refreshEmailedAfterSent(get: StoreGet, pending: RealtimeBatch): void {
   }
 }
 
+/**
+ * Can what this window changed be seen in the inbox that is open? The same
+ * question for Inbox and All Inboxes: their own INBOX, the Sent folder (a reply
+ * is part of its conversation's row), and a change whose folder is not known.
+ * All Inboxes adds what happened in the other accounts.
+ */
+function changesOpenInbox(state: any, pending: RealtimeBatch, changedFolders: ReadonlySet<string>): boolean {
+  if (pending.sawBackground && state.selectedVirtualFolder === ALL_INBOXES) return true;
+  if (pending.deletedWithoutFolder || pending.newByFolder.has('')) return true;
+  // A flag changed on mail past the loaded rows: it can move to another section.
+  if (hasInboxSections(state) && pending.flaggedFolders.has('INBOX')) return true;
+  const sent = sentFolderPathsOf(state.folders);
+  return [...changedFolders].some((path) => path === 'INBOX' || isSentPath(path, sent));
+}
+
+/** The same question for every other list that is paged: one folder's mail, or a list over all folders. */
+function changesOpenList(state: any, pending: RealtimeBatch, changedFolders: ReadonlySet<string>): boolean {
+  if (pending.deletedWithoutFolder || pending.newByFolder.size > 0) return true;
+  if (!state.selectedFolderId) return changedFolders.size > 0;
+  return [...changedFolders, ...pending.countedFolders].some((path) => isFolderInView(state.folders, state.selectedFolderId, path));
+}
+
 /** Everything one coalescing window accumulated, in the order flush needs it. */
 interface RealtimeBatch {
   /** true once anything at all was queued — flush is a no-op otherwise. */
   queued: boolean;
   /** ACTIVE-account arrivals, keyed by arrival folder ('' = folder unknown). */
   newByFolder: Map<string, Set<string>>;
-  /** An arrival was seen on ANY account (drives unified/curated/badges). */
+  /** An arrival was seen on ANY account (drives All Inboxes/curated/badges). */
   sawNew: boolean;
-  /** An arrival was seen on the ACTIVE account (drives the local pipelines). */
-  sawActiveNew: boolean;
   /** ACTIVE-account flag changes — rows to re-read from the DB. */
   flaggedIds: Set<string>;
+  /** Flag changes of EVERY account: row -> the account it is of (none = the active one). */
+  changedRows: Map<string, string | undefined>;
   /**
    * Folders the SERVER changed flags in (webmail read/unread/star), from the
    * per-email events. Their view query is now stale even though no row came or
@@ -132,11 +175,21 @@ interface RealtimeBatch {
    * these are always re-queried.
    */
   staleFolders: Set<string>;
-  /** A non-active account event was seen (badges + unified only). */
+  /** A non-active account event was seen (badges + All Inboxes only). */
   sawBackground: boolean;
+  /**
+   * Folders whose numbers moved in the ACTIVE account, by main's own count: a
+   * filter or the spam check put mail there (the event of its arrival names the
+   * folder it came in by), or it was read or removed somewhere.
+   */
+  countedFolders: Set<string>;
+  /** The same of a NON-active account's INBOX: its badge only, the list is not read again for a number. */
+  countedBackground: boolean;
   /** Folders NON-active accounts received new mail in, by account — only to
    *  notice a Sent copy (see `refreshEmailedAfterSent`). */
   backgroundNewFolders: Map<string, Set<string>>;
+  /** Their new mail: row -> account. Only a conversation open from All Inboxes asks for it. */
+  backgroundArrivals: Map<string, string>;
   /** Deletions apply to every account: ids to drop, folders to re-check. */
   deletedIds: Set<string>;
   deletedFolders: Set<string>;
@@ -151,18 +204,24 @@ const createRealtimeBatch = (): RealtimeBatch => ({
   queued: false,
   newByFolder: new Map(),
   sawNew: false,
-  sawActiveNew: false,
   flaggedIds: new Set(),
+  changedRows: new Map(),
   flaggedFolders: new Set(),
   staleFolders: new Set(),
+  countedFolders: new Set(),
+  countedBackground: false,
   sawBackground: false,
   backgroundNewFolders: new Map(),
+  backgroundArrivals: new Map(),
   deletedIds: new Set(),
   deletedFolders: new Set(),
   deletedWithoutFolder: false,
   sawDeleted: false,
   needFolders: false,
 });
+
+/** Is the list on screen one over every folder: All Email, Starred, Important, a label, Snoozed? */
+const isListAcrossFolders = (state: any): boolean => !state.selectedFolderId && !isInboxView(state) && pagedListOf(state) !== null;
 
 /**
  * Single source of truth for refreshing the visible view after new
@@ -171,8 +230,8 @@ const createRealtimeBatch = (): RealtimeBatch => ({
  *   • handleRealtimeEvent ('new' event via IDLE)
  *   • any future caller that adds rows to the DB out-of-band
  *
- * The five view shapes need different refresh strategies. Without this
- * dispatch, sectioned INBOX (Important / Starred / Everything else)
+ * The view shapes need different refresh strategies. Without this
+ * dispatch, a sectioned inbox (Important / Starred / Everything else)
  * stays stale even after mergeNewEmails fires — because that view
  * reads from `sectionData`, not the flat `emails` array.
  *
@@ -194,30 +253,23 @@ export async function refreshVisibleViewForFolder(
       // and this branch only runs with one set.
       log.info(`[Store] refreshView: re-fetching AI category (aiCategory=set) after ${folderLogLabel(folderPath)} sync`);
       await state.loadAICategoryEmails?.(state.viewingAICategory);
-    } else if (
-      isCurrentFolder &&
-      folderPath === 'INBOX' &&
-      state.inboxType !== 'default' &&
-      state.inboxSections.length > 0
-    ) {
-      // SECTIONED INBOX. Visible data lives in `sectionData`, not
-      // `emails` — a plain mergeNewEmails would update the wrong
-      // store slot and look like a no-op to the user.
-      console.log(`[Store] refreshView: reloading sections for ${folderLogLabel(folderPath)}`);
-      await state.loadAllSections?.(folderPath);
+    } else if (isInboxView(state)
+      && (isCurrentFolder || (state.selectedVirtualFolder === ALL_INBOXES && (!folderPath || folderPath === 'INBOX')))) {
+      // Inbox or All Inboxes, in its sections or as one list. The sections live
+      // in `sectionData`, not `emails` — a plain mergeNewEmails would update the
+      // wrong store slot and look like a no-op to the user.
+      log.debug(`refreshView: re-reading the inbox for ${folderLogLabel(folderPath)}`);
+      await state.refreshInboxView?.();
     } else if (isCurrentFolder) {
-      // Flat folder view — diff against `emails` and prepend new rows.
       await state.mergeNewEmails(state.selectedFolderId!);
-    } else if (state.selectedVirtualFolder === 'virtual-all') {
-      await state.mergeNewEmailsVirtualAll?.();
-    } else if (state.selectedVirtualFolder === 'virtual-starred') {
-      await state.mergeNewEmailsVirtualStarred?.();
+    } else if (isListAcrossFolders(state)) {
+      await state.refreshInboxView?.();
     }
-    // Other cases (different real folder, curated AI/snoozed/search
-    // view not matching the folder): leave the list alone, only the
-    // sidebar badge updates via loadFolders elsewhere.
+    // Other cases (a different folder is open, or nothing that lists mail):
+    // leave the list alone, only the sidebar badge updates via loadFolders
+    // elsewhere.
   } catch (err) {
-    console.warn(`[Store] refreshVisibleViewForFolder failed for ${folderLogLabel(folderPath)}:`, errorDiagnostic(err));
+    log.warn(`refreshVisibleViewForFolder failed for ${folderLogLabel(folderPath)}:`, errorDiagnostic(err));
   }
 }
 
@@ -253,10 +305,10 @@ async function adoptSyncFolders(get: () => any, status: any): Promise<void> {
 
   adoptingSyncFolders = true;
   try {
-    console.log(`[Store] syncProgress: adopting the ${status.foldersTotal} folder(s) this sync listed — showing the sidebar mid-sync`);
+    log.info(`syncProgress: adopting the ${status.foldersTotal} folder(s) this sync listed — showing the sidebar mid-sync`);
     await get().loadFolders();
   } catch (error) {
-    console.warn('[Store] syncProgress: mid-sync folder adoption failed:', error);
+    log.warn(`syncProgress: mid-sync folder adoption failed: ${failureCause(error)}`);
   } finally {
     adoptingSyncFolders = false;
   }
@@ -292,7 +344,7 @@ async function refreshSyncFolderCounts(get: () => any): Promise<void> {
   try {
     await get().loadFolders();
   } catch (error) {
-    console.warn('[Store] syncProgress: mid-sync folder count refresh failed:', error);
+    log.warn(`syncProgress: mid-sync folder count refresh failed: ${failureCause(error)}`);
   } finally {
     refreshingSyncFolderCounts = false;
   }
@@ -318,19 +370,19 @@ function scheduleFlush(set: StoreSet, get: StoreGet): void {
   flushTimer = setTimeout(() => { void flushRealtimeBatch(set, get); }, delay);
 }
 
-/** Re-read the given rows and swap them in with a SINGLE store write. */
-async function refreshChangedEmails(set: StoreSet, get: StoreGet, ids: Set<string>): Promise<number> {
+/** Re-read the given rows, each from the account it is of, and swap them in with a SINGLE store write. */
+async function refreshChangedEmails(set: StoreSet, get: StoreGet, changed: Map<string, string | undefined>): Promise<number> {
   // Only rows the renderer actually holds can change what's on screen —
   // re-reading the rest is pure IPC waste (the merge would no-op anyway).
   const loaded = selectLoadedEmailIds(get());
-  const targets = [...ids].filter((id) => loaded.has(id));
+  const targets = [...changed].filter(([id]) => loaded.has(id));
   if (targets.length === 0) return 0;
 
   const limit = pLimit(EMAIL_REFRESH_CONCURRENCY);
   const rows = await Promise.all(
-    targets.map((id) => limit(async () => {
+    targets.map(([id, accountId]) => limit(async () => {
       try {
-        const result = await window.electronAPI.emails.get(id);
+        const result = await window.electronAPI.emails.get(id, accountId);
         return result.success && result.data ? (result.data as any) : null;
       } catch {
         return null; // one unreadable row must not sink the batch
@@ -359,15 +411,15 @@ function applyDeletions(set: StoreSet, get: StoreGet, deletedIds: Set<string>): 
     const bucket = sd as any;
     if (!bucket?.emails) continue;
     const filtered = bucket.emails.filter((e: any) => !deletedIds.has(e.id));
-    const removed = bucket.emails.length - filtered.length;
-    if (removed === 0) continue;
+    if (filtered.length === bucket.emails.length) continue;
     if (!nextSectionData) nextSectionData = { ...currentSectionData };
     // Sectioned views render from `threads`; the shape's count key is `total`.
     (nextSectionData as any)[sectionId] = {
       ...bucket,
       emails: filtered,
       threads: buildThreads(filtered),
-      total: Math.max(0, (bucket.total || 0) - removed),
+      // A section counts conversations: one that keeps a message is still in it.
+      total: Math.max(0, (bucket.total || 0) - (threadRowCount(bucket.emails) - threadRowCount(filtered))),
     };
   }
 
@@ -379,22 +431,22 @@ function applyDeletions(set: StoreSet, get: StoreGet, deletedIds: Set<string>): 
   // The Unread filter's flat-search variant (and any active search) renders from
   // `searchResults`, NOT `emails`/`sectionData` — so a deleted row lingers in that
   // view until a full reload rebuilds searchResults. Drop it here too, mirroring
-  // the user-initiated deleteEmail path (email-actions-slice.ts), and decrement
-  // searchTotal by conversations that lose their last matching member, so a
-  // partial deletion within one conversation does not shrink the denominator.
+  // the user-initiated deleteEmail path (email-actions-slice.ts). Both totals
+  // go down by the conversations that lose their last listed member, so a
+  // partial deletion within one conversation does not shrink them (listRowsPatch).
   const searchResults = state.searchResults;
   const nextSearchResults = searchResults.filter((e: any) => !deletedIds.has(e.id));
   const searchRemoved = searchResults.length - nextSearchResults.length;
 
   if (!emailsChanged && !nextSectionData && searchRemoved === 0 && nextPending.length === pending.length) return;
   const patch: any = {};
-  if (emailsChanged) patch.emails = nextEmails;
-  if (nextSectionData) patch.sectionData = nextSectionData;
-  if (searchRemoved > 0) {
-    patch.searchResults = nextSearchResults;
-    const removedThreads = threadRowCount(searchResults) - threadRowCount(nextSearchResults);
-    patch.searchTotal = Math.max(0, (state.searchTotal || 0) - removedThreads);
+  if (emailsChanged || searchRemoved > 0) {
+    Object.assign(patch, listRowsPatch(state, {
+      emails: emailsChanged ? nextEmails : state.emails,
+      searchResults: searchRemoved > 0 ? nextSearchResults : searchResults,
+    }));
   }
+  if (nextSectionData) patch.sectionData = nextSectionData;
   if (nextPending.length !== pending.length) patch.pendingThreadEmailIds = nextPending;
   set(patch);
 }
@@ -423,21 +475,27 @@ async function flushRealtimeBatch(set: StoreSet, get: StoreGet): Promise<void> {
   try {
     // Deletions win over anything else queued for the same message in this
     // window — never re-read or body-fetch a row we're about to remove.
-    for (const id of pending.deletedIds) pending.flaggedIds.delete(id);
+    for (const id of pending.deletedIds) {
+      pending.flaggedIds.delete(id);
+      pending.changedRows.delete(id);
+      pending.backgroundArrivals.delete(id);
+    }
     for (const ids of pending.newByFolder.values()) {
       for (const id of pending.deletedIds) ids.delete(id);
     }
 
-    if (pending.sawNew || pending.sawDeleted) clearCategoryBadgeCache();
+    // Important marked in another mail app is a flag change, and one of a mail's category pills,
+    // whichever account the mail is of: All Inboxes shows them all.
+    if (pending.sawNew || pending.sawDeleted || pending.changedRows.size > 0) clearCategoryBadgeCache();
     refreshEmailedAfterSent(get, pending);
 
     // 1. Deleted rows disappear immediately — one store write for the lot.
     if (pending.deletedIds.size > 0) applyDeletions(set, get, pending.deletedIds);
 
-    // 2. Cross-account surfaces (unified list + per-account badges). These
-    //    are what keep NON-active accounts live, so they are deliberately
-    //    outside the active-account branch — but they are view-gated and
-    //    run once per window, not once per message.
+    // 2. Cross-account surfaces (the per-account badges here, All Inboxes in
+    //    step 4). These are what keep NON-active accounts live, so they are
+    //    deliberately outside the active-account branch — but they are
+    //    view-gated and run once per window, not once per message.
     const virtualFolder = get().selectedVirtualFolder;
     // A server-driven flag change is a CONTENT change on every count surface a
     // new arrival touches: the account badges, the curated tabs (an unstar in
@@ -446,13 +504,13 @@ async function flushRealtimeBatch(set: StoreSet, get: StoreGet): Promise<void> {
     // don't budge" — because only `sawNew`/`sawBackground` opened these gates.
     const sawActiveFlags = pending.flaggedIds.size > 0;
     const touchesBadges = pending.sawNew || pending.sawBackground || sawActiveFlags;
-    if (touchesBadges) {
-      if (virtualFolder === 'virtual-unified' && !get().viewingAICategory) void get().refreshVirtualFolder('unified');
-      void get().refreshUnreadSummary();
-    }
+    /** Starred or Important is open and read again here, for a flag that changed on any mail. */
+    let curatedListRead = false;
+    if (touchesBadges || pending.countedBackground) void get().refreshUnreadSummary();
     if (pending.sawNew || sawActiveFlags) {
       // Curated tabs must pick up matching new mail from any account — and drop
       // mail whose flags stopped matching them.
+      curatedListRead = virtualFolder === 'virtual-starred' || virtualFolder === 'virtual-important';
       if (virtualFolder === 'virtual-starred') void get().refreshVirtualFolder('starred');
       else if (virtualFolder === 'virtual-important') void get().refreshVirtualFolder('important');
       if (get().viewingAICategory) set({ aiCategoryCountsLastUpdate: Date.now() });
@@ -461,7 +519,7 @@ async function flushRealtimeBatch(set: StoreSet, get: StoreGet): Promise<void> {
     // 3. Flag changes: N DB reads, ONE re-render (was N of each). Runs BEFORE
     //    the view refresh so its result can decide whether the view's query has
     //    to be re-run at all.
-    const refreshedCount = await refreshChangedEmails(set, get, pending.flaggedIds);
+    const refreshedCount = await refreshChangedEmails(set, get, pending.changedRows);
 
     // 4. One visible-view refresh per affected folder (arrivals ∪ deletions ∪
     //    server flag changes), instead of one per message. Deletions can also
@@ -481,7 +539,16 @@ async function flushRealtimeBatch(set: StoreSet, get: StoreGet): Promise<void> {
     if (refreshedCount > 0 || get().activeInboxFilter) {
       for (const folderPath of pending.flaggedFolders) foldersToRefresh.add(folderPath);
     }
-    await Promise.all([...foldersToRefresh].map((folderPath) => refreshVisibleViewForFolder(get, folderPath)));
+    if (isInboxView(get()) && !get().viewingAICategory) {
+      // Inbox or All Inboxes: ONE read for whatever this window changed.
+      if (changesOpenInbox(get(), pending, foldersToRefresh)) await refreshVisibleViewForFolder(get, 'INBOX');
+    } else if (!get().viewingAICategory && pagedListOf(get())) {
+      // A folder, a label, All Email, …: ONE read too, also when a filter moved
+      // the new mail into the open folder.
+      if (!curatedListRead && changesOpenList(get(), pending, foldersToRefresh)) await get().refreshInboxView();
+    } else {
+      await Promise.all([...foldersToRefresh].map((folderPath) => refreshVisibleViewForFolder(get, folderPath)));
+    }
 
     // Some cross-account events carry no folder path. Refresh the active
     // category directly so its rows and total still reflect those writes.
@@ -493,8 +560,7 @@ async function flushRealtimeBatch(set: StoreSet, get: StoreGet): Promise<void> {
     if (pending.deletedWithoutFolder) {
       if (get().viewingAICategory && get().selectedVirtualFolder) {
         await get().loadAICategoryEmails(get().viewingAICategory);
-      } else if (virtualFolder === 'virtual-all') await get().mergeNewEmailsVirtualAll?.();
-      else if (virtualFolder === 'virtual-starred') await get().mergeNewEmailsVirtualStarred?.();
+      }
     }
 
     // 5. Bodies for the new arrivals — after the view refresh, because the
@@ -510,26 +576,26 @@ async function flushRealtimeBatch(set: StoreSet, get: StoreGet): Promise<void> {
     // 6. "New message" banner for the open thread (cheap early-out when no
     //    thread is open, which is why it stays per-id).
     for (const emailId of arrivedIds) void get().noteNewEmailForOpenThread(emailId);
+    // A thread opened from All Inboxes can be of an account that is not active.
+    for (const [emailId, accountId] of pending.backgroundArrivals) void get().noteNewEmailForOpenThread(emailId, accountId);
 
     // 7. Sidebar counts — at most one reload per window.
     if (pending.needFolders) await get().loadFolders();
 
     // (No conversation extraction here any more: the chat view's AI split is
     // nominated by main's first-split scheduler, per account — one background
-    // path, not a second one on every arrival.)
-    if (pending.sawActiveNew) {
-      get().processRecentEmailsForSignatures().catch(() => {});
-    }
+    // path, not a second one on every arrival. No signature check either: it
+    // sent mail to the AI provider and nothing used the answer.)
 
     // One aggregate line per window replaces the old per-event logging
     // (which included a JSON.stringify of every event on the hot path).
-    console.log(
-      `[Store] realtime flush: new=${arrivedIds.length} flags=${pending.flaggedIds.size}`
+    log.info(
+      `realtime flush: new=${arrivedIds.length} flags=${pending.flaggedIds.size}`
       + ` (${refreshedCount} visible) deleted=${pending.deletedIds.size}`
-      + ` folders=[${[...foldersToRefresh].join(',')}] in ${Date.now() - startedAt}ms`,
+      + ` folders=[${[...foldersToRefresh].map((path) => folderLogLabel(path)).join(',')}] in ${Date.now() - startedAt}ms`,
     );
   } catch (error) {
-    console.error('[Store] realtime flush failed:', error);
+    log.error(`realtime flush failed: ${failureCause(error)}`);
   } finally {
     flushing = false;
     // Events that landed while we were flushing get their own window.
@@ -574,7 +640,7 @@ export const createSyncSlice: SliceCreator<SyncSlice> = (set, get) => ({
     // syncSingleFolder and IDLE trigger — all three end in the same
     // "refreshView: reloading sections" line, and without this the progressive
     // fill can only be inferred from which OTHER lines are absent.
-    console.log(`[Store] syncProgress: ${decision.gate.lastProcessed} message(s) stored — filling the list mid-sync`);
+    log.info(`syncProgress: ${decision.gate.lastProcessed} message(s) stored — filling the list mid-sync`);
 
     // Refresh the folder ON SCREEN, not the one the engine happens to be
     // reporting: a parallel sync moves `currentFolder` between folders, so
@@ -603,23 +669,46 @@ export const createSyncSlice: SliceCreator<SyncSlice> = (set, get) => ({
 
   syncEmails: async (options) => {
     if (get().syncing || get().syncingFolders.size > 0) {
-      console.log('[Store] syncEmails: Already syncing, skipping');
+      log.info('syncEmails: already syncing, skipping');
       return;
     }
 
-    // Log the resolved request shape, not the raw `options` param —
-    // four of the five callers invoke syncEmails() with no args, so
-    // logging `options` directly always prints "undefined" and tells
-    // nobody anything useful. The default empty object normalizes
-    // the log so it always reads as a real object.
-    console.log('[Store] syncEmails: Starting sync', options ?? {});
+    // The refresh button while there is no connection: a sync now would only
+    // fail against the closed one. Try the server for real first; the
+    // status bar shows how that went.
+    // A sync of named folders is the app's own too: the Sent folder after a
+    // send, the folder a message vanished from. The user's refresh names none.
+    // Main is asked too: a drop shows only once it has lasted, and a sync sent
+    // into it waited for up to a minute under the last sync's "1/1 folders".
+    const askedByUser = options?.automatic !== true && !options?.folders;
+    const { activeAccountId } = get();
+    const noConnection = () => isNotConnected(get().connectionStatus) || get().connectionStatus === 'reconnecting';
+    if (askedByUser && (noConnection() || await mainHasNoConnection())) {
+      await get().reconnect();
+      // Another account by now, or a sync that started meanwhile.
+      if (get().activeAccountId !== activeAccountId || get().syncing) return;
+      if (noConnection()) {
+        showActionNotice(NOTHING_FETCHED);
+        return;
+      }
+    }
+
+    // Which options are set, never their values: `folders` carries names the user chose.
+    log.info(`syncEmails: starting (options: ${setFieldNamesForLog(options)})`);
+
+    // One failure of a sync the app started is often a blip and stays quiet; the
+    // user who asked for one is told it failed.
+    const noteFailure = () => {
+      get().noteSyncFailure();
+      if (askedByUser) set({ syncTrouble: true });
+    };
 
     // Stop IDLE during sync
     if (get().idleActive) {
       await get().stopIdle();
     }
 
-    set({ syncing: true });
+    set({ syncing: true, syncStatus: null });
     try {
       // Build default folder list: INBOX first, then Sent, then Starred.
       // Resolution is provider-agnostic — works for Gmail, Outlook/Exchange,
@@ -644,6 +733,7 @@ export const createSyncSlice: SliceCreator<SyncSlice> = (set, get) => ({
       if (folder && !foldersToSync.includes(folder.path)) {
         foldersToSync.push(folder.path);
       }
+      foldersToSync.push(...openLabelFolders(get()).filter((path) => !foldersToSync.includes(path)));
 
       const maxMessages = getMaxEmailsPerFolder();
       const result = await window.electronAPI.imap.sync({
@@ -653,8 +743,6 @@ export const createSyncSlice: SliceCreator<SyncSlice> = (set, get) => ({
         skipRecentMinutes: options?.skipRecentMinutes,
         skipUnchanged: false,
       });
-      console.log('[Store] syncEmails: Sync result', result.success ? 'success' : result.error);
-
       if (result.success) {
         get().noteSyncOk();
         get().loadQuota?.(); // refresh mailbox usage (best-effort, low frequency)
@@ -662,12 +750,14 @@ export const createSyncSlice: SliceCreator<SyncSlice> = (set, get) => ({
         await get().loadFolders();
         await get()._reloadCurrentView();
 
-        // Process recent emails for signature detection (async, don't wait)
-        get().processRecentEmailsForSignatures().catch(() => {});
-
         // Download bodies for latest emails in background (latest first, respects setting)
         const bodyLimit = getBodyDownloadLimit();
-        window.electronAPI.emails.downloadBodies(bodyLimit).catch(() => {});
+        const shown = get().activeAccountId;
+        // The list was read above, before these were stored: a new account showed its whole
+        // Inbox without a preview line until the user went to another folder and back.
+        void window.electronAPI.emails.downloadBodies(bodyLimit).then((answer) => (
+          (answer?.data?.downloaded ?? 0) > 0 && get().activeAccountId === shown ? get()._reloadCurrentView() : undefined
+        )).catch(() => {});
 
         // Start auto AI categorization timer (30s interval, handles body-not-yet-downloaded retries)
         get().startAutoAICategorization();
@@ -676,21 +766,23 @@ export const createSyncSlice: SliceCreator<SyncSlice> = (set, get) => ({
         // realtime poller). Not an error — just a no-op. Don't spam
         // the console with a scary "Sync failed" line; the existing
         // sync will deliver its own results when it completes.
-        console.log('[Store] syncEmails: skipped — another sync is already running');
+        log.info('syncEmails: skipped — another sync is already running');
         // A no-op skip is neither success nor failure — leave the streak untouched.
       } else {
-        console.error('[Store] syncEmails: Sync failed:', result.error);
-        get().noteSyncFailure(result.error);
+        log.error(`syncEmails: failed: ${failureCause(result)}`);
+        noteFailure();
       }
+      if (leftMailOut(result)) set({ syncTrouble: true });
 
       // Always start IDLE for real-time updates (even if sync had issues)
       await get().startIdle('INBOX');
     } catch (error) {
-      console.error('[Store] syncEmails: Error:', error);
-      get().noteSyncFailure(error);
+      log.error(`syncEmails: failed: ${failureCause(error)}`);
+      noteFailure();
       // Don't rethrow — sync failures should not crash the UI
     } finally {
-      set({ syncing: false });
+      // Not over the sync of an account opened meanwhile (its own flags).
+      if (get().activeAccountId === activeAccountId) set({ syncing: false, syncStatus: null });
     }
   },
 
@@ -702,43 +794,55 @@ export const createSyncSlice: SliceCreator<SyncSlice> = (set, get) => ({
     try {
       const result = await window.electronAPI.imap.ensureConnection();
       if (!result.success) {
-        console.warn('[Store] ensureConnection failed:', result.error);
+        log.warn(`could not check the connection: ${failureCause(result)}`);
         return;
       }
 
       const { connected, reconnected } = result.data!;
 
       if (reconnected) {
-        console.log('[Store] Reconnected after idle — syncing for new emails');
+        log.info('reconnected after idle — syncing for new mail');
         get().setConnectionStatus('connected');
         // Full sync after reconnect to catch up
-        await get().syncEmails();
+        await get().syncEmails({ automatic: true });
       } else if (connected) {
         // Already connected — do a quick INBOX-only sync for new emails.
         // syncSingleFolder internally refreshes the current view if it
         // contains INBOX (sectioned, flat, virtual-all, or
         // AI-categorized — all four routings live there now). No
         // need for a separate _reloadCurrentView call.
-        console.log('[Store] Connection alive — quick sync for new emails');
+        log.info('connection alive — quick sync for new mail');
         await get().syncSingleFolder('INBOX');
       } else {
         // Not connected and couldn't reconnect — try full reconnect from UI
-        console.warn('[Store] Could not ensure connection, attempting full reconnect');
-        await get().reconnect();
+        log.warn('no connection — connecting again');
+        const { imapConfig, activeAccountId } = get();
+        await get().connect(imapConfig, { ...(activeAccountId ? { accountId: activeAccountId } : {}), automatic: true });
       }
     } catch (error) {
-      console.error('[Store] ensureConnectionAndSync error:', error);
+      log.warn(`could not reconnect and sync: ${failureCause(error)}`);
     }
   },
 
   syncSingleFolder: async (folderPath) => {
     // Only allow one sync operation at a time — avoids connection pool exhaustion
-    if (get().syncing || get().syncingFolders.size > 0) {
-      console.log(`[Store] syncSingleFolder: Skipping ${folderLogLabel(folderPath)} — another sync in progress`);
+    const isBusy = () => {
+      const busy = get().syncing || get().syncingFolders.size > 0;
+      if (busy) log.info(`syncSingleFolder: Skipping ${folderLogLabel(folderPath)} — another sync in progress`);
+      return busy;
+    };
+    if (isBusy()) return;
+
+    // Without a connection main gives up on a sync only after two minutes, and
+    // for as long the bar showed a sync at work instead of "Reconnecting…".
+    const { activeAccountId } = get();
+    if (await mainHasNoConnection()) {
+      log.info(`syncSingleFolder: Skipping ${folderLogLabel(folderPath)} — not connected`);
       return;
     }
+    if (get().activeAccountId !== activeAccountId || isBusy()) return;
 
-    console.log(`[Store] syncSingleFolder: Starting sync for ${folderLogLabel(folderPath)}`);
+    log.info(`syncSingleFolder: Starting sync for ${folderLogLabel(folderPath)}`);
 
     const newSyncingFolders = new Map(get().syncingFolders);
     newSyncingFolders.set(folderPath, Date.now());
@@ -755,7 +859,7 @@ export const createSyncSlice: SliceCreator<SyncSlice> = (set, get) => ({
       });
 
       // Not the error text: a server's message can quote the folder's name.
-      console.log(`[Store] syncSingleFolder: ${folderLogLabel(folderPath)} sync result:`, result.success ? 'success' : 'failed');
+      log.info(`syncSingleFolder: ${folderLogLabel(folderPath)} sync result:`, result.success ? 'success' : 'failed');
 
       if (result.success) {
         get().noteSyncOk();
@@ -765,92 +869,21 @@ export const createSyncSlice: SliceCreator<SyncSlice> = (set, get) => ({
         // A genuine failure (not the benign "another sync running" no-op).
         get().noteSyncFailure(result.error);
       }
+      if (leftMailOut(result)) set({ syncTrouble: true });
     } catch (error) {
-      console.error(`[Store] syncSingleFolder: Failed to sync ${folderLogLabel(folderPath)}:`, errorDiagnostic(error));
+      log.error(`syncSingleFolder: Failed to sync ${folderLogLabel(folderPath)}:`, errorDiagnostic(error));
       get().noteSyncFailure(error);
     } finally {
       const currentSyncingFolders = get().syncingFolders;
       const updatedSyncingFolders = new Map(currentSyncingFolders);
       updatedSyncingFolders.delete(folderPath);
       set({ syncingFolders: updatedSyncingFolders });
-      console.log(`[Store] syncSingleFolder: ${folderLogLabel(folderPath)} sync complete`);
+      log.info(`syncSingleFolder: ${folderLogLabel(folderPath)} sync complete`);
     }
   },
 
   mergeNewEmails: async (folderId) => {
-    try {
-      const { emails, emailsPage } = get();
-      const pageSize = getPageSizeForState(get());
-      const offset = emailsPage * pageSize;
-      // Rows in the 5s delete-undo window still exist in the DB; don't re-add
-      // them as "new" (ghost reappearance until folder switch).
-      const pendingDeleteIds = new Set(get().pendingDeletes.map((p) => p.emailId));
-
-      // The SAME window the view is paged to — see mergePageWindow. Refetching
-      // a fixed 100 at offset 0 refreshed page 1 while the user read page 4,
-      // and stretched the page past its own size.
-      const result = await window.electronAPI.emails.list(folderId, pageSize, offset);
-      // The reader may have switched folders while the IPC was in flight.
-      if (get().selectedFolderId !== folderId || get().selectedVirtualFolder
-        || get().viewingAICategory || get().emailsPage !== emailsPage) return;
-
-      if (result.success && result.data) {
-        const merge = mergePageWindow(emails as any[], result.data as any[], pageSize, pendingDeleteIds);
-        if (!merge.changed) return;
-        console.log(`[Store] mergeNewEmails: +${merge.added} new, ~${merge.updated} updated, -${merge.removed} removed`);
-        set({ emails: merge.emails });
-      }
-    } catch (error) {
-      console.error('[Store] mergeNewEmails failed:', error);
-    }
-  },
-
-  // Smooth merge for virtual-all view: same page-window merge as
-  // mergeNewEmails but reading from getAll() so the virtual list picks up new
-  // arrivals from any folder without dropping/clearing the list (= no flicker).
-  mergeNewEmailsVirtualAll: async () => {
-    try {
-      const { emails, emailsPage } = get();
-      const pageSize = getPageSizeForState(get());
-      const result = await window.electronAPI.emails.getAll(pageSize, emailsPage * pageSize);
-      if (get().selectedVirtualFolder !== 'virtual-all' || get().viewingAICategory
-        || get().emailsPage !== emailsPage) return;
-      if (result.success && result.data) {
-        // getAll pages by CONVERSATION, so the window holds pageSize threads (all
-        // of their messages) — capping by message would truncate a thread.
-        const merge = mergePageWindow(
-          emails as any[], result.data as any[], pageSize, undefined, (row: any) => threadRowKey(row),
-        );
-        if (!merge.changed) return;
-        console.log(`[Store] mergeNewEmailsVirtualAll: +${merge.added} new, ~${merge.updated} updated, -${merge.removed} removed`);
-        set({ emails: merge.emails });
-      }
-    } catch (error) {
-      console.error('[Store] mergeNewEmailsVirtualAll failed:', error);
-    }
-  },
-
-  // Same as above but for the virtual-starred view.
-  mergeNewEmailsVirtualStarred: async () => {
-    try {
-      const { emails, emailsPage } = get();
-      const pageSize = getPageSizeForState(get());
-      const result = await window.electronAPI.emails.getStarred(pageSize, emailsPage * pageSize);
-      if (get().selectedVirtualFolder !== 'virtual-starred' || get().viewingAICategory
-        || get().emailsPage !== emailsPage) return;
-      if (result.success && result.data) {
-        // getStarred pages by CONVERSATION, so the window holds pageSize threads
-        // (all of their messages) — capping by message would truncate a thread.
-        const merge = mergePageWindow(
-          emails as any[], result.data as any[], pageSize, undefined, (row: any) => threadRowKey(row),
-        );
-        if (!merge.changed) return;
-        console.log(`[Store] mergeNewEmailsVirtualStarred: +${merge.added} new, ~${merge.updated} updated, -${merge.removed} removed`);
-        set({ emails: merge.emails });
-      }
-    } catch (error) {
-      console.error('[Store] mergeNewEmailsVirtualStarred failed:', error);
-    }
+    if (get().selectedFolderId === folderId) await refreshListView(get, set);
   },
 
   startIdle: async (folderPath) => {
@@ -858,7 +891,7 @@ export const createSyncSlice: SliceCreator<SyncSlice> = (set, get) => ({
       // Remove any existing listener first to prevent accumulation
       window.electronAPI.imap.removeRealtimeEventListener();
 
-      console.log('[Store] Setting up IDLE event listener for folder:', folderLogLabel(folderPath));
+      log.info('Setting up IDLE event listener for folder:', folderLogLabel(folderPath));
       // No logging in this callback: it fires once per message, so a flag
       // reconcile would emit hundreds of console writes on the UI thread.
       // The coalescer logs one aggregate line per flush instead.
@@ -870,7 +903,7 @@ export const createSyncSlice: SliceCreator<SyncSlice> = (set, get) => ({
       // insert mail with no per-email IDLE event). Re-subscribed cleanly.
       window.electronAPI.imap.removeFoldersUpdatedListener();
       window.electronAPI.imap.onFoldersUpdated((info) => {
-        get().handleFoldersUpdated(info?.accountId, info?.folderPath);
+        get().handleFoldersUpdated(info?.accountId, info?.folderPath, info?.countedFolders);
       });
 
       const result = await window.electronAPI.imap.startIdle(folderPath);
@@ -878,7 +911,7 @@ export const createSyncSlice: SliceCreator<SyncSlice> = (set, get) => ({
         set({ idleActive: true, idleFolder: folderPath });
       }
     } catch (error) {
-      console.error('[Store] Failed to start IDLE:', error);
+      log.error(`could not start listening for new mail: ${failureCause(error)}`);
     }
   },
 
@@ -889,7 +922,7 @@ export const createSyncSlice: SliceCreator<SyncSlice> = (set, get) => ({
       await window.electronAPI.imap.stopIdle();
       set({ idleActive: false, idleFolder: null });
     } catch (error) {
-      console.error('[Store] Failed to stop IDLE:', error);
+      log.error(`could not stop listening for new mail: ${failureCause(error)}`);
     }
   },
 
@@ -912,7 +945,6 @@ export const createSyncSlice: SliceCreator<SyncSlice> = (set, get) => ({
         // CRITICAL: never trigger folder navigation here. The user stays put.
         batch.sawNew = true;
         if (isActiveEvent) {
-          batch.sawActiveNew = true;
           batch.needFolders = true;
           // Key by arrival folder ('' when unknown) so the flush can do ONE
           // view refresh per folder instead of one per message.
@@ -922,6 +954,7 @@ export const createSyncSlice: SliceCreator<SyncSlice> = (set, get) => ({
           batch.newByFolder.set(key, ids);
         } else {
           batch.sawBackground = true;
+          if (event.accountId && event.emailId) batch.backgroundArrivals.set(event.emailId, event.accountId);
           if (event.accountId && event.folderPath) {
             const folders = batch.backgroundNewFolders.get(event.accountId) ?? new Set<string>();
             folders.add(event.folderPath);
@@ -932,6 +965,8 @@ export const createSyncSlice: SliceCreator<SyncSlice> = (set, get) => ({
       }
 
       case 'flagsChanged': {
+        // Read again where it is on screen, whoever's mail it is.
+        if (event.emailId) batch.changedRows.set(event.emailId, event.accountId);
         if (isActiveEvent) {
           // Backend already turned IMAP flags into tags; the flush re-reads
           // the affected rows in one pass.
@@ -975,16 +1010,25 @@ export const createSyncSlice: SliceCreator<SyncSlice> = (set, get) => ({
    * of sitting stale until the next user-driven reload. Reuses the IDLE flush
    * window so a busy download triggers at most one `loadFolders()` per window.
    */
-  handleFoldersUpdated: (accountId, folderPath) => {
+  handleFoldersUpdated: (accountId, folderPath, countedFolders) => {
     // The sidebar folder badges are the ACTIVE account's; background accounts
-    // surface their unread via a separate aggregate, so ignore their signals here.
+    // surface their unread via a separate aggregate. Of theirs only the INBOX
+    // is on screen anywhere: in All Inboxes, and in that aggregate.
     const isActiveEvent = !accountId || accountId === get().activeAccountId;
-    if (!isActiveEvent) return;
-    batch.needFolders = true;
-    // A named folder means main just reconciled THAT folder's flags against the
-    // server (the non-INBOX sweep — no IDLE, so no per-email events). Its open
-    // list holds pre-reconcile rows, so re-run its query too, not just the badge.
-    if (folderPath) batch.staleFolders.add(folderPath);
+    if (isActiveEvent) {
+      batch.needFolders = true;
+      // A named folder means main just reconciled THAT folder's flags against the
+      // server (the non-INBOX sweep — no IDLE, so no per-email events). Its open
+      // list holds pre-reconcile rows, so re-run its query too, not just the badge.
+      if (folderPath) batch.staleFolders.add(folderPath);
+      for (const path of countedFolders ?? []) batch.countedFolders.add(path);
+    } else if (folderPath === 'INBOX') {
+      batch.sawBackground = true;
+    } else if (countedFolders?.includes('INBOX')) {
+      batch.countedBackground = true;
+    } else {
+      return;
+    }
     if (!batch.queued) {
       batch.queued = true;
       windowStartedAt = Date.now();

@@ -47,6 +47,7 @@ vi.mock('@sarvinbox/core', async () => ({
   // The real certificate rules (pure): which failures are an untrusted certificate, and the pin options.
   ...(await import('../../../../../../packages/core/src/utils/tls')),
   withTimeout: (p: Promise<unknown>) => p,
+  withStallTimeout: async (p: Promise<unknown>) => p,
   // The real rule (pure): imap:sync tells a timed-out sync by its class.
   isTimeoutError: (await import('../../../../../../packages/core/src/utils/timeout')).isTimeoutError,
   accountIdFor: (user: string, host: string) => `acct-${user}-${host}`,
@@ -65,7 +66,7 @@ vi.mock('@sarvinbox/core', async () => ({
 }));
 vi.mock('../../../../electron/services/quota-backoff', () => ({
   createQuotaBackoff: () => ({
-    remainingMs: () => h.quotaRemainingMs,
+    remainingMs: () => h.quotaRemainingMs, forgetTimeout: vi.fn(), networkChanged: vi.fn(),
     park: vi.fn(),
     clear: vi.fn(),
   }),
@@ -94,7 +95,7 @@ vi.mock('../../../../electron/services/oauth-service', () => ({
   attachImapBearer: (c: unknown) => c,
 }));
 vi.mock('../../../../electron/services/body-prefetch-scheduler', () => ({ kickBodyPrefetchScheduler: vi.fn() }));
-vi.mock('../../../../electron/services/backfill-scheduler', () => ({ kickBackfillScheduler: vi.fn() }));
+vi.mock('../../../../electron/services/backfill-scheduler', () => ({ kickBackfillScheduler: vi.fn(), wakeBackfillIfBehind: vi.fn(async () => {}) }));
 vi.mock('../../../../electron/services/connection-health', () => ({ markConnectionUnstable: vi.fn() }));
 vi.mock('../../../../electron/services/imap-account-store', () => ({
   saveImapAccount: vi.fn(), loadImapAccount: vi.fn(), clearImapAccount: vi.fn(),

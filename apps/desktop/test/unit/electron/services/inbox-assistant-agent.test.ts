@@ -50,7 +50,8 @@ describe('every typed question', () => {
   it('reaches the agent, and is recorded as its route', async () => {
     for (const question of ['What can you do?', 'Review my unread emails', 'Mark all BigBlueButton emails as read']) {
       harness.agentTurns.length = 0;
-      script(answer([], 'Done.'));
+      // Not "Done.": after a request that changed nothing, that is refused and asked again.
+      script(answer([], 'Understood.'));
       const exchange = await ask(question);
       expect(harness.agentTurns, question).toHaveLength(1);
       expect(harness.agentTurns[0]!.messages[1]!.content).toBe(`User request: ${question}`);
@@ -106,6 +107,26 @@ describe('answers grounded in what the tools showed', () => {
     expect(exchange.answer.sources).toEqual([expect.objectContaining({ id: 'S1', emailId: 'quote', subject: 'Quotation for Acme', excerpt: 'Our total price is INR 12,000 for the annual plan.' })]);
     expect(exchange.diagnostics?.outcome).toBe('verified');
     expect(exchange.answer.coverage[0]).toMatchObject({ reviewedMessages: 1 });
+  });
+
+  // Breaks: a mail that came at 23:50 is said to be from 18:20, as a verified fact, and
+  // the right time is refused: the opened email showed its date in UTC, everything else local.
+  it('states the time of an opened email in the user\'s own zone', async () => {
+    // Named as people write it, though the system still says "Asia/Calcutta".
+    harness.deps.timeZone = () => 'Asia/Calcutta';
+    await mail('primary', 'late', { date: Date.parse('2026-12-23T18:20:00Z') / 1000 });
+    const seen: string[] = [];
+    const says = (clock: string) => (turn: AgentTurn) => {
+      seen.push(lastToolResult(turn));
+      const line = /^.*2026-12-23T.*$/m.exec(seen[0]!)![0];
+      return answer([fact(`It was sent on 2026-12-23 at ${clock}.`, ['S1'], [['S1', line]])]);
+    };
+    script(call('search_mail', {}), call('read_message', { id: 'S1' }), says('18:20'), says('23:50'));
+    const exchange = await ask('When was it sent?');
+    expect(seen[0]).toContain('Local date/time (Asia/Kolkata): 2026-12-23T23:50:00+05:30');
+    expect(seen[0]).not.toContain('18:20');
+    expect(seen[1]).toContain('fact 1');
+    expect(exchange.answer.text).toBe('It was sent on 2026-12-23 at 23:50. [S1]');
   });
 
   // Breaks: an invented quote passes, or a correct second attempt is thrown away.
@@ -176,7 +197,9 @@ describe('answers grounded in what the tools showed', () => {
       answer([fact('Price INR 15,000.', ['S9'], [['S9', 'INR 15,000']])]),
     );
     const exchange = await ask('What is the price?');
-    expect(exchange.answer.text).toMatch(/^I found related mail, but could not verify/);
+    // Breaks: "Open the sources to review them" above no sources at all.
+    expect(exchange.answer.sources).toEqual([]);
+    expect(exchange.answer.text).toMatch(/^I looked at your mail, but could not verify an answer from it/);
     expect(exchange.answer.warnings).toContain('Some AI statements were omitted because their source references or excerpts could not be verified.');
     expect(exchange.diagnostics?.answer?.repair?.pass?.rejected).toEqual({ unknown_source: 1 });
     expect(exchange.diagnostics?.outcome).toBe('no_evidence');
@@ -508,6 +531,22 @@ describe('budgets', () => {
     expect(harness.agentTurns.at(-1)!.messages.at(-1)!.content).toContain('This is your last turn');
     expect(exchange.diagnostics?.agent?.stop).toBe('step_limit');
     expect(exchange.answer.warnings).toContain('The agent ran out of steps before it could finish. Ask a narrower question.');
+    expect(exchange.answer.text).toBe('I ran out of steps before I could finish an answer. Ask a narrower question.');
+  });
+
+  // Breaks: a run that used up its steps is shown as "related mail", or its sources stand
+  // there without a word; and with sources the usual sentence no longer points at them.
+  it.each([
+    ['unfinished', 'I ran out of steps before I could finish an answer. Ask a narrower question. The mail I read so far is listed below.'],
+    ['refused', 'I found related mail, but could not verify an answer from the available content. Open the sources to review them.'],
+  ])('says what the listed mail is when the answer is %s', async (how, text) => {
+    await mail('primary', 'quote', { cleanBody: 'Total price INR 12,000.' });
+    const wrong = answer([fact('Price INR 15,000.', ['S1'], [['S1', 'INR 15,000']])]);
+    script(call('search_mail', {}), call('read_message', { id: 'S1' }), ...(how === 'refused' ? [wrong, wrong] : [call('count_mail', {})]));
+    const exchange = await ask('What is the price?');
+    expect(exchange.answer.sources.map(source => source.emailId)).toEqual(['quote']);
+    expect(exchange.answer.sourceStatus).toBe('related');
+    expect(exchange.answer.text).toBe(text);
   });
 
   // Breaks: one turn with dozens of calls slips past every per-run budget.

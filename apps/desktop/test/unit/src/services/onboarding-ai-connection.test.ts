@@ -88,17 +88,42 @@ describe('AI configuration catalogs', () => {
   });
 
   // Only a genuinely unsupported custom catalog may ask for manual model ID.
+  // A server on this computer is asked by main: the released app's page policy allows the
+  // window no http address, so asking from here fails there and nowhere else.
   it('allows custom servers without auth or a catalog, still requiring a model test', async () => {
-    fetchMock.mockResolvedValue(new Response('', { status: 404 }));
+    const ask = vi.fn(async () => ({ ok: true, status: 404, statusText: '', contentType: null, headers: {}, body: '' }));
+    Object.assign(window.electronAPI, { aiProxy: { fetch: ask, abort: vi.fn() } });
     const checked = await checkAIConnection({ ...makeAIConnection('custom'), baseUrl: 'http://localhost:11434/v1', name: 'Local model', useApiKey: false }, signal());
     expect(checked).toMatchObject({ verified: true, manualModel: true, models: [], model: '' });
-    expect(fetchMock.mock.calls[0][1].headers).not.toHaveProperty('Authorization');
+    expect(ask).toHaveBeenCalledWith(expect.objectContaining({ url: 'http://localhost:11434/v1/models', method: 'GET', headers: { Accept: 'application/json' }, local: { apiKey: '' } }));
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  // Breaks: a local server that is not running reads "Failed to fetch", as a wrong key or as a
+  // lost internet connection.
+  it('says in words that a server on this computer was not reached', async () => {
+    Object.assign(window.electronAPI, { aiProxy: { fetch: vi.fn(async () => ({ ok: false, reason: 'network', error: 'x' })), abort: vi.fn() } });
+    await expect(checkAIConnection({ ...makeAIConnection('custom'), baseUrl: 'http://127.0.0.1:11434/v1', name: 'Local model', useApiKey: false }, signal()))
+      .rejects.toThrow('Could not reach this address on this computer. Check that your AI server is running and that the address is right, then try again.');
   });
 
   // Auth, rate-limit, server and connection failures can never become success.
   it.each([401, 403, 429, 500])('rejects HTTP %s instead of falling back to manual IDs', async (status) => {
     fetchMock.mockResolvedValue(json({ error: 'synthetic-key must never be rendered' }, status));
     await expect(checkAIConnection({ ...makeAIConnection('custom'), name: 'Custom', baseUrl: 'https://custom.example/v1', apiKey: 'synthetic-key' }, signal())).rejects.not.toThrow('synthetic-key');
+  });
+
+  // Breaks: a mistyped address or a missing connection reads "Failed to fetch", and an
+  // empty wallet "HTTP 402": neither tells the user what to do.
+  it('says in words that the address was not reached, and that the credit is used up', async () => {
+    const custom = { ...makeAIConnection('custom'), name: 'Custom', baseUrl: 'https://custom.example/v1', apiKey: 'synthetic-key' };
+    fetchMock.mockRejectedValueOnce(new TypeError('Failed to fetch'));
+    await expect(checkAIConnection(custom, signal())).rejects.toThrow('Could not reach this address. Check the address and your connection, then try again.');
+    fetchMock.mockResolvedValue(json({}, 402));
+    await expect(checkAIConnection(custom, signal())).rejects.toThrow(/^Your provider reports no credit left\./);
+    // Leaving the screen is not a wrong address.
+    fetchMock.mockRejectedValueOnce(new DOMException('left', 'AbortError'));
+    await expect(checkAIConnection(custom, signal())).rejects.toMatchObject({ name: 'AbortError' });
   });
 
   // Invalid catalog data must stay a failure; no defaults are invented.
@@ -364,6 +389,14 @@ describe('tested provider persistence', () => {
     expect(await testProvider(testProviderDraft)).toMatchObject({ success: false, message: 'Could not reach the AI provider. Check your connection and try again.' });
     const abort = new AbortController(); abort.abort();
     expect(await testProvider(testProviderDraft, { signal: abort.signal })).toMatchObject({ success: false, message: expect.stringContaining('cancelled') });
+  });
+
+  // Breaks: "Test" of a model on this computer that is not running blames the internet connection.
+  it.each(['http://127.0.0.1:11434/v1', 'https://localhost:8443/v1'])('says that the server on this computer does not run (%s)', async (baseUrl) => {
+    fetchMock.mockRejectedValue(new TypeError('Failed to fetch'));
+    Object.assign(window.electronAPI, { aiProxy: { fetch: vi.fn(async () => ({ ok: false, reason: 'network', error: 'x' })), abort: vi.fn() } });
+    expect(await testProvider({ ...testProviderDraft, type: 'custom', apiKey: '', baseUrl }))
+      .toEqual({ success: false, message: 'Could not reach the AI provider on this computer. Check that it is running, then try again.' });
   });
 
   // Linux keyring fallback must be visible to onboarding without storing a key in renderer metadata.

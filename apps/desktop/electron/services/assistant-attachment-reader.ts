@@ -37,6 +37,7 @@ export interface AssistantAttachmentReadOptions {
   onApprovalWait?: (waiting: boolean) => void;
 }
 
+const SCANNING_NEEDS_ATTENTION = 'Attachment scanning needs attention in Security → Antivirus.';
 const SUPPORTED = /\.(?:pdf|docx|xlsx|pptx|txt|csv|tsv)$/i;
 
 export class AssistantAttachmentReader {
@@ -67,7 +68,7 @@ export class AssistantAttachmentReader {
     try {
       progress(`Checking attachment security for ${ref.filename}`);
       const scannerReady = await this.deps.scannerReady(ref);
-      if (!scannerReady && options.allowSecurityPrompt !== true) return fail('blocked', 'Attachment scanning needs attention in Extensions.');
+      if (!scannerReady && options.allowSecurityPrompt !== true) return fail('blocked', SCANNING_NEEDS_ATTENTION);
       options.signal?.throwIfAborted();
       if (owned.prepare) {
         progress(`Connecting to the mailbox for ${ref.filename}`);
@@ -77,7 +78,7 @@ export class AssistantAttachmentReader {
       options.signal?.addEventListener('abort', cancel, { once: true });
       if (!scannerReady) progress('Waiting for attachment security approval', ref.filename);
       return await operations.run(ref.emailId, ref.accountId, ref.filename, async operation => {
-        if (operation.notScanned && options.allowSecurityPrompt !== true) return fail('blocked', 'Attachment scanning needs attention in Extensions.');
+        if (operation.notScanned && options.allowSecurityPrompt !== true) return fail('blocked', SCANNING_NEEDS_ATTENTION);
         let unscanned: Buffer | undefined;
         try {
           options.signal?.throwIfAborted();

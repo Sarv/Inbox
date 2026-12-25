@@ -20,7 +20,7 @@
 export * from '../../../../packages/core/src/utils/error-diagnostic';
 export * from '../../../../packages/core/src/utils/log-labels';
 export * from '../../../../packages/core/src/utils/log-paths';
-export { hostForLog, toOneLine } from '../../../../packages/core/src/utils/log-text';
+export { hostForLog, messageIdForLog, toOneLine } from '../../../../packages/core/src/utils/log-text';
 export * from '../../../../packages/core/src/utils/user-facing-error';
 export {
   isAuthError,
@@ -32,7 +32,7 @@ export {
   isStartTlsUnavailableError,
 } from '../../../../packages/core/src/imap/imap-errors';
 export { isAttachmentSizeLimitError } from '../../../../packages/core/src/imap/attachment-size-limit';
-export { isAuthTokenError, isStarttlsRefusedError } from '../../../../packages/core/src/smtp/smtp-errors';
+export { gotNoAnswer, isAuthTokenError, isNoConnectionError, isStarttlsRefusedError } from '../../../../packages/core/src/smtp/smtp-errors';
 export { oauthTokenErrorOf } from '../../../../packages/core/src/oauth/oauth-errors';
 export { isPlaintextNotAllowedError, PLAINTEXT_NOT_ALLOWED_MESSAGE } from '../../../../packages/core/src/utils/connection-security';
 export { isCertificateUntrustedError } from '../../../../packages/core/src/utils/tls';

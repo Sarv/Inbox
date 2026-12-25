@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 
-import { classifyFolder, existingCategoryClassification, hasTag, parseAttachmentNames, UserFacingError, type AiActionKind, type ContactRecord, type EmailRecord, type FolderRecord } from '@sarvinbox/core';
+import { classifyFolder, existingCategoryClassification, hasTag, isSnoozedCopy, parseAttachmentNames, UserFacingError, type AiActionKind, type ContactRecord, type EmailRecord, type FolderRecord } from '@sarvinbox/core';
 
 import type { InboxAssistantActionMode } from '../../src/types/inbox-assistant';
 import type {
@@ -10,6 +10,7 @@ import { INBOX_AGENT_AUTO_APPLY_PER_REQUEST, INBOX_AGENT_UNDO_HOURS } from '../.
 
 import type { AssistantReadReceipt } from './assistant-mail-actions';
 import type { AssistantMoveDestination } from './assistant-mail-moves';
+import { ownAndColleagues } from './colleagues';
 import { unreadReviewContentProtections } from './inbox-assistant-review-protection';
 
 /**
@@ -52,18 +53,23 @@ export interface InboxAgentSpamRevert {
   tags: string;
   folderId: string;
   verdict: 'spam' | 'ham' | null;
+  /** The snooze it had: Spam ended it. */
+  snoozeUntil?: number | null;
   /** The sender's spammer and trusted listing before the verdict, when it had a sender. */
   sender?: { address: string; spammer: boolean; trusted: boolean };
 }
 
-/** What the host can do to mail, per account. The implementation records the change as the agent's, approved by the user. */
+/**
+ * What the host can do to mail, per account. The implementation records the change as the
+ * agent's, approved by the user, except when it is `undoing` one: noteUndone does that.
+ */
 export interface InboxAgentMailActions {
-  setRead(accountId: string, emailIds: string[], read: boolean): Promise<AssistantReadReceipt>;
-  setStarred(accountId: string, emailIds: string[], starred: boolean): Promise<AssistantReadReceipt>;
-  move(accountId: string, emailIds: string[], to: AssistantMoveDestination): Promise<AssistantReadReceipt>;
+  setRead(accountId: string, emailIds: string[], read: boolean, undoing?: boolean): Promise<AssistantReadReceipt>;
+  setStarred(accountId: string, emailIds: string[], starred: boolean, undoing?: boolean): Promise<AssistantReadReceipt>;
+  move(accountId: string, emailIds: string[], to: AssistantMoveDestination, undoing?: boolean): Promise<AssistantReadReceipt>;
   /** Trash back to Inbox, including Gmail rows whose Trash membership is a label. */
   restore(accountId: string, emailIds: string[]): Promise<AssistantReadReceipt>;
-  setCategory(accountId: string, emailIds: string[], slug: string, on: boolean): Promise<AssistantReadReceipt>;
+  setCategory(accountId: string, emailIds: string[], slug: string, on: boolean, undoing?: boolean): Promise<AssistantReadReceipt>;
   setLabel(accountId: string, emailIds: string[], name: string, on: boolean): Promise<AssistantReadReceipt>;
   /** Creates the label in the account. False when it already existed (then Undo must not delete it). */
   createLabel(accountId: string, name: string): Promise<boolean>;
@@ -74,6 +80,8 @@ export interface InboxAgentMailActions {
   /** The user's spam verdict, as Report spam / Not spam record it. */
   spamVerdict(accountId: string, emailIds: string[], verdict: 'spam' | 'ham'): Promise<AssistantReadReceipt>;
   revertSpamVerdict(accountId: string, rows: InboxAgentSpamRevert[]): Promise<AssistantReadReceipt>;
+  /** The user took these changes back: say so beside each entry of the activity log (`logged`). Must not throw. */
+  noteUndone?(accountId: string, undone: Array<{ emailId: string; actionId: string }>): Promise<void> | void;
   /** Stamp what the agent did on each changed email's own row (emails.ai_actions). Must not throw. */
   recordAiActions?(accountId: string, emailIds: string[], kind: AiActionKind, auto: boolean): Promise<void> | void;
   /** Take an undone change back off those rows. Must not throw. */
@@ -127,6 +135,8 @@ interface HeldItem {
    */
   lowered?: string;
   after?: Snapshot;
+  /** The change's entry in the activity log. */
+  loggedAs?: string;
 }
 
 export interface HeldChangeSet {
@@ -222,7 +232,8 @@ export const ATTACHMENTS_UNCHECKED = 'Attachments were not checked';
  * calendar invitation, encrypted mail nobody could read, the unread review's
  * content gates (security codes, bank and card records, invoices, contracts,
  * business reports) checked on whatever body is stored, and, as the review
- * did, mail whose body was never stored or whose files nobody read.
+ * did, mail whose body was never stored or whose files nobody read. Mail that
+ * was read and has no text (`bodyEmpty`) is not "never stored".
  */
 export function emailProtection(email: ProtectedEmail, body: string): string | undefined {
   const flagged = flagProtection(email);
@@ -231,7 +242,7 @@ export function emailProtection(email: ProtectedEmail, body: string): string | u
   if (email.pgpStatus === 'encrypted') return 'Encrypted: its content was not checked';
   const content = unreadReviewContentProtections(email, body)[0];
   if (content) return content;
-  if (!email.rawBody?.trim() && (email.hasBody === false || !body.trim())) return NOT_DOWNLOADED;
+  if (!email.rawBody?.trim() && !email.bodyEmpty && (email.hasBody === false || !body.trim())) return NOT_DOWNLOADED;
   if (email.hasAttachments === true || parseAttachmentNames(email.attachmentNames).length > 0) return ATTACHMENTS_UNCHECKED;
   return undefined;
 }
@@ -243,8 +254,6 @@ export function changeProtection(action: InboxAgentChangeAction, email: Protecte
 
 /** How recent a reply of the user's makes a conversation "ongoing". */
 const ONGOING_SECONDS = 30 * 86_400;
-/** Mail providers whose domain says nothing about a team. */
-const PUBLIC_DOMAINS = new Set(['gmail.com', 'googlemail.com', 'outlook.com', 'hotmail.com', 'live.com', 'yahoo.com', 'icloud.com', 'me.com', 'proton.me', 'protonmail.com', 'aol.com']);
 
 export interface ConversationGuardStorage {
   /** The shared address book: its favourite flag. */
@@ -266,13 +275,7 @@ export type ConversationGuard = (action: InboxAgentChangeAction, email: Pick<Ema
  * fails protects, never the other way round.
  */
 export function createConversationGuard(input: { storage: ConversationGuardStorage; ownAddresses: string[]; nowMs: number }): ConversationGuard {
-  const own = new Set(input.ownAddresses.map(value => value.trim().toLowerCase()).filter(Boolean));
-  const domains = new Set([...own].map(value => value.split('@')[1] ?? '').filter(domain => domain && !PUBLIC_DOMAINS.has(domain)));
-  const isOwn = (address: string | null | undefined) => own.has((address ?? '').trim().toLowerCase());
-  const colleague = (address: string | null | undefined) => {
-    const value = (address ?? '').trim().toLowerCase();
-    return !own.has(value) && domains.has(value.split('@')[1] ?? '');
-  };
+  const { isOwn, isColleague: colleague } = ownAndColleagues(input.ownAddresses);
   const senders = new Map<string, Promise<string | undefined>>();
   const threads = new Map<string, Promise<string | undefined>>();
   const since = Math.floor(input.nowMs / 1000) - ONGOING_SECONDS;
@@ -391,24 +394,26 @@ export function openApprovalWindow(held: HeldChangeSet, nowMs: number): void {
 }
 
 /** Why a change waits for the user's card instead of applying at once. */
-export type AutoApplyWait = 'approval' | 'standing' | 'protected' | 'cap';
+export type AutoApplyWait = 'approval' | 'unasked' | 'standing' | 'protected' | 'cap';
 
 /**
  * The one rule for whether a run may change `count` emails without a card:
- * only under "Approve for me", never a standing change, never nothing but
- * protected mail, and within the per-request cap (`autoApplied`: what this
+ * only under "Approve for me", never a standing change, only when the user's own
+ * message asks for a change (`asked`, from asksToChangeMail: a hostile mail can
+ * make the model propose one after a mere question), never nothing but protected mail, and within the per-request cap (`autoApplied`: what this
  * request already changed without one). change_mail and undo_change both
  * decide by it.
  */
-export function autoApplyWait(input: { mode: InboxAssistantActionMode; standing?: boolean; count: number; autoApplied: number }): AutoApplyWait | undefined {
+export function autoApplyWait(input: { mode: InboxAssistantActionMode; asked: boolean; standing?: boolean; count: number; autoApplied: number }): AutoApplyWait | undefined {
   if (input.mode !== 'approve_for_me') return 'approval';
   if (input.standing) return 'standing';
+  if (!input.asked) return 'unasked';
   if (!input.count) return 'protected';
   return input.autoApplied + input.count > INBOX_AGENT_CHANGE_LIMITS.autoApplyPerRun ? 'cap' : undefined;
 }
 
 /** Why the agent's undo of a set waits for the user's Undo on its card. */
-export type AgentUndoWait = 'approval' | 'standing' | 'approved' | 'hides' | 'account' | 'cap';
+export type AgentUndoWait = 'approval' | 'unasked' | 'standing' | 'approved' | 'hides' | 'account' | 'cap';
 
 /** Rows Undo can still put back: applied, or saved to sync. */
 export const isChanged = (item: InboxAgentChangeItem) => item.status === 'applied' || item.status === 'queued';
@@ -435,17 +440,17 @@ export function undoHides(held: HeldChangeSet, item: Pick<InboxAgentChangeItem, 
  * Why the agent may not undo this set on its own, or undefined when it may.
  * An undo the model asks for is a change like any other and follows the same
  * approval rules: in "Ask for approval" it always waits; under "Approve for
- * me" it may run at once only for a set the agent itself applied without a
- * card, in an account this request selected, within the per-request cap.
+ * me" it may run at once only when the user's message asks for a change and
+ * only for a set the agent itself applied without a card, in an account this request selected, within the per-request cap.
  * It waits when undoing touches more than the emails (a spam verdict's sender
  * lists, a label the set created), when the user decided the set on its card,
  * and when undoing any row would hide mail again (undoHides: protections are
  * not checked on Undo).
  */
-export function agentUndoWait(held: HeldChangeSet, input: { mode: InboxAssistantActionMode; autoApplied: number; accountIds: string[] }): AgentUndoWait | undefined {
+export function agentUndoWait(held: HeldChangeSet, input: { mode: InboxAssistantActionMode; asked: boolean; autoApplied: number; accountIds: string[] }): AgentUndoWait | undefined {
   const rows = held.set.items.filter(isChanged);
-  const wait = autoApplyWait({ mode: input.mode, standing: held.set.standing, count: rows.length, autoApplied: input.autoApplied });
-  if (wait === 'approval' || wait === 'standing') return wait;
+  const wait = autoApplyWait({ mode: input.mode, asked: input.asked, standing: held.set.standing, count: rows.length, autoApplied: input.autoApplied });
+  if (wait === 'approval' || wait === 'unasked' || wait === 'standing') return wait;
   if (!held.set.autoApplied || held.userApproved) return 'approved';
   if (rows.some(item => undoHides(held, item))) return 'hides';
   if (rows.some(item => !input.accountIds.includes(item.accountId))) return 'account';
@@ -474,13 +479,14 @@ function inState(action: InboxAgentChangeAction, held: HeldChangeSet, email: Ema
 }
 
 /** One step a set (or its Undo) runs over a group of rows. */
-interface Step { action: InboxAgentChangeAction | 'revert_spam'; folderId?: string; until?: number | null }
+interface Step { action: InboxAgentChangeAction | 'revert_spam'; folderId?: string; until?: number | null; undoing?: true }
 
 async function run(actions: InboxAgentMailActions, held: HeldChangeSet, step: Step, accountId: string, ids: string[]): Promise<AssistantReadReceipt> {
+  const undoing = step.undoing ? [true] : [];
   switch (step.action) {
-    case 'mark_read': case 'mark_unread': return actions.setRead(accountId, ids, flagValue(step.action));
-    case 'star': case 'unstar': return actions.setStarred(accountId, ids, flagValue(step.action));
-    case 'add_category': case 'remove_category': return actions.setCategory(accountId, ids, held.set.category!, flagValue(step.action));
+    case 'mark_read': case 'mark_unread': return actions.setRead(accountId, ids, flagValue(step.action), ...undoing);
+    case 'star': case 'unstar': return actions.setStarred(accountId, ids, flagValue(step.action), ...undoing);
+    case 'add_category': case 'remove_category': return actions.setCategory(accountId, ids, held.set.category!, flagValue(step.action), ...undoing);
     case 'add_label': case 'remove_label': return actions.setLabel(accountId, ids, held.set.labelName!, flagValue(step.action));
     case 'snooze': return actions.setSnooze(accountId, ids, step.until ?? held.set.snoozeUntil!);
     case 'unsnooze': return actions.setSnooze(accountId, ids, null);
@@ -490,13 +496,13 @@ async function run(actions: InboxAgentMailActions, held: HeldChangeSet, step: St
       const rows = new Map([...held.items.values()].filter(entry => entry.item.accountId === accountId).map(entry => [entry.item.emailId, entry]));
       return actions.revertSpamVerdict(accountId, ids.map(id => {
         const entry = rows.get(id)!;
-        return { emailId: id, tags: entry.before.tags, folderId: entry.before.folderId, verdict: entry.before.verdict, ...(entry.sender ? { sender: entry.sender } : {}) };
+        return { emailId: id, tags: entry.before.tags, folderId: entry.before.folderId, verdict: entry.before.verdict, ...(entry.before.snoozeUntil ? { snoozeUntil: entry.before.snoozeUntil } : {}), ...(entry.sender ? { sender: entry.sender } : {}) };
       }));
     }
-    case 'archive': return actions.move(accountId, ids, 'archive');
-    case 'trash': return actions.move(accountId, ids, 'trash');
+    case 'archive': return actions.move(accountId, ids, 'archive', ...undoing);
+    case 'trash': return actions.move(accountId, ids, 'trash', ...undoing);
     case 'restore': return actions.restore(accountId, ids);
-    case 'move': return actions.move(accountId, ids, { folderId: step.folderId! });
+    case 'move': return actions.move(accountId, ids, { folderId: step.folderId! }, ...undoing);
   }
 }
 
@@ -525,6 +531,7 @@ async function grouped(
     catch { receipt = { appliedIds: [], queuedIds: [], failedIds: list.map(entry => entry.item.emailId) }; }
     for (const entry of list) {
       const id = entry.item.emailId;
+      if (receipt.logged?.[id]) entry.loggedAs = receipt.logged[id];
       outcome.set(entry, receipt.failedIds.includes(id) ? 'failed' : receipt.queuedIds.includes(id) ? 'queued'
         : receipt.appliedIds.includes(id) ? 'applied' : 'unchanged');
     }
@@ -621,7 +628,12 @@ export async function applyChangeSet(held: HeldChangeSet, options: {
       if (result === 'applied' || result === 'queued') {
         try {
           const after = await options.readEmail(entry.item.accountId, entry.item.emailId);
-          if (after) entry.after = snapshot(after);
+          if (!after) {
+            // Deleted elsewhere while it was being changed: nothing here was changed.
+            entry.item.status = 'skipped'; entry.item.detail = 'It no longer exists.';
+            continue;
+          }
+          entry.after = snapshot(after);
         } catch { /* Undo then reads it as changed and leaves it alone. */ }
         // A move service reports mail already in place as applied. Nothing
         // moved, so there is nothing for Undo to move back.
@@ -671,6 +683,16 @@ function inverse(action: InboxAgentChangeAction, entry: HeldItem): Step {
   }
 }
 
+/** Trash ended the snooze of these emails, which are back: snoozed again, each until the time it had. */
+async function snoozeAgain(actions: InboxAgentMailActions, entries: HeldItem[]): Promise<void> {
+  for (const entry of entries.filter(({ before }) => isSnoozedCopy(before))) {
+    const { accountId, emailId } = entry.item;
+    let ok = false;
+    try { ok = !(await actions.setSnooze(accountId, [emailId], entry.before.snoozeUntil)).failedIds.length; } catch { /* It is back, and awake. */ }
+    if (!ok) entry.item.detail = 'It is back, but not snoozed any more.';
+  }
+}
+
 /**
  * Undo the selected changed rows (default: all of them). A row is put back
  * only if it is still exactly as this set left it; one the user changed since
@@ -699,7 +721,7 @@ export async function undoChangeSet(held: HeldChangeSet, options: {
       }
       const back = inverse(set.action, entry);
       const key = `${back.action}\0${back.folderId ?? ''}\0${back.until ?? ''}`;
-      const plan = plans.get(key) ?? { ...back, entries: [] };
+      const plan = plans.get(key) ?? { ...back, undoing: true as const, entries: [] };
       plan.entries.push(entry);
       plans.set(key, plan);
     }
@@ -709,9 +731,12 @@ export async function undoChangeSet(held: HeldChangeSet, options: {
         if (result === 'failed') entry.item.detail = 'Could not be undone. Try Undo again.';
         else { entry.item.status = 'undone'; delete entry.item.detail; }
       }
+      if (set.action === 'trash') await snoozeAgain(options.actions, [...outcome.keys()].filter(entry => entry.item.status === 'undone'));
       const kind = aiActionKindOfChange(set.action, set.category);
       for (const [accountId, ids] of changedByAccount(outcome.keys(), entry => entry.item.status === 'undone')) {
         try { await options.actions.forgetAiActions?.(accountId, ids, kind); } catch { /* The emails are back; the record may linger. */ }
+        const undone = plan.entries.flatMap(({ item, loggedAs }) => (loggedAs && item.accountId === accountId && ids.includes(item.emailId) ? [{ emailId: item.emailId, actionId: loggedAs }] : []));
+        try { if (undone.length) await options.actions.noteUndone?.(accountId, undone); } catch { /* The emails are back; the activity list still shows the change. */ }
       }
     }
     // A label this set created goes again once none of its emails keeps it.

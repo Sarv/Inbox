@@ -2,6 +2,7 @@ import type { FilterRule, FilterRuleInput } from '@sarvinbox/core';
 
 import { emailsFromSender, emailsMatchingRule } from './filter-matching';
 import type { InboxAgentSettingActions, SenderFlag, SenderSettings } from './inbox-assistant-setting-changes';
+import { blockSender } from './spam-verdict-actions';
 
 /**
  * The Inbox Agent's settings for one account's store: the same filter records
@@ -42,18 +43,26 @@ export async function readSender(storage: AgentSettingStorage, address: string):
   return { known: true, blocked: stats.isBlocked, vip: stats.isVip, trusted, spammer, ...counts, replied: stats.repliedCount, lastReceived: stats.lastReceived };
 }
 
-/** Set each flag given, in the store that holds it. */
-export async function writeSender(storage: AgentSettingStorage, address: string, flags: Partial<Record<SenderFlag, boolean>>): Promise<void> {
+/**
+ * Set each flag given, in the store that holds it. The spammer list goes first,
+ * through the one block every door uses: it refuses an address of the user's own
+ * before anything is written, and ends the sender's trust.
+ */
+export async function writeSender(
+  storage: AgentSettingStorage, address: string, flags: Partial<Record<SenderFlag, boolean>>, ownAddresses: () => ReadonlySet<string>,
+): Promise<void> {
+  if (flags.spammer === true) await blockSender(storage, { email: address, reason: 'Blocked by user' }, ownAddresses());
   if (flags.blocked !== undefined) await storage.setSenderBlocked(address, flags.blocked);
   if (flags.vip !== undefined) await storage.setSenderVip(address, flags.vip);
-  if (flags.spammer === true) await storage.addSpammer({ email: address, reason: 'Blocked by user' });
   if (flags.spammer === false) await storage.removeSpammer(address);
   if (flags.trusted === true) await storage.trustSender(address);
   if (flags.trusted === false) await storage.untrustSender(address);
 }
 
-/** The settings interface over a per-account resolver. Writes check the account first. */
-export function createAgentSettingActions(target: (accountId: string) => Promise<AgentSettingTarget>): InboxAgentSettingActions {
+/** The settings interface over a per-account resolver. Writes check the account first. `ownAddresses` throws when they cannot be read. */
+export function createAgentSettingActions(
+  target: (accountId: string) => Promise<AgentSettingTarget>, ownAddresses: () => ReadonlySet<string>,
+): InboxAgentSettingActions {
   const writing = async (accountId: string) => {
     const resolved = await target(accountId);
     await resolved.assertCurrent();
@@ -64,9 +73,9 @@ export function createAgentSettingActions(target: (accountId: string) => Promise
     createFilter: async (accountId, input) => (await writing(accountId)).createFilterRule(input),
     updateFilter: async (accountId, id, updates) => (await writing(accountId)).updateFilterRule(id, updates),
     deleteFilter: async (accountId, id) => (await writing(accountId)).deleteFilterRule(id),
-    matchFilter: async (accountId, rule) => emailsMatchingRule((await target(accountId)).storage, rule).map(email => email.id),
-    senderEmails: async (accountId, address) => emailsFromSender((await target(accountId)).storage, address).map(email => email.id),
+    matchFilter: async (accountId, rule) => emailsMatchingRule((await target(accountId)).storage, rule),
+    senderEmails: async (accountId, address) => emailsFromSender((await target(accountId)).storage, address),
     sender: async (accountId, address) => readSender((await target(accountId)).storage, address),
-    setSender: async (accountId, address, flags) => writeSender(await writing(accountId), address, flags),
+    setSender: async (accountId, address, flags) => writeSender(await writing(accountId), address, flags, ownAddresses),
   };
 }

@@ -86,6 +86,10 @@ CREATE TABLE IF NOT EXISTS emails (
   pgp_status TEXT,
   -- What the AI did to this email: JSON [{kind, at, auto}], newest last (v106).
   ai_actions TEXT,
+  -- 1 = read, and there is no text in it; not "body not downloaded yet" (v109).
+  body_empty INTEGER NOT NULL DEFAULT 0,
+  -- 1 = a program sent it (vacation notice, bounce), 0 = not, NULL = not known (v109).
+  auto_reply INTEGER,
 
   -- Snooze (replaces snoozed_emails table)
   snooze_until INTEGER,
@@ -206,9 +210,10 @@ CREATE TABLE IF NOT EXISTS threads (
 -- READ-MODEL: per-(folder, thread) materialized index (fan-out on write).
 -- One row per folder a thread appears in; flags are replicated here so a
 -- folder/section listing is a covering range scan that never touches `threads`
--- until hydration. `last_message_date`/`max_priority_score` are FOLDER-LOCAL
--- (this folder's view of the thread, matching the legacy per-folder ORDER BY);
--- the flags are conversation-wide LIVE (matching the legacy thread-level EXISTS).
+-- until hydration. `last_message_date`/`max_priority_score` are the
+-- CONVERSATION's (all its rows, since rollup v4): the time and score its row
+-- shows, so a page is cut in the order it is displayed in. The flags are
+-- conversation-wide LIVE (matching the legacy thread-level EXISTS).
 -- `last_message_date` is Unix SECONDS, copied verbatim from emails.date.
 -- WITHOUT ROWID: the PK is the sole access path, so skip the rowid indirection.
 -- ============================================================

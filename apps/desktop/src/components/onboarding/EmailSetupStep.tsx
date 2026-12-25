@@ -3,17 +3,19 @@ import { resolveConnectionSecurity } from '@sarvinbox/core/connection-security';
 import { CheckCircle2, Eye, EyeOff, Loader2 } from 'lucide-react';
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 
-import { EMAIL_PROVIDERS, defaultPort, type ConnectionSecurity } from '../../config/email-providers';
+import { EMAIL_PROVIDERS, defaultPort, portForSecurity, type ConnectionSecurity } from '../../config/email-providers';
 import { getOnboardingEmailProgress, isOnboardingPending } from '../../services/onboarding-progress';
 import { requestConfirm } from '../../store/confirm-service';
 import { useEmailStore } from '../../store/email-store';
-import { connectAccountId, findAccountByEmailHost } from '../../store/helpers';
+import { connectAccountId, findAccountByEmailHost, vaultHasPassword } from '../../store/helpers';
+import type { StoredAccount } from '../../store/types';
 import { allowCertificateReview } from '../../utils/certificate-review';
 import { noneOfferedFor, noneOptionLabel, RemotePlaintextHint } from '../ConnectionSecuritySelect';
 import { GmailPrivacyNotice } from '../GmailPrivacyNotice';
 import { Tooltip } from '../Tooltip';
 
 import { ProviderIcon } from './ProviderIcon';
+import { SetupError } from './SetupError';
 
 export interface EmailSetupResult {
   accountId: string;
@@ -30,6 +32,8 @@ interface EmailSetupStepProps {
   onStageChange: (stage: 'provider' | 'connection') => void;
   onConnected: (result: EmailSetupResult) => void;
   purpose?: 'onboarding' | 'add-account';
+  /** An account the app lost and that is added again: the form starts with its address and servers. */
+  addAgain?: StoredAccount;
   onBusyChange?: (busy: EmailSetupBusy) => void;
 }
 
@@ -63,12 +67,15 @@ interface ConnectedEmail {
   receivingConnected: boolean;
 }
 
+const providerOf = (account: StoredAccount) =>
+  EMAIL_PROVIDERS.find((item) => item.imapHost.toLowerCase() === String(account.imapConfig?.host).toLowerCase());
+
 function activeConnection(): ConnectedEmail | null {
   const state = useEmailStore.getState();
   const pending = isOnboardingPending();
   const account = state.accounts.find((item) => item.id === state.activeAccountId) ?? (pending ? state.accounts[0] : undefined);
   if ((!state.connected && !pending) || !account?.imapConfig?.host) return null;
-  const preset = EMAIL_PROVIDERS.find((item) => item.imapHost.toLowerCase() === String(account.imapConfig.host).toLowerCase());
+  const preset = providerOf(account);
   const providerId = preset?.id ?? 'other';
   const authMethod = account.imapConfig.authMethod === 'oauth2' ? 'oauth2' : 'password';
   return {
@@ -78,7 +85,9 @@ function activeConnection(): ConnectedEmail | null {
       sarvConnected: providerId === 'sarv' && authMethod === 'oauth2',
     },
     receivingConnected: state.connected && state.activeAccountId === account.id,
-    smtp: account.smtpConfig ?? {
+    // Typed settings that have not worked yet come before a guess: after a
+    // restart they were gone, and the form had to be filled in again.
+    smtp: account.smtpConfig ?? account.smtpDraft ?? {
       host: preset?.smtpHost ?? '', port: preset?.smtpPort ?? 465,
       security: preset?.smtpSecurity ?? 'ssl', secure: (preset?.smtpSecurity ?? 'ssl') === 'ssl',
       username: account.email, from: account.email, password: '', authMethod,
@@ -87,18 +96,20 @@ function activeConnection(): ConnectedEmail | null {
   };
 }
 
-function savedForm(connection: ConnectedEmail): FormValues {
-  const initial = initialForm(connection.result.providerId);
-  const imap = useEmailStore.getState().accounts.find((item) => item.id === connection.result.accountId)?.imapConfig;
+/** The form as these settings were saved; what they do not say is the provider's own. */
+function formWith(providerId: string, email: string, imap: StoredAccount['imapConfig'], smtp: SMTPConfig | null | undefined): FormValues {
+  const initial = initialForm(providerId);
   return {
-    ...initial, email: connection.result.email, username: imap?.username ?? '', imapHost: imap?.host ?? initial.imapHost,
+    ...initial, email, username: imap?.username ?? '', imapHost: imap?.host ?? initial.imapHost,
     imapPort: String(imap?.port ?? initial.imapPort),
     imapSecurity: imap ? resolveConnectionSecurity(imap) : initial.imapSecurity,
-    smtpHost: connection.smtp.host, smtpPort: String(connection.smtp.port),
     // The saved choice, None included (resolveConnectionSecurity).
-    smtpSecurity: resolveConnectionSecurity(connection.smtp),
+    ...(smtp ? { smtpHost: smtp.host, smtpPort: String(smtp.port), smtpSecurity: resolveConnectionSecurity(smtp) } : {}),
   };
 }
+
+const savedForm = ({ result, smtp }: ConnectedEmail): FormValues =>
+  formWith(result.providerId, result.email, useEmailStore.getState().accounts.find((item) => item.id === result.accountId)?.imapConfig, smtp);
 
 const EMAIL_CHOICES = ['sarv', 'gmail', 'outlook', 'yahoo', 'other'];
 /** A switch to the connected account that the app refused (main stayed on another mailbox). */
@@ -129,13 +140,15 @@ function errorMessage(error: unknown): string {
 }
 
 /** Email provider selection, credential verification and independent sending check. */
-export function EmailSetupStep({ stage, active, onStageChange, onConnected, purpose = 'onboarding', onBusyChange }: EmailSetupStepProps) {
+export function EmailSetupStep({ stage, active, onStageChange, onConnected, purpose = 'onboarding', addAgain, onBusyChange }: EmailSetupStepProps) {
   // Adding a second mailbox must start fresh, even when first-run setup is
   // pending. Only onboarding resumes the existing active mailbox.
   const [initialConnection] = useState(() => purpose === 'add-account' ? null : activeConnection());
-  const [providerId, setProviderId] = useState(initialConnection?.result.providerId ?? '');
-  const [method, setMethod] = useState<'oauth2' | 'password'>(initialConnection?.result.authMethod ?? 'oauth2');
+  const againProvider = addAgain && (providerOf(addAgain)?.id ?? 'other');
+  const [providerId, setProviderId] = useState(againProvider ?? initialConnection?.result.providerId ?? '');
+  const [method, setMethod] = useState<'oauth2' | 'password'>(addAgain && addAgain.imapConfig?.authMethod !== 'oauth2' ? 'password' : initialConnection?.result.authMethod ?? 'oauth2');
   const [form, setForm] = useState<FormValues>(() => {
+    if (addAgain && againProvider) return formWith(againProvider, addAgain.email, addAgain.imapConfig, addAgain.smtpConfig ?? addAgain.smtpDraft);
     return initialConnection ? savedForm(initialConnection) : initialForm('sarv');
   });
   const [showPassword, setShowPassword] = useState(false);
@@ -198,9 +211,27 @@ export function EmailSetupStep({ stage, active, onStageChange, onConnected, purp
       EMAIL_PROVIDERS.find((preset) => preset.id === item.provider)?.imapHost ?? '',
     ))
     : sessions;
-  const existingSession = availableSessions.find((item) => item.provider === providerId && item.email === connected?.result.email)
+  const existingSession = availableSessions.find((item) => item.provider === providerId && item.email === (connected?.result.email ?? addAgain?.email))
     ?? availableSessions.find((item) => item.provider === providerId);
   const showingSummary = connected !== null && !editing;
+  // The open account's connection comes and goes while this page is up: after a
+  // restart it is made a moment later. Another account's was last seen here.
+  const live = useEmailStore((state) => (connected && state.activeAccountId === connected.result.accountId ? state.connected : null));
+  const receiving = live ?? connected?.receivingConnected ?? false;
+
+  // The sending check needs a server and, but for a browser sign-in, a password:
+  // the one just typed (held in memory only) or one main has saved.
+  const sending = connected && !connected.result.sendingConnected ? connected : null;
+  const sendingHost = !!sending?.smtp.host;
+  const passwordAtHand = sending?.smtp.authMethod === 'oauth2' || !!sending?.smtp.password;
+  const askVaultFor = sendingHost && !passwordAtHand ? sending?.result.accountId : undefined;
+  const [savedPasswordFor, setSavedPasswordFor] = useState<string>();
+  useEffect(() => {
+    let current = true;
+    if (askVaultFor) void vaultHasPassword([askVaultFor], 'smtp').then((saved) => { if (current) setSavedPasswordFor(saved ? askVaultFor : undefined); });
+    return () => { current = false; };
+  }, [askVaultFor]);
+  const canCheckSending = sendingHost && (passwordAtHand || savedPasswordFor === askVaultFor);
 
   const selectProvider = (id: string) => {
     if (busyRef.current) return;
@@ -250,7 +281,11 @@ export function EmailSetupStep({ stage, active, onStageChange, onConnected, purp
     try {
       // Reached only from the user's Connect / Retry: the sending check may ask
       // (in main) about an untrusted certificate. OAuth never asks.
-      if (connection.smtp.authMethod !== 'oauth2') allowCertificateReview(connection.result.accountId, 'smtp');
+      if (connection.smtp.authMethod !== 'oauth2') {
+        allowCertificateReview(connection.result.accountId, 'smtp');
+        // Before the check, which may fail or be cut short by a quit.
+        useEmailStore.getState().keepSmtpDraft(connection.result.accountId, connection.smtp);
+      }
       await useEmailStore.getState().connectSmtp(connection.smtp);
       if (!isCurrent(id)) return;
       if (useEmailStore.getState().activeAccountId !== connection.result.accountId) throw new Error('The active email account changed. Retry the sending check.');
@@ -454,12 +489,15 @@ export function EmailSetupStep({ stage, active, onStageChange, onConnected, purp
   return (
     <div className="space-y-5">
       <div className="flex items-center gap-3"><ProviderIcon id={providerId || 'sarv'} className="h-10 w-10" /><div><h2 className="text-2xl font-semibold">Connect {providerName}</h2><p className="mt-1 text-sm text-muted-foreground">We check receiving and sending separately.</p></div></div>
-      {error && <p role="alert" className="rounded-lg border border-destructive/20 bg-destructive/5 p-3 text-sm text-destructive">{error}</p>}
       {showingSummary ? (
         <div className="space-y-4">
-          <div className="rounded-xl border border-border p-4"><p className="break-all font-medium">{connected.result.email}</p><p className="mt-1 text-xs text-muted-foreground">{providerName} · {connected.result.authMethod === 'oauth2' ? 'Browser sign-in' : 'Manual connection'}</p><div className="mt-3 flex flex-wrap gap-3 text-sm"><span className={`flex items-center gap-1 ${connected.receivingConnected ? 'text-green-700 dark:text-green-400' : 'text-muted-foreground'}`}><CheckCircle2 className="h-4 w-4" />{connected.receivingConnected ? 'Receiving connected' : 'Receiving connection saved · currently offline'}</span><span>{connected.result.sendingConnected ? 'Sending connected' : 'Sending pending'}</span></div><p className="mt-3 text-xs text-muted-foreground">{connected.receivingConnected ? 'Your first sync continues in the background.' : 'Your account is preserved. Sync resumes when the connection is available.'}</p></div>
-          {!connected.receivingConnected && <button type="button" onClick={() => void retryReceiving()} disabled={busy !== null} className={primaryClass}>{busy === 'receiving' ? <><Loader2 className="h-4 w-4 animate-spin" />Reconnecting…</> : 'Retry receiving connection'}</button>}
-          {!connected.result.sendingConnected && <button type="button" onClick={() => void retrySending()} disabled={busy !== null} className={primaryClass}>{busy === 'sending' ? <><Loader2 className="h-4 w-4 animate-spin" />Checking sending…</> : 'Retry sending check'}</button>}
+          <div className="rounded-xl border border-border p-4"><p className="break-all font-medium">{connected.result.email}</p><p className="mt-1 text-xs text-muted-foreground">{providerName} · {connected.result.authMethod === 'oauth2' ? 'Browser sign-in' : 'Manual connection'}</p><div className="mt-3 flex flex-wrap gap-3 text-sm"><span className={`flex items-center gap-1 ${receiving ? 'text-green-700 dark:text-green-400' : 'text-muted-foreground'}`}><CheckCircle2 className="h-4 w-4" />{receiving ? 'Receiving connected' : 'Receiving connection saved · currently offline'}</span><span>{connected.result.sendingConnected ? 'Sending connected' : 'Sending pending'}</span></div><p className="mt-3 text-xs text-muted-foreground">{receiving ? 'Your first sync continues in the background.' : 'Your account is preserved. Sync resumes when the connection is available.'}</p></div>
+          <SetupError message={error} />
+          <div className="flex flex-wrap gap-3 empty:hidden">
+            {!receiving && <button type="button" onClick={() => void retryReceiving()} disabled={busy !== null} className={primaryClass}>{busy === 'receiving' ? <><Loader2 className="h-4 w-4 animate-spin" />Reconnecting…</> : 'Retry receiving connection'}</button>}
+            {canCheckSending && <button type="button" onClick={() => void retrySending()} disabled={busy !== null} className={primaryClass}>{busy === 'sending' ? <><Loader2 className="h-4 w-4 animate-spin" />Checking sending…</> : 'Retry sending check'}</button>}
+          </div>
+          {sending && !canCheckSending && <p className="text-sm text-muted-foreground">{sendingHost ? 'Sending is not set up yet. Choose Change connection and enter your password again.' : 'Sending is not set up yet. Choose Change connection.'}</p>}
           <button type="button" disabled={busy !== null} onClick={() => { setEditing(true); setError(''); }} className={textButtonClass}>Change connection</button>
           <div className="flex items-center justify-between"><button type="button" onClick={back} disabled={busy !== null} className={textButtonClass}>Back</button><button type="button" disabled={busy !== null} onClick={() => void continueConnected()} className={primaryClass}>{busy === 'receiving' ? 'Switching account…' : connected.result.sendingConnected ? 'Continue' : 'Continue with receiving only'}</button></div>
         </div>
@@ -469,6 +507,7 @@ export function EmailSetupStep({ stage, active, onStageChange, onConnected, purp
           {method === 'oauth2' && supportsOAuth ? (
             <div className="space-y-4">
               <p className="text-sm text-muted-foreground">{providerId === 'sarv' ? purpose === 'add-account' ? 'Sign in to connect your Sarv mailbox. This sign-in also provides Sarv AI access, which you can configure in AI → Providers.' : 'Sarv connects your mailbox and AI access in one sign-in. You choose a model and approve AI processing in the next step.' : 'Sign in securely in your browser. You do not need to enter your Gmail password here.'}</p>
+              <SetupError message={error} />
               {existingSession && <p className="text-sm">Already signed in as <strong className="break-all">{existingSession.email}</strong>.</p>}
               <button type="button" disabled={busy !== null || loadingProviders || !oauthInfo?.configured} onClick={() => void startOAuth(Boolean(existingSession))} className={`${primaryClass} w-full`}>{busy ? <><Loader2 className="h-4 w-4 animate-spin" /> {busy === 'oauth' ? 'Waiting for browser…' : busy === 'receiving' ? 'Checking receiving…' : 'Checking sending…'}</> : existingSession ? `Connect as ${existingSession.email}` : `Sign in with ${providerName}`}</button>
               {!loadingProviders && !oauthInfo?.configured && <p className="text-sm text-muted-foreground">Browser sign-in is unavailable in this build. Use Manual setup to connect.</p>}
@@ -481,14 +520,15 @@ export function EmailSetupStep({ stage, active, onStageChange, onConnected, purp
               <div className="grid gap-4 sm:grid-cols-2"><label className="space-y-1.5 text-sm font-medium">Email address<input aria-label="Email address" type="email" autoComplete="username" value={form.email} onChange={(event) => changeField('email', event.target.value)} required disabled={busy !== null} className={inputClass} /><span className="block text-xs font-normal text-muted-foreground">Also used as your login and sending address.</span></label><label className="space-y-1.5 text-sm font-medium">Password or app password<div className="relative"><input aria-label="Password or app password" type={showPassword ? 'text' : 'password'} autoComplete="current-password" value={form.password} onChange={(event) => changeField('password', event.target.value)} required disabled={busy !== null} className={`${inputClass} pr-10`} /><Tooltip content={showPassword ? 'Hide password' : 'Show password'} delayMs={40} className="absolute inset-y-0 right-0 flex items-center"><button type="button" aria-label={showPassword ? 'Hide password' : 'Show password'} disabled={busy !== null} onClick={() => setShowPassword((value) => !value)} className="p-3 text-muted-foreground">{showPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}</button></Tooltip></div><span className="block text-xs font-normal text-muted-foreground">Use an app password if your provider requires one.</span></label></div>
               <details open={providerId === 'other' || undefined} className="rounded-lg border border-border p-3"><summary className="cursor-pointer text-sm font-medium">Incoming & sending server settings{providerId !== 'other' ? ' · prefilled' : ''}</summary><div className="mt-4 space-y-4">
                 <label className="block space-y-1 text-sm">Incoming login username (optional)<input aria-label="Incoming login username" autoComplete="username" value={form.username} onChange={(event) => changeField('username', event.target.value)} placeholder={form.email || 'Defaults to your email address'} disabled={busy !== null} className={inputClass} /><span className="block text-xs text-muted-foreground">Only needed if your server uses a login different from your email address.</span></label>
-                <div className="grid gap-3 sm:grid-cols-[1fr_90px_130px]"><label className="space-y-1 text-sm">IMAP server<input aria-label="IMAP server" value={form.imapHost} onChange={(event) => changeField('imapHost', event.target.value)} required disabled={busy !== null} className={inputClass} /></label><label className="space-y-1 text-sm">Port<input aria-label="IMAP port" type="number" min="1" max="65535" value={form.imapPort} onChange={(event) => changeField('imapPort', event.target.value)} required disabled={busy !== null} className={inputClass} /></label><label className="space-y-1 text-sm">Security<select aria-label="IMAP security" value={form.imapSecurity} disabled={busy !== null} onChange={(event) => { const value = event.target.value as ConnectionSecurity; setForm((old) => ({ ...old, imapSecurity: value, imapPort: String(defaultPort('imap', value)) })); }} className={inputClass}><option value="ssl">SSL / TLS</option><option value="starttls">STARTTLS</option><option value="none" disabled={!noneOfferedFor(form.imapHost)}>{noneOptionLabel(form.imapHost, true)}</option></select></label></div>
+                <div className="grid gap-3 sm:grid-cols-[1fr_90px_130px]"><label className="space-y-1 text-sm">IMAP server<input aria-label="IMAP server" value={form.imapHost} onChange={(event) => changeField('imapHost', event.target.value)} required disabled={busy !== null} className={inputClass} /></label><label className="space-y-1 text-sm">Port<input aria-label="IMAP port" type="number" min="1" max="65535" value={form.imapPort} onChange={(event) => changeField('imapPort', event.target.value)} required disabled={busy !== null} className={inputClass} /></label><label className="space-y-1 text-sm">Security<select aria-label="IMAP security" value={form.imapSecurity} disabled={busy !== null} onChange={(event) => { const value = event.target.value as ConnectionSecurity; setForm((old) => ({ ...old, imapSecurity: value, imapPort: portForSecurity('imap', old.imapPort, old.imapSecurity, value) })); }} className={inputClass}><option value="ssl">SSL / TLS</option><option value="starttls">STARTTLS</option><option value="none" disabled={!noneOfferedFor(form.imapHost)}>{noneOptionLabel(form.imapHost, true)}</option></select></label></div>
                 <RemotePlaintextHint host={form.imapHost} security={form.imapSecurity} />
-                <div className="grid gap-3 sm:grid-cols-[1fr_90px_130px]"><label className="space-y-1 text-sm">SMTP server<input aria-label="SMTP server" value={form.smtpHost} onChange={(event) => changeField('smtpHost', event.target.value)} required={!form.skipSending} disabled={busy !== null || form.skipSending} className={inputClass} /></label><label className="space-y-1 text-sm">Port<input aria-label="SMTP port" type="number" min="1" max="65535" value={form.smtpPort} onChange={(event) => changeField('smtpPort', event.target.value)} required={!form.skipSending} disabled={busy !== null || form.skipSending} className={inputClass} /></label><label className="space-y-1 text-sm">Security<select aria-label="SMTP security" value={form.smtpSecurity} disabled={busy !== null || form.skipSending} onChange={(event) => { const value = event.target.value as ConnectionSecurity; setForm((old) => ({ ...old, smtpSecurity: value, smtpPort: String(defaultPort('smtp', value)) })); }} className={inputClass}><option value="ssl">SSL / TLS</option><option value="starttls">STARTTLS</option><option value="none" disabled={!noneOfferedFor(form.smtpHost)}>{noneOptionLabel(form.smtpHost, true)}</option></select></label></div>
+                <div className="grid gap-3 sm:grid-cols-[1fr_90px_130px]"><label className="space-y-1 text-sm">SMTP server<input aria-label="SMTP server" value={form.smtpHost} onChange={(event) => changeField('smtpHost', event.target.value)} required={!form.skipSending} disabled={busy !== null || form.skipSending} className={inputClass} /></label><label className="space-y-1 text-sm">Port<input aria-label="SMTP port" type="number" min="1" max="65535" value={form.smtpPort} onChange={(event) => changeField('smtpPort', event.target.value)} required={!form.skipSending} disabled={busy !== null || form.skipSending} className={inputClass} /></label><label className="space-y-1 text-sm">Security<select aria-label="SMTP security" value={form.smtpSecurity} disabled={busy !== null || form.skipSending} onChange={(event) => { const value = event.target.value as ConnectionSecurity; setForm((old) => ({ ...old, smtpSecurity: value, smtpPort: portForSecurity('smtp', old.smtpPort, old.smtpSecurity, value) })); }} className={inputClass}><option value="ssl">SSL / TLS</option><option value="starttls">STARTTLS</option><option value="none" disabled={!noneOfferedFor(form.smtpHost)}>{noneOptionLabel(form.smtpHost, true)}</option></select></label></div>
                 {!form.skipSending && <RemotePlaintextHint host={form.smtpHost} security={form.smtpSecurity} />}
                 <p className="text-xs text-muted-foreground">Sending uses the same email and password. Separate sending credentials can be added in Settings.</p>
                 <p className="text-xs text-muted-foreground">If a server uses its own (self-signed) certificate, Sarv Inbox shows it to you to approve when it connects.</p>
               </div></details>
               <label className="flex gap-2 text-sm"><input type="checkbox" aria-label="Set up sending later" checked={form.skipSending} disabled={busy !== null} onChange={(event) => changeField('skipSending', event.target.checked)} />Set up sending later. I only need to receive email for now.</label>
+              <SetupError message={error} />
               <div className="flex items-center justify-between gap-3"><button type="button" onClick={back} disabled={busy !== null} className={textButtonClass}>Back</button><button type="submit" disabled={busy !== null || !form.email || !form.password} className={primaryClass}>{busy ? <><Loader2 className="h-4 w-4 animate-spin" /> {busy === 'sending' ? 'Checking sending…' : 'Checking receiving…'}</> : 'Test & connect email'}</button></div>
             </form>
           )}

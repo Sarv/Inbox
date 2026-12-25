@@ -13,3 +13,14 @@ import { parseAuthStatus } from '@sarv-in/mailguard/security';
 export function failedAuthentication(authStatus: string | null | undefined): boolean {
   return authenticationFailed(parseAuthStatus(authStatus ?? null));
 }
+
+/**
+ * Whether the stored verdict holds anything a mail server recorded, so that the
+ * message came through one. An all-`unknown` verdict says nothing: the header
+ * check writes one to every message that carries no such header, the user's own
+ * sent mail included.
+ */
+export function hasAuthenticationVerdict(authStatus: string | null | undefined): boolean {
+  const verdict = parseAuthStatus(authStatus ?? null);
+  return !!verdict && [verdict.spf, verdict.dkim, verdict.dmarc].some((part) => part !== 'unknown');
+}

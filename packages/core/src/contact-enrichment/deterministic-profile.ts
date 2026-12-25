@@ -12,8 +12,10 @@
  * downstream code treats these as authoritative.
  */
 
+import { COMPANY_WORD } from '../utils/company-word';
+
 import { contactLinkKind, normalizeContactUrl } from './contact-links';
-import { PUBLIC_DOMAINS } from './phone-classifier';
+import { isPublicMailDomain } from './public-domains';
 import type { ExtractedSignals } from './signal-extractor';
 import { looksLikeTitleLine } from './titles';
 
@@ -80,10 +82,8 @@ function looksLikeName(line: string): boolean {
  * Only accepted when the token also appears in the sender's domain, so we never
  * invent an employer from an arbitrary line.
  */
-const COMPANY_WORD = /\b(?:ltd|limited|llp|inc|llc|gmbh|pvt|corporation|corp|technologies|solutions|university|foundation|company)\b/i;
-
 function organizationFrom(lines: string[], domain: string): string | null {
-  const root = PUBLIC_DOMAINS.has(domain) ? '' : (domain.replace(/^(?:mail|smtp|mx)\./, '').split('.')[0] || '').toLowerCase();
+  const root = isPublicMailDomain(domain) ? '' : (domain.replace(/^(?:mail|smtp|mx)\./, '').split('.')[0] || '').toLowerCase();
   for (const line of lines) {
     const t = line.trim();
     if (!t || t.length > 100 || /@|https?:|www\.|\d{4,}|\b(?:address|road|street)\b/i.test(t)) continue;
@@ -117,12 +117,15 @@ export function extractDeterministicProfile(
   }
 
   const lines = block.split(/\r?\n|\s+\|\s+/).map((l) => l.trim()).filter(Boolean);
-  const organization = organizationFrom(lines, domain);
+  const named = organizationFrom(lines, domain);
+  // Still found above, so that a company's name is never taken for the person's.
+  const mayEmploy = !signals.companyUnproven;
+  const organization = mayEmploy ? named : null;
 
   // Name: the FIRST name-shaped line. Signatures lead with the person, then
   // title, then contact details — so first-match beats scanning the whole block
   // (which would happily match a city or a product name further down).
-  const fullName = lines.slice(0, 5).find(line => line !== organization && looksLikeName(line)) ?? null;
+  const fullName = lines.slice(0, 5).find(line => line !== named && looksLikeName(line)) ?? null;
 
   // Title: prefer a candidate the extractor already recognised; otherwise, the
   // line immediately after the name, when it is short and not contact details.
@@ -139,17 +142,17 @@ export function extractDeterministicProfile(
       addressLines.push(line);
     }
   }
-  const personalEmail = signals.emails.find(email => email !== fromAddress.toLowerCase() && PUBLIC_DOMAINS.has(email.split('@')[1])) ?? null;
+  const personalEmail = signals.emails.find(email => email !== fromAddress.toLowerCase() && isPublicMailDomain(email.split('@')[1])) ?? null;
 
   return {
     fullName,
     title,
     department,
     organization,
-    companyAddress: addressLines.length ? addressLines.join('\n') : null,
-    website: signals.websites.map(normalizeContactUrl).find(url => !!url && contactLinkKind(url) === 'website' && !PUBLIC_DOMAINS.has(new URL(url).hostname)) ?? null,
+    companyAddress: mayEmploy && addressLines.length ? addressLines.join('\n') : null,
+    website: signals.websites.map(normalizeContactUrl).find(url => !!url && contactLinkKind(url) === 'website' && !isPublicMailDomain(new URL(url).hostname)) ?? null,
     linkedinUrl: signals.linkedinUrls.find(url => contactLinkKind(url) === 'linkedinPersonal') ?? null,
-    companyLinkedinUrl: signals.linkedinUrls.find(url => contactLinkKind(url) === 'linkedinCompany') ?? null,
+    companyLinkedinUrl: mayEmploy ? signals.linkedinUrls.find(url => contactLinkKind(url) === 'linkedinCompany') ?? null : null,
     twitterUrl: signals.twitterUrls[0] ?? null,
     githubUrl: signals.githubUrls[0] ?? null,
     pronouns: block.match(/\b(?:she\/her|he\/him|they\/them|she\/they|he\/they)\b/i)?.[0] ?? null,

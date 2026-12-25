@@ -168,6 +168,56 @@ describe('installIpcSenderGuard', () => {
  * path, a host) reaches the window as written again; or a sentence our code
  * wrote for the user is lost; or a working handler's answer is changed.
  */
+describe('installIpcSenderGuard — the app\'s own page while its window closes', () => {
+  /** One trusted call has come from the window's page; then the window goes. */
+  function closing(gone: () => { isDestroyed(): boolean; webContents: unknown } | null) {
+    const { ipc, handlers } = fakeIpc();
+    const onRefused = vi.fn();
+    let open = true;
+    installIpcSenderGuard(ipc, { mainWindow: () => (open ? window : gone()), appUrl: () => APP_URL, onRefused });
+    const handler = vi.fn(() => 'ok');
+    ipc.handle('pipeline:getStatus', handler);
+    const listener = vi.fn();
+    ipc.on('log:forward', listener);
+    const call = handlers.get('pipeline:getStatus')!;
+    expect(call(appEvent())).toBe('ok');
+    open = false;
+    handler.mockClear();
+    return { ipc, call, handler, listener, onRefused };
+  }
+  const destroyed = { isDestroyed: () => true, get webContents(): unknown { throw new Error('Object has been destroyed'); } };
+
+  // The named regression: every quit wrote "Refused IPC … not from the app window" and
+  // four unhandled errors to the log, as if someone had tried something.
+  it.each([
+    ['no window any more', () => null, mainFrame],
+    ['a destroyed window', () => destroyed, mainFrame],
+    ['a frame that is gone', () => null, null],
+  ])('answers without running the handler, an exception or a warning: %s', (_what, gone, senderFrame) => {
+    const { ipc, call, handler, listener, onRefused } = closing(gone);
+    expect(call({ sender: webContents, senderFrame })).toEqual({ success: false, error: 'The window is closing.' });
+    const sync = { sender: webContents, senderFrame, returnValue: undefined as unknown };
+    ipc.emit('log:forward', sync, { text: 'bye' });
+    expect(sync.returnValue).toBeNull();
+    expect([handler.mock.calls, listener.mock.calls, onRefused.mock.calls]).toEqual([[], [], []]);
+  });
+
+  // Breaks (CASA L-1): anything that calls while the app closes is excused and unnoticed.
+  it.each([
+    ['a page the app never showed', () => null, { sender: { id: 2 }, senderFrame: mainFrame }],
+    ['the window on another address', () => null, { sender: webContents, senderFrame: { url: 'https://evil.example/', parent: null } }],
+    ['a frame inside the window', () => null, { sender: webContents, senderFrame: { url: APP_URL, parent: mainFrame } }],
+    ['the open window without a frame', () => window, { sender: webContents, senderFrame: null }],
+    ['a frame that cannot be read', () => null, { sender: webContents, senderFrame: { parent: null, get url(): string { throw new Error('disposed'); } } }],
+    ['nobody at all', () => null, {}],
+  ])('still refuses and reports %s', (_what, gone, event) => {
+    const { call, handler, onRefused } = closing(gone);
+    expect(() => call(event)).toThrow('Refused IPC "pipeline:getStatus": not from the app window');
+    expect(handler).not.toHaveBeenCalled();
+    expect(onRefused).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe('installIpcSenderGuard — what an escaped exception tells the window', () => {
   const SENTINEL = 'sentinel NO [ALERT] imap.private-host.test /Users/sentinel/Mail';
   const run = async (handler: (...a: unknown[]) => unknown): Promise<unknown> => {

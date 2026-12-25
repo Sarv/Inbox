@@ -57,6 +57,18 @@ describe('main.ts main-window wiring', () => {
     expect(code.indexOf('ipcAppUrl = APP_URL;')).toBeGreaterThan(appUrl);
   });
 
+  // Breaks: a panel that does not load stays an empty box, because main keeps to itself that it failed.
+  it('tells the window which panel did not load', () => {
+    expect(code).toMatch(/watchPanelLoads\(mainWindow\.webContents, \(extensionId\) => \{\s*if \(!mainWindow\.isDestroyed\(\)\) mainWindow\.webContents\.send\('extensions:panelFailed', \{ extensionId \}\);\s*\}\);/);
+  });
+
+  // Breaks: the scanner extension's missing files are put back only after it was loaded without them, or never.
+  it('mends the scanner extension before the extensions are loaded', () => {
+    const mend = code.indexOf("await mendScannerExtension(join(extensionsBaseDir, 'extensions'));");
+    expect(mend).toBeGreaterThan(-1);
+    expect(code.indexOf('await extensionManager.initialize({')).toBeGreaterThan(mend);
+  });
+
   // Breaks (CASA L-2): the session keeps Electron's grant-everything default
   // (microphone, clipboard read, notifications for any frame), or the policy
   // is installed only after the window has loaded.
@@ -109,11 +121,40 @@ describe('main.ts main-window wiring', () => {
   // fires in a dev run, which restarts by signal all day, and turns extensions off.
   it('guards extension startup against a crash loop, in release builds only', () => {
     expect(code).toContain('const crashGuard = isReleaseBundle()');
-    expect(code).toContain('watchForCleanExit(crashGuard, { app, powerMonitor, process });');
+    expect(code).toContain('watchForCleanExit(crashGuard, { app, autoUpdater, powerMonitor, process });');
     expect(code).toContain('decideHold: (idsWithCode) => crashGuard?.decide(idsWithCode) ?? false,');
     // Cleared before anything can start: the watcher has to be in place first.
     expect(code.indexOf('watchForCleanExit(crashGuard')).toBeLessThan(code.indexOf('extensionManager.initialize('));
     expect(code).toContain('heldBackNotice(names)');
+  });
+
+  // Breaks: what the user is writing is lost when the window closes, the app
+  // quits, Windows logs off or an update restarts it (shutdown-order.test.ts has
+  // the order itself); or a second way to end the app goes round all of it.
+  it('ends through the shutdown order, whatever ends it', () => {
+    expect(code).toMatch(/setMainWindow\(mainWindow\);\s*keepMessagesWhenClosing\(mainWindow\);\s*watchWindowForCleanExit\(mainWindow\);/);
+    expect(code).toContain('watchForUpdateRestart(autoUpdater);');
+    expect(code).toContain('registerShutdownHandlers();');
+    expect(code.match(/app\.on\('before-quit'/g)).toHaveLength(1);
+    expect(code).toMatch(/app\.on\('before-quit', \(event\) => \{\s*if \(teardownDone\) return;\s*event\.preventDefault\(\);\s*void quitInOrder\(\{/);
+    expect(code).toContain('erased: isLocalDataResetRestarting(),');
+    expect(code).toContain('disconnect: closeEverything,');
+    expect(code.match(/process\.exit\(/g)).toHaveLength(1);
+    // Electron's own updater object: electron-updater's never emits before-quit-for-update.
+    expect(code).toMatch(/import \{[^}]*\bautoUpdater\b[^}]*\} from 'electron';/);
+  });
+
+  // Breaks: a signal is heard at module load, which Electron replaces (see endOnSignals),
+  // or a development restart is taken for the user's own quit and ends the dev server.
+  it('ends on a signal through the one place that listens in time', () => {
+    expect(code).toContain('endOnSignals(() => { quitInitiatedBySignal = true; });');
+    expect(code).not.toMatch(/process\.on(ce)?\(\s*(sig|'SIG)/);
+  });
+
+  // Breaks (W1): the Outbox is never told that the window is closed, and what
+  // becomes of a message sent just before is told to a window that is gone.
+  it('tells the Outbox that the window was closed', () => {
+    expect(code).toMatch(/mainWindow\.on\('closed', \(\) => \{[^}]*noteOutboxWindowGone\(\);/);
   });
 
   // Breaks: Electron REPLACES the scheme lists on each call, so a second call would strip

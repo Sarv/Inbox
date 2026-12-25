@@ -168,6 +168,7 @@ export const AUDITED_SECRET_STORES = [
   'OpenPGP private key store',
   'antivirus scanner credential store',
   'background AI provider config',
+  'journal of unsent encrypted messages',
 ] as const;
 
 export type AuditedSecretStore = (typeof AUDITED_SECRET_STORES)[number];

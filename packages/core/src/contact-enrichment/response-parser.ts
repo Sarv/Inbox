@@ -9,9 +9,10 @@ import { findPhoneNumbersInText } from 'libphonenumber-js';
 
 import type { ContactEnrichment } from '../types/models';
 
+import { withoutForeignFacts } from './attribution';
 import { contactLinkKind, normalizeContactUrl } from './contact-links';
-import { PUBLIC_DOMAINS } from './phone-classifier';
 import { normalizePhoneToE164 } from './phone-normalizer';
+import { isPublicMailDomain } from './public-domains';
 import type { ExtractedSignals } from './signal-extractor';
 
 export class EnrichmentParseError extends Error {
@@ -113,7 +114,13 @@ function asOtherSocials(v: unknown): Array<{ platform: string; url: string }> {
 // Never throw out of the parser — a single unparseable LLM response must
 // not crash the enrichment run. On any failure (empty, invalid JSON, non-
 // object) we return null and let the caller record it as a soft failure.
-export function parseEnrichmentResponse(raw: string, evidence?: ExtractedSignals): ContactEnrichment | null {
+// `owner` is the contact the answer is about; facts that cannot be theirs are
+// left out (see attribution.ts).
+export function parseEnrichmentResponse(
+  raw: string,
+  evidence?: ExtractedSignals,
+  owner?: { address: string; ownDomains: readonly string[] },
+): ContactEnrichment | null {
   if (!raw || !raw.trim()) return null;
   const body = isolateJsonObject(raw);
   let data: any;
@@ -166,11 +173,14 @@ export function parseEnrichmentResponse(raw: string, evidence?: ExtractedSignals
   }
   enrichment.otherSocials = enrichment.otherSocials?.filter(item => urlEvidence.has(item.url)) ?? [];
   const domain = enrichment.companyDomain;
-  if (!domain || PUBLIC_DOMAINS.has(domain) || !/^[a-z0-9.-]+\.[a-z]{2,}$/i.test(domain) || !supported(domain)) enrichment.companyDomain = null;
+  if (!domain || isPublicMailDomain(domain) || !/^[a-z0-9.-]+\.[a-z]{2,}$/i.test(domain) || !supported(domain)) enrichment.companyDomain = null;
   const phones = new Set(findPhoneNumbersInText(block, 'IN').map(match => match.number.number as string));
   for (const key of ['personalPhone', 'companyPhone', 'whatsappNumber'] as const) {
     const normalized = enrichment[key] && normalizePhoneToE164(enrichment[key]);
     if (!normalized || !phones.has(normalized)) enrichment[key] = null;
   }
-  return enrichment;
+  if (evidence.companyUnproven) {
+    for (const key of ['companyName', 'companyDomain', 'companyWebsite', 'companyAddress', 'companyLinkedinUrl', 'companyPhone'] as const) enrichment[key] = null;
+  }
+  return owner ? withoutForeignFacts(enrichment, owner) : enrichment;
 }

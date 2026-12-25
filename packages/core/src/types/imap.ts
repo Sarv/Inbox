@@ -260,6 +260,13 @@ export interface IIMAPClient {
     options?: { recent?: number },
   ): Promise<Map<string, number>>;
 
+  /** The same listing of the whole folder with EVERY UID of a Message-ID, for a
+   *  caller that must not pick one when two messages carry the same id. */
+  fetchMessageIdToUidsMap?(
+    expectedPath?: string,
+    options?: { recent?: number },
+  ): Promise<Map<string, number[]>>;
+
   /**
    * \Deleted + expunge exactly the given UIDs, back to back (no lasting
    * flag-then-purge window). Never mailbox-wide: other \Deleted mail stays
@@ -290,13 +297,16 @@ export interface IIMAPClient {
 
   /**
    * Add flags to messages. Throws when the STORE was refused or not sent.
+   * Answers the UIDs this mailbox does not hold: a server says OK to a STORE
+   * that names no message, so a caller that has to know must look at this.
    */
-  addFlags(uids: number[], flags: string[]): Promise<void>;
+  addFlags(uids: number[], flags: string[]): Promise<number[] | void>;
 
   /**
    * Remove flags from messages. Throws when the STORE was refused or not sent.
+   * Answers the UIDs this mailbox does not hold, as {@link addFlags} does.
    */
-  removeFlags(uids: number[], flags: string[]): Promise<void>;
+  removeFlags(uids: number[], flags: string[]): Promise<number[] | void>;
 
   /**
    * Remove Gmail labels in place (STORE -X-GM-LABELS) without deleting the
@@ -327,9 +337,10 @@ export interface IIMAPClient {
   moveMessages(uids: number[], destinationFolder: string): Promise<Map<number, number> | null>;
 
   /**
-   * Copy messages to another folder
+   * Copy messages to another folder. Answers the server's source -> destination
+   * UID map as {@link moveMessages} does, or null when it gave none.
    */
-  copyMessages(uids: number[], destinationFolder: string): Promise<void>;
+  copyMessages(uids: number[], destinationFolder: string): Promise<Map<number, number> | null | void>;
 
   /** Create a mailbox (folder / Gmail label). Idempotent — see impl. */
   createMailbox(path: string): Promise<void>;
@@ -540,6 +551,13 @@ export interface IMAPMessage {
   authserv?: readonly string[];
 
   /**
+   * True when the provider is known to write the topmost `Authentication-Results`
+   * itself on every message, without a name to check (Microsoft). Set by the
+   * IMAP client, like `authserv`; absent says nothing either way.
+   */
+  topmostAuthIsServers?: true;
+
+  /**
    * The header fields the fetch asked for, verbatim and unparsed (the
    * `BODY.PEEK[HEADER.FIELDS (...)]` text). Feeds the header-only stages that
    * run at ingest — the spam signals read the upstream filter's verdict and
@@ -563,6 +581,11 @@ export interface IMAPMessage {
     inReplyTo: string | null;
     references: string[];
     subject: string | null;
+    /**
+     * The subject as the server's ENVELOPE spells it, when that is not `subject`.
+     * For the identity of a message without a Message-ID only: never shown.
+     */
+    serverSubject?: string;
     from: EmailAddress[];
     replyTo: EmailAddress[];
     to: EmailAddress[];
@@ -703,6 +726,8 @@ export class IMAPError extends Error {
   authenticationFailed?: boolean;
   /** The bracketed response code of that reply (`AUTHENTICATIONFAILED`, `UNAVAILABLE`, …), upper-cased. */
   serverResponseCode?: string;
+  /** ImapFlow's marker on a refused SELECT: the server does not list this folder either. */
+  mailboxMissing?: boolean;
 
   constructor(
     message: string,

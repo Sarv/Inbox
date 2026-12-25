@@ -5,6 +5,8 @@ import {
   aiEndpointHost,
   aiEndpointOrigin,
   checkAIEndpoint,
+  isAIOnThisComputer,
+  isLocalAIEndpoint,
   defaultAIEndpointOrigin,
   isLoopbackHost,
 } from '../../../src/utils';
@@ -35,6 +37,26 @@ describe('isLoopbackHost', () => {
     expect(isLoopbackHost(undefined)).toBe(false);
     expect(isLoopbackHost(null)).toBe(false);
   });
+});
+
+// Breaks: a model server on this computer is asked by the window, which the released app's
+// page policy forbids, or main is asked to send plain http somewhere else.
+describe('isLocalAIEndpoint', () => {
+  it.each([
+    ['http://127.0.0.1:1234/v1', true], ['http://localhost:11434/v1/models', true], ['http://[::1]:11434/v1', true],
+    ['https://localhost:8443/v1', false], ['https://api.example/v1', false], ['http://models.lan.example/v1', false],
+    ['http://localhost.evil.example/v1', false], ['http://user:pw@127.0.0.1/v1', false], ['', false], [undefined, false],
+  ])('%s: %s', (url, local) => { expect(isLocalAIEndpoint(url)).toBe(local); });
+});
+
+// Breaks: a model on this computer that is not running is blamed on the internet connection,
+// or a provider elsewhere is said to run on this computer.
+describe('isAIOnThisComputer', () => {
+  it.each([
+    ['http://localhost:11434/v1', true], ['https://localhost:8443/v1', true], ['https://[::1]/v1', true],
+    ['https://api.example/v1', false], ['http://models.lan.example/v1', false], ['https://localhost.evil.example/v1', false],
+    ['https://user:pw@localhost/v1', false], ['', false], [undefined, false],
+  ])('%s: %s', (url, here) => { expect(isAIOnThisComputer(url)).toBe(here); });
 });
 
 describe('checkAIEndpoint', () => {

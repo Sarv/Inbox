@@ -17,7 +17,11 @@ const h = vi.hoisted(() => ({
   /** The account's enabled filter rules (the bulk run asks before sending). */
   rules: vi.fn(async (_owner: string): Promise<unknown[]> => []),
   gaveUp: vi.fn(),
+  opinion: vi.fn(),
+  /** Who the account registry says the user is; nobody, so the start options count, unless a test sets it. */
+  identity: { email: '', name: '', aliases: [] as string[] },
 }));
+vi.mock('../../../../electron/services/accounts-registry', () => ({ resolveAccountIdentity: () => h.identity }));
 vi.mock('../../../../electron/shared', () => ({
   getMainWindow: () => null,
   requireStorage: () => {
@@ -27,7 +31,7 @@ vi.mock('../../../../electron/shared', () => ({
     getEmail: async (id: string) => { const result = rows.get(id); h.onRead?.(owner); return result; },
     getEligibleEmailsForAI: () => [...rows.values()],
     getUnprocessedEmailCount: () => h.count(),
-    getRepositories: () => ({ agent: { getUnreadReviewSenderContextBatch: (senders: string[]) => h.history(owner, senders), markAgentGaveUp: (id: string) => h.gaveUp(owner, id) }, prompts: { getContent: () => h.template(owner) } }),
+    getRepositories: () => ({ agent: { getUnreadReviewSenderContextBatch: (senders: string[]) => h.history(owner, senders), markAgentGaveUp: (id: string) => h.gaveUp(owner, id), recordAiCategories: h.opinion }, prompts: { getContent: () => h.template(owner) } }),
     getEnabledFilterRules: () => h.rules(owner),
     getFolders: async () => [{ path: '[Gmail]/Correo no deseado', specialUse: '\\Junk' }],
     getFolder: async (id: string) => id === 'junk' ? { path: '[Gmail]/Correo no deseado', specialUse: '\\Junk' } : { path: 'INBOX' },
@@ -37,6 +41,8 @@ vi.mock('../../../../electron/shared', () => ({
     };
   },
 }));
+// AI Assist is on: a run that starts again on its own asks for it.
+vi.mock('../../../../electron/services/agent-config-store', () => ({ isBackgroundAIAllowed: () => true }));
 vi.mock('../../../../electron/services/net-fetch', () => ({ chromiumFetch: (...args: unknown[]) => h.fetch(...args) }));
 
 const config = { type: 'openai' as const, apiKey: 'test-key', model: 'test-model', baseUrl: 'https://provider.test/v1' };
@@ -47,6 +53,7 @@ beforeEach(() => {
   h.history.mockReset().mockReturnValue({}); h.template.mockReset().mockReturnValue(null); h.count.mockReset().mockResolvedValue(1);
   h.emails.clear(); h.save.mockClear(); h.fetch.mockReset();
   h.rules.mockReset().mockResolvedValue([]); h.gaveUp.mockReset();
+  h.opinion.mockReset(); h.identity = { email: '', name: '', aliases: [] };
   h.fetch.mockResolvedValue(response());
 });
 
@@ -212,5 +219,34 @@ describe('a filter with "Skip AI checks" in a bulk run', () => {
     await new AICategorizationService().start(config, 'realtime', { emailIds: ['deal'], userEmail: 'primary@example.com' });
     expect(h.fetch).not.toHaveBeenCalled();
     expect(h.gaveUp).not.toHaveBeenCalled();
+  });
+});
+
+describe('a bulk run and the model\'s own opinions', () => {
+  const answer = (over: Record<string, unknown>) => new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify([{ emailId: 'plain', categories: [], is_spam: true, confidence: 0.9, ...over }]) } }] }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+  const mailRow = (over: Record<string, unknown> = {}) => emailRecord({ id: 'plain', tags: '|INBOX|', toAddress: 'x@else.test', ccAddress: 'ben@second.test', ...over }) as unknown as Record<string, unknown>;
+
+  // Breaks: "Sort my mail" tags Inbox mail as spam because the model said so, while the
+  // user sees no reason; or the security filter's verdict is no longer filed.
+  it.each([[null, false], [9, true]])('files mail as spam only by the security filter (score %s): %s', async (spamScore, tagged) => {
+    h.emails.set('plain', mailRow({ spamScore }));
+    h.fetch.mockResolvedValue(answer({}));
+    const service = new AICategorizationService();
+    await service.start(config, 'realtime', { emailIds: ['plain'], userEmail: 'primary@example.com' });
+    expect(h.save.mock.calls[0]![0]).toEqual([expect.objectContaining({ emailId: 'plain', isSpam: tagged })]);
+    expect(h.opinion.mock.calls).toEqual(tagged ? [] : [['plain', '|ai-spam-opinion|']]);
+  });
+
+  // Breaks: a manual run on the second account tells the model that mail to it is for
+  // somebody else, because the window sent the profile address.
+  it('judges the mail by the address and name of its own account, not the one it was sent', async () => {
+    h.identity = { email: 'ben@second.test', name: 'Ben', aliases: [] };
+    h.emails.set('plain', mailRow());
+    await new AICategorizationService().start(config, 'realtime', { emailIds: ['plain'], userEmail: 'profile@elsewhere.test' });
+    const messages = JSON.parse(h.fetch.mock.calls[0][1].body).messages as Array<{ content: string }>;
+    const prompt = messages.map((message) => message.content).join('\n');
+    expect(prompt).toContain('ben@second.test');
+    expect(prompt).toContain('User-Role: CC');
+    expect(prompt).not.toContain('profile@elsewhere.test');
   });
 });

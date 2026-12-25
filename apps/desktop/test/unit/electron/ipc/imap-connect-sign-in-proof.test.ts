@@ -26,13 +26,14 @@ const h = vi.hoisted(() => ({
   probeConnect: vi.fn(async (_config: unknown) => {}),
   engine: {
     isConnected: vi.fn(() => false),
+    isConnecting: vi.fn(() => false),
     isForceReconnecting: vi.fn(() => false),
     isConnectedWith: vi.fn((_config: unknown) => true),
     connect: vi.fn(async (_config: unknown) => {}),
     initializePool: vi.fn(async () => {}),
     processPendingOps: vi.fn(async () => {}),
     onDisconnect: vi.fn(), onReconnect: vi.fn(), onReconnecting: vi.fn(), onReconnectFailed: vi.fn(),
-    onAuthError: vi.fn(), onSecurityError: vi.fn(),
+    onAuthError: vi.fn(), onSecurityError: vi.fn(), on: vi.fn(),
     isRealTimeActive: vi.fn(() => false),
   },
 }));
@@ -66,7 +67,7 @@ vi.mock('../../../../electron/services/accounts-registry', () => ({
   registryAccountEmail: () => '',
 }));
 vi.mock('../../../../electron/services/quota-backoff', () => ({
-  createQuotaBackoff: () => ({ remainingMs: () => 0, park: vi.fn(), clear: vi.fn(), parkOnError: () => ({ reason: null }) }),
+  createQuotaBackoff: () => ({ remainingMs: () => 0, forgetTimeout: vi.fn(), networkChanged: vi.fn(), park: vi.fn(), clear: vi.fn(), parkOnError: () => ({ reason: null }) }),
 }));
 vi.mock('../../../../electron/shared', () => ({
   getStorage: () => null,
@@ -94,7 +95,7 @@ vi.mock('../../../../electron/services/oauth-service', () => ({
   attachImapBearer: (c: unknown) => c,
 }));
 vi.mock('../../../../electron/services/body-prefetch-scheduler', () => ({ kickBodyPrefetchScheduler: vi.fn() }));
-vi.mock('../../../../electron/services/backfill-scheduler', () => ({ kickBackfillScheduler: vi.fn() }));
+vi.mock('../../../../electron/services/backfill-scheduler', () => ({ kickBackfillScheduler: vi.fn(), wakeBackfillIfBehind: vi.fn(async () => {}) }));
 vi.mock('../../../../electron/services/connection-health', () => ({ markConnectionUnstable: vi.fn() }));
 vi.mock('../../../../electron/services/imap-account-store', () => ({
   saveImapAccount: vi.fn(async () => {}), loadImapAccount: vi.fn(), clearImapAccount: vi.fn(), forgetImapAccountFor: vi.fn(async () => {}),

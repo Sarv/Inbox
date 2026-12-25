@@ -28,7 +28,9 @@ import {
   isStarredFolder,
   isSystemCategoryFolder,
   isTrashFolder,
+  repeatsSystemFolder,
   shouldHideFolder,
+  sidebarSystemFolders,
 } from '../../../../src/config/folder-mapping';
 
 describe('classifyFolder — resolution order', () => {
@@ -156,29 +158,90 @@ describe('is<Type>Folder shorthands', () => {
 });
 
 describe('shouldHideFolder', () => {
-  // Gmail's virtual mailboxes are synced but must not appear in the sidebar —
-  // they duplicate every message and would double the apparent mail count.
-  it('hides Gmail virtual mailboxes and generic all-mail/important', () => {
-    expect(shouldHideFolder('[Gmail]/All Mail')).toBe(true);
-    expect(shouldHideFolder('[Gmail]/Important')).toBe(true);
-    expect(shouldHideFolder('[Gmail]/Starred')).toBe(true);
-    expect(shouldHideFolder('All Mail')).toBe(true);
-    expect(shouldHideFolder('Important')).toBe(true);
+  // Breaks: Gmail's own copies of every message are listed as folders again.
+  it('hides the provider\'s own copies, by whole path or by the flag the server gives them', () => {
+    for (const path of ['[Gmail]/All Mail', '[Gmail]/Important', '[Gmail]/Starred', '[gmail]/all mail']) {
+      expect(shouldHideFolder({ path }), path).toBe(true);
+    }
+    expect(shouldHideFolder({ path: '[Google Mail]/Alle Nachrichten', specialUse: '\\All' })).toBe(true);
+    expect(shouldHideFolder({ path: '[Google Mail]/Wichtig', specialUse: '\\Important' })).toBe(true);
+    expect(shouldHideFolder({ path: '[Google Mail]/Markiert', specialUse: '\\Flagged' })).toBe(true);
+    expect(shouldHideFolder({ path: 'virtual/All', specialUse: '\\All' })).toBe(true);
   });
 
-  it('matches case-insensitively and on a nested trailing segment', () => {
-    expect(shouldHideFolder('all mail')).toBe(true);
-    expect(shouldHideFolder('INBOX/Archive')).toBe(true);
+  // Breaks: R-6. Archived mail, and any folder the user called Important or All
+  // Mail, can be found only by a search.
+  it.each([
+    'Archive', 'INBOX/Archive', 'INBOX.Archive', 'Projects/Archive', 'Important', 'Projects/Important', 'All Mail', 'Reports/All Mail',
+    'Important Clients', 'Archived Receipts', 'INBOX', 'Starred',
+  ])('never hides the folder "%s" of an ordinary server', (path) => {
+    expect(shouldHideFolder({ path })).toBe(false);
+    expect(shouldHideFolder({ path, specialUse: '\\Archive' })).toBe(false);
   });
 
-  it('does not hide a user folder that merely CONTAINS a hidden name', () => {
-    expect(shouldHideFolder('Important Clients')).toBe(false);
-    expect(shouldHideFolder('Archived Receipts')).toBe(false);
-    expect(shouldHideFolder('INBOX')).toBe(false);
-  });
-
-  it('keeps every hidden pattern non-empty (an empty pattern would hide everything)', () => {
+  it('keeps every hidden path non-empty (an empty one would match a folder without a path)', () => {
     for (const p of HIDDEN_PROVIDER_FOLDERS) expect(p.trim().length).toBeGreaterThan(0);
+  });
+});
+
+describe('the folders the sidebar lists under System', () => {
+  const paths = (folders: Parameters<typeof sidebarSystemFolders>[0]) => sidebarSystemFolders(folders).map((folder) => folder.path);
+
+  // Breaks: Archive is missing under System, or two folders of one role are.
+  it('is one folder for each role, in a fixed order', () => {
+    expect(paths([
+      { path: 'Trash' }, { path: 'Archive', specialUse: '\\Archive' }, { path: 'Sent' }, { path: 'Sent Items', specialUse: '\\Sent' },
+      { path: 'INBOX' }, { path: 'Junk' }, { path: 'Drafts' }, { path: 'Clients' },
+    ])).toEqual(['Sent Items', 'Drafts', 'Archive', 'Junk', 'Trash']);
+  });
+
+  // Breaks: on Gmail a label the user named "Archive" is shown as the folder
+  // that e and the Archive button file mail in, which is All Mail there.
+  it('does not take a label for the archive of an account that archives into All Mail', () => {
+    expect(paths([{ path: '[Gmail]/All Mail', specialUse: '\\All' }, { path: 'Archive' }])).toEqual([]);
+    expect(paths([{ path: 'All', specialUse: '\\All' }, { path: 'Archive', specialUse: '\\Archive' }])).toEqual(['Archive']);
+  });
+});
+
+describe('repeatsSystemFolder', () => {
+  const sent = { path: 'Sent Items', specialUse: '\\Sent', serverMessageCount: 100, ownedCount: 100 };
+
+  // Breaks: "Sent" and its alias are both listed, as two folders with one mail.
+  it('is true for a second name of a listed system folder', () => {
+    expect(repeatsSystemFolder({ path: 'Sent' }, [sent])).toBe(true);
+    expect(repeatsSystemFolder({ path: 'INBOX/Sent' }, [sent])).toBe(true);
+    expect(repeatsSystemFolder({ path: 'Sent', serverMessageCount: 40, ownedCount: 40 }, [{ path: '[Gmail]/Sent Mail', serverMessageCount: 90, ownedCount: 90 }])).toBe(true);
+  });
+
+  // Breaks: S7-16. The user's own "Projects/Archive" is in no list at all.
+  it('is false for a folder inside one of the user\'s own', () => {
+    expect(repeatsSystemFolder({ path: 'Projects/Sent' }, [sent])).toBe(false);
+    expect(repeatsSystemFolder({ path: 'INBOX/Projects/Sent' }, [sent])).toBe(false);
+  });
+
+  // Breaks: the mail of an old "Sent" beside "Sent Items" cannot be opened.
+  it('is false for a folder that provably holds mail of its own', () => {
+    expect(repeatsSystemFolder({ path: 'Sent', serverMessageCount: 40, ownedCount: 40 }, [sent])).toBe(false);
+  });
+
+  // Breaks: "Archives" beside "Archive" is in no list for as long as its mail
+  // is still being downloaded, which for a large folder is days.
+  it('is false for a folder the server calls another mailbox, downloaded or not', () => {
+    const archive = { path: 'Archive', specialUse: '\\Archive', uidValidity: 2, serverMessageCount: 200, ownedCount: 200 };
+    const archives = { path: 'Archives', uidValidity: 3, serverMessageCount: 5000, ownedCount: 3000 };
+    expect(repeatsSystemFolder(archives, [archive])).toBe(false);
+    expect(repeatsSystemFolder({ ...archives, ownedCount: 0 }, [archive])).toBe(false);
+    // The same value is what an alias has, and none yet says nothing.
+    expect(repeatsSystemFolder({ ...archives, uidValidity: 2 }, [archive])).toBe(true);
+    expect(repeatsSystemFolder({ ...archives, uidValidity: null }, [archive])).toBe(true);
+    expect(repeatsSystemFolder(archives, [{ ...archive, uidValidity: null }])).toBe(true);
+    // Gmail numbers every label on its own: a stray "Sent" there stays the second name it is.
+    expect(repeatsSystemFolder({ path: 'Sent', uidValidity: 9 }, [{ path: '[Gmail]/Sent Mail', specialUse: '\\Sent', uidValidity: 4 }])).toBe(true);
+  });
+
+  it('is false for a role nothing is listed for, and for a plain folder', () => {
+    expect(repeatsSystemFolder({ path: 'Archive' }, [sent])).toBe(false);
+    expect(repeatsSystemFolder({ path: 'Clients' }, [sent])).toBe(false);
   });
 });
 
@@ -193,9 +256,16 @@ describe('isAiLabelFolder', () => {
     expect(isAiLabelFolder('Sarv Inbox\\Promotions')).toBe(true);
   });
 
+  // Breaks (LV84-7): on a server that puts "INBOX." before every folder, nine folders of the
+  // app stand between the user's own.
+  it('matches them on a server that puts INBOX before every folder', () => {
+    for (const path of ['INBOX.Sarv Inbox', 'INBOX.Sarv Inbox.Finance', 'INBOX/Sarv Inbox', 'INBOX/Sarv Inbox/Finance']) expect(isAiLabelFolder(path)).toBe(true);
+  });
+
   it('does not match a user folder with a similar prefix', () => {
     expect(isAiLabelFolder('Sarv Inbox Archive')).toBe(false);
-    expect(isAiLabelFolder('INBOX/Sarv Inbox')).toBe(false);
+    expect(isAiLabelFolder('INBOX.Sarv Inbox Archive')).toBe(false);
+    expect(isAiLabelFolder('Clients/Sarv Inbox')).toBe(false);
     expect(isAiLabelFolder('')).toBe(false);
   });
 });
@@ -320,6 +390,27 @@ describe('folderDisplayName', () => {
     expect(folderDisplayName({ path: 'Receipts', name: 'Receipts' })).toBe('Receipts');
     expect(folderDisplayName({ path: 'Work/Clients', name: 'Clients' })).toBe('Clients');
     expect(folderDisplayName({ path: '[Gmail]/Misc', name: '[Gmail]/Misc' })).toBe('Misc');
+  });
+
+  // THE regression (LT-089): a server that files everything below the Inbox shows "INBOX.Treasurer"
+  // in the left bar, where the folder pickers already say "Treasurer".
+  it('leaves out the prefix the server puts before every folder, and only that', () => {
+    const shown = (name: string) => folderDisplayName({ path: name, name });
+    expect(['INBOX.Treasurer', 'INBOX/Clients', 'INBOX.Clients.2026', '[Google Mail]/Misc'].map(shown)).toEqual(['Treasurer', 'Clients', 'Clients.2026', 'Misc']);
+    expect(['INBOX.', 'Inbox old', 'My INBOX.Copy'].map(shown)).toEqual(['INBOX.', 'Inbox old', 'My INBOX.Copy']);
+  });
+
+  // Breaks: "Archive" stands above the mail of Archives, and "In Sent" beside a
+  // search of Sent Items: the same words for two folders the sidebar lists.
+  it('calls a second folder of a role by its own name, among the folders of its account', () => {
+    const folders = [
+      { path: 'Sent', name: 'Sent', specialUse: '\\Sent' }, { path: 'Sent Items', name: 'Sent Items' },
+      { path: 'Archive', name: 'Archive' }, { path: 'Archives', name: 'Archives' },
+      { path: 'INBOX', name: 'INBOX' }, { path: 'Junk Email', name: 'Junk Email' },
+    ];
+    expect(folders.map((f) => folderDisplayName(f, folders))).toEqual(['Sent', 'Sent Items', 'Archive', 'Archives', 'Inbox', 'Spam']);
+    // Another account's folder: nothing here says it is a second one.
+    expect(folderDisplayName({ path: 'Sent Messages', name: 'Sent Messages' }, folders)).toBe('Sent');
   });
 
   // Breaks: a role with no canonical label (starred/important) rendering as

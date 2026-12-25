@@ -5,8 +5,8 @@ import { Tooltip } from './Tooltip';
 
 /**
  * The shared shell every status banner in the app draws itself with: a full-
- * width strip under the header carrying an icon, one line of copy, its actions
- * and an optional dismiss.
+ * width strip under the header carrying an icon, its copy (which wraps: the end
+ * of it says what to do), its actions and an optional dismiss.
  *
  * Extracted because the markup and the exact tone classes were being copied per
  * banner, which is how two of them end up subtly different widths or paddings
@@ -57,7 +57,7 @@ export function BannerBar({
       role="status"
     >
       <span className="flex-shrink-0">{icon}</span>
-      <span className="flex-1 min-w-0 truncate">{children}</span>
+      <span className="flex-1 min-w-0 break-words">{children}</span>
       {actions}
       {onDismiss && (
         <Tooltip content={dismissTitle} delayMs={40} maxWidth={320} className="inline-flex flex-shrink-0">

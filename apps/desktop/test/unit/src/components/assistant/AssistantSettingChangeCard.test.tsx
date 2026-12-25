@@ -42,6 +42,22 @@ describe('Inbox Agent setting change card', () => {
     expect(option(view)!.checked).toBe(false);
   });
 
+  // Breaks: the card of a deleted filter says the filter keeps acting, or a card that was
+  // cancelled, expired or undone still says what the setting will do.
+  it.each([
+    ['a filter to delete, waiting', change({ kind: 'delete_filter' }), ' It stops acting on new mail.'],
+    ['a deleted filter', change({ kind: 'delete_filter', status: 'applied' }), ' It stops acting on new mail.'],
+    ['a saved filter', change({ status: 'applied' }), ' It keeps acting on new mail after this chat.'],
+    ['an undone delete', change({ kind: 'delete_filter', status: 'undone' }), ''],
+    ['an undone filter', change({ status: 'undone' }), ''],
+    ['a cancelled filter', change({ status: 'cancelled' }), ''],
+    ['an expired filter', change({ status: 'expired' }), ''],
+    ['a filter not approved in time', change({ approveBy: NOW - 1 }), ''],
+  ])('says what lasts only while it is true: %s', (_name, value, lasting) => {
+    const { view } = mount(value);
+    expect(view.all('p').map(line => line.textContent)).toContain(`Setting for owner@example.test.${lasting}`);
+  });
+
   // Breaks: Approve applies to existing mail the user did not tick, or ignores the tick.
   it('approves with the user\'s choice about existing mail', () => {
     const { view, props } = mount();

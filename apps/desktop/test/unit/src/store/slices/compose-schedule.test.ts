@@ -9,6 +9,7 @@ vi.mock('../../../../../src/components/email-list/CategoryBadges', () => ({
   warmCategoryDefs: vi.fn(),
 }));
 
+import { useSendNoticeStore } from '../../../../../src/store/send-notice';
 import { createComposeSlice } from '../../../../../src/store/slices/compose-slice';
 
 import { sliceOver } from './slice-over';
@@ -90,6 +91,17 @@ describe('sendEmail with a delivery time', () => {
     expect(smtp.sendWithUndo).not.toHaveBeenCalled();
   });
 
+  // Breaks (W18): THE regression. A message for tomorrow morning shows a green
+  // "Sent", and nothing says when it goes or where it waits.
+  it('says when it will be sent, with the way to the Outbox, and never "Sent"', async () => {
+    useSendNoticeStore.setState({ notices: [] });
+    const { slice, set } = makeSlice();
+    await slice.sendEmail({ ...OPTIONS, sendAt: SEND_AT });
+    const when = new Date(SEND_AT * 1000).toLocaleString(undefined, { weekday: 'short', day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit' });
+    expect(useSendNoticeStore.getState().notices).toMatchObject([{ text: `Will be sent ${when}.`, outbox: true, problem: false }]);
+    expect(set.mock.calls.some(([patch]) => (patch as { sendingStatus?: string }).sendingStatus === 'sent')).toBe(false);
+  });
+
   // Regression: an optimistic Sent row claims a delivery that is hours away,
   // and an undo toast counts down to a commit that will never happen.
   it('adds no optimistic sent row and arms no undo toast', async () => {
@@ -145,11 +157,14 @@ describe('sendEmail without a delivery time', () => {
   // persist-first hold, optimistic row, undo toast.
   it('still takes the persist-first undo path', async () => {
     const { slice, getState } = makeSlice();
-    await slice.sendEmail(OPTIONS);
+    // A reply in the conversation on screen, which shows it at once.
+    const open = { id: 'open-1', messageId: '<open-1@example.com>', threadId: 't1' };
+    getState().threadEmails = [open];
+    await slice.sendEmail({ ...OPTIONS, inReplyTo: open.messageId });
 
     expect(smtp.sendWithUndo).toHaveBeenCalledTimes(1);
     expect(smtp.scheduleSend).not.toHaveBeenCalled();
-    expect(getState().threadEmails).toHaveLength(1);
+    expect(getState().threadEmails).toHaveLength(2);
     expect(getState().pendingSend).toMatchObject({ sendId: 8 });
 
     // Leave no live commit timer behind for the next test.

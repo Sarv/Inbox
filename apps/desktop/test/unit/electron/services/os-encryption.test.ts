@@ -22,7 +22,7 @@ vi.mock('electron', () => ({
   },
 }));
 
-import { isOsBackedEncryption, secretStorageDescription, storedEncryptionProtection } from '../../../../electron/services/os-encryption';
+import { isOsBackedEncryption, keyStoreName, secretStorageDescription, storedEncryptionProtection } from '../../../../electron/services/os-encryption';
 import { asPlatform } from '../../../helpers/as-platform';
 
 beforeEach(() => {
@@ -85,5 +85,15 @@ describe('secretStorageDescription', () => {
     expect(asPlatform('linux', secretStorageDescription)).toMatch(/basic_text.*blocked/);
     h.available = false;
     expect(asPlatform('linux', secretStorageDescription)).toMatch(/unavailable/);
+  });
+});
+
+// Breaks (LT-047): a Windows or Linux user is told to look after "your Mac's keychain".
+describe('what the user is told keeps the secrets', () => {
+  it('is the store of their own system', () => {
+    expect(keyStoreName('darwin')).toBe('your Mac’s keychain');
+    expect(keyStoreName('win32')).toBe('your Windows sign-in');
+    expect(keyStoreName('linux')).toBe('your system keyring');
+    expect(keyStoreName()).toBe(keyStoreName(process.platform));
   });
 });

@@ -1,6 +1,9 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import { mineContactSignals } from '../../../src/contact-enrichment/phone-classifier';
+import { setExtractorSignatureSplitter } from '../../../src/contact-enrichment/signal-extractor';
+import { installNodeSignatureSplitter } from '../../../src/contact-enrichment/signature-splitter-node';
+import { setSignatureSplitter } from '../../../src/contact-enrichment/zones';
 import { htmlMiningWindow, htmlToPlainText } from '../../../src/utils/html-text';
 
 /**
@@ -115,5 +118,30 @@ describe('mining a click-to-call signature', () => {
     if (scores[RAVI_MOBILE] !== undefined) {
       expect(scores[AMIT_MOBILE]).toBeGreaterThan(scores[RAVI_MOBILE]);
     }
+  });
+});
+
+// Converted HTML marks no quoted line, so with main's parser installed the signature of whoever is
+// quoted is one more signature in the mail.
+describe('mining an answer that quotes somebody the mail is not addressed to', () => {
+  beforeEach(() => installNodeSignatureSplitter());
+  afterEach(() => { setSignatureSplitter(null); setExtractorSignatureSplitter(null); });
+  /** As Outlook and many phones write it: the quoted mail in plain paragraphs, no blockquote. */
+  const answered = `<p>On Mon, 2 Mar 2026 at 10:04, Ravi Menon &lt;ravi@vendor.co.in&gt; wrote:</p><p>Here is the plan.</p>
+    <p>Best regards,</p><p>Ravi Menon<br>Account Manager<br>M: +91 90000 11111</p>`;
+  const mineAs = (html: string, others: Array<{ address: string; name?: string }> = []) =>
+    [...mineContactSignals([htmlToPlainText(html, { keepLinkHrefs: true })], AMIT, { senderName: 'Amit Shukla', ownDomains: ['client.test'], others }).phones.keys()];
+
+  // Breaks: Contacts shows the phone number of the person somebody answered as that somebody's office line.
+  it('leaves the number to whoever the quote header names', () => {
+    expect(mineAs(`<p>Thanks Ravi, looks good.</p>${amitSignature}${answered}`)).toEqual([AMIT_MOBILE]);
+    expect(mineAs(`<p>Thanks.</p>${amitSignature}${answered}`, [{ address: 'me@client.test' }])).toEqual([AMIT_MOBILE]);
+  });
+
+  // Breaks: whoever writes below what they quote, or quotes their own earlier mail, loses their number.
+  it('keeps the number of a sender who signs below the quote, or quotes themselves', () => {
+    expect(mineAs(`${answered}<p>Fine with me.</p>${amitSignature}`)).toEqual([AMIT_MOBILE]);
+    const own = `<div>On Mon, 2 Mar 2026 at 10:04, Amit Shukla &lt;${AMIT}&gt; wrote:</div><p>Did you see this?</p>${amitSignature}`;
+    expect(mineAs(`<p>Any news?</p><p>Regards,<br>Amit</p>${own}`)).toEqual([AMIT_MOBILE]);
   });
 });

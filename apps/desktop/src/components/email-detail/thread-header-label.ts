@@ -14,7 +14,11 @@ export interface ThreadHeaderSender {
   date: number;
   fromName?: string | null;
   fromAddress?: string | null;
+  subject?: string | null;
 }
+
+/** "Fwd:" and what other mail programs write for it (German, Spanish, French, Portuguese, Dutch). */
+const FORWARD_PREFIX = /^\s*(?:fwd?|wg|rv|tr|enc|doorst)\s*(?:\[\d+\]\s*)?:/i;
 
 /** The sender's display name, falling back to the local part of their address. */
 function senderLabel(email: ThreadHeaderSender | undefined): string {
@@ -35,9 +39,12 @@ export function threadHeaderLabel(
   const first = senderLabel(sorted[0]);
   const last = senderLabel(sorted[sorted.length - 1]);
 
-  // One visible card can only mean the single-email case the header exists for:
-  // a forwarded/looped-in chain whose conversation lives inside one body.
-  if (visibleEmails.length === 1) return `${first} forwarded a conversation`;
+  // One message whose body holds the rest of the conversation: a chain somebody
+  // forwarded, or an ordinary reply with the earlier mail quoted under it. Its
+  // subject tells them apart; "(1)" would deny the messages the body shows.
+  if (visibleEmails.length === 1 && totalMessageCount <= 1) {
+    return FORWARD_PREFIX.test(sorted[0]!.subject || '') ? `${first} forwarded a conversation` : first;
+  }
 
   return `${first === last ? first : `${first} .. ${last}`} (${totalMessageCount})`;
 }

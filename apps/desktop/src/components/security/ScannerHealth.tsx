@@ -8,6 +8,7 @@ import {
   type ScanFailureRecord,
   type ScannerConnectionTest,
 } from '../../utils/attachment-scan-failures';
+import { dateAndTime } from '../../utils/clock';
 
 const transientNote = (transient: boolean) => (transient
   ? 'This usually clears on its own. Try again in a moment.'
@@ -42,7 +43,7 @@ function LastFailure({ failure }: { failure: ScanFailureRecord | null }) {
   if (!failure) return <p className="text-muted-foreground">No failed scans since Inbox started.</p>;
   return (
     <p data-last-failure={failure.reason}>
-      <span className="font-medium">Last failed scan, {new Date(failure.at).toLocaleString()}:</span>{' '}
+      <span className="font-medium">Last failed scan, {dateAndTime(failure.at)}:</span>{' '}
       {SCAN_FAILURE_DESCRIPTIONS[failure.reason]}{' '}
       <span className="text-muted-foreground">{transientNote(failure.transient)}</span>
     </p>

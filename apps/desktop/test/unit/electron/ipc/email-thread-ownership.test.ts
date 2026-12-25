@@ -25,6 +25,7 @@ vi.mock('../../../../electron/services/account-target', () => ({
 }));
 
 import { registerEmailHandlers } from '../../../../electron/ipc/email-handlers';
+import { wasOpened } from '../../../../electron/services/opened-mail';
 
 beforeEach(() => {
   vi.resetAllMocks();
@@ -36,7 +37,7 @@ beforeEach(() => {
   registerEmailHandlers();
 });
 
-const load = (accountId?: string) => h.handlers.get('emails:thread')!({}, 'same-thread', accountId);
+const load = (accountId?: string, ...more: unknown[]) => h.handlers.get('emails:thread')!({}, 'same-thread', accountId, ...more);
 
 describe('source thread mailbox ownership', () => {
   it('loads the cited account despite colliding IDs in the active inbox', async () => {
@@ -50,6 +51,14 @@ describe('source thread mailbox ownership', () => {
     expect(h.active.getEmailsByThread).toHaveBeenCalledExactlyOnceWith('same-thread');
   });
 
+  // Breaks: a deleted reply opened from Trash shows the living conversation instead (LT-033).
+  it('passes on the folder it is opened from, and nothing that is not a path', async () => {
+    await load(undefined, 'INBOX.Trash');
+    expect(h.active.getEmailsByThread).toHaveBeenLastCalledWith('same-thread', 'INBOX.Trash');
+    await load(undefined, { path: 'INBOX.Trash' });
+    expect(h.active.getEmailsByThread.mock.lastCall).toEqual(['same-thread']);
+  });
+
   it('opens legacy unthreaded messages only from the cited account', async () => {
     h.cited.getEmailsByThread.mockResolvedValue([]);
     h.cited.getEmail.mockResolvedValue({ id: 'same-thread', threadId: '', account: 'cited-account' });
@@ -57,6 +66,17 @@ describe('source thread mailbox ownership', () => {
     expect(h.active.getEmail).not.toHaveBeenCalled();
     h.cited.getEmail.mockResolvedValue({ id: 'same-thread', threadId: 'different-thread' });
     expect(await load('cited')).toEqual({ success: true, data: [] });
+  });
+
+  // Breaks: a message is filed as spam and vanishes while the user is reading it.
+  it('notes the messages it opened, and none that it did not show', async () => {
+    h.registered = false;
+    h.cited.getEmailsByThread.mockResolvedValue([{ id: 'opened-1' }, { id: 'opened-2' }]);
+    await load('cited');
+    expect(wasOpened('opened-1')).toBe(false);
+    h.registered = true;
+    await load('cited');
+    expect(['opened-1', 'opened-2', 'other'].map(wasOpened)).toEqual([true, true, false]);
   });
 
   it('rejects removed accounts and a source changed during loading', async () => {

@@ -1,6 +1,7 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import {
+  createChurnWait,
   markConnectionUnstable,
   isConnectionRecentlyUnstable,
   __resetConnectionHealth,
@@ -17,6 +18,35 @@ const engineA = { id: 'A' };
 const engineB = { id: 'B' };
 
 afterEach(() => __resetConnectionHealth());
+
+// Breaks: the log fills with one "skipping" line per account every three
+// seconds for as long as a connection churns, or never says that work goes on.
+describe('createChurnWait', () => {
+  it('writes one line when the wait starts and one when it ends, for each connection', () => {
+    vi.useFakeTimers();
+    try {
+      const lines: string[] = [];
+      const mustWait = createChurnWait({ info: (line) => { lines.push(line); } }, 'Job');
+      const churn = () => { markConnectionUnstable(engineA); markConnectionUnstable(engineA); };
+      const round = () => [mustWait(engineA, 'acct#a'), mustWait(engineB, 'acct#b')];
+
+      expect(round()).toEqual([false, false]);
+      churn();
+      for (let i = 0; i < 20; i++) { expect(round()).toEqual([true, false]); vi.advanceTimersByTime(3_000); }
+      expect(lines).toEqual(['[Job] skipping acct#a — connection churning, letting it settle']);
+
+      vi.advanceTimersByTime(INSTABILITY_WINDOW_MS);
+      for (let i = 0; i < 3; i++) expect(round()).toEqual([false, false]);
+      expect(lines.slice(1)).toEqual(['[Job] acct#a — connection settled, going on']);
+
+      churn(); // a second outage is news again
+      round();
+      expect(lines).toHaveLength(3);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
 
 describe('connection-health churn gate', () => {
   // A single isolated drop must NOT count as churn — the reconnect kick should

@@ -2,6 +2,7 @@ import type { BlocklistPrefs } from '@sarvinbox/core/blocklist-prefs';
 import { DEFAULT_PGP_PREFS } from '@sarvinbox/core/pgp-prefs';
 import { DEFAULT_SENDER_IDENTITY_POLICY } from '@sarvinbox/core/sender-identity-policy';
 
+import { NEW_PROFILE_CATEGORY_LABELS, type CategoryLabelChoice } from '../../config/category-label-choice';
 import type { InboxType, InboxSection } from '../../config/inbox-types';
 import type { RemoteImageMode } from '../../utils/remote-images';
 
@@ -23,7 +24,10 @@ export interface AppSettings {
 
   // Display settings
   emailsPerPage: number;
-  markAsReadDelay: number;
+  /** Mark a message read when it is opened. Off: only the user's own "mark as
+   *  read" does. Read it through `readAppSettings`, which also reads the choice
+   *  older versions stored as a number of seconds (`markReadOnOpenOf`). */
+  markReadOnOpen: boolean;
   /** How received-mail remote images are loaded (privacy vs. convenience —
    *  remote images are the tracking-pixel vector). Two independent sources —
    *  trusted senders ("Trust this sender", people you've emailed, verified
@@ -63,8 +67,9 @@ export interface AppSettings {
    *  sarv webmail / other clients). `folderMode` only applies to providers that
    *  have no labels/keywords (Outlook, Yahoo, …): copy = keep in Inbox + a
    *  duplicate in the folder; move = file it into the folder (leaves Inbox).
-   *  Gmail (labels) and sarv (keywords) keep mail in the Inbox with no dupe. */
-  categoryLabels: { enabled: boolean; folderMode: 'copy' | 'move' };
+   *  Gmail (labels) and sarv (keywords) keep mail in the Inbox with no dupe.
+   *  Written ONLY by `saveCategoryLabelChoice`, the moment it is chosen. */
+  categoryLabels: CategoryLabelChoice;
 
   /** Who is asked about incoming mail — blocklists through this computer's DNS
    *  or the Sarv service, link lookups, registration dates — the ONE setting
@@ -81,9 +86,15 @@ export interface AppSettings {
   inboxType: InboxType;
   showImportanceMarkers: boolean;
   inboxSections: InboxSection[];
+  /** The sections of the inbox types the user has left, so that trying another
+   *  type and coming back does not lose the ones they arranged. */
+  inboxSectionsByType?: Partial<Record<InboxType, InboxSection[]>>;
 
   // Compose settings
   undoSendDelay: number;
+  /** Read by nothing yet: whether the Reply button and the r key follow it is not
+   *  decided. Once they do, only a stored 'replyAll' counts as a choice, because
+   *  older versions stored 'reply' for everybody who saved any setting. */
   defaultReplyBehavior: 'reply' | 'replyAll';
   /** Ask before sending a message that mentions an attachment but has none. */
   attachmentReminder: boolean;
@@ -136,13 +147,13 @@ export const defaultSettings: AppSettings = {
   maxAIProcessingEmails: 500,
   bodyDownloadLimit: 1000,
   emailsPerPage: 25,
-  markAsReadDelay: 3,
+  markReadOnOpen: true,
   remoteImageMode: 'safe',
   // The picture lookups' defaults are core's, shared with main's fallback.
   senderLogos: DEFAULT_SENDER_IDENTITY_POLICY.logos,
   senderFavicons: DEFAULT_SENDER_IDENTITY_POLICY.favicons,
   contactGravatar: DEFAULT_SENDER_IDENTITY_POLICY.gravatar,
-  categoryLabels: { enabled: true, folderMode: 'copy' },
+  categoryLabels: NEW_PROFILE_CATEGORY_LABELS,
   inboxType: 'priority_first',
   showImportanceMarkers: true,
   inboxSections: [],
@@ -168,19 +179,6 @@ export const defaultSettings: AppSettings = {
   pgpKeyserverLookup: DEFAULT_PGP_PREFS.keyserverLookup,
   pgpAutoEncrypt: DEFAULT_PGP_PREFS.autoEncrypt,
 };
-
-// Signature pattern type (from preload)
-export interface SignaturePattern {
-  id: string;
-  email: string;
-  htmlSelector: string;
-  sampleHtml: string | null;
-  emailIds: string[];
-  confidence: 'high' | 'medium' | 'low';
-  usageCount: number;
-  lastUsed: number;
-  createdAt: number;
-}
 
 // AI Feature configuration interface
 export interface AIFeatureConfig {
@@ -256,6 +254,9 @@ CRITICAL: The "htmlSelector" field must be a CSS selector string (like "div.gmai
 ];
 
 export const AI_FEATURES_KEY = 'sarvinbox-ai-features';
+
+/** Change several settings in one step: stored together, or not at all. */
+export type UpdateSettings = (patch: Partial<AppSettings>) => void;
 
 // Shared props for tab components
 export interface SettingsTabProps {

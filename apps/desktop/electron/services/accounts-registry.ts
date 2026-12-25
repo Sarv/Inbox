@@ -15,13 +15,15 @@
 import { existsSync, unlinkSync } from 'fs';
 import { join } from 'path';
 
-import { accountLogLabel, accountIdFor, oauthImapPreset, createLogger, isRoleAddress, UserFacingError, type OAuthProviderId } from '@sarvinbox/core';
+import { accountLogLabel, accountIdFor, errorDiagnostic, oauthImapPreset, createLogger, senderNameFor, UserFacingError, type OAuthProviderId, type SavedMailServer } from '@sarvinbox/core';
 import { app } from 'electron';
 
+import { aliasesOf } from '../../src/store/identities';
 import { getAccountIdForStorage } from '../shared';
 
 import { loadPrimaryAccountId } from './accounts-runtime';
 import { getCoreDb, getMeta, readAppSetting, readMeta, setMeta, writeMeta, coreDbExists, hasBlob } from './core-db';
+import { parseTextList, REMOVED_ACCOUNTS_META_KEY } from './core-db-keys';
 import { loadImapAccount } from './imap-account-store';
 import { loadAccounts as loadOAuthAccounts } from './oauth-token-store';
 
@@ -56,6 +58,12 @@ export interface RegistryAccount {
   includeInUnified?: boolean;
   backgroundSync?: boolean;
   notify?: boolean;
+  /**
+   * The addresses the user may send as from this account. Only the window's
+   * snapshot (`accounts:save`) and its answer (`accounts:list`) carry them:
+   * they are kept beside the row, and read with {@link readAccountAliases}.
+   */
+  identities?: string[];
 }
 
 const OAUTH_PROVIDERS: readonly OAuthProviderId[] = ['gmail', 'microsoft', 'yahoo', 'sarv'];
@@ -96,7 +104,7 @@ function rowToAccount(row: any): RegistryAccount {
   return {
     id: row.id,
     email: row.email,
-    name: row.name ?? undefined,
+    name: row.name || undefined,
     imapConfig: parse(row.imap_config),
     smtpConfig: parse(row.smtp_config),
     smtpConfigured: !!row.smtp_configured,
@@ -147,6 +155,38 @@ export function listRegistryAccounts(): RegistryAccount[] {
   }
 }
 
+// ===== Send-as aliases ========================================================
+//
+// The extra addresses the user may send as from an account (Settings, Accounts,
+// Send-as addresses). They are the user's own addresses as much as the account's
+// is, and main needs them to know that: before it lets mail name an address, and
+// for the AI, spam and invitation code. One value for each account, beside its
+// row, so no schema change is needed.
+const aliasesKey = (accountId: string): string => `send_as_aliases:${accountId}`;
+
+/**
+ * The send-as aliases of one account, as the user typed them (compare them
+ * lowercased), without its own address. THROWS when the store cannot be read:
+ * "could not find out" must not answer "has none".
+ */
+export function readAccountAliases(accountId: string): string[] {
+  const raw = accountId ? readMeta(aliasesKey(accountId)) : null;
+  if (!raw) return [];
+  try {
+    const saved: unknown = JSON.parse(raw);
+    return Array.isArray(saved) ? saved.filter((alias): alias is string => typeof alias === 'string') : [];
+  } catch {
+    return []; // read, but not a list: the window's next snapshot writes it anew
+  }
+}
+
+/** Keep `identities` (own address or not) as the account's aliases. THROWS on a failed write. */
+function writeAccountAliases(accountId: string, email: string, identities: readonly unknown[]): void {
+  const aliases = aliasesOf(email, identities.filter((address): address is string => typeof address === 'string'));
+  const value = aliases.length ? JSON.stringify(aliases) : null;
+  if (value !== readMeta(aliasesKey(accountId))) writeMeta(aliasesKey(accountId), value);
+}
+
 // ===== Removed accounts (tombstones) ==========================================
 //
 // `accounts:remove` drops the registry row early, but the window keeps the
@@ -166,23 +206,15 @@ export function listRegistryAccounts(): RegistryAccount[] {
 // change, a seed, a snapshot), and `markAccountRemoved` then wrote a list of one
 // over every other removal. So each of these THROWS when the store cannot be read
 // or written, and its caller refuses what it was about to do.
-const REMOVED_META_KEY = 'removed_account_ids';
 /** Tombstones kept; the oldest goes first. A re-add clears its own anyway. */
 const MAX_REMOVED_IDS = 200;
 
 function readRemovedAccountIds(): string[] {
-  const raw = readMeta(REMOVED_META_KEY);
-  if (!raw) return [];
-  try {
-    const parsed: unknown = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed.filter((id): id is string => typeof id === 'string' && id !== '') : [];
-  } catch {
-    return [];
-  }
+  return parseTextList(readMeta(REMOVED_ACCOUNTS_META_KEY));
 }
 
 function writeRemovedAccountIds(ids: string[]): void {
-  writeMeta(REMOVED_META_KEY, ids.length ? JSON.stringify(ids.slice(-MAX_REMOVED_IDS)) : null);
+  writeMeta(REMOVED_ACCOUNTS_META_KEY, ids.length ? JSON.stringify(ids.slice(-MAX_REMOVED_IDS)) : null);
 }
 
 /**
@@ -328,6 +360,11 @@ function withRecordedMailbox(a: RegistryAccount, recorded: RegistryAccount): { a
  * for any id would walk that id past all of them. Anything else is left out and
  * reported in `refused`.
  *
+ * Each row's `identities` are kept as that account's send-as aliases. A row
+ * without them, or without a name, leaves the saved ones alone: the window sends
+ * none for an account it had to add again and knows nothing more about. An empty
+ * list, or an empty name, is the user's choice and is stored.
+ *
  * THROWS when the registry cannot be read or written: "could not save" must not
  * answer "saved", and "could not read" must not decide which ids are new.
  */
@@ -361,7 +398,7 @@ export function upsertRegistryAccounts(
     }
     const { account, changed } = withRecordedMailbox(a, recorded);
     if (changed) keptMailbox.push(a.id);
-    rows.push(account);
+    rows.push({ ...account, name: account.name ?? recorded.name });
   }
   if (result.refused.length) {
     logger.warn(
@@ -377,17 +414,21 @@ export function upsertRegistryAccounts(
   }
   if (rows.length === 0) return result;
   getCoreDb().transaction((list: RegistryAccount[]) => {
-    for (const a of list) writeRegistryRow(a);
+    for (const a of list) {
+      writeRegistryRow(a);
+      if (Array.isArray(a.identities)) writeAccountAliases(a.id, a.email, a.identities);
+    }
   })(rows);
   return result;
 }
 
-/** Permanently remove one account row (on account deletion). Idempotent. */
+/** Permanently remove one account row and its send-as aliases (on account deletion). Idempotent. */
 export function removeRegistryAccount(id: string): void {
   if (!id) return;
   try {
     getCoreDb().prepare('DELETE FROM account_registry WHERE id = ?').run(id);
     if (getRegistryActiveAccountId() === id) setRegistryActiveAccountId(null);
+    writeMeta(aliasesKey(id), null);
   } catch (e) {
     logger.error('[Registry] remove failed:', e);
   }
@@ -477,24 +518,50 @@ export function rekeySourceAccount(oldId: string, newId: string): RekeyRows {
 /**
  * Register `newId` with the saved settings of `source`, whose data an id change
  * is about to move there (see rekeySourceAccount); a row `newId` already had
- * (the same mailbox) takes them. THROWS on a failed write. The old row is left
- * in place, as the window's mirror always left it.
+ * (the same mailbox) takes them. THROWS on a failed read or write. The old row
+ * is left in place, as the window's mirror always left it.
+ *
+ * Its send-as aliases are COPIED, joined with any `newId` had: the change may
+ * still fail, and the old id then goes on being the account. Once the mail has
+ * moved, {@link forgetRekeyedAliases} drops the old id's.
  */
 export function registerRekeyedAccount(source: RegistryAccount, newId: string): void {
-  writeRegistryRow({ ...source, id: newId });
+  const aliases = [...readAccountAliases(newId), ...readAccountAliases(source.id)];
+  getCoreDb().transaction(() => {
+    writeRegistryRow({ ...source, id: newId });
+    if (!aliases.length || source.id === newId) return;
+    writeAccountAliases(newId, source.email, aliases);
+  })();
 }
 
-/** The address-shaped names a registry row signs in or sends as, lowercased. */
+/**
+ * Drop the send-as aliases still kept under an id whose account has moved to a
+ * new one: its row stays, so they would count as the user's own after the
+ * account is removed. Never throws, because the id change is already done.
+ */
+export function forgetRekeyedAliases(oldId: string): void {
+  try {
+    writeMeta(aliasesKey(oldId), null);
+  } catch (error) {
+    logger.warn('[Registry] The send-as addresses of a former account id stay behind:', accountLogLabel(oldId), errorDiagnostic(error));
+  }
+}
+
+/**
+ * The address-shaped names an account signs in or sends as, its send-as aliases
+ * included, lowercased. THROWS when the aliases cannot be read.
+ */
 function addressesOf(account: RegistryAccount): string[] {
-  return [account.email, account.imapConfig?.username]
+  return [account.email, account.imapConfig?.username, ...readAccountAliases(account.id)]
     .filter((value): value is string => typeof value === 'string' && value.includes('@'))
     .map((value) => value.trim().toLowerCase());
 }
 
 /**
- * The addresses of EVERY configured account, lowercased. THROWS when the
- * registry cannot be read: the contact directory asks this before letting mail
- * name an address, and "could not find out" must not answer "not ours".
+ * The addresses of EVERY configured account, its send-as aliases included,
+ * lowercased. THROWS when the registry or the aliases cannot be read: the
+ * contact directory asks this before letting mail name an address, and "could
+ * not find out" must not answer "not ours".
  */
 export function readOwnAddresses(): Set<string> {
   return new Set(readRegistryAccounts().flatMap(addressesOf));
@@ -517,25 +584,53 @@ function readProfileName(): string | null {
 }
 
 /**
- * Every own address with the name its contact should carry: the account's own
- * name, else the user's Full Name from Settings, else null (no name). A shared
- * mailbox (support@, info@) does not get the person's name. THROWS when the
- * registry or the settings cannot be read, so a caller that rewrites contacts
- * from this changes nothing then.
+ * Every own address with the name its contact should carry and its mail should
+ * show (`senderNameFor`): the account's own name, else the user's Full Name from
+ * Settings, else null (no name). A shared mailbox (support@, info@) does not get
+ * the person's name. THROWS when the registry or the settings cannot be read, so
+ * a caller that rewrites contacts from this changes nothing then.
  */
 export function readOwnAddressNames(): Map<string, string | null> {
   const profileName = readProfileName();
   const own = new Map<string, string | null>();
   for (const account of readRegistryAccounts()) {
     for (const address of addressesOf(account)) {
-      const name = account.name?.trim() || (isRoleAddress(address) ? null : profileName);
-      own.set(address, own.get(address) ?? name);
+      own.set(address, own.get(address) ?? senderNameFor(address, account.name, profileName));
     }
   }
   return own;
 }
 
-export interface AccountIdentity { email: string; name: string; aliases: string[] }
+/**
+ * The name to put beside `address` in the From of mail that account `accountId`
+ * sends, or null for none. The sending account's own row decides: the same
+ * address may be configured twice, with two names. With no account id (the
+ * start-up slot) every own address is asked. THROWS like readOwnAddressNames.
+ */
+export function readSenderName(accountId: string | null, address: string): string | null {
+  const account = accountId ? readRegistryAccounts().find((row) => row.id === accountId) : undefined;
+  if (account) return senderNameFor(address, account.name, readProfileName());
+  return readOwnAddressNames().get(address.trim().toLowerCase()) ?? null;
+}
+
+export interface AccountIdentity {
+  email: string;
+  name: string;
+  /** Every configured account's address, then their send-as aliases, lowercased. */
+  aliases: string[];
+  /** The send-as aliases of THIS account alone, as typed; null when they could not be read. */
+  sendAs?: string[] | null;
+}
+
+/** The send-as aliases of each of `accounts`; null, and a log line, when they cannot be read: an identity is best effort. */
+function sendAsAliasesOf(accounts: RegistryAccount[]): Map<string, string[]> | null {
+  try {
+    return new Map(accounts.map((account) => [account.id, readAccountAliases(account.id)]));
+  } catch (error) {
+    logger.warn('[Registry] The send-as addresses could not be read:', errorDiagnostic(error));
+    return null;
+  }
+}
 
 /**
  * Resolve the user's OWN identity — their address, display name, and every
@@ -560,7 +655,8 @@ export interface AccountIdentity { email: string; name: string; aliases: string[
  */
 export function resolveAccountIdentity(storage?: unknown): AccountIdentity {
   const accounts = listRegistryAccounts();
-  const registryAliases = accounts.map((a) => a.email).filter(Boolean).map((e) => e.toLowerCase());
+  const sendAs = sendAsAliasesOf(accounts);
+  const registryAliases = [...new Set([...accounts.map((a) => a.email), ...[...(sendAs?.values() ?? [])].flat()].filter(Boolean).map((e) => e.toLowerCase()))];
 
   const owning = (): RegistryAccount | undefined => {
     const id = getAccountIdForStorage((storage as any) ?? null) ?? getRegistryActiveAccountId();
@@ -575,6 +671,7 @@ export function resolveAccountIdentity(storage?: unknown): AccountIdentity {
       email: acct.email,
       name: acct.name || '',
       aliases: registryAliases.length ? registryAliases : [acct.email.toLowerCase()],
+      sendAs: sendAs && (sendAs.get(acct.id) ?? []),
     };
   }
 
@@ -613,6 +710,17 @@ export function resolveAccountEmail(storage?: unknown): string {
 export function registryAccountEmail(accountId: string | null | undefined): string {
   if (!accountId) return '';
   return listRegistryAccounts().find((a) => a.id === accountId)?.email ?? '';
+}
+
+/**
+ * The IMAP server exactly the account `accountId` was saved with, for what must
+ * be known before its first connection. Null when that is not known (no such
+ * account, no server saved, a registry that cannot be read): never a guess.
+ */
+export function savedImapServer(accountId: string | null | undefined): SavedMailServer | null {
+  const config = accountId ? listRegistryAccounts().find((a) => a.id === accountId)?.imapConfig : null;
+  if (typeof config?.host !== 'string' || !config.host) return null;
+  return { host: config.host, ...(typeof config.authMethod === 'string' && { authMethod: config.authMethod }) };
 }
 
 /**

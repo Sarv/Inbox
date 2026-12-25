@@ -1,16 +1,49 @@
 import { senderIdentityPolicyFromSettings } from '@sarvinbox/core/sender-identity-policy';
 import { useEffect, useState } from 'react';
 
+import { saveCategoryLabelChoice, useCategoryLabelChoice } from '../../services/category-label-choice';
 import {
   CRASH_REPORT_DISCLOSURE,
   loadCrashReportChoice,
   saveCrashReportChoice,
   useCrashReportChoice,
 } from '../../services/crash-report-choice';
+import { requestConfirm } from '../../store/confirm-service';
+import { desktopPlatform } from '../../utils/desktop-platform';
+import { Tooltip } from '../Tooltip';
 
+import {
+  APPLY_LABELS_FAILED,
+  MIRROR_CHOICE_NOT_SAVED,
+  REMOVE_LABELS_FAILED,
+  REMOVE_LABELS_QUESTION,
+  describeLabelRemoval,
+  describeLabelSync,
+} from './category-label-messages';
+import { SettingRow, SettingSelect, SettingsSection } from './SettingRow';
 import { SignatureSettings } from './SignatureSettings';
 import { FAILED_MESSAGE, describeTestNotificationResult } from './test-notification-message';
-import type { SettingsTabProps } from './types';
+import { defaultSettings, type SettingsTabProps } from './types';
+
+const PAGE_SIZES = [25, 50, 100].map((value) => ({ value, label: String(value) }));
+
+/** How long Undo stays, in seconds. */
+const UNDO_SEND_TIMES = [
+  { value: 5, label: '5 seconds' },
+  { value: 10, label: '10 seconds' },
+  { value: 20, label: '20 seconds' },
+  { value: 30, label: '30 seconds' },
+  { value: 60, label: '1 minute' },
+  { value: 120, label: '2 minutes' },
+  { value: 300, label: '5 minutes' },
+];
+
+const DAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+
+interface GeneralTabProps extends SettingsTabProps {
+  /** Go to the calendar's own preferences. */
+  onOpenCalendarPreferences?: () => void;
+}
 
 /** "HH:MM" (24h) time picker built from two clamped <select>s — no infinite
  *  wheel-scroll like the native <input type="time"> picker. */
@@ -31,7 +64,7 @@ function TimeSelect({ value, onChange }: { value: string; onChange: (v: string) 
   );
 }
 
-export function GeneralTab({ settings, updateSetting }: SettingsTabProps) {
+export function GeneralTab({ settings, updateSetting, onOpenCalendarPreferences }: GeneralTabProps) {
   // What the three picture checkboxes show is exactly what is pushed to main
   // (bootstrap/app-settings-sync): each on unless explicitly false.
   const identityPolicy = senderIdentityPolicyFromSettings(settings);
@@ -51,167 +84,77 @@ export function GeneralTab({ settings, updateSetting }: SettingsTabProps) {
   const sendTestNotification = async () => {
     setTestNotifMsg('Sending…');
     try {
-      setTestNotifMsg(describeTestNotificationResult(await window.electronAPI.notifications.test()));
-    } catch (e) {
-      setTestNotifMsg((e as Error).message || FAILED_MESSAGE);
+      setTestNotifMsg(describeTestNotificationResult(await window.electronAPI.notifications.test(), desktopPlatform()));
+    } catch {
+      setTestNotifMsg(FAILED_MESSAGE);
     }
   };
+  // Stored and sent to main at once, never part of this screen's unsaved copy.
+  const mirror = useCategoryLabelChoice();
+  const chooseMirroring = (enabled: boolean, folderMode: 'copy' | 'move'): boolean => {
+    const saved = saveCategoryLabelChoice({ enabled, folderMode });
+    setLabelSync({ busy: false, msg: saved ? '' : MIRROR_CHOICE_NOT_SAVED });
+    return saved;
+  };
   const applyLabelsToRecentMail = async () => {
-    setLabelSync({ busy: true, msg: 'Labeling recent mail…' });
+    setLabelSync({ busy: true, msg: 'Labelling recent mail…' });
     try {
-      const res = await (window.electronAPI as any)?.agent?.syncCategoryLabels?.(50);
-      const d = res?.data;
-      const msg = res?.success
-        ? `Provisioned ${d?.provisioned ?? 0} label(s), labeled ${d?.labeled ?? 0} mail. [mirroring: ${d?.enabled ? 'on' : 'OFF'}, connected: ${d?.connected ?? 0}, gmail: ${d?.gmail ?? 0}]`
-        : (res?.error || 'Failed.');
-      setLabelSync({ busy: false, msg });
-    } catch (e) {
-      setLabelSync({ busy: false, msg: (e as Error)?.message || 'Failed.' });
+      const res = await window.electronAPI.agent.syncCategoryLabels(50);
+      setLabelSync({ busy: false, msg: res.success ? describeLabelSync(res.data) : (res.error || APPLY_LABELS_FAILED) });
+    } catch {
+      setLabelSync({ busy: false, msg: APPLY_LABELS_FAILED });
     }
   };
   const removeAllLabels = async () => {
-    if (!window.confirm('Delete the "Sarv Inbox" labels/folders from all your accounts? This removes them (and the categorization they carry) from the server. Your mail is not deleted.')) return;
-    setLabelSync({ busy: true, msg: 'Removing Sarv Inbox labels…' });
+    if (!await requestConfirm({ title: 'Remove category labels', message: REMOVE_LABELS_QUESTION, confirmLabel: 'Remove labels' })) return;
+    // Off, and stored as off, before anything is removed.
+    if (!chooseMirroring(false, mirror.folderMode)) return;
+    setLabelSync({ busy: true, msg: 'Removing the labels. This can take a few minutes.' });
     try {
-      const res = await (window.electronAPI as any)?.agent?.removeCategoryLabels?.();
-      const d = res?.data;
-      setLabelSync({ busy: false, msg: res?.success ? `Removed ${d?.removed ?? 0} label(s) across ${d?.accounts ?? 0} account(s).` : (res?.error || 'Failed.') });
-    } catch (e) {
-      setLabelSync({ busy: false, msg: (e as Error)?.message || 'Failed.' });
+      const res = await window.electronAPI.agent.removeCategoryLabels();
+      setLabelSync({ busy: false, msg: res.success ? describeLabelRemoval(res.data) : (res.error || REMOVE_LABELS_FAILED) });
+    } catch {
+      setLabelSync({ busy: false, msg: REMOVE_LABELS_FAILED });
     }
   };
+  // When the sound may play. Notifications show at any time.
+  const hours = { ...defaultSettings.notificationWorkingHours, ...settings.notificationWorkingHours };
+  const setHours = (patch: Partial<typeof hours>) => updateSetting('notificationWorkingHours', { ...hours, ...patch });
+  const toggleDay = (day: number) =>
+    setHours({ days: hours.days.includes(day) ? hours.days.filter((d) => d !== day) : [...hours.days, day].sort((a, b) => a - b) });
+
   return (
     <div className="w-full min-w-0 space-y-6">
-      {/* Sync Settings */}
-      <div className="border-b border-border pb-6">
-        <h3 className="text-sm font-semibold mb-4 text-muted-foreground uppercase tracking-wider">
-          Sync Settings
-        </h3>
+      <SettingsSection title="Reading">
+        <SettingRow
+          title="Mark mail as read when I open it"
+          help="Off: mail you open stays unread, here and on the mail server, until you mark it read yourself."
+        >
+          <label className="flex items-center gap-2 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={settings.markReadOnOpen}
+              onChange={(e) => updateSetting('markReadOnOpen', e.target.checked)}
+              className="w-4 h-4 rounded"
+            />
+            <span className="text-sm">Mark as read</span>
+          </label>
+        </SettingRow>
 
-        <div className="grid grid-cols-[26rem_auto] items-center justify-between gap-6 py-3">
-          <div>
-            <div className="font-medium">Maximum emails per folder</div>
-            <div className="text-sm text-muted-foreground">
-              Number of emails to sync from each folder
-            </div>
-          </div>
-          <select
-            value={settings.maxEmailsPerFolder}
-            onChange={(e) => updateSetting('maxEmailsPerFolder', Number(e.target.value))}
-            className="px-3 py-1.5 bg-background border border-border rounded text-sm"
-          >
-            <option value={100}>100 (Fast)</option>
-            <option value={250}>250</option>
-            <option value={500}>500</option>
-            <option value={1000}>1,000</option>
-            <option value={2500}>2,500</option>
-            <option value={5000}>5,000 (Slow)</option>
-          </select>
-        </div>
+        <SettingRow
+          title="Emails per page"
+          help="In your own folders and labels, in search and AI categories, and in an inbox of the type Default. An inbox with sections has a number for each section instead, on the Inbox tab. Lists such as Sent and All Email have a fixed number."
+        >
+          <SettingSelect label="Emails per page" value={settings.emailsPerPage} options={PAGE_SIZES} onChange={(value) => updateSetting('emailsPerPage', value)} />
+        </SettingRow>
+      </SettingsSection>
 
-        <div className="grid grid-cols-[26rem_auto] items-center justify-between gap-6 py-3">
-          <div>
-            <div className="font-medium">Body download limit</div>
-            <div className="text-sm text-muted-foreground">
-              Download email bodies for the latest N emails after sync
-            </div>
-          </div>
-          <select
-            value={settings.bodyDownloadLimit}
-            onChange={(e) => updateSetting('bodyDownloadLimit', Number(e.target.value))}
-            className="px-3 py-1.5 bg-background border border-border rounded text-sm"
-          >
-            <option value={100}>100</option>
-            <option value={250}>250</option>
-            <option value={500}>500 (Default)</option>
-            <option value={1000}>1,000</option>
-            <option value={2500}>2,500</option>
-            <option value={5000}>5,000</option>
-          </select>
-        </div>
+      <SettingsSection title="Writing">
+        <SettingRow title="Undo send" help="How long you can still take a message back after you press Send.">
+          <SettingSelect label="Undo send" value={settings.undoSendDelay} options={UNDO_SEND_TIMES} onChange={(value) => updateSetting('undoSendDelay', value)} />
+        </SettingRow>
 
-      </div>
-
-      {/* Display Settings */}
-      <div className="border-b border-border pb-6">
-        <h3 className="text-sm font-semibold mb-4 text-muted-foreground uppercase tracking-wider">
-          Display Settings
-        </h3>
-
-        <div className="grid grid-cols-[26rem_auto] items-center justify-between gap-6 py-3">
-          <div>
-            <div className="font-medium">Maximum page size</div>
-            <div className="text-sm text-muted-foreground">
-              Show this many emails per page
-            </div>
-          </div>
-          <select
-            value={settings.emailsPerPage}
-            onChange={(e) => updateSetting('emailsPerPage', Number(e.target.value))}
-            className="px-3 py-1.5 bg-background border border-border rounded text-sm"
-          >
-            <option value={25}>25</option>
-            <option value={50}>50</option>
-            <option value={100}>100</option>
-          </select>
-        </div>
-
-        <div className="grid grid-cols-[26rem_auto] items-center justify-between gap-6 py-3">
-          <div>
-            <div className="font-medium">Mark conversation as read</div>
-            <div className="text-sm text-muted-foreground">
-              Automatically mark emails as read after viewing
-            </div>
-          </div>
-          <select
-            value={settings.markAsReadDelay}
-            onChange={(e) => updateSetting('markAsReadDelay', Number(e.target.value))}
-            className="px-3 py-1.5 bg-background border border-border rounded text-sm"
-          >
-            <option value={0}>Immediately</option>
-            <option value={1}>After 1 second</option>
-            <option value={3}>After 3 seconds</option>
-            <option value={5}>After 5 seconds</option>
-            <option value={-1}>Never</option>
-          </select>
-        </div>
-      </div>
-
-      {/* Compose Settings */}
-      <div className="border-b border-border pb-6">
-        <h3 className="text-sm font-semibold mb-4 text-muted-foreground uppercase tracking-wider">
-          Compose Settings
-        </h3>
-
-        <div className="grid grid-cols-[26rem_auto] items-center justify-between gap-6 py-3">
-          <div>
-            <div className="font-medium">Undo send</div>
-            <div className="text-sm text-muted-foreground">
-              How long Undo stays available before the message is transmitted
-            </div>
-          </div>
-          <select
-            value={settings.undoSendDelay}
-            onChange={(e) => updateSetting('undoSendDelay', Number(e.target.value))}
-            className="px-3 py-1.5 bg-background border border-border rounded text-sm"
-          >
-            <option value={5}>5 seconds</option>
-            <option value={10}>10 seconds</option>
-            <option value={20}>20 seconds</option>
-            <option value={30}>30 seconds</option>
-            <option value={60}>1 minute</option>
-            <option value={120}>2 minutes</option>
-            <option value={300}>5 minutes</option>
-          </select>
-        </div>
-
-        <div className="grid grid-cols-[26rem_auto] items-center justify-between gap-6 py-3">
-          <div>
-            <div className="font-medium">Default reply behavior</div>
-            <div className="text-sm text-muted-foreground">
-              Choose default action when clicking reply
-            </div>
-          </div>
+        <SettingRow title="Default reply behavior" help="Whom the r key answers: the sender, or everyone. Shift+R does the same in a window. The a key and the Reply and Reply all buttons do not change.">
           <div className="flex gap-4">
             <label className="flex items-center gap-2 cursor-pointer">
               <input
@@ -232,15 +175,9 @@ export function GeneralTab({ settings, updateSetting }: SettingsTabProps) {
               <span className="text-sm">Reply all</span>
             </label>
           </div>
-        </div>
+        </SettingRow>
 
-        <div className="grid grid-cols-[26rem_auto] items-center justify-between gap-6 py-3">
-          <div>
-            <div className="font-medium">Missing attachment warning</div>
-            <div className="text-sm text-muted-foreground">
-              Ask before sending a message that mentions an attachment but has none
-            </div>
-          </div>
+        <SettingRow title="Missing attachment warning" help="Ask before sending a message that mentions an attachment but has none.">
           <label className="flex items-center gap-2 cursor-pointer">
             <input
               type="checkbox"
@@ -248,152 +185,207 @@ export function GeneralTab({ settings, updateSetting }: SettingsTabProps) {
               onChange={(e) => updateSetting('attachmentReminder', e.target.checked)}
               className="w-4 h-4 rounded"
             />
-            <span className="text-sm">Enable</span>
+            <span className="text-sm">Warn me</span>
           </label>
-        </div>
-      </div>
+        </SettingRow>
+      </SettingsSection>
 
-      {/* UI Settings */}
-      <div className="border-b border-border pb-6">
-        <h3 className="text-sm font-semibold mb-4 text-muted-foreground uppercase tracking-wider">
-          Interface Settings
-        </h3>
-
-        <div className="grid grid-cols-[26rem_auto] items-start justify-between gap-6 py-3">
-          <div>
-            <div className="font-medium">Sender logos and favicons</div>
-            <div className="text-sm text-muted-foreground">
-              Brand logos come from the sender domain’s BIMI record and appear only on mail that passed DMARC; a domain whose
-              Verified Mark Certificate checks out also gets the blue verified tick beside the sender. When a sender has no
-              photo or logo, the domain’s favicon is used instead. Each is looked up once per domain in the background —
-              never per message, and never from inside a message. Contact photos from Gravatar are off until you
-              turn them on: to ask whether a photo exists, the app sends Gravatar a hash of each contact’s
-              address, which Gravatar can match to the address.
-            </div>
-          </div>
+      <SettingsSection title="Notifications">
+        <SettingRow
+          title="New mail"
+          help="Which new mail shows a notification on your desktop. To turn them off for one account only, open that account under Accounts."
+          alignTop
+        >
           <div className="flex flex-col gap-2">
             <label className="flex items-center gap-2 cursor-pointer">
               <input
-                type="checkbox"
-                checked={identityPolicy.logos}
-                onChange={(e) => updateSetting('senderLogos', e.target.checked)}
+                type="radio"
+                checked={settings.desktopNotifications === 'all'}
+                onChange={() => updateSetting('desktopNotifications', 'all')}
                 className="w-4 h-4"
               />
-              <span className="text-sm whitespace-nowrap">Brand logos and verified tick (BIMI)</span>
+              <span className="text-sm">All new emails</span>
             </label>
             <label className="flex items-center gap-2 cursor-pointer">
               <input
-                type="checkbox"
-                checked={identityPolicy.favicons}
-                onChange={(e) => updateSetting('senderFavicons', e.target.checked)}
+                type="radio"
+                checked={settings.desktopNotifications === 'important'}
+                onChange={() => updateSetting('desktopNotifications', 'important')}
                 className="w-4 h-4"
               />
-              <span className="text-sm whitespace-nowrap">Domain favicons</span>
+              <span className="text-sm">Important only</span>
             </label>
+            <p className="pl-6 -mt-1 max-w-xs text-xs text-muted-foreground">Mail the AI does not sort (AI off, or a filter that skips it) notifies you too, if it is unread in your Inbox.</p>
             <label className="flex items-center gap-2 cursor-pointer">
               <input
-                type="checkbox"
-                checked={identityPolicy.gravatar}
-                onChange={(e) => updateSetting('contactGravatar', e.target.checked)}
+                type="radio"
+                checked={settings.desktopNotifications === 'off'}
+                onChange={() => updateSetting('desktopNotifications', 'off')}
                 className="w-4 h-4"
               />
-              <span className="text-sm whitespace-nowrap">Contact photos from Gravatar</span>
+              <span className="text-sm">Off</span>
             </label>
           </div>
-        </div>
+        </SettingRow>
 
-        <div className="grid grid-cols-[26rem_auto] items-start justify-between gap-6 py-3">
-          <div>
-            <div className="font-medium">Send crash reports</div>
-            <div className="text-sm text-muted-foreground">
-              Off until you turn it on. {CRASH_REPORT_DISCLOSURE} A change applies at once.
+        <SettingRow title="Notification sound" help="Play a sound with each notification.">
+          <label className="flex items-center gap-2 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={settings.notificationSound}
+              onChange={(e) => updateSetting('notificationSound', e.target.checked)}
+              className="w-4 h-4 rounded"
+            />
+            <span className="text-sm">Play a sound</span>
+          </label>
+        </SettingRow>
+
+        <SettingRow title="Working hours" help="Play the sound only on these days and between these times. Outside them, notifications show without a sound.">
+          <label className="flex items-center gap-2 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={hours.enabled}
+              onChange={(e) => setHours({ enabled: e.target.checked })}
+              className="w-4 h-4 rounded"
+            />
+            <span className="text-sm">Use working hours</span>
+          </label>
+        </SettingRow>
+        {hours.enabled && (
+          <div className="mb-3 flex flex-col gap-3">
+            <div className="flex items-center gap-1.5">
+              {DAYS.map((name, day) => (
+                <Tooltip key={name} content={name} delayMs={40}>
+                  <button
+                    type="button"
+                    aria-label={name}
+                    aria-pressed={hours.days.includes(day)}
+                    onClick={() => toggleDay(day)}
+                    className={`w-9 h-8 rounded text-xs font-medium transition-colors ${
+                      hours.days.includes(day)
+                        ? 'bg-primary text-primary-foreground'
+                        : 'bg-muted text-muted-foreground hover:bg-accent'
+                    }`}
+                  >
+                    {name[0]}
+                  </button>
+                </Tooltip>
+              ))}
+            </div>
+            <div className="flex items-center gap-2 text-sm">
+              <span className="text-muted-foreground">From</span>
+              <TimeSelect value={hours.start} onChange={(start) => setHours({ start })} />
+              <span className="text-muted-foreground">to</span>
+              <TimeSelect value={hours.end} onChange={(end) => setHours({ end })} />
             </div>
           </div>
+        )}
+
+        <SettingRow
+          title="Test notification"
+          help={<>Show a sample notification now, to see that they reach you.{testNotifMsg && <span role="status" className="mt-1 block text-xs">{testNotifMsg}</span>}</>}
+        >
+          <button
+            type="button"
+            onClick={sendTestNotification}
+            className="px-3 py-1.5 text-sm rounded-md border border-input hover:bg-accent transition-colors whitespace-nowrap"
+          >
+            Send test
+          </button>
+        </SettingRow>
+      </SettingsSection>
+
+      {/* Signature — multiple named signatures + per-context defaults */}
+      <div className="border-b border-border">
+        <SignatureSettings settings={settings} updateSetting={updateSetting} />
+      </div>
+
+      <SettingsSection title="Pictures beside sender names">
+        <div className="space-y-3">
+          <PictureChoice
+            label="Company logos and verified tick"
+            help="The logo a company publishes for its mail. The blue tick means that the logo was checked. A mail that may be forged gets neither."
+            checked={identityPolicy.logos}
+            onChange={(on) => updateSetting('senderLogos', on)}
+          />
+          <PictureChoice
+            label="Website icons"
+            help="The small icon of the sender’s website, for a sender without a photo or a logo."
+            checked={identityPolicy.favicons}
+            onChange={(on) => updateSetting('senderFavicons', on)}
+          />
+          <PictureChoice
+            label="Contact photos from Gravatar"
+            help="Contact photos from Gravatar are off until you turn them on: to find a photo, the app sends that service a hash of each contact’s address, which Gravatar can match to the address."
+            checked={identityPolicy.gravatar}
+            onChange={(on) => updateSetting('contactGravatar', on)}
+          />
+        </div>
+        <p className="mt-3 text-sm text-muted-foreground">
+          Logos and icons are looked up once for each sender’s company, never each time you open a message.
+        </p>
+      </SettingsSection>
+
+      <SettingsSection title="More">
+        <SettingRow
+          title="Mirror AI categories to my mailbox"
+          help={<>See your AI categories in your other mail apps too: as labels in Gmail and Sarv accounts, and as folders under <span className="font-medium">Sarv Inbox</span> everywhere else.</>}
+          alignTop
+        >
           <div className="flex flex-col items-end gap-2">
             <label className="flex items-center gap-2 cursor-pointer">
               <input
                 type="checkbox"
-                checked={crashChoice === 'yes'}
-                onChange={(e) => void setCrashReports(e.target.checked)}
-                className="w-4 h-4"
-              />
-              <span className="text-sm whitespace-nowrap">Send crash reports</span>
-            </label>
-            {crashError && <p role="alert" className="text-sm text-destructive">{crashError}</p>}
-          </div>
-        </div>
-
-        <div className="grid grid-cols-[26rem_auto] items-start justify-between gap-6 py-3">
-          <div>
-            <div className="font-medium">Mirror AI categories to my mailbox</div>
-            <div className="text-sm text-muted-foreground">
-              Show your AI categories as labels in your provider (Gmail, sarv webmail, other clients).
-              Gmail and sarv keep mail in the Inbox with no duplication (Gmail-OAuth accounts also get category colors).
-              Providers without labels use a <span className="font-medium">Sarv Inbox/</span> folder per category — pick how below.
-            </div>
-          </div>
-          <div className="flex flex-col items-end gap-2">
-            <label className="flex items-center gap-2 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={!!settings.categoryLabels?.enabled}
-                onChange={(e) => {
-                  const next = { enabled: e.target.checked, folderMode: settings.categoryLabels?.folderMode ?? 'copy' };
-                  updateSetting('categoryLabels', next);
-                  (window.electronAPI as any)?.agent?.setCategoryLabels?.(next);
-                }}
+                checked={mirror.enabled}
+                disabled={labelSync.busy}
+                onChange={(e) => chooseMirroring(e.target.checked, mirror.folderMode)}
                 className="w-4 h-4"
               />
               <span className="text-sm">Enabled</span>
             </label>
-            {settings.categoryLabels?.enabled && (
+            {mirror.enabled && !mirror.aiAssist && (
+              <span className="text-xs text-muted-foreground text-right max-w-[16rem]">
+                Nothing is mirrored while AI Assist is off.
+              </span>
+            )}
+            {mirror.enabled && (
               <select
-                value={settings.categoryLabels?.folderMode ?? 'copy'}
-                onChange={(e) => {
-                  const next = { enabled: true, folderMode: e.target.value as 'copy' | 'move' };
-                  updateSetting('categoryLabels', next);
-                  (window.electronAPI as any)?.agent?.setCategoryLabels?.(next);
-                }}
+                value={mirror.folderMode}
+                disabled={labelSync.busy}
+                onChange={(e) => chooseMirroring(true, e.target.value as 'copy' | 'move')}
                 className="text-sm border border-border rounded-md px-2 py-1 bg-background"
-                title="How to file mail on providers without labels (Outlook, Yahoo, …)"
+                aria-label="How to file mail on providers without labels"
               >
-                <option value="copy">Folder providers: copy (keep in Inbox, duplicates)</option>
-                <option value="move">Folder providers: move (files out of Inbox)</option>
+                <option value="copy">In folders: keep the mail in the Inbox, add a copy</option>
+                <option value="move">In folders: move the mail out of the Inbox</option>
               </select>
             )}
-            {settings.categoryLabels?.enabled && (
-              <>
-                <div className="flex items-center gap-2">
-                  <button
-                    onClick={applyLabelsToRecentMail}
-                    disabled={labelSync.busy}
-                    className="text-xs px-3 py-1.5 border border-border rounded-md hover:bg-muted/50 disabled:opacity-50"
-                    title="Apply category labels to your last 50 already-categorized mails, on every connected account"
-                  >
-                    {labelSync.busy ? 'Applying…' : 'Apply to recent mail'}
-                  </button>
-                  <button
-                    onClick={removeAllLabels}
-                    disabled={labelSync.busy}
-                    className="text-xs px-3 py-1.5 border border-border text-destructive rounded-md hover:bg-destructive/10 disabled:opacity-50"
-                    title="Delete all Sarv Inbox labels/folders from every account"
-                  >
-                    Remove all labels
-                  </button>
-                </div>
-                {labelSync.msg && <span className="text-xs text-muted-foreground text-right max-w-[16rem]">{labelSync.msg}</span>}
-              </>
+            <div className="flex items-center gap-2">
+              {mirror.enabled && mirror.aiAssist && (
+                <button
+                  onClick={applyLabelsToRecentMail}
+                  disabled={labelSync.busy}
+                  className="text-xs px-3 py-1.5 border border-border rounded-md hover:bg-muted/50 disabled:opacity-50"
+                >
+                  Apply to recent mail
+                </button>
+              )}
+              {/* Always there: labels made earlier stay on the server after mirroring is off. */}
+              <button
+                onClick={removeAllLabels}
+                disabled={labelSync.busy}
+                className="text-xs px-3 py-1.5 border border-border text-destructive rounded-md hover:bg-destructive/10 disabled:opacity-50"
+              >
+                Remove labels and stop mirroring
+              </button>
+            </div>
+            {labelSync.msg && (
+              <span role="status" className="text-xs text-muted-foreground text-right whitespace-pre-line max-w-[20rem]">{labelSync.msg}</span>
             )}
           </div>
-        </div>
+        </SettingRow>
 
-        <div className="grid grid-cols-[26rem_auto] items-center justify-between gap-6 py-3">
-          <div>
-            <div className="font-medium">Keyboard shortcuts</div>
-            <div className="text-sm text-muted-foreground">
-              Use keyboard shortcuts for common actions
-            </div>
-          </div>
+        <SettingRow title="Keyboard shortcuts" help="Use keyboard shortcuts for common actions.">
           <div className="flex gap-4">
             <label className="flex items-center gap-2 cursor-pointer">
               <input
@@ -414,151 +406,48 @@ export function GeneralTab({ settings, updateSetting }: SettingsTabProps) {
               <span className="text-sm">Off</span>
             </label>
           </div>
-        </div>
-      </div>
+        </SettingRow>
 
-      {/* Notifications */}
-      <div className="border-b border-border pb-6">
-        <h3 className="text-sm font-semibold mb-4 text-muted-foreground uppercase tracking-wider">
-          Notifications
-        </h3>
+        {onOpenCalendarPreferences && (
+          <SettingRow title="Calendar" help="Time zone, working days, reminders and meeting times are set in the calendar itself.">
+            <button
+              type="button"
+              onClick={onOpenCalendarPreferences}
+              className="px-3 py-1.5 text-sm rounded-md border border-input hover:bg-accent transition-colors whitespace-nowrap"
+            >
+              Open calendar preferences
+            </button>
+          </SettingRow>
+        )}
 
-        <div className="grid grid-cols-[26rem_auto] items-center justify-between gap-6 py-3">
-          <div>
-            <div className="font-medium">Desktop notifications</div>
-            <div className="text-sm text-muted-foreground">
-              Get notified when new emails arrive
-            </div>
-          </div>
-          <div className="flex flex-col gap-2">
+        <SettingRow title="Send crash reports" help={<>Off until you turn it on. {CRASH_REPORT_DISCLOSURE}</>} alignTop>
+          <div className="flex flex-col items-end gap-2">
             <label className="flex items-center gap-2 cursor-pointer">
               <input
-                type="radio"
-                checked={settings.desktopNotifications === 'all'}
-                onChange={() => updateSetting('desktopNotifications', 'all')}
+                type="checkbox"
+                checked={crashChoice === 'yes'}
+                onChange={(e) => void setCrashReports(e.target.checked)}
                 className="w-4 h-4"
               />
-              <span className="text-sm">All new emails</span>
+              <span className="text-sm whitespace-nowrap">Send crash reports</span>
             </label>
-            <label className="flex items-center gap-2 cursor-pointer">
-              <input
-                type="radio"
-                checked={settings.desktopNotifications === 'important'}
-                onChange={() => updateSetting('desktopNotifications', 'important')}
-                className="w-4 h-4"
-              />
-              <span className="text-sm">Important only</span>
-            </label>
-            <label className="flex items-center gap-2 cursor-pointer">
-              <input
-                type="radio"
-                checked={settings.desktopNotifications === 'off'}
-                onChange={() => updateSetting('desktopNotifications', 'off')}
-                className="w-4 h-4"
-              />
-              <span className="text-sm">Off</span>
-            </label>
+            {crashError && <p role="alert" className="text-sm text-destructive">{crashError}</p>}
           </div>
-        </div>
+        </SettingRow>
+      </SettingsSection>
+    </div>
+  );
+}
 
-        <div className="grid grid-cols-[26rem_auto] items-center justify-between gap-6 py-3">
-          <div>
-            <div className="font-medium">Notification sound</div>
-            <div className="text-sm text-muted-foreground">
-              Play a sound for new emails
-            </div>
-          </div>
-          <label className="flex items-center gap-2 cursor-pointer">
-            <input
-              type="checkbox"
-              checked={settings.notificationSound}
-              onChange={(e) => updateSetting('notificationSound', e.target.checked)}
-              className="w-4 h-4 rounded"
-            />
-            <span className="text-sm">Enable</span>
-          </label>
-        </div>
-
-        <div className="grid grid-cols-[26rem_auto] items-center justify-between gap-6 py-3">
-          <div>
-            <div className="font-medium">Test notification</div>
-            <div className="text-sm text-muted-foreground">
-              Fire a sample toast now to confirm it appears — and to iterate on how it looks.
-            </div>
-            {testNotifMsg && <div className="text-xs text-muted-foreground mt-1">{testNotifMsg}</div>}
-          </div>
-          <button
-            type="button"
-            onClick={sendTestNotification}
-            className="px-3 py-1.5 text-sm rounded-md border border-input hover:bg-accent transition-colors whitespace-nowrap"
-          >
-            Send test
-          </button>
-        </div>
-
-        {/* Working hours — gate the notification SOUND to a schedule. Outside it,
-            notifications still show but stay silent. */}
-        {(() => {
-          const wh = settings.notificationWorkingHours ?? { enabled: false, days: [1, 2, 3, 4, 5], start: '09:00', end: '18:00' };
-          const setWH = (patch: Partial<typeof wh>) => updateSetting('notificationWorkingHours', { ...wh, ...patch });
-          const DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
-          const toggleDay = (d: number) => {
-            const days = wh.days.includes(d) ? wh.days.filter((x) => x !== d) : [...wh.days, d].sort((a, b) => a - b);
-            setWH({ days });
-          };
-          return (
-            <div className="py-3 border-t border-border/50">
-              <div className="grid grid-cols-[26rem_auto] items-center justify-between gap-6">
-                <div>
-                  <div className="font-medium">Working hours</div>
-                  <div className="text-sm text-muted-foreground">
-                    Only play a sound during these days &amp; times — outside them, notifications show silently
-                  </div>
-                </div>
-                <label className="flex items-center gap-2 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={wh.enabled}
-                    onChange={(e) => setWH({ enabled: e.target.checked })}
-                    className="w-4 h-4 rounded"
-                  />
-                  <span className="text-sm">Enable</span>
-                </label>
-              </div>
-              {wh.enabled && (
-                <div className="mt-3 flex flex-col gap-3">
-                  <div className="flex items-center gap-1.5">
-                    {DAYS.map((label, d) => (
-                      <button
-                        key={d}
-                        type="button"
-                        onClick={() => toggleDay(d)}
-                        title={label}
-                        className={`w-9 h-8 rounded text-xs font-medium transition-colors ${
-                          wh.days.includes(d)
-                            ? 'bg-primary text-primary-foreground'
-                            : 'bg-muted text-muted-foreground hover:bg-accent'
-                        }`}
-                      >
-                        {label[0]}
-                      </button>
-                    ))}
-                  </div>
-                  <div className="flex items-center gap-2 text-sm">
-                    <span className="text-muted-foreground">From</span>
-                    <TimeSelect value={wh.start} onChange={(v) => setWH({ start: v })} />
-                    <span className="text-muted-foreground">to</span>
-                    <TimeSelect value={wh.end} onChange={(v) => setWH({ end: v })} />
-                  </div>
-                </div>
-              )}
-            </div>
-          );
-        })()}
-      </div>
-
-      {/* Signature — multiple named signatures + per-context defaults */}
-      <SignatureSettings settings={settings} updateSetting={updateSetting} />
+/** One source of pictures, with what it does under its name. */
+function PictureChoice({ label, help, checked, onChange }: { label: string; help: string; checked: boolean; onChange: (on: boolean) => void }) {
+  return (
+    <div>
+      <label className="flex items-center gap-2 cursor-pointer">
+        <input type="checkbox" checked={checked} onChange={(e) => onChange(e.target.checked)} className="w-4 h-4" />
+        <span className="font-medium">{label}</span>
+      </label>
+      <p className="ml-6 max-w-2xl text-sm text-muted-foreground">{help}</p>
     </div>
   );
 }

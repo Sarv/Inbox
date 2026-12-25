@@ -258,7 +258,12 @@ export class AttachmentOperationProtection {
     requestId: string = randomUUID(),
     unscannableReason?: string,
     action: AttachmentWarningAction = 'view',
-    options: { allowSecurityPrompt?: boolean; onApprovalWait?: (waiting: boolean) => void } = {}
+    options: {
+      allowSecurityPrompt?: boolean;
+      onApprovalWait?: (waiting: boolean) => void;
+      /** The scan of content that holds several attachments (a whole message): it must run `deps.scan` for each. */
+      scan?: AttachmentOperationDependencies['scan'];
+    } = {}
   ): Promise<T> {
     if (this.closed) throw downloadCancelled();
     this.requireRequestId(requestId);
@@ -379,10 +384,10 @@ export class AttachmentOperationProtection {
           // to authorize an operation that the configured scanner cannot cover.
           // Every caller passes fixed words (the calendar import's, OpenPGP's).
           if (unscannableReason) throw new UserFacingError(unscannableReason);
-          scanned = await this.deps.scan(scanner.id, messageId, accountId, filename, {
-            signal,
-            onProgress: progress,
-          });
+          const scanOptions = { signal, onProgress: progress };
+          scanned = await (options.scan
+            ? options.scan(scanner.id, messageId, accountId, filename, scanOptions)
+            : this.deps.scan(scanner.id, messageId, accountId, filename, scanOptions));
         }
         await assertCurrent();
       }

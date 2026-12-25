@@ -13,7 +13,9 @@ import {
   tagsToImapFlags,
   bodyContentHash,
   createLogger,
+  folderLogLabel,
   hasInlineImageRefs,
+  compareConversationOrder,
   conversationMembers,
   firstSplitKeyFor,
   hasNewerMember as coreHasNewerMember,
@@ -21,9 +23,28 @@ import {
   isDraftRow,
   parseAiActions,
   parseCategorySelection,
+  partialServerCategoryChange,
+  withServerImportance,
   NATIVE_PROVIDER_CATEGORY_SLUGS,
   providerCategorySelection,
+  awaitingScoreSince,
+  compareThreadRank,
+  deletedOrJunkPaths,
+  isDeletedOrJunkCopy,
+  isReceivedCopy,
+  isSnoozedCopy,
+  isSpamProtectedEmail,
+  messageIdKey,
+  SNOOZED_TAG,
+  WAS_SNOOZED_TAG,
+  sectionMembership,
+  threadRankOf,
+  type ConversationFolders,
   type FirstSplitKey,
+  type SectionFlag,
+  type SectionMembership,
+  type ThreadOrderMessage,
+  type ThreadRank,
 } from '@sarvinbox/core';
 import type Database from 'better-sqlite3';
 
@@ -47,14 +68,22 @@ import {
 } from './inline-image-store';
 import { EMAIL_TAGS_TABLE, hasTagClause } from './tag-membership';
 import {
+  awakeConversationSql,
   conversationFoldersIn,
   threadFolderExclusion,
   threadTagExists,
   threadMetaSharedSql,
-  liveUnreadSum,
+  listDateSql,
   listingExclusion,
+  notSnoozedSql,
+  otherSpecialFoldersExclusion,
+  ownFoldersExclusion,
   LISTING_EXCLUDED_FOLDERS,
   readModelComplete,
+  returnedAtOf,
+  sqlStringLiteral,
+  threadLastDateSql,
+  unreadCandidatePredicate,
 } from './thread-sql';
 
 const log = createLogger('EmailRepo');
@@ -83,7 +112,7 @@ export const EMAIL_UPDATE_FIELDS: ReadonlySet<string> = new Set<keyof EmailRecor
   'calendarIcs', 'calendarAdded', 'hasEmbedding', 'embeddingLastGenerated',
   'importanceScore', 'importanceSource', 'authStatus',
   'spamScore', 'spamReasons', 'originIp', 'listUnsubscribe', 'listUnsubscribePost',
-  'pgpStatus', 'spamUserVerdict',
+  'pgpStatus', 'spamUserVerdict', 'bodyEmpty', 'autoReply',
   'aiProcessedAt', 'aiConfidence', 'aiReasoning', 'priorityScore',
   'snoozeUntil', 'snoozeOriginalTags',
   'createdAt', 'updatedAt',
@@ -99,6 +128,10 @@ export interface ConversationLightRow {
   tags: string;
   /** Unix seconds, as stored. */
   date: number;
+  /** With `uid`, the order of mail that came in the same second. */
+  inReplyTo: string | null;
+  references: string | null;
+  uid: number | null;
   fromAddress: string;
   fromName: string | null;
 }
@@ -147,24 +180,22 @@ const SENT_FOLDER_TAG_SQL = SENT_FOLDER_PATHS
   .join(' OR ');
 
 /**
- * Folders whose mail is NOT "all mail": the discard piles (Trash/Spam) and the
+ * SQL leaving out what is NOT "all mail": the discard piles (Trash/Spam), the
  * user's own outgoing/unsent piles (Sent/Drafts), under every name the servers
- * we support publish them as.
+ * publish them as (the standard ones and, from `folders`, this account's own).
  *
- * This IS {@link LISTING_EXCLUDED_FOLDERS}, not a copy of it: "All Email" now has
- * two implementations — the read-model one excludes these folders by ID off
- * `thread_folders`, the legacy one by tag off `emails` — and the folder
- * projection those IDs come from is itself built with LISTING_EXCLUDED_FOLDERS.
- * A second list here would let the two paths disagree about what "all mail"
- * means, and the paginator would then promise pages the list cannot show.
+ * "All Email" has two implementations: the read-model one excludes these folders
+ * by ID off `thread_folders` ({@link EmailRepository.nonMailFolderIds}), this
+ * one by tag off `emails`. Both are built from the lists in thread-sql, or the
+ * paginator would promise pages the list cannot show.
  */
-const NON_MAIL_FOLDER_TAGS = LISTING_EXCLUDED_FOLDERS;
+const excludeNonMailSql = (folders: ConversationFolders): string =>
+  `${otherSpecialFoldersExclusion()} ${ownFoldersExclusion('tags', folders)}`;
 
-/** `AND instr(tags, '|X|') = 0` for each tag — literal paths, no user input. */
-const excludeFolderTagsSql = (tags: readonly string[]): string =>
-  tags.map((tag) => `AND instr(tags, '|${tag}|') = 0`).join('\n          ');
-
-const EXCLUDE_NON_MAIL_SQL = excludeFolderTagsSql(NON_MAIL_FOLDER_TAGS);
+/** The highest AI score of a conversation, over the same mail as {@link threadLastDateSql}. */
+const threadMaxPrioritySql = (threadId: string, folders: ConversationFolders): string => `COALESCE(
+    (SELECT MAX(COALESCE(tpl.priority_score, 0)) FROM emails tpl WHERE tpl.thread_id = ${threadId} ${threadFolderExclusion('tpl', folders)}),
+    (SELECT MAX(COALESCE(tpa.priority_score, 0)) FROM emails tpa WHERE tpa.thread_id = ${threadId}))`;
 
 /**
  * The two folder-less views whose membership is a conversation-wide LIVE flag
@@ -177,46 +208,44 @@ type FlagView = 'starred' | 'important';
  * `folderPath` to key `thread_folders` by, so the read-model path reads the
  * conversation-wide LIVE flags straight off `threads` — exactly the semantics
  * the old per-message query was reaching for (a starred message in Trash does
- * not make the thread starred). Important sorts by priority first, matching the
- * ORDER BY the message-level query used.
+ * not make the thread starred).
  */
 const FLAG_VIEWS = {
-  starred: {
-    tag: 'starred',
-    column: 'has_flagged',
-    fastOrderBy: 't.last_message_date DESC, t.id DESC',
-    legacyOrderBy: 'last_date DESC, tid DESC',
-  },
-  important: {
-    tag: 'important',
-    column: 'has_important',
-    fastOrderBy: 't.max_priority_score DESC, t.last_message_date DESC, t.id DESC',
-    legacyOrderBy: 'max_priority DESC, last_date DESC, tid DESC',
-  },
+  starred: { tag: 'starred', column: 'has_flagged' },
+  important: { tag: 'important', column: 'has_important' },
 } as const;
+
+/** How a flag view is cut into pages: newest first, or by AI score ("Sort by: Priority"). */
+const FLAG_VIEW_ORDER = {
+  newest: { fast: 't.last_message_date DESC, t.id DESC', legacy: 'last_date DESC, tid DESC' },
+  priority: { fast: 't.max_priority_score DESC, t.last_message_date DESC, t.id DESC', legacy: 'max_priority DESC, last_date DESC, tid DESC' },
+} as const;
+type FlagViewOrder = keyof typeof FLAG_VIEW_ORDER;
 
 /** The read-model page query for a flag view (binds limit, offset). Exported so
  *  the query-plan test asserts the REAL SQL against the real partial index —
  *  without one, every page is a full scan of `threads` plus a sort. */
-export const flagViewPageSql = (view: FlagView): string => `
+export const flagViewPageSql = (view: FlagView, order: FlagViewOrder = 'newest'): string => `
   SELECT t.id FROM threads t
   WHERE t.${FLAG_VIEWS[view].column} = 1
-  ORDER BY ${FLAG_VIEWS[view].fastOrderBy}
+  ORDER BY ${FLAG_VIEW_ORDER[order].fast}
   LIMIT ? OFFSET ?
 `;
 
 /** Legacy (pre-read-model) thread ids for a flag view: GROUP BY conversation
  *  over the LIVE copies only, keeping any conversation with >= 1 tagged
- *  message. Selected columns carry the sort keys so ORDER BY can name them. */
-const flagViewLegacySql = (view: FlagView, tail: string): string => `
+ *  message, unless it is asleep (`ThreadRollup.asleep`). Selected
+ *  columns carry the sort keys so ORDER BY can name them. */
+const flagViewLegacySql = (view: FlagView, tail: string, folders: ConversationFolders): string => `
   SELECT COALESCE(e.thread_id, e.id) AS tid,
-         MAX(e.date) AS last_date,
+         MAX(${listDateSql('e')}) AS last_date,
          MAX(COALESCE(e.priority_score, 0)) AS max_priority
   FROM emails e
   WHERE 1 = 1
-    ${threadFolderExclusion('e')}
+    ${threadFolderExclusion('e', folders)}
   GROUP BY tid
   HAVING SUM(CASE WHEN instr(e.tags, '|${FLAG_VIEWS[view].tag}|') > 0 THEN 1 ELSE 0 END) > 0
+     AND ${awakeConversationSql('e', folders)}
   ${tail}
 `;
 
@@ -260,27 +289,23 @@ export const allMailCountSql = (excludedFolderIdCount: number): string => `
 
 /** Legacy (pre-read-model) thread ids for "All Email": GROUP BY conversation
  *  over the listable copies only. No HAVING — surviving the WHERE is itself the
- *  membership test.
- *
- *  Deliberate, known difference from the read-model path: this orders by the
- *  newest LISTED message, while `threads.last_message_date` is the newest LIVE
- *  non-draft message and so counts the user's own Sent replies. A thread whose
- *  latest message is a reply the user sent therefore sorts higher on the fast
- *  path. Accepted (it is the more useful "latest activity" order, and matches
- *  what webmail does); the cross-path test asserts set equality, not order. */
-const allMailLegacySql = (tail: string): string => `
-  SELECT COALESCE(e.thread_id, e.id) AS tid,
-         MAX(e.date) AS last_date
-  FROM emails e
-  WHERE 1 = 1
-    ${EXCLUDE_NON_MAIL_SQL}
-  GROUP BY tid
+ *  membership test. Its date is the conversation's, as in the read model. */
+const allMailLegacySql = (tail: string, folders: ConversationFolders): string => `
+  SELECT g.tid AS tid, ${threadLastDateSql('g.tid', folders)} AS last_date
+  FROM (
+    SELECT thread_id AS tid FROM emails
+    WHERE 1 = 1
+      ${excludeNonMailSql(folders)}
+      AND ${notSnoozedSql()}
+    GROUP BY thread_id
+  ) g
   ${tail}
 `;
 
 /**
  * Snoozed, at THREAD grain: one row per conversation that has mail coming back,
- * ordered by whichever of its messages returns SOONEST.
+ * ordered by whichever of its messages returns SOONEST, and newest first among
+ * those that come back together (the renderer breaks ties the same way).
  *
  * Both halves of the predicate are required and always travel together. A row
  * tagged `|snoozed|` with no `snooze_until` has no time to come back at, so it
@@ -293,21 +318,90 @@ const allMailLegacySql = (tail: string): string => `
  * `idx_emails_snooze (snooze_until) WHERE snooze_until IS NOT NULL` — the
  * unindexable instr() is then a residual filter over a handful of rows, not a
  * scan of the mailbox.
+ *
+ * Mail that was thrown away while snoozed is not coming back, so it is not here.
  */
-const snoozedThreadsSql = (tail: string): string => `
+const snoozedThreadsSql = (tail: string, folders?: ConversationFolders): string => `
   SELECT COALESCE(e.thread_id, e.id) AS tid,
          MIN(e.snooze_until) AS wake
   FROM emails e
   WHERE instr(e.tags, '|snoozed|') > 0
     AND e.snooze_until IS NOT NULL
+    ${threadFolderExclusion('e', folders)}
   GROUP BY tid
   ${tail}
 `;
 
 /** The page query for the Snoozed view (binds limit, offset). Exported so the
  *  query-plan test asserts the REAL SQL against the real partial index. */
-export const snoozedThreadsPageSql = (): string =>
-  snoozedThreadsSql('ORDER BY wake ASC, tid ASC LIMIT ? OFFSET ?');
+export const snoozedThreadsPageSql = (folders?: ConversationFolders): string =>
+  snoozedThreadsSql('ORDER BY wake ASC, MAX(e.date) DESC, tid ASC LIMIT ? OFFSET ?', folders);
+
+/**
+ * `WHERE` condition for "the messages of these conversations", for the queries
+ * that load a page's rows (binds the thread ids).
+ *
+ * On the bare column: `emails.thread_id` is NOT NULL, and wrapping it
+ * (`COALESCE(thread_id, id)`) hid it from its index, so loading one page of 50
+ * conversations read every email in the mailbox. Pinned by a query-plan test.
+ */
+export const threadsIn = (count: number): string =>
+  `thread_id IN (${new Array(count).fill('?').join(',')})`;
+
+/** A conversation in a folder's list: its newest message THERE, and its newest message anywhere. */
+interface FolderConversationRow {
+  thread_id: string;
+  /** Null when the read model names a conversation the folder no longer lists. */
+  own_date: number | null;
+  last_message_date: number;
+}
+
+/**
+ * A folder's conversations from the read model, newest activity first (binds the
+ * folder's tag, then its id). `own_date` is the time the row shows: the newest
+ * message that is in the folder, or the moment it came back from a snooze. Exported for the query-plan test: this must
+ * walk `idx_tf_list` and look each conversation up by its thread.
+ */
+export const folderConversationsSql = (folderPath: string, folders?: ConversationFolders): string => `
+  SELECT tf.thread_id, tf.last_message_date,
+         (SELECT MAX(${listDateSql('m')}) FROM emails m
+           WHERE m.thread_id = tf.thread_id AND instr(m.tags, ?) > 0 ${listingExclusion(folderPath, 'm.tags', folders)}) AS own_date
+  FROM thread_folders tf
+  WHERE tf.folder_id = ?
+  ORDER BY tf.last_message_date DESC, tf.thread_id DESC
+`;
+
+/** The same conversations before the read model is ready (binds the folder's path). */
+const folderConversationsLegacySql = (folderPath: string, folders: ConversationFolders, columns: string, tail = ''): string => `
+  SELECT ${columns} FROM emails m
+  WHERE ${hasTagClause('m')} ${listingExclusion(folderPath, 'm.tags', folders)}
+  ${tail}
+`;
+
+/**
+ * The `need` conversations with the newest message in the folder, newest first.
+ *
+ * The rows come by the conversation's newest message ANYWHERE, which is never
+ * older than its newest one here: once `need` of them are newer than the next
+ * row can be, no later one belongs among them. So a page of a large folder reads
+ * about a page of it, not the whole folder.
+ */
+export function newestInFolder(rows: Iterable<FolderConversationRow>, need: number): string[] {
+  const top: Array<{ id: string; date: number }> = [];
+  const before = (a: { id: string; date: number }, b: { id: string; date: number }): boolean =>
+    a.date > b.date || (a.date === b.date && a.id > b.id);
+  for (const row of rows) {
+    if (top.length === need && row.last_message_date < top[need - 1].date) break;
+    if (row.own_date === null) continue;
+    const entry = { id: row.thread_id, date: row.own_date };
+    // Nearly in order already, so its place is near the end.
+    let at = top.length;
+    while (at > 0 && before(entry, top[at - 1])) at--;
+    if (at < need) top.splice(at, 0, entry);
+    if (top.length > need) top.pop();
+  }
+  return top.map((entry) => entry.id);
+}
 
 /**
  * Put hydrated messages back in the order their THREADS were selected in.
@@ -339,11 +433,64 @@ const EMAIL_SORT_COLUMNS = new Set([
   'importance_score', 'priority_score', 'created_at', 'updated_at',
 ]);
 
-const THREAD_HAS_STARRED = threadTagExists('ts1', `instr(ts1.tags, '|starred|') > 0`);
-const THREAD_HAS_IMPORTANT = threadTagExists('ti1', `instr(ti1.tags, '|important|') > 0`);
-const THREAD_HAS_IMPORTANT_UNREAD = threadTagExists(
-  'tiu1', `instr(tiu1.tags, '|important|') > 0 AND instr(tiu1.tags, '|read|') = 0`
-);
+const threadHasStarred = (folders: ConversationFolders): string =>
+  threadTagExists('ts1', `instr(ts1.tags, '|starred|') > 0`, folders);
+const threadHasImportant = (folders: ConversationFolders): string =>
+  threadTagExists('ti1', `instr(ti1.tags, '|important|') > 0`, folders);
+/** Unread mail among the grouped rows, which are the ones the list shows, as in the read model. */
+const LISTED_UNREAD = `SUM(CASE WHEN ${unreadCandidatePredicate()} THEN 1 ELSE 0 END)`;
+/** Over the grouped rows, which are the ones the list shows: one of them is important AND unread, as in the
+ *  read model. (Asked of the whole conversation, an archived copy put its thread in the INBOX's section.) */
+const LISTED_IMPORTANT_UNREAD = `SUM(CASE WHEN instr(tags, '|important|') > 0 AND instr(tags, '|read|') = 0 THEN 1 ELSE 0 END) > 0`;
+
+/** What puts a conversation in an inbox section, asked of the read model... */
+const SECTION_FLAG_COLUMN: Record<SectionFlag, string> = {
+  important_unread: 'tf.has_important_unread',
+  starred: 'tf.has_flagged',
+  important: 'tf.has_important',
+  unread: 'tf.has_unread',
+};
+/** ...and of the grouped `emails` before it is ready: one twin per flag. */
+const SECTION_FLAG_HAVING: Record<SectionFlag, (folders: ConversationFolders) => string> = {
+  important_unread: () => LISTED_IMPORTANT_UNREAD,
+  starred: threadHasStarred,
+  important: threadHasImportant,
+  unread: () => `${LISTED_UNREAD} > 0`,
+};
+
+const sectionColumnsSql = ({ has, without }: SectionMembership): string => [
+  ...(has ? [`AND ${SECTION_FLAG_COLUMN[has]} = 1`] : []),
+  ...without.map((flag) => `AND ${SECTION_FLAG_COLUMN[flag]} = 0`),
+].join(' ');
+
+const sectionHavingSql = ({ has, without }: SectionMembership, folders: ConversationFolders): string => [
+  ...(has ? [SECTION_FLAG_HAVING[has](folders)] : []),
+  ...without.map((flag) => `NOT (${SECTION_FLAG_HAVING[flag](folders)})`),
+].join(' AND ') || '1 = 1';
+
+/**
+ * The conversations of a list, as `<source> tf WHERE …`: the read model, or the
+ * grouped `emails` it replaces. Both give `tf.thread_id`, `tf.last_message_date`
+ * and `tf.max_priority_score`, so ONE piece of code cuts the page from either.
+ */
+interface ThreadSource {
+  sql: string;
+  params: unknown[];
+}
+
+interface ThreadPageOptions {
+  limit: number;
+  offset: number;
+  priorityFirst?: boolean;
+}
+
+/** One page of an inbox section: `folderPath` omitted is the whole mailbox. */
+export interface SectionPageOptions {
+  limit: number;
+  offset: number;
+  folderPath?: string;
+  viewFilter?: ViewFilter;
+}
 
 
 /**
@@ -370,7 +517,7 @@ export class EmailRepository extends BaseRepository {
   /**
    * Column set for LIST views. Every real column EXCEPT the two heavy body
    * columns: `clean_body` is replaced by a bounded SNIPPET (a list row renders
-   * only ~100 chars of preview) and `raw_body` by a `has_body` presence flag (so
+   * only a line or two of preview) and `raw_body` by a `has_body` presence flag (so
    * the renderer can gate body-prefetch without materialising the full MIME).
    *
    * This is the list-query weight fix: the list views used `SELECT *`, pulling
@@ -404,7 +551,7 @@ export class EmailRepository extends BaseRepository {
       // Qualified with `emails` (every list query is `FROM emails`, unaliased) so
       // the correlated lookup can never resolve its `id` against a table someone
       // joins in later — that would silently return another row's body.
-      `, ${cleanBodySnippetColumn('emails', 256)}` +
+      `, ${cleanBodySnippetColumn()}` +
       // `has_body` used to be `LENGTH(raw_body) > 0`, which reads the WHOLE value:
       // SQLite's length-without-reading shortcut applies to BLOBs, not TEXT, so
       // every list row paid a walk of its overflow chain just to answer a yes/no.
@@ -418,13 +565,13 @@ export class EmailRepository extends BaseRepository {
 
   /**
    * The thread-metadata columns for a list or search SELECT, built for THIS
-   * database's Drafts and Sent folders, so the list row's "(N)" excludes a
-   * provider-path draft (`INBOX.Drafts`) and keeps a provider Sent copy
-   * exactly as the thread view does. The statement text only changes when the
-   * account's Drafts or Sent folders change.
+   * database's own special folders, so the list row's "(N)" excludes a
+   * provider-path draft (`INBOX.Drafts`) or deleted mail (`Deleted Messages`)
+   * and keeps a provider Sent copy exactly as the thread view does. The
+   * statement text only changes when those folders change.
    */
-  private threadMeta(): string {
-    return threadMetaSharedSql(conversationFoldersIn(this.db));
+  private threadMeta(folders: ConversationFolders = conversationFoldersIn(this.db), folderPath?: string): string {
+    return threadMetaSharedSql(folders, folderPath);
   }
 
   /**
@@ -500,7 +647,7 @@ export class EmailRepository extends BaseRepository {
         spam_score, spam_reasons, origin_ip,
         list_unsubscribe, list_unsubscribe_post,
         spam_user_verdict,
-        pgp_status
+        pgp_status, body_empty, auto_reply
       ) VALUES (
         @id, @messageId, @threadId, @folderId, @uid, @tags,
         @subject, @fromAddress, @fromName, @toAddress, @toNames,
@@ -533,7 +680,7 @@ export class EmailRepository extends BaseRepository {
         @spamScore, @spamReasons, @originIp,
         @listUnsubscribe, @listUnsubscribePost,
         @spamUserVerdict,
-        @pgpStatus
+        @pgpStatus, @bodyEmpty, @autoReply
       )
     `);
 
@@ -579,7 +726,7 @@ export class EmailRepository extends BaseRepository {
       aiProcessedAt: email.aiProcessedAt || null,
       aiConfidence: email.aiConfidence || 0,
       aiReasoning: email.aiReasoning || null,
-      snoozeUntil: email.snoozeUntil || null,
+      snoozeUntil: email.snoozeUntil || email.returnedAt || null,
       snoozeOriginalTags: email.snoozeOriginalTags || null,
       hasEmbedding: email.hasEmbedding ? 1 : 0,
       embeddingLastGenerated: email.embeddingLastGenerated,
@@ -594,6 +741,8 @@ export class EmailRepository extends BaseRepository {
       // standing form of the user's "Not spam". Null otherwise.
       spamUserVerdict: email.spamUserVerdict ?? null,
       pgpStatus: email.pgpStatus ?? null,
+      bodyEmpty: email.bodyEmpty ? 1 : 0,
+      autoReply: email.autoReply == null ? null : Number(email.autoReply),
     });
 
     // The body itself, in the side table. Must follow the `emails` insert: the
@@ -633,21 +782,27 @@ export class EmailRepository extends BaseRepository {
     // only when that folder is the row's primary). Mirrors the repoint in
     // unlinkOrDeleteFromFolder, which also nulls the UID on a primary change.
     const patch: Partial<EmailRecord> = { ...updates };
+    // Mail that goes to Trash or Spam is not snoozed any more, whoever moved it.
+    if (updates.tags !== undefined && hasTag(updates.tags, SNOOZED_TAG) && isDeletedOrJunkCopy(updates.tags, conversationFoldersIn(this.db))) {
+      Object.assign(patch, { tags: removeTag(updates.tags, SNOOZED_TAG), snoozeUntil: null, snoozeOriginalTags: null });
+    }
     // Selection arrays are JSON columns, not native SQLite bindable values.
     for (const key of ['serverCategories', 'manualCategories'] as const) {
       if (patch[key] !== undefined && patch[key] !== null) {
         (patch as Record<string, unknown>)[key] = JSON.stringify(patch[key]);
       }
     }
-    for (const key of ['gmailImportant', 'manualImportant'] as const) {
+    for (const key of ['gmailImportant', 'manualImportant', 'autoReply'] as const) {
       if (typeof patch[key] === 'boolean') (patch as Record<string, unknown>)[key] = Number(patch[key]);
     }
-    if (updates.folderId !== undefined && updates.uid === undefined) {
+    if (updates.folderId !== undefined && updates.uid == null) {
       const cur = this.db
-        .prepare('SELECT folder_id FROM emails WHERE id = ?')
-        .get(id) as { folder_id?: string } | undefined;
-      if (cur && cur.folder_id !== updates.folderId) {
-        (patch as { uid?: number | null }).uid = null;
+        .prepare('SELECT folder_id, uid FROM emails WHERE id = ?')
+        .get(id) as { folder_id?: string; uid?: number | null } | undefined;
+      if (cur && (updates.uid === null || cur.folder_id !== updates.folderId)) {
+        // 0 stays 0 (see UID_AFTER_MOVE_SQL): a row that never was on the server
+        // must not start to look like one whose number got lost.
+        (patch as { uid?: number | null }).uid = cur.uid === 0 ? 0 : null;
       }
     }
     // The bodies live in `email_bodies` (migration 73), so take them out of the
@@ -658,7 +813,7 @@ export class EmailRepository extends BaseRepository {
     const { cleanBody, rawBody, ...headerPatch } = patch;
     const { setClauses, params } = this.buildUpdateClauses(headerPatch, {
       allowedFields: EMAIL_UPDATE_FIELDS,
-      boolFields: ['hasAttachments', 'hasEmbedding', 'calendarAdded', 'gmailCategoriesPending'],
+      boolFields: ['hasAttachments', 'hasEmbedding', 'calendarAdded', 'gmailCategoriesPending', 'bodyEmpty'],
     });
     if (cleanBody !== undefined) {
       setClauses.push("clean_body = ''");
@@ -834,11 +989,13 @@ export class EmailRepository extends BaseRepository {
    * sender_stats delta counters, which drift (read_count can overshoot).
    */
   async getSenderEngagement(email: string): Promise<{ received: number; read: number; deleted: number }> {
+    const trash = new Set(['Trash', '[Gmail]/Trash', 'Deleted Items', ...(conversationFoldersIn(this.db).trashPaths ?? [])]);
+    const inTrash = [...trash].map((path) => `instr(tags, ${sqlStringLiteral(`|${path}|`)}) > 0`).join(' OR ');
     const row = this.db.prepare(`
       SELECT
         COUNT(*) AS received,
         SUM(CASE WHEN instr(tags, '|read|') > 0 THEN 1 ELSE 0 END) AS read,
-        SUM(CASE WHEN instr(tags, '|Trash|') > 0 THEN 1 ELSE 0 END) AS deleted
+        SUM(CASE WHEN ${inTrash} THEN 1 ELSE 0 END) AS deleted
       FROM emails
       WHERE LOWER(from_address) = ?
     `).get(email.toLowerCase().trim()) as { received: number; read: number; deleted: number } | undefined;
@@ -1023,7 +1180,9 @@ export class EmailRepository extends BaseRepository {
    * Emails stored with an incomplete envelope — blank sender/subject or a
    * synthesized "<missing-...>" Message-ID (an empty ENVELOPE at ingest, e.g.
    * a partial/interrupted fetch). Used by the repair pass to re-fetch and
-   * correct them, since incremental sync skips UIDs already in the DB.
+   * correct them, since incremental sync skips UIDs already in the DB. Mail with
+   * an id of ours because another one has its Message-ID is complete: there is
+   * nothing to correct, and it would be fetched again at every sync.
    */
   async getIncomplete(limit: number): Promise<EmailRecord[]> {
     const rows = this.db
@@ -1032,7 +1191,7 @@ export class EmailRepository extends BaseRepository {
          WHERE from_address IS NULL OR from_address = ''
             OR to_address IS NULL OR to_address = ''
             OR subject IS NULL OR subject = ''
-            OR message_id LIKE '<missing-%'
+            OR (message_id LIKE '<missing-%' AND message_id NOT LIKE '<missing-shared-%')
          ORDER BY date DESC
          LIMIT ?`,
       )
@@ -1149,8 +1308,8 @@ export class EmailRepository extends BaseRepository {
    * Get emails by folder (via tags)
    */
   /** Called after pending local operations are protected; mirror acknowledged server state locally. */
-  setServerCategories(emailId: string, categories: string[], gmailImportant?: boolean | null): void {
-    this.setCategoryAuthority(emailId, categories, 'server', gmailImportant);
+  setServerCategories(emailId: string, categories: string[], gmailImportant?: boolean | null, serverKeepsCategories = true): void {
+    this.setCategoryAuthority(emailId, categories, 'server', gmailImportant, serverKeepsCategories);
   }
 
   /** Null releases the override; [] is an explicit choice to leave this mail unlabelled. */
@@ -1167,7 +1326,7 @@ export class EmailRepository extends BaseRepository {
       .run(Number(important), tags, Math.floor(Date.now() / 1000), emailId);
   }
 
-  private setCategoryAuthority(emailId: string, categories: string[] | null, source: 'server' | 'manual', gmailImportant?: boolean | null): void {
+  private setCategoryAuthority(emailId: string, categories: string[] | null, source: 'server' | 'manual', gmailImportant?: boolean | null, serverKeepsCategories = true): void {
     this.db.transaction(() => {
       const row = this.db.prepare(`
         SELECT tags, server_categories, manual_categories, importance_source, gmail_important, manual_important, ai_categories FROM emails WHERE id = ?
@@ -1187,7 +1346,11 @@ export class EmailRepository extends BaseRepository {
       const previousServer = parseCategorySelection(row.server_categories);
       const previousManual = parseCategorySelection(row.manual_categories);
       const server = source === 'server' ? selection : previousServer;
-      const manual = source === 'manual' ? selection : previousManual === null ? null : server;
+      const partial = source === 'server' && server !== null && native === null
+        ? partialServerCategoryChange(previousServer, server, { serverKeepsCategories, held: previousManual ?? parseTags(row.ai_categories || '||') })
+        : null;
+      const manual = source === 'manual' ? selection : previousManual === null ? null
+        : partial ? withServerImportance(previousManual, partial) : server;
       const encodedServer = server === null ? null : JSON.stringify(server);
       const encodedManual = manual === null ? null : JSON.stringify(manual);
       if (row.server_categories === encodedServer && row.manual_categories === encodedManual &&
@@ -1197,7 +1360,10 @@ export class EmailRepository extends BaseRepository {
         (previousServer?.length ?? 0) === 0 && (server?.length ?? 0) === 0;
       const selected = manual ?? server ?? [];
       let tags = row.tags || '||';
-      if (categoriesChanged && !ordinaryRefresh) {
+      if (partial) {
+        for (const slug of partial.removed) tags = removeTag(tags, slug);
+        for (const slug of partial.added) tags = addTag(tags, slug);
+      } else if (categoriesChanged && !ordinaryRefresh) {
         for (const slug of known) tags = removeTag(tags, slug);
         for (const slug of selected) tags = addTag(tags, slug);
       }
@@ -1208,15 +1374,23 @@ export class EmailRepository extends BaseRepository {
         tags = important ? addTag(tags, 'important') : removeTag(tags, 'important');
         importanceSource = manualImportant !== null || (manual !== null && selected.includes('important')) ? 'user'
           : native === 1 ? 'provider' : important ? 'ai' : 'none';
+      } else if (partial) {
+        // The mark the AI or the user set, coming back from the server, is still theirs.
+        if (partial.removed.includes('important')) importanceSource = 'none';
+        else if (partial.added.includes('important') && !hasTag(row.tags || '||', 'important')) importanceSource = manual !== null ? 'user' : 'provider';
       } else if (categoriesChanged && !ordinaryRefresh) {
         importanceSource = selected.includes('important') ? (manual !== null ? 'user' : 'provider') : 'none';
       }
       const authoritative = manual !== null || (server?.length ?? 0) > 0;
-      const resetsAI = categoriesChanged && !ordinaryRefresh;
+      // A mail that has categories keeps them, and the AI's answer with them.
+      const keepsVerdict = partial !== null && (manual !== null || row.ai_categories !== null
+        || [...known].some((slug) => slug !== 'important' && hasTag(row.tags || '||', slug)));
+      const resetsAI = categoriesChanged && !ordinaryRefresh && !keepsVerdict;
+      const aiCategories = partial?.removed.includes('important') && row.ai_categories ? removeTag(row.ai_categories, 'important') : row.ai_categories;
       this.db.prepare(`
         UPDATE emails SET server_categories = ?, manual_categories = ?, gmail_important = ?, manual_important = ?, tags = ?, importance_source = ?,
           agent_status = CASE WHEN ? THEN 'pending' ELSE agent_status END,
-          ai_categories = CASE WHEN ? THEN NULL ELSE ai_categories END,
+          ai_categories = ?,
           ai_processed_at = CASE WHEN ? THEN NULL ELSE ai_processed_at END,
           ai_confidence = CASE WHEN ? THEN 0 ELSE ai_confidence END,
           ai_reasoning = CASE WHEN ? THEN NULL ELSE ai_reasoning END,
@@ -1224,7 +1398,7 @@ export class EmailRepository extends BaseRepository {
           ai_agent_failure_count = CASE WHEN ? THEN 0 ELSE ai_agent_failure_count END,
           label_status = CASE WHEN ? THEN ? ELSE label_status END, updated_at = ? WHERE id = ?
       `).run(encodedServer, encodedManual, native, manualImportant, tags, importanceSource,
-        Number(resetsAI), Number(resetsAI), Number(resetsAI), Number(resetsAI), Number(resetsAI), Number(resetsAI), Number(resetsAI),
+        Number(resetsAI), resetsAI ? null : aiCategories, Number(resetsAI), Number(resetsAI), Number(resetsAI), Number(resetsAI), Number(resetsAI),
         Number(resetsAI), authoritative ? 'done' : null, Math.floor(Date.now() / 1000), emailId);
     })();
   }
@@ -1253,11 +1427,12 @@ export class EmailRepository extends BaseRepository {
       return this.listFolderFast(folderId, { limit: options.limit, offset: options.offset, viewFilter: options.filter });
     }
 
-    const excludeSpecial = this.getExcludeSpecialFolders(folder.path);
+    const folders = conversationFoldersIn(this.db);
+    const excludeSpecial = listingExclusion(folder.path, 'tags', folders);
     const { sql: filterSql, params: filterParams } = this.viewFilterSql(options.filter, options.categoryTag);
     const rows = this.timed('getByFolder', () => this.db
       .prepare(`
-        SELECT ${this.listSelect()}, ${this.threadMeta()}
+        SELECT ${this.listSelect()}, ${this.threadMeta(folders)}
         FROM emails
         WHERE instr(tags, '|' || ? || '|') > 0
         ${excludeSpecial}
@@ -1283,7 +1458,7 @@ export class EmailRepository extends BaseRepository {
   async countByFolder(folderId: string, options: { filter?: ViewFilter; categoryTag?: string } = {}): Promise<number> {
     const folder = this.db.prepare('SELECT path FROM folders WHERE id = ?').get(folderId) as any;
     if (!folder) return 0;
-    const excludeSpecial = this.getExcludeSpecialFolders(folder.path);
+    const excludeSpecial = listingExclusion(folder.path, 'tags', conversationFoldersIn(this.db));
     const { sql: filterSql, params: filterParams } = this.viewFilterSql(options.filter, options.categoryTag);
     const result = this.timed('countByFolder', () => this.db
       .prepare(`
@@ -1330,13 +1505,14 @@ export class EmailRepository extends BaseRepository {
 
   /**
    * Get important emails (excluding Trash/Spam) — paged by CONVERSATION, see
-   * {@link getStarred}.
+   * {@link getStarred}. Newest first, or by AI score with `priorityFirst`: the
+   * order the list is shown in, or a page holds the wrong conversations.
    */
-  async getImportant(options: { limit?: number; offset?: number } = {}): Promise<EmailRecord[]> {
+  async getImportant(options: { limit?: number; offset?: number; priorityFirst?: boolean } = {}): Promise<EmailRecord[]> {
     const limit = options.limit || 100;
     const offset = options.offset || 0;
     this.logQuery('getImportant', { limit, offset });
-    return this.listFlagViewThreads('important', limit, offset);
+    return this.listFlagViewThreads('important', limit, offset, options.priorityFirst ? 'priority' : 'newest');
   }
 
   /**
@@ -1357,19 +1533,20 @@ export class EmailRepository extends BaseRepository {
     const offset = options.offset || 0;
     this.logQuery('getSnoozed', { limit, offset });
 
+    const folders = conversationFoldersIn(this.db);
     const tids = this.timed('listSnoozed', () => this.db
-      .prepare(snoozedThreadsPageSql())
+      .prepare(snoozedThreadsPageSql(folders))
       .all(limit, offset) as { tid: string }[], { limit, offset });
     if (tids.length === 0) return [];
 
     const threadIds = tids.map((t) => t.tid);
-    const placeholders = threadIds.map(() => '?').join(',');
     const rows = this.db
       .prepare(`
-        SELECT ${this.listSelect()}, ${this.threadMeta()} FROM emails
+        SELECT ${this.listSelect()}, ${this.threadMeta(folders)} FROM emails
         WHERE instr(tags, '|snoozed|') > 0
           AND snooze_until IS NOT NULL
-          AND COALESCE(thread_id, id) IN (${placeholders})
+          ${threadFolderExclusion('emails', folders)}
+          AND ${threadsIn(threadIds.length)}
         ORDER BY snooze_until ASC
       `)
       .all(...threadIds) as any[];
@@ -1378,7 +1555,8 @@ export class EmailRepository extends BaseRepository {
   }
 
   /**
-   * Get due snoozed emails (snooze_until <= now)
+   * Get due snoozed emails (snooze_until <= now). Not mail in Trash or Spam:
+   * the user is done with it, and waking it made Trash show it as unread.
    */
   async getDueSnoozed(): Promise<EmailRecord[]> {
     const now = this.now();
@@ -1388,6 +1566,7 @@ export class EmailRepository extends BaseRepository {
         WHERE instr(tags, '|snoozed|') > 0
           AND snooze_until IS NOT NULL
           AND snooze_until <= ?
+          ${threadFolderExclusion('emails', conversationFoldersIn(this.db))}
       `)
       .all(now) as any[];
 
@@ -1395,18 +1574,110 @@ export class EmailRepository extends BaseRepository {
   }
 
   /**
+   * End the snooze of mail that is in Trash or Spam now, whichever way it got
+   * there ({@link update} does it for the moves made here). Returns how many.
+   */
+  clearSnoozesOfDeletedMail(): number {
+    // By its own small index: this runs every minute.
+    const snoozed = prepared(this.db, `SELECT id, tags FROM emails WHERE snooze_until IS NOT NULL AND instr(tags, '|snoozed|') > 0`)
+      .all() as { id: string; tags: string }[];
+    if (snoozed.length === 0) return 0;
+    const folders = conversationFoldersIn(this.db);
+    return this.clearSnooze(snoozed.filter((row) => isDeletedOrJunkCopy(row.tags, folders))).length;
+  }
+
+  /** Take the snooze off these rows, in one step, and nothing else. Answers those it was on. */
+  private clearSnooze(rows: ReadonlyArray<{ id: string; tags: string }>): string[] {
+    const clear = prepared(this.db, 'UPDATE emails SET tags = ?, snooze_until = NULL, snooze_original_tags = NULL WHERE id = ? AND tags = ?');
+    return this.db.transaction(() => rows
+      .filter((row) => clear.run(removeTag(row.tags, SNOOZED_TAG), row.id, row.tags).changes > 0)
+      .map((row) => row.id))();
+  }
+
+  /** The rows of the conversation one message is in, as the snooze questions need them. Empty when it is gone. */
+  private conversationRowsOf(emailId: string): Array<{ id: string; tags: string; date: number; snoozeUntil: number | null }> {
+    return prepared(this.db, `SELECT id, tags, date, snooze_until AS snoozeUntil FROM emails
+      WHERE thread_id = (SELECT thread_id FROM emails WHERE id = ?)`).all(emailId) as ReturnType<EmailRepository['conversationRowsOf']>;
+  }
+
+  /**
+   * Snooze the whole conversation of one message (Unix seconds), in one step:
+   * every message in it (core `conversationMembers`), not only those a search
+   * or a category tab has loaded, or the others would stay awake in the Inbox.
+   * A row that is no message of it, a draft, is snoozed alone. Answers the ids;
+   * none when the message is not here any more.
+   */
+  snoozeConversation(emailId: string, until: number): string[] {
+    const rows = this.conversationRowsOf(emailId);
+    const members = conversationMembers(rows, conversationFoldersIn(this.db));
+    const chosen = members.some((row) => row.id === emailId) ? members : rows.filter((row) => row.id === emailId);
+    const snooze = prepared(this.db, 'UPDATE emails SET tags = ?, snooze_until = ?, snooze_original_tags = ?, updated_at = ? WHERE id = ?');
+    this.db.transaction(() => chosen.forEach((row) => snooze.run(
+      addTag(removeTag(row.tags, WAS_SNOOZED_TAG), SNOOZED_TAG), until, row.tags, this.now(), row.id)))();
+    return chosen.map((row) => row.id);
+  }
+
+  /**
+   * End the snooze of the whole conversation of one message, because the user
+   * says so: all of it is as it was. Null when the message is not here any more.
+   */
+  unsnoozeConversation(emailId: string): string[] | null {
+    const rows = this.conversationRowsOf(emailId);
+    return rows.length === 0 ? null : this.clearSnooze(rows.filter(isSnoozedCopy));
+  }
+
+  /**
+   * Somebody wrote in a conversation that sleeps: the new message is what the
+   * user waited for, so the older ones wake with it, read or unread as they
+   * were. Left asleep, they came back a second time, unread and announced, at
+   * the time the snooze was for. Answers the ids of what woke.
+   *
+   * Not for the user's own reply, a draft, mail that went to Trash or Spam, or
+   * a message older than what sleeps, which was only stored late.
+   */
+  wakeAnsweredConversation(newEmailId: string): string[] {
+    // By the snooze's own small index: asked for every new message.
+    const asleep = prepared(this.db, `SELECT id, tags, date FROM emails
+      WHERE snooze_until IS NOT NULL AND instr(tags, '|snoozed|') > 0
+        AND thread_id = (SELECT thread_id FROM emails WHERE id = @id) AND id <> @id`)
+      .all({ id: newEmailId }) as { id: string; tags: string; date: number }[];
+    if (asleep.length === 0) return [];
+    const reply = prepared(this.db, 'SELECT tags, date FROM emails WHERE id = ?').get(newEmailId) as { tags: string; date: number };
+    const folders = conversationFoldersIn(this.db);
+    const answers = !isDraftRow(reply.tags, folders) && !isDeletedOrJunkCopy(reply.tags, folders) && isReceivedCopy(reply.tags, folders)
+      && asleep.every((row) => row.date <= reply.date);
+    return answers ? this.clearSnooze(asleep) : [];
+  }
+
+  /**
    * Get emails by thread — what the thread view opens (`emails:thread`):
    * every conversation row plus the thread's live drafts (the compose box
    * needs them), with Trash/Spam/Junk copies left out.
+   *
+   * Opened from Trash or Spam (`openFolderPath`), it is what that folder holds of the
+   * conversation instead. A deleted reply could not be read at all while the rest of
+   * its conversation lived on: Trash opened the living mail, beside "Delete forever"
+   * for the one that was not on screen.
    */
-  async getByThread(threadId: string): Promise<EmailRecord[]> {
+  async getByThread(threadId: string, openFolderPath?: string): Promise<EmailRecord[]> {
     this.logQuery('getByThread', { threadId });
     // Exclude Trash/Spam/Junk copies — a message the user deleted (moved to
     // Trash) must not reappear in the conversation. Without this, a trashed
     // draft kept getting reattached to its thread by subject+participants and
     // showing up again after every delete (matches Gmail: trashing a message
     // removes it from the conversation view).
-    const excludeTrash = threadFolderExclusion('emails');
+    const folders = conversationFoldersIn(this.db);
+    // SQL leaves mail of the same second in any order: a reply above the mail it answers.
+    const inOrder = (found: any[]): EmailRecord[] =>
+      found.map((row) => this.rowToRecord(row)).sort((a, b) => a.date - b.date || compareConversationOrder(a, b));
+    if (openFolderPath && deletedOrJunkPaths(folders).includes(openFolderPath)) {
+      const filed = this.db
+        .prepare(`SELECT ${this.emailSelect()} FROM emails WHERE thread_id = ? AND instr(tags, ?) > 0`)
+        .all(threadId, `|${openFolderPath}|`) as any[];
+      // Nothing of it is there any more (just restored): the conversation as anywhere else.
+      if (filed.length > 0) return inOrder(filed);
+    }
+    const excludeTrash = threadFolderExclusion('emails', folders);
     let rows = this.db
       .prepare(`SELECT ${this.emailSelect()} FROM emails WHERE thread_id = ? ${excludeTrash} ORDER BY date ASC`)
       .all(threadId) as any[];
@@ -1423,7 +1694,6 @@ export class EmailRepository extends BaseRepository {
     // draft open as that draft alone — every real message hidden while the
     // list row said (2). A thread that is nothing but drafts keeps its
     // filtered rows: falling back would only add trashed drafts.
-    const folders = conversationFoldersIn(this.db);
     const isMessage = (row: { tags: string }): boolean => !isDraftRow(row.tags, folders);
     if (!rows.some(isMessage)) {
       const all = this.db
@@ -1432,7 +1702,7 @@ export class EmailRepository extends BaseRepository {
       if (rows.length === 0 || all.some(isMessage)) rows = all;
     }
 
-    return rows.map(row => this.rowToRecord(row));
+    return inOrder(rows);
   }
 
   // ========== Conversation membership ==========
@@ -1447,18 +1717,50 @@ export class EmailRepository extends BaseRepository {
   getThreadLightRowsSync(threadId: string): ConversationLightRow[] {
     const rows = prepared(
       this.db,
-      'SELECT id, message_id, tags, date, from_address, from_name FROM emails WHERE thread_id = ?',
+      'SELECT id, message_id, tags, date, in_reply_to, "references", uid, from_address, from_name FROM emails WHERE thread_id = ?',
     ).all(threadId) as Array<{
-      id: string; message_id: string; tags: string; date: number; from_address: string; from_name: string | null;
+      id: string; message_id: string; tags: string; date: number; in_reply_to: string | null; references: string | null; uid: number | null;
+      from_address: string; from_name: string | null;
     }>;
     return rows.map((row) => ({
       id: row.id,
       messageId: row.message_id,
       tags: row.tags,
       date: row.date,
+      inReplyTo: row.in_reply_to,
+      references: row.references,
+      uid: row.uid,
       fromAddress: row.from_address,
       fromName: row.from_name,
     }));
+  }
+
+  /**
+   * Whether this email has left the user's mail: it is no longer stored, sits in Trash or
+   * Spam, or is judged spam. Read now, in the caller's own tick, for whoever is about to
+   * act on it by itself. Throws when it cannot be read: that is not "still there".
+   */
+  isGoneSync(emailId: string): boolean {
+    const row = prepared(this.db, 'SELECT tags, spam_user_verdict AS spamUserVerdict FROM emails WHERE id = ?')
+      .get(emailId) as { tags: string; spamUserVerdict: 'spam' | 'ham' | null } | undefined;
+    return !row || isDeletedOrJunkCopy(row.tags, conversationFoldersIn(this.db)) || isSpamProtectedEmail(row);
+  }
+
+  /**
+   * Whether an answer the user has written to this email, or in its conversation, still waits
+   * in the Outbox: held for Undo, scheduled, offline or refused. It is theirs already, though
+   * no Sent copy and no draft says so. A forward answers nobody. Throws when it cannot be read.
+   */
+  hasUnsentAnswerSync(email: { id: string; threadId?: string | null }): boolean {
+    const waiting = prepared(this.db, `
+      SELECT json_extract(payload, '$.inReplyTo') AS answered FROM pending_sends
+       WHERE COALESCE(smtp_accepted, 0) = 0 AND COALESCE(json_extract(payload, '$.kind'), '') <> 'forward'
+    `).all() as Array<{ answered: string | null }>;
+    const answered = new Set(waiting.map((send) => messageIdKey(send.answered)).filter(Boolean));
+    if (answered.size === 0) return false;
+    return (prepared(this.db, 'SELECT message_id AS messageId FROM emails WHERE id = @id OR thread_id = @threadId')
+      .all({ id: email.id, threadId: email.threadId ?? null }) as Array<{ messageId: string | null }>)
+      .some(({ messageId }) => answered.has(messageIdKey(messageId)));
   }
 
   /** The conversation's members as light rows, in conversation order. */
@@ -1516,8 +1818,8 @@ export class EmailRepository extends BaseRepository {
   hasNewerMember(threadId: string, emailId: string): boolean {
     const rows = this.getThreadLightRowsSync(threadId);
     const email = rows.find((row) => row.id === emailId)
-      ?? (prepared(this.db, 'SELECT id, date FROM emails WHERE id = ?').get(emailId) as
-        { id: string; date: number } | undefined);
+      ?? (prepared(this.db, 'SELECT id, date, in_reply_to AS inReplyTo, "references", uid FROM emails WHERE id = ?').get(emailId) as
+        Pick<ConversationLightRow, 'id' | 'date' | 'inReplyTo' | 'references' | 'uid'> | undefined);
     if (!email) return false;
     return coreHasNewerMember(rows, email, conversationFoldersIn(this.db));
   }
@@ -1631,13 +1933,12 @@ export class EmailRepository extends BaseRepository {
       sql += ` AND instr(tags, '|' || ? || '|') > 0`;
       params.push(query.folderPath);
       // Exclude emails that are also in Trash/Spam (unless searching IN Trash/Spam)
-      const excludeSpecial = this.getExcludeSpecialFolders(query.folderPath);
-      sql += ` ${excludeSpecial}`;
+      sql += ` ${otherSpecialFoldersExclusion(query.folderPath, 'tags', conversationFoldersIn(this.db))}`;
     } else if (query.scope === 'all' || (!query.folderPath && !query.folderIds?.length)) {
       // "All Email" scope: the same exclusions the All Email list uses, so a
       // search across everything covers exactly what that list shows.
       sql += `
-          ${EXCLUDE_NON_MAIL_SQL}`;
+          ${excludeNonMailSql(conversationFoldersIn(this.db))}`;
     }
 
     // Legacy folderIds support
@@ -1851,7 +2152,7 @@ export class EmailRepository extends BaseRepository {
    *  header both promised mail that did not exist. */
   async getSnoozedCount(): Promise<number> {
     const row = this.timed('countSnoozed', () => this.db
-      .prepare(`SELECT COUNT(*) as count FROM (${snoozedThreadsSql('')})`)
+      .prepare(`SELECT COUNT(*) as count FROM (${snoozedThreadsSql('', conversationFoldersIn(this.db))})`)
       .get() as { count: number });
     return row.count;
   }
@@ -1885,11 +2186,6 @@ export class EmailRepository extends BaseRepository {
 
   // ========== Section Queries (per-section independent pagination) ==========
 
-  /** Build SQL to exclude special folders, optionally keeping the current folder visible */
-  private getExcludeSpecialFolders(currentFolderPath?: string): string {
-    return listingExclusion(currentFolderPath);
-  }
-
   /** SQL fragment to scope to a folder path (if provided) */
   private folderScope(folderPath?: string): { sql: string; params: any[] } {
     if (!folderPath) return { sql: '', params: [] };
@@ -1897,61 +2193,134 @@ export class EmailRepository extends BaseRepository {
   }
 
   /**
-   * Helper: fetch emails by thread-based pagination using HAVING for thread-level filtering.
-   * Uses HAVING instead of WHERE so section membership is determined by the entire thread,
-   * not individual emails. This prevents threads from appearing in multiple sections.
+   * A section's conversations before the read model is ready. Membership is a
+   * HAVING over the grouped conversation, not a WHERE on each email, so a thread
+   * cannot fit two sections: unread is asked of the rows this list shows, a star
+   * and "important" of the whole conversation, as in the read model
+   * (thread-rollup). Its date and score are the conversation's too, so both cut
+   * the same pages.
    */
-  private getSectionByThreads(havingClause: string, options: { limit: number; offset: number; folderPath?: string; orderBy?: string; viewFilter?: ViewFilter }): EmailRecord[] {
-    const folder = this.folderScope(options.folderPath);
-    const excludeSpecial = this.getExcludeSpecialFolders(options.folderPath);
+  private legacySectionSource(membership: SectionMembership, folderPath?: string, viewFilter?: ViewFilter): ThreadSource {
+    const folder = this.folderScope(folderPath);
+    const folders = conversationFoldersIn(this.db);
+    // Trash and Spam load every copy of a conversation, the other lists all but
+    // those two's (hydrateThreads), and its place in the list is taken from them.
+    const [lastDate, maxPriority] = folderPath && deletedOrJunkPaths(folders).includes(folderPath)
+      ? [`(SELECT MAX(${listDateSql('m')}) FROM emails m WHERE m.thread_id = g.thread_id)`,
+        '(SELECT MAX(COALESCE(m.priority_score, 0)) FROM emails m WHERE m.thread_id = g.thread_id)']
+      : [threadLastDateSql('g.thread_id', folders), threadMaxPrioritySql('g.thread_id', folders)];
     // A quick-filter (unread/read/starred/attachment/unlabelled) is a THREAD-level
     // condition ANDed into the section's HAVING — NOT a per-email WHERE. Applied
     // per-email it would keep a thread that merely CONTAINS one matching mail (e.g.
     // one uncategorized reply) and the outer query would then still show the whole
     // thread, including its labelled mail. Thread-level (e.g. "no email in the
     // thread is categorized") matches how the sections themselves are defined.
-    const vf = this.viewFilterThreadHaving(options.viewFilter);
-    const orderBy = options.orderBy || 'MAX(date) DESC';
-    const rows = this.timed('getSectionByThreads', () => this.db
-      .prepare(`
-        SELECT ${this.listSelect()}, ${this.threadMeta()} FROM emails
-        WHERE COALESCE(thread_id, id) IN (
-          SELECT COALESCE(thread_id, id) as tid FROM emails
+    const vf = this.viewFilterThreadHaving(viewFilter, folders);
+    return {
+      sql: `(
+        SELECT g.thread_id,
+               ${lastDate} AS last_message_date,
+               ${maxPriority} AS max_priority_score
+        FROM (
+          SELECT thread_id FROM emails
           WHERE 1=1
-            ${excludeSpecial}
+            ${listingExclusion(folderPath, 'tags', folders)}
             ${folder.sql}
-          GROUP BY tid
-          HAVING ${havingClause}
+          GROUP BY thread_id
+          HAVING ${sectionHavingSql(membership, folders)}
             ${vf.sql}
-          ORDER BY ${orderBy}
-          LIMIT ? OFFSET ?
-        )
-        ORDER BY date DESC
-      `)
-      .all(...folder.params, ...vf.params, options.limit, options.offset) as any[],
-      { folder: options.folderPath, having: havingClause.slice(0, 40) },
-    );
-    return rows.map(row => this.rowToRecord(row));
+        ) g
+      ) tf WHERE 1 = 1`,
+      params: [...folder.params, ...vf.params],
+    };
+  }
+
+  /** The same conversations from the read model: a flat indexed scan of `thread_folders`. */
+  private sectionSource(membership: SectionMembership, folderId: string, viewFilter?: ViewFilter): ThreadSource {
+    return {
+      sql: `thread_folders tf WHERE tf.folder_id = ? ${sectionColumnsSql(membership)} ${this.viewFilterFlagSql(viewFilter)}`,
+      params: [folderId],
+    };
+  }
+
+  /**
+   * One page of a list, as the conversations' places in the order the window
+   * shows them (core `compareThreadRank`): newest first, or new mail still
+   * waiting for its score, then score, then date when the reader asked for
+   * priority order. A page picked in any other order holds the wrong
+   * conversations.
+   */
+  private threadPage(source: ThreadSource, page: ThreadPageOptions): ThreadRank[] {
+    const read = (where: string, ...params: unknown[]): ThreadRank[] => (this.db
+      .prepare(`SELECT tf.thread_id, tf.last_message_date, tf.max_priority_score FROM ${source.sql} ${where}`)
+      .all(...source.params, ...params) as { thread_id: string; last_message_date: number; max_priority_score: number }[])
+      .map((row) => ({ threadId: row.thread_id, accountId: '', date: row.last_message_date, score: row.max_priority_score, awaiting: false }));
+    if (!page.priorityFirst) {
+      return read('ORDER BY tf.last_message_date DESC, tf.thread_id DESC LIMIT ? OFFSET ?', page.limit, page.offset);
+    }
+
+    // Mail can only be waiting for its score while it is new, so only the last
+    // day's conversations are looked at to find it.
+    const since = awaitingScoreSince();
+    const waiting = this.threadsAwaitingScore(read('AND tf.last_message_date > ?', since), since);
+    const first = waiting.slice(page.offset, page.offset + page.limit);
+    if (first.length === page.limit) return first;
+    return [...first, ...read(
+      `AND tf.thread_id NOT IN (SELECT value FROM json_each(?))
+        ORDER BY tf.max_priority_score DESC, tf.last_message_date DESC, tf.thread_id DESC LIMIT ? OFFSET ?`,
+      JSON.stringify(waiting.map((rank) => rank.threadId)), page.limit - first.length, Math.max(0, page.offset - waiting.length),
+    )];
+  }
+
+  /** Of these conversations, the ones whose newest message is not scored yet, in list order. */
+  private threadsAwaitingScore(recent: ThreadRank[], since: number): ThreadRank[] {
+    if (recent.length === 0) return [];
+    const rows = this.db.prepare(`
+      SELECT id, thread_id AS threadId, tags, date, priority_score AS priorityScore, ai_processed_at AS aiProcessedAt,
+             snooze_until, snooze_original_tags
+      FROM emails WHERE thread_id IN (SELECT value FROM json_each(?))
+      ORDER BY date DESC
+    `).all(JSON.stringify(recent.map((rank) => rank.threadId))) as Array<ThreadOrderMessage & {
+      tags: string; snooze_until: number | null; snooze_original_tags: string | null;
+    }>;
+    const folders = conversationFoldersIn(this.db);
+    const threads = new Map<string, ThreadOrderMessage[]>();
+    for (const row of rows) {
+      // The rows the list loads for it, as in hydrateThreads.
+      if (isDeletedOrJunkCopy(row.tags, folders)) continue;
+      row.returnedAt = returnedAtOf(row);
+      const members = threads.get(row.threadId!);
+      if (members) members.push(row);
+      else threads.set(row.threadId!, [row]);
+    }
+    return [...threads.values()]
+      .map((members) => threadRankOf(members, since))
+      .filter((rank) => rank.awaiting)
+      .sort((a, b) => compareThreadRank(a, b, true));
+  }
+
+  private threadCount(source: ThreadSource): number {
+    return (this.db.prepare(`SELECT COUNT(*) as count FROM ${source.sql}`).get(...source.params) as { count: number }).count;
   }
 
   /**
    * Thread-level HAVING conditions for a quick-filter, ANDed into a section's
-   * own HAVING. Every condition is whole-conversation (matches THREAD_HAS_STARRED
-   * / liveUnreadSum semantics) so a filtered section shows the same threads the
-   * sections themselves would. Returns '' + [] when no filter is active.
-   * - isUnread true/false  -> thread has any live-unread mail / thread all-read
+   * own HAVING. Every condition is asked as the sections ask it (`SECTION_FLAG_HAVING`)
+   * so a filtered section shows the same threads the sections themselves would.
+   * Returns '' + [] when no filter is active.
+   * - isUnread true/false  -> thread has unread mail in this list / has none
    * - isFlagged            -> thread has a starred mail
    * - hasAttachments       -> thread has a mail with an attachment
    * - noCategory           -> thread has NO categorized mail (true "unlabelled")
    */
-  private viewFilterThreadHaving(filter?: ViewFilter): { sql: string; params: any[] } {
+  private viewFilterThreadHaving(filter: ViewFilter | undefined, folders: ConversationFolders): { sql: string; params: any[] } {
     if (!filter) return { sql: '', params: [] };
     const parts: string[] = [];
     const params: any[] = [];
-    if (filter.isUnread === true) parts.push(`${liveUnreadSum()} > 0`);
-    else if (filter.isUnread === false) parts.push(`${liveUnreadSum()} = 0`);
-    if (filter.isFlagged) parts.push(THREAD_HAS_STARRED);
-    if (filter.hasAttachments) parts.push(threadTagExists('vha', 'vha.has_attachments = 1'));
+    if (filter.isUnread === true) parts.push(`${LISTED_UNREAD} > 0`);
+    else if (filter.isUnread === false) parts.push(`${LISTED_UNREAD} = 0`);
+    if (filter.isFlagged) parts.push(threadHasStarred(folders));
+    if (filter.hasAttachments) parts.push(threadTagExists('vha', 'vha.has_attachments = 1', folders));
     if (filter.noCategory) {
       // A thread is "unlabelled" only if NONE of its mail carries ANY defined AI
       // category slug (disabled-but-tagged categories still render a badge, so
@@ -1959,7 +2328,7 @@ export class EmailRepository extends BaseRepository {
       const slugs = (this.db.prepare('SELECT slug FROM ai_category_definitions').all() as { slug: string }[]).map((r) => r.slug);
       if (slugs.length > 0) {
         const cond = slugs.map(() => "instr(vcat.tags, '|' || ? || '|') > 0").join(' OR ');
-        parts.push(`NOT ${threadTagExists('vcat', `(${cond})`)}`);
+        parts.push(`NOT ${threadTagExists('vcat', `(${cond})`, folders)}`);
         params.push(...slugs);
       }
     }
@@ -1967,81 +2336,39 @@ export class EmailRepository extends BaseRepository {
     return { sql: 'AND ' + parts.join(' AND '), params };
   }
 
-  /**
-   * Get important AND unread emails (section query) — threads with at least one important+unread email
-   */
-  async getImportantUnread(options: { limit: number; offset: number; folderPath?: string }): Promise<EmailRecord[]> {
-    this.logQuery('getImportantUnread', { limit: options.limit, offset: options.offset, folderPath: options.folderPath });
-    return this.getSectionByThreads(
-      THREAD_HAS_IMPORTANT_UNREAD,
-      { ...options, orderBy: 'MAX(COALESCE(priority_score, 0)) DESC, MAX(date) DESC' }
-    );
+  /** Where a section's conversations are read from: the read model once it is
+   *  complete, the grouped `emails` until then. `null`: `filter` is no section. */
+  private sectionThreads(filter: string, folderPath?: string, viewFilter?: ViewFilter): ThreadSource | null {
+    const membership = sectionMembership(filter, viewFilter?.sections);
+    if (!membership) return null;
+    const folderId = this.readModelReadsEnabled() ? this.folderIdForPath(folderPath) : null;
+    return folderId
+      ? this.sectionSource(membership, folderId, viewFilter)
+      : this.legacySectionSource(membership, folderPath, viewFilter);
   }
 
   /**
-   * Get starred threads that are NOT already in important+unread section
+   * One page of an inbox section, as the conversations' places in the list,
+   * without their messages: what merging the sections of several accounts needs
+   * ({@link getConversationRows} then loads only the rows of the merged page).
+   * `filter` is a section name (core `sectionMembership`); any other name lists
+   * nothing.
    */
-  async getStarredNotImportantUnread(options: { limit: number; offset: number; folderPath?: string }): Promise<EmailRecord[]> {
-    this.logQuery('getStarredNotImportantUnread', { limit: options.limit, offset: options.offset, folderPath: options.folderPath });
-    return this.getSectionByThreads(
-      `${THREAD_HAS_STARRED} AND NOT ${THREAD_HAS_IMPORTANT_UNREAD}`,
-      options
-    );
+  sectionRanks(filter: string, options: SectionPageOptions): ThreadRank[] {
+    this.logQuery('sectionRanks', { filter, limit: options.limit, offset: options.offset, folderPath: options.folderPath });
+    const source = this.sectionThreads(filter, options.folderPath, options.viewFilter);
+    if (!source) return [];
+    return this.timed('sectionRanks', () => this.threadPage(source, {
+      limit: options.limit, offset: options.offset, priorityFirst: options.viewFilter?.priorityFirst,
+    }), { filter, folder: options.folderPath });
   }
 
   /**
-   * Get everything else — threads with NO important+unread email AND NO starred email
+   * The list rows of these conversations, newest first: every message of each
+   * that the list of `folderPath` shows ({@link hydrateThreads}).
    */
-  async getEverythingElse(options: { limit: number; offset: number; folderPath?: string }): Promise<EmailRecord[]> {
-    this.logQuery('getEverythingElse', { limit: options.limit, offset: options.offset, folderPath: options.folderPath });
-    return this.getSectionByThreads(
-      `NOT ${THREAD_HAS_IMPORTANT_UNREAD} AND NOT ${THREAD_HAS_STARRED}`,
-      options
-    );
-  }
-
-  /**
-   * Get unread threads (for unread_first inbox) — threads with at least one unread email
-   */
-  async getUnreadSection(options: { limit: number; offset: number; folderPath?: string }): Promise<EmailRecord[]> {
-    this.logQuery('getUnreadSection', { limit: options.limit, offset: options.offset, folderPath: options.folderPath });
-    return this.getSectionByThreads(
-      `${liveUnreadSum()} > 0`,
-      options
-    );
-  }
-
-  /**
-   * Get important threads (for important_first inbox) — threads with at least one important email
-   */
-  async getImportantSection(options: { limit: number; offset: number; folderPath?: string }): Promise<EmailRecord[]> {
-    this.logQuery('getImportantSection', { limit: options.limit, offset: options.offset, folderPath: options.folderPath });
-    return this.getSectionByThreads(
-      THREAD_HAS_IMPORTANT,
-      { ...options, orderBy: 'MAX(COALESCE(priority_score, 0)) DESC, MAX(date) DESC' }
-    );
-  }
-
-  /**
-   * Get threads with NO important email (for important_first everything_else)
-   */
-  async getNotImportantSection(options: { limit: number; offset: number; folderPath?: string }): Promise<EmailRecord[]> {
-    this.logQuery('getNotImportantSection', { limit: options.limit, offset: options.offset, folderPath: options.folderPath });
-    return this.getSectionByThreads(
-      `NOT ${THREAD_HAS_IMPORTANT}`,
-      options
-    );
-  }
-
-  /**
-   * Get threads where ALL emails are read (for unread_first everything_else)
-   */
-  async getReadSection(options: { limit: number; offset: number; folderPath?: string }): Promise<EmailRecord[]> {
-    this.logQuery('getReadSection', { limit: options.limit, offset: options.offset, folderPath: options.folderPath });
-    return this.getSectionByThreads(
-      `${liveUnreadSum()} = 0`,
-      options
-    );
+  getConversationRows(threadIds: string[], folderPath?: string): EmailRecord[] {
+    return this.hydrateThreads(threadIds, { folderPath });
   }
 
   // ========== Read-model cutover (docs/READ_MODEL_PLAN.md) ==========
@@ -2051,20 +2378,6 @@ export class EmailRepository extends BaseRepository {
   // forces the legacy path (instant rollback, no redeploy) — any other value /
   // unset means default-on-when-ready. Gated on 'complete' so it never serves a
   // half-built model.
-
-  /** Section filter -> a boolean predicate over thread_folders (tf.) columns.
-   *  Mirrors the legacy HAVING clauses one-for-one. Static (no params). */
-  private static readonly SECTION_FLAG_SQL: Record<string, string> = {
-    important_unread: 'AND tf.has_important_unread = 1',
-    starred: 'AND tf.has_flagged = 1 AND tf.has_important_unread = 0',
-    everything_else: 'AND tf.has_important_unread = 0 AND tf.has_flagged = 0',
-    important: 'AND tf.has_important = 1',
-    unread: 'AND tf.has_unread = 1',
-    not_important: 'AND tf.has_important = 0',
-    read: 'AND tf.has_unread = 0',
-  };
-  /** Sections the legacy path orders by priority-then-date (vs date-only). */
-  private static readonly PRIORITY_SECTIONS = new Set(['important_unread', 'important']);
 
   /** True when reads should use the materialized read-model. Default ON once the
    *  backfill is complete; SARVINBOX_READMODEL_READS=0 is the kill-switch. */
@@ -2091,58 +2404,41 @@ export class EmailRepository extends BaseRepository {
     return parts.join(' ');
   }
 
-  /** Hydrate a page of thread ids into list rows — the SAME shape/order the
-   *  legacy outer query returns (all emails of those threads, newest-first, with
-   *  THREAD_META), so the renderer/client threading is unchanged. */
-  private hydrateThreads(threadIds: string[], preserveThreadOrder = false): EmailRecord[] {
+  /**
+   * Hydrate a page of thread ids into list rows: the emails of those threads,
+   * newest-first (or in the page's thread order), with THREAD_META.
+   *
+   * Without the copies in Trash and Spam, as {@link getByThread} opens the
+   * conversation. The window builds the row from what it is given, so a reply
+   * the user had deleted gave its conversation its text, its time and its place
+   * in the list; and the window cannot know every account's own Trash. They
+   * come along only in the lists of those folders, and for a conversation that
+   * has nothing else.
+   */
+  private hydrateThreads(
+    threadIds: string[],
+    { inThreadOrder = false, folderPath }: { inThreadOrder?: boolean; folderPath?: string } = {},
+  ): EmailRecord[] {
     if (threadIds.length === 0) return [];
-    const placeholders = threadIds.map(() => '?').join(',');
-    const rows = this.db.prepare(`
-      SELECT ${this.listSelect()}, ${this.threadMeta()} FROM emails
-      WHERE COALESCE(thread_id, id) IN (${placeholders})
+    const folders = conversationFoldersIn(this.db);
+    const all = this.db.prepare(`
+      SELECT ${this.listSelect()}, ${this.threadMeta(folders)} FROM emails
+      WHERE ${threadsIn(threadIds.length)}
       ORDER BY date DESC
     `).all(...threadIds) as any[];
+    let rows = all;
+    if (!folderPath || !deletedOrJunkPaths(folders).includes(folderPath)) {
+      const live = all.filter((row) => !isDeletedOrJunkCopy(row.tags, folders));
+      const withLive = new Set(live.map((row) => row.thread_id));
+      rows = live.length === all.length ? all : all.filter((row) => !withLive.has(row.thread_id) || !isDeletedOrJunkCopy(row.tags, folders));
+    }
     const records = rows.map((row) => this.rowToRecord(row));
-    if (!preserveThreadOrder) return records;
-    return orderByThreadRank(records, threadIds);
-  }
-
-  /** Read-model section listing: pick the page's thread ids from thread_folders
-   *  (flat indexed scan) then hydrate. Assumes readModelReadsEnabled() +
-   *  folderIdForPath() were checked by the caller. */
-  async listSectionFast(filter: string, folderId: string, options: { limit: number; offset: number; viewFilter?: ViewFilter }): Promise<EmailRecord[]> {
-    const sectionSql = EmailRepository.SECTION_FLAG_SQL[filter];
-    if (sectionSql === undefined) return [];
-    const vfSql = this.viewFilterFlagSql(options.viewFilter);
-    const orderBy = EmailRepository.PRIORITY_SECTIONS.has(filter)
-      ? 'tf.max_priority_score DESC, tf.last_message_date DESC, tf.thread_id DESC'
-      : 'tf.last_message_date DESC, tf.thread_id DESC';
-    const tids = this.timed('listSectionFast', () => this.db.prepare(`
-      SELECT tf.thread_id FROM thread_folders tf
-      WHERE tf.folder_id = ? ${sectionSql} ${vfSql}
-      ORDER BY ${orderBy}
-      LIMIT ? OFFSET ?
-    `).all(folderId, options.limit, options.offset) as { thread_id: string }[],
-      { filter, folderId });
-    return this.hydrateThreads(tids.map((t) => t.thread_id));
-  }
-
-  /** Read-model section count: a flat COUNT over thread_folders. */
-  countSectionFast(filter: string, folderId: string, viewFilter?: ViewFilter): number {
-    const sectionSql = EmailRepository.SECTION_FLAG_SQL[filter];
-    if (sectionSql === undefined) return 0;
-    const vfSql = this.viewFilterFlagSql(viewFilter);
-    const row = this.timed('countSectionFast', () => this.db.prepare(`
-      SELECT COUNT(*) as count FROM thread_folders tf
-      WHERE tf.folder_id = ? ${sectionSql} ${vfSql}
-    `).get(folderId) as { count: number },
-      { filter, folderId });
-    return row.count;
+    return inThreadOrder ? orderByThreadRank(records, threadIds) : records;
   }
 
   /** Read-model folder listing: every thread in a folder, newest-first, via the
    *  indexed thread_folders projection (the plain-folder analogue of
-   *  listSectionFast — no section flag predicate). Replaces getByFolder's
+   *  sectionRanks — no section flag predicate). Replaces getByFolder's
    *  unindexed instr(tags) full-table scan. Caller guarantees
    *  readModelReadsEnabled() + a date-descending sort (the covering index's
    *  order). Thread-grained pagination — LIMIT/OFFSET count threads, then
@@ -2157,7 +2453,8 @@ export class EmailRepository extends BaseRepository {
       LIMIT ? OFFSET ?
     `).all(folderId, options.limit, options.offset) as { thread_id: string }[],
       { folderId });
-    return this.hydrateThreads(tids.map((t) => t.thread_id));
+    const folder = this.db.prepare('SELECT path FROM folders WHERE id = ?').get(folderId) as { path: string } | undefined;
+    return this.hydrateThreads(tids.map((t) => t.thread_id), { folderPath: folder?.path });
   }
 
   /** Read-model folder count: a flat COUNT over thread_folders for the folder
@@ -2174,6 +2471,51 @@ export class EmailRepository extends BaseRepository {
   }
 
   /**
+   * One page of a folder as the window lists it: a page of CONVERSATIONS, each
+   * with its messages in this folder and no others. The window makes one row of
+   * a conversation, so a page of messages showed fewer rows than its numbers
+   * said and one conversation on two pages. Not every message of it, as the
+   * inbox gets: an action on a row of Trash or Spam must never reach a copy that
+   * is somewhere else.
+   *
+   * Ordered by the newest message in the folder, which is the date the row shows.
+   */
+  getFolderConversations(folderPath: string, { limit, offset }: { limit: number; offset: number }): EmailRecord[] {
+    this.logQuery('getFolderConversations', { limit, offset });
+    const threadIds = this.timed('getFolderConversations', () => this.folderConversationPage(folderPath, limit, offset), { folder: folderLogLabel(folderPath) });
+    if (threadIds.length === 0) return [];
+    const folders = conversationFoldersIn(this.db);
+    const rows = this.db.prepare(`
+      SELECT ${this.listSelect()}, ${this.threadMeta(folders, folderPath)} FROM emails
+      WHERE ${threadsIn(threadIds.length)} AND instr(tags, ?) > 0 ${listingExclusion(folderPath, 'tags', folders)}
+      ORDER BY date DESC
+    `).all(...threadIds, `|${folderPath}|`) as any[];
+    return orderByThreadRank(rows.map((row) => this.rowToRecord(row)), threadIds);
+  }
+
+  private folderConversationPage(folderPath: string, limit: number, offset: number): string[] {
+    const folders = conversationFoldersIn(this.db);
+    const folderId = this.readModelReadsEnabled() ? this.folderIdForPath(folderPath) : null;
+    if (folderId) {
+      const rows = this.db.prepare(folderConversationsSql(folderPath, folders)).iterate(`|${folderPath}|`, folderId);
+      return newestInFolder(rows as Iterable<FolderConversationRow>, offset + limit).slice(offset);
+    }
+    const page = this.db.prepare(folderConversationsLegacySql(folderPath, folders, `m.thread_id AS thread_id, MAX(${listDateSql('m')}) AS own_date`,
+      'GROUP BY m.thread_id ORDER BY own_date DESC, thread_id DESC LIMIT ? OFFSET ?')).all(folderPath, limit, offset);
+    return (page as Array<{ thread_id: string }>).map((row) => row.thread_id);
+  }
+
+  /** How many conversations {@link getFolderConversations} pages through. */
+  countFolderConversations(folderPath: string): number {
+    const folderId = this.readModelReadsEnabled() ? this.folderIdForPath(folderPath) : null;
+    if (folderId) return this.countFolderFast(folderId);
+    const row = this.timed('countFolderConversations', () => this.db
+      .prepare(folderConversationsLegacySql(folderPath, conversationFoldersIn(this.db), 'COUNT(DISTINCT m.thread_id) AS count'))
+      .get(folderPath) as { count: number }, { folder: folderLogLabel(folderPath) });
+    return row.count;
+  }
+
+  /**
    * The folder-LESS flag views (Starred, Important). Unlike a folder or section
    * listing there is no `folderPath` to key `thread_folders` by, so these read
    * the conversation-wide LIVE flags straight off `threads` — which is exactly
@@ -2181,23 +2523,22 @@ export class EmailRepository extends BaseRepository {
    * in Trash doesn't make the thread starred).
    *
    * `tag` drives the legacy fallback's HAVING; `column` the read-model scan.
-   * Important sorts by priority first, matching the old message-level ORDER BY.
    */
   /** One page of a flag view, THREAD-grained: pick the page's conversations,
    *  then hydrate each to all of its messages (the same shape the section and
    *  folder fast paths return, so a thread never straddles a page boundary). */
-  private listFlagViewThreads(view: FlagView, limit: number, offset: number): EmailRecord[] {
+  private listFlagViewThreads(view: FlagView, limit: number, offset: number, order: FlagViewOrder = 'newest'): EmailRecord[] {
     if (this.readModelReadsEnabled()) {
       const tids = this.timed(`listFlagView:${view}`, () => this.db
-        .prepare(flagViewPageSql(view))
+        .prepare(flagViewPageSql(view, order))
         .all(limit, offset) as { id: string }[], { view });
-      return this.hydrateThreads(tids.map((t) => t.id), true);
+      return this.hydrateThreads(tids.map((t) => t.id), { inThreadOrder: true });
     }
 
     const rows = this.timed(`listFlagViewLegacy:${view}`, () => this.db
-      .prepare(flagViewLegacySql(view, `ORDER BY ${FLAG_VIEWS[view].legacyOrderBy} LIMIT ? OFFSET ?`))
+      .prepare(flagViewLegacySql(view, `ORDER BY ${FLAG_VIEW_ORDER[order].legacy} LIMIT ? OFFSET ?`, conversationFoldersIn(this.db)))
       .all(limit, offset) as { tid: string }[], { view });
-    return this.hydrateThreads(rows.map((r) => r.tid), true);
+    return this.hydrateThreads(rows.map((r) => r.tid), { inThreadOrder: true });
   }
 
   /** How many CONVERSATIONS a flag view holds — the pagination unit
@@ -2211,19 +2552,22 @@ export class EmailRepository extends BaseRepository {
     }
 
     const row = this.timed(`countFlagViewLegacy:${view}`, () => this.db
-      .prepare(`SELECT COUNT(*) as count FROM (${flagViewLegacySql(view, '')})`)
+      .prepare(`SELECT COUNT(*) as count FROM (${flagViewLegacySql(view, '', conversationFoldersIn(this.db))})`)
       .get() as { count: number }, { view });
     return row.count;
   }
 
   /** Ids of the folders "All Email" hides (Trash/Spam/Drafts/Sent, under every
-   *  name the servers publish them as) — resolved in ONE indexed lookup, not
-   *  twelve, and only for the folders this mailbox actually has. */
-  private listingExcludedFolderIds(): string[] {
-    const placeholders = LISTING_EXCLUDED_FOLDERS.map(() => '?').join(', ');
+   *  name the servers publish them as and this account's own) — resolved in ONE
+   *  indexed lookup, and only for the folders this mailbox actually has. */
+  private nonMailFolderIds(): string[] {
+    const folders = conversationFoldersIn(this.db);
+    const paths = [...new Set([
+      ...LISTING_EXCLUDED_FOLDERS, ...deletedOrJunkPaths(folders), ...folders.draftPaths, ...folders.sentPaths,
+    ])];
     const rows = this.db
-      .prepare(`SELECT id FROM folders WHERE path IN (${placeholders})`)
-      .all(...LISTING_EXCLUDED_FOLDERS) as { id: string }[];
+      .prepare(`SELECT id FROM folders WHERE path IN (${paths.map(() => '?').join(', ')})`)
+      .all(...paths) as { id: string }[];
     return rows.map((row) => row.id);
   }
 
@@ -2233,24 +2577,24 @@ export class EmailRepository extends BaseRepository {
    *  page boundary. */
   private listAllMailThreads(limit: number, offset: number): EmailRecord[] {
     if (this.readModelReadsEnabled()) {
-      const excluded = this.listingExcludedFolderIds();
+      const excluded = this.nonMailFolderIds();
       const tids = this.timed('listAllMail', () => this.db
         .prepare(allMailPageSql(excluded.length))
         .all(...excluded, limit, offset) as { id: string }[], { excluded: excluded.length });
-      return this.hydrateThreads(tids.map((t) => t.id), true);
+      return this.hydrateThreads(tids.map((t) => t.id), { inThreadOrder: true });
     }
 
     const rows = this.timed('listAllMailLegacy', () => this.db
-      .prepare(allMailLegacySql('ORDER BY last_date DESC, tid DESC LIMIT ? OFFSET ?'))
+      .prepare(allMailLegacySql('ORDER BY last_date DESC, tid DESC LIMIT ? OFFSET ?', conversationFoldersIn(this.db)))
       .all(limit, offset) as { tid: string }[]);
-    return this.hydrateThreads(rows.map((r) => r.tid), true);
+    return this.hydrateThreads(rows.map((r) => r.tid), { inThreadOrder: true });
   }
 
   /** How many CONVERSATIONS "All Email" holds — the pagination unit
    *  {@link listAllMailThreads} uses, so list and "of N" agree. */
   private countAllMailThreads(): number {
     if (this.readModelReadsEnabled()) {
-      const excluded = this.listingExcludedFolderIds();
+      const excluded = this.nonMailFolderIds();
       const row = this.timed('countAllMail', () => this.db
         .prepare(allMailCountSql(excluded.length))
         .get(...excluded) as { count: number }, { excluded: excluded.length });
@@ -2258,67 +2602,18 @@ export class EmailRepository extends BaseRepository {
     }
 
     const row = this.timed('countAllMailLegacy', () => this.db
-      .prepare(`SELECT COUNT(*) as count FROM (${allMailLegacySql('')})`)
+      .prepare(`SELECT COUNT(*) as count FROM (${allMailLegacySql('', conversationFoldersIn(this.db))})`)
       .get() as { count: number });
     return row.count;
   }
 
   /**
-   * Count distinct threads matching a section filter (thread-level via HAVING)
+   * How many conversations a section holds: the unit its pages are cut in.
    */
   async getSectionCount(filter: string, folderPath?: string, viewFilter?: ViewFilter): Promise<number> {
     this.logQuery('getSectionCount', { filter, folderPath });
-    // Read-model fast path (flat COUNT over thread_folders) when enabled + ready.
-    if (this.readModelReadsEnabled()) {
-      const folderId = this.folderIdForPath(folderPath);
-      if (folderId) return this.countSectionFast(filter, folderId, viewFilter);
-    }
-    const folder = this.folderScope(folderPath);
-    const vf = this.viewFilterThreadHaving(viewFilter);
-    let havingClause: string;
-
-    switch (filter) {
-      case 'important_unread':
-        havingClause = THREAD_HAS_IMPORTANT_UNREAD;
-        break;
-      case 'starred':
-        havingClause = `${THREAD_HAS_STARRED} AND NOT ${THREAD_HAS_IMPORTANT_UNREAD}`;
-        break;
-      case 'everything_else':
-        havingClause = `NOT ${THREAD_HAS_IMPORTANT_UNREAD} AND NOT ${THREAD_HAS_STARRED}`;
-        break;
-      case 'important':
-        havingClause = THREAD_HAS_IMPORTANT;
-        break;
-      case 'unread':
-        havingClause = `${liveUnreadSum()} > 0`;
-        break;
-      case 'not_important':
-        havingClause = `NOT ${THREAD_HAS_IMPORTANT}`;
-        break;
-      case 'read':
-        havingClause = `${liveUnreadSum()} = 0`;
-        break;
-      default:
-        return 0;
-    }
-
-    const result = this.timed('getSectionCount', () => this.db
-      .prepare(`
-        SELECT COUNT(*) as count FROM (
-          SELECT COALESCE(thread_id, id) as tid FROM emails
-          WHERE 1=1
-            ${this.getExcludeSpecialFolders(folderPath)}
-            ${folder.sql}
-          GROUP BY tid
-          HAVING ${havingClause}
-            ${vf.sql}
-        )
-      `)
-      .get(...folder.params, ...vf.params) as { count: number },
-      { filter, folder: folderPath },
-    );
-    return result.count;
+    const source = this.sectionThreads(filter, folderPath, viewFilter);
+    return source ? this.timed('getSectionCount', () => this.threadCount(source), { filter, folder: folderPath }) : 0;
   }
 
   // ========== Tag Manipulation ==========
@@ -2360,6 +2655,7 @@ export class EmailRepository extends BaseRepository {
   rowToRecord(row: any): EmailRecord {
     const tags = row.tags || '||';
     const tagList = parseTags(tags);
+    const returnedAt = returnedAtOf(row);
 
     const record: EmailRecord = {
       id: row.id,
@@ -2443,6 +2739,8 @@ export class EmailRepository extends BaseRepository {
       listUnsubscribe: row.list_unsubscribe ?? null,
       listUnsubscribePost: row.list_unsubscribe_post ?? null,
       pgpStatus: row.pgp_status ?? null,
+      bodyEmpty: row.body_empty === 1,
+      autoReply: row.auto_reply == null ? null : row.auto_reply === 1,
 
       // AI metadata
       aiProcessedAt: row.ai_processed_at,
@@ -2451,12 +2749,13 @@ export class EmailRepository extends BaseRepository {
       // Only rows the AI changed carry it; a list of thousands parses nothing else.
       ...(row.ai_actions ? { aiActions: parseAiActions(row.ai_actions) } : {}),
 
-      // Agent priority score
-      priorityScore: row.priority_score || undefined,
+      // Agent priority score. 0 is a score (the least important mail), not "none".
+      priorityScore: row.priority_score ?? undefined,
 
       // Snooze
-      snoozeUntil: row.snooze_until,
+      snoozeUntil: returnedAt == null ? row.snooze_until : null,
       snoozeOriginalTags: row.snooze_original_tags,
+      ...(returnedAt == null ? {} : { returnedAt }),
 
       // Computed from tags for backward compatibility
       flags: tagsToImapFlags(tagList),

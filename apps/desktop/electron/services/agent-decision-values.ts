@@ -21,9 +21,11 @@ import type { UserActionType } from '@sarvinbox/core';
  * {@link UserActionType}, plus `dismissed` — what the composer and the agent
  * dashboard (and the pipeline's own housekeeping) record when a proposal is
  * thrown away without another action. It is not a mail action, so it is not
- * in the core union, but it is in the data.
+ * in the core union, but it is in the data. An `undo` is logged by main alone and
+ * answers no proposal.
  */
-const ACTUAL_ACTIONS: Readonly<Record<UserActionType | 'dismissed', true>> = {
+type ActualAction = Exclude<UserActionType, 'undo'> | 'dismissed';
+const ACTUAL_ACTIONS: Readonly<Record<ActualAction, true>> = {
   read: true,
   unread: true,
   star: true,
@@ -57,7 +59,7 @@ function isOwnKey<T extends object>(table: T, value: unknown): value is keyof T 
  */
 export function decisionActualAction(
   value: unknown,
-): { ok: true; action: UserActionType | 'dismissed' | null } | { ok: false } {
+): { ok: true; action: ActualAction | null } | { ok: false } {
   if (value === undefined || value === null) return { ok: true, action: null };
   return isOwnKey(ACTUAL_ACTIONS, value) ? { ok: true, action: value } : { ok: false };
 }

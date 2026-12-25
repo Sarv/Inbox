@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 
-import { getLogLevel, setLogLevel, setLogSink, SendQueue, UNSENDABLE_PART_MESSAGE } from '@sarvinbox/core';
+import { getLogLevel, setLogLevel, setLogSink, SendQueue, UNSENDABLE_PART_MESSAGE, type SendHooks } from '@sarvinbox/core';
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 // What breaks if this file fails (CASA 3.1.4, a compromised window):
@@ -82,7 +82,7 @@ vi.mock('../../../../electron/ipc/follow-up-handlers', () => ({ recordFollowUpFo
 
 import * as sample from '../../../../../../packages/core/src/test-support/file-signatures';
 import { captureLogs, type CapturedLogs } from '../../../../../../packages/core/src/test-support/log-capture';
-import { registerSmtpHandlers, SEND_ACCOUNT_UNAVAILABLE_MESSAGE, SEND_FAILED_MESSAGE, SEND_NOT_IN_OUTBOX_MESSAGE } from '../../../../electron/ipc/smtp-handlers';
+import { registerSmtpHandlers, SEND_ACCOUNT_UNAVAILABLE_MESSAGE, SEND_FAILED_MESSAGE, SEND_NOT_CONFIRMED_MESSAGE, SEND_NOT_IN_OUTBOX_MESSAGE } from '../../../../electron/ipc/smtp-handlers';
 import { NO_SENDING_ACCOUNT_MESSAGE, OUTBOX_ACCOUNT_REQUIRED_MESSAGE } from '../../../../electron/services/outbox-target';
 
 const DIR = mkdtempSync(join(tmpdir(), 'smtp-send-boundary-'));
@@ -192,7 +192,7 @@ describe('send channels refuse a part that names a file or a URL', () => {
 const PAYLOAD = { to: ['bob@example.org'], subject: 'Hi', body: 'hello' };
 
 /** A real SendQueue over an in-memory outbox; `send` is what SMTP answers. */
-function realQueue(send: () => Promise<unknown>, connected = true) {
+function realQueue(send: (payload: unknown, hooks: SendHooks) => Promise<unknown>, connected = true) {
   const rows = new Map<number, any>();
   let seq = 0;
   const storage = {
@@ -224,6 +224,16 @@ describe('smtp:commitSend says what became of the send', () => {
     expect(await call('smtp:commitSend', id, 'acct-1')).toEqual({ success: true, outcome: 'sent' });
   });
 
+  // Breaks (W1): the window shows "Sent" and nobody hears that one of the
+  // recipients was refused. The addresses are the user's own, not the reply's.
+  it('names the recipients the server refused', async () => {
+    const { queue, rows } = realQueue(async () => ({ success: true, messageId: '<m@x>', refused: ['bob@example.org'] }));
+    const { id } = await queue.enqueueHeld({ ...PAYLOAD, to: ['amy@example.org', 'bob@example.org'] } as any, 60_000);
+    h.queues.set('acct-1', queue);
+    expect(await call('smtp:commitSend', id, 'acct-1')).toEqual({ success: true, outcome: 'sent', refused: ['bob@example.org'] });
+    expect([...rows.values()]).toMatchObject([{ status: 'failed', payload: { queued: { onlyTo: ['bob@example.org'] } } }]);
+  });
+
   // Transient: offline, it is in the outbox and will go — success, not "sent".
   it('reports an offline commit as queued', async () => {
     const { queue } = realQueue(async () => ({ success: true }), false);
@@ -242,6 +252,20 @@ describe('smtp:commitSend says what became of the send', () => {
     expect(await call('smtp:commitSend', id, 'acct-1')).toEqual({ success: false, outcome: 'failed', failed: 1, error: SEND_FAILED_MESSAGE });
   });
 
+  // Breaks: "could not be sent" for a message the server has: the user writes it again, and
+  // the other side has both.
+  it('does not call a send failed that the server got and never confirmed', async () => {
+    const { queue, rows } = realQueue(async (_payload, hooks) => {
+      hooks.onHandedOver!();
+      return { success: false, maybeSent: true, transient: false, error: 'ECONNRESET SENTINEL' };
+    });
+    const { id } = await queue.enqueueHeld(PAYLOAD as any, 60_000);
+    h.queues.set('acct-1', queue);
+    expect(await call('smtp:commitSend', id, 'acct-1')).toEqual({ success: false, outcome: 'failed', failed: 1, error: SEND_NOT_CONFIRMED_MESSAGE });
+    expect(SEND_NOT_CONFIRMED_MESSAGE).toMatch(/may already have been sent/);
+    expect([...rows.values()]).toMatchObject([{ status: 'failed' }]);
+  });
+
   // A failure with no stored reason still reads as a failure, with a reason.
   it('gives a failed send a reason even when none was stored', async () => {
     const { queue } = realQueue(async () => ({ success: true }));
@@ -254,6 +278,18 @@ describe('smtp:commitSend says what became of the send', () => {
 
   // Breaks: THE regression — an id that names no send was answered
   // `{ success: true }`, and the window showed "Sent".
+  // Breaks (W8): the window cannot say which message was just sent, so a reply
+  // to it answers nothing.
+  it('says at once what the message is called', async () => {
+    const { queue } = realQueue(async () => ({ success: true }));
+    h.queues.set('acct-1', queue);
+    const answer = await call('smtp:sendWithUndo', mail({}), 60_000);
+    expect(answer).toMatchObject({ success: true, accountId: 'acct-1', messageId: expect.stringMatching(/^<[^<>@]+@[^<>@]+>$/) });
+    const { newOutboxMessageId } = await import('../../../../electron/ipc/smtp-handlers');
+    expect(newOutboxMessageId(mail({ from: 'Amy <amy@alias.example>' }) as any)).toMatch(/@alias\.example>$/);
+    expect(newOutboxMessageId(mail({}) as any)).toMatch(/@example\.org>$/); // the account's own address
+  });
+
   it('refuses an id that is in no outbox', async () => {
     const send = vi.fn(async () => ({ success: true }));
     h.queues.set('acct-1', realQueue(send).queue);

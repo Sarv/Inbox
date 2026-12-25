@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { failedAuthentication } from '../../../src/utils/failed-authentication';
+import { failedAuthentication, hasAuthenticationVerdict } from '../../../src/utils/failed-authentication';
 
 const verdict = (over: Record<string, string>): string =>
   JSON.stringify({ spf: 'unknown', dkim: 'unknown', dmarc: 'unknown', overall: 'none', ...over });
@@ -23,5 +23,18 @@ describe('failedAuthentication', () => {
   // has no verdict at all, and must keep naming its senders.
   it.each([null, undefined, '', 'not json', 'null', '7', verdict({})])('is false for no usable verdict (%j)', (stored) => {
     expect(failedAuthentication(stored)).toBe(false);
+  });
+});
+
+describe('hasAuthenticationVerdict', () => {
+  // If this breaks, mail the user received and deleted is restored into Sent.
+  it.each([{ spf: 'fail' }, { dkim: 'pass' }, { dmarc: 'none' }])('is true once a mail server recorded anything (%j)', (over) => {
+    expect(hasAuthenticationVerdict(verdict(over as Record<string, string>))).toBe(true);
+  });
+
+  // If this breaks, the user's own sent mail, which carries no such record,
+  // counts as received and is restored into the Inbox.
+  it.each([null, undefined, '', 'not json', 'null', '7', verdict({})])('is false for a check that found nothing (%j)', (stored) => {
+    expect(hasAuthenticationVerdict(stored)).toBe(false);
   });
 });

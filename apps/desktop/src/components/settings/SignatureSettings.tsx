@@ -1,8 +1,10 @@
+import { stripHtmlTags } from '@sarvinbox/core/html-text';
 import { Plus, Pencil, Trash2 } from 'lucide-react';
 import { useState } from 'react';
 
 import { useEmailStore } from '../../store/email-store';
 import { accountDisplayLabel } from '../../store/helpers';
+import { useConfirm } from '../ConfirmDialog';
 import { SignatureEditor } from '../SignatureEditor';
 import { Tooltip } from '../Tooltip';
 
@@ -61,16 +63,31 @@ export function SignatureSettings({ settings, updateSetting }: SignatureSettings
     if (name) setSignatures(signatures.map((s) => (s.id === id ? { ...s, name } : s)));
   };
 
-  const remove = (id: string) => {
+  const { confirm, confirmDialog } = useConfirm();
+  const remove = async ({ id, name, html }: EmailSignature) => {
+    // What was written or pasted is nowhere else; an empty one is no loss.
+    const written = stripHtmlTags(html).trim() !== '' || /<img/i.test(html);
+    if (written && !(await confirm({
+      title: 'Delete this signature?',
+      message: `“${name}” is removed from every account that uses it.`,
+      confirmLabel: 'Delete',
+    }))) return;
     const next = signatures.filter((s) => s.id !== id);
     setSignatures(next);
     if (settings.defaultSignatureNew === id) updateSetting('defaultSignatureNew', next[0]?.id || '');
     if (settings.defaultSignatureReply === id) updateSetting('defaultSignatureReply', next[0]?.id || '');
+    const inUse = Object.values(accountSignatures).some((entry) => entry.new === id || entry.reply === id);
+    if (inUse) {
+      updateSetting('accountSignatures', Object.fromEntries(Object.entries(accountSignatures).map(([accountId, entry]) => [
+        accountId, { new: entry.new === id ? undefined : entry.new, reply: entry.reply === id ? undefined : entry.reply },
+      ])));
+    }
     if (selectedId === id) setSelectedId(next[0]?.id || '');
   };
 
   return (
     <div className="pb-6">
+      {confirmDialog}
       <h3 className="text-sm font-semibold mb-4 text-muted-foreground uppercase tracking-wider">
         Signature
       </h3>
@@ -129,7 +146,7 @@ export function SignatureSettings({ settings, updateSetting }: SignatureSettings
                       </Tooltip>
                       <Tooltip content="Delete" delayMs={40}>
                         <button
-                          onClick={(e) => { e.stopPropagation(); remove(s.id); }}
+                          onClick={(e) => { e.stopPropagation(); void remove(s); }}
                           className="p-1 rounded text-muted-foreground opacity-0 group-hover:opacity-100 hover:text-destructive hover:bg-destructive/10"
                           aria-label="Delete signature"
                         >

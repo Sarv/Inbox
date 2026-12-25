@@ -1,3 +1,5 @@
+import { EventEmitter } from 'node:events';
+
 import { describe, expect, it, vi } from 'vitest';
 
 import { ImapFlowClient } from '../../../src/imap/imapflow-client';
@@ -131,13 +133,88 @@ describe('ImapFlowClient — mailbox anchoring', () => {
     await expect(client.fetchUidsSince(new Date('2026-09-01'), 'Interview')).rejects.toThrow(/returned no result/);
   });
 
-  it('keeps false SEARCH replies as legitimate empty results', async () => {
-    // ImapFlow uses false for a completed empty search, unlike undefined.
-    const { client } = makeClient({ path: 'Interview' }, {
+  // ImapFlow answers a REFUSED search with false, and one with no hits with [].
+  // Every test below breaks if "I could not list this mailbox" can pass for
+  // "this mailbox is empty": the reconcile then deletes the user's local mail.
+  it('lists the mailbox another way when SEARCH ALL is refused', async () => {
+    const { client, inner } = makeClient({ path: 'Interview', uidNext: 7000, exists: 2 }, {
       search: vi.fn(async () => false),
+      fetchAll: vi.fn(async (range: string) => (range.startsWith('1:') ? [{ uid: 4 }] : range.startsWith('6001:') ? [{ uid: 6500 }] : [])),
     });
-    await expect(client.fetchAllUIDs('Interview')).resolves.toEqual([]);
-    await expect(client.fetchUidsSince(new Date('2026-09-01'), 'Interview')).resolves.toEqual([]);
+    await expect(client.fetchAllUIDs('Interview')).resolves.toEqual([4, 6500]);
+    expect(inner.fetchAll.mock.calls.map(([range]) => range)).toEqual(['1:3000', '3001:6000', '6001:6999']);
+  });
+
+  it('throws when the fallback is refused, or lists nothing either', async () => {
+    const mailbox = { path: 'Interview', uidNext: 10, exists: 2 };
+    const search = vi.fn(async () => false);
+    const refused = makeClient(mailbox, { search, fetchAll: vi.fn(async () => false) });
+    await expect(refused.client.fetchAllUIDs('Interview')).rejects.toMatchObject({ code: 'FETCH_UIDS_ERROR' });
+    const failed = makeClient(mailbox, { search, fetchAll: vi.fn(async () => { throw new Error('NO') }) });
+    await expect(failed.client.fetchAllUIDs('Interview')).rejects.toThrow();
+    // One refused chunk among good ones: a partial set reads as deletions.
+    const partial = makeClient({ ...mailbox, uidNext: 7000 }, { search, fetchAll: vi.fn(async (range: string) => (range.startsWith('3001') ? false : [{ uid: 4 }])) });
+    await expect(partial.client.fetchAllUIDs('Interview')).rejects.toMatchObject({ code: 'FETCH_UIDS_ERROR' });
+    const nothing = makeClient(mailbox, { search, fetchAll: vi.fn(async () => []) });
+    await expect(nothing.client.fetchAllUIDs('Interview')).rejects.toThrow(/listed no messages/);
+  });
+
+  // A dropped connection also answers false: asking again on it is pointless,
+  // and the caller has to hear that the connection is what failed.
+  it('throws at once when the connection went away during SEARCH ALL', async () => {
+    const { client, inner } = makeClient({ path: 'Interview', uidNext: 10, exists: 2 });
+    inner.search.mockImplementation(async () => { inner.usable = false; return false as never; });
+    await expect(client.fetchAllUIDs('Interview')).rejects.toThrow();
+    expect(inner.fetchAll).not.toHaveBeenCalled();
+  });
+
+  it('believes an empty answer only when the mailbox itself reports 0 messages', async () => {
+    const search = vi.fn(async () => []);
+    const fetchAll = vi.fn(async () => []);
+    const empty = makeClient({ path: 'Interview', uidNext: 10, exists: 0 }, { search, fetchAll });
+    await expect(empty.client.fetchAllUIDs('Interview')).resolves.toEqual([]);
+    expect(fetchAll).not.toHaveBeenCalled();
+    // A refused search over an empty mailbox: the fallback's "none" is true too.
+    const refused = makeClient({ path: 'Interview', uidNext: 1, exists: 0 }, { search: vi.fn(async () => false), fetchAll });
+    await expect(refused.client.fetchAllUIDs('Interview')).resolves.toEqual([]);
+    const full = makeClient({ path: 'Interview', uidNext: 10, exists: 5 }, { search, fetchAll });
+    await expect(full.client.fetchAllUIDs('Interview')).rejects.toThrow(/listed no messages/);
+    // No EXISTS from the server is no proof of an empty mailbox either.
+    const unknown = makeClient({ path: 'Interview' }, { search, fetchAll });
+    await expect(unknown.client.fetchAllUIDs('Interview')).rejects.toThrow(/listed no messages/);
+  });
+
+  // The fallback with no known upper bound is one more place the mailbox can
+  // move under the answer.
+  it('anchors the unbounded fallback to the mailbox it was asked for', async () => {
+    const mailbox: FakeMailbox = { path: 'Interview', exists: 2 };
+    const { client } = makeClient(mailbox, {
+      search: vi.fn(async () => false),
+      fetchAll: vi.fn(async () => { mailbox.path = 'INBOX'; return [{ uid: 99 }]; }),
+    });
+    await expect(client.fetchAllUIDs('Interview')).rejects.toThrow(/Mailbox mismatch/);
+  });
+
+  it('throws for a refused windowed SEARCH, and accepts a window with no mail in it', async () => {
+    const since = new Date('2026-09-01');
+    const refused = makeClient({ path: 'Interview', exists: 5 }, { search: vi.fn(async () => false) });
+    await expect(refused.client.fetchUidsSince(since, 'Interview')).rejects.toMatchObject({ code: 'FETCH_UIDS_SINCE_ERROR' });
+    const quiet = makeClient({ path: 'Interview', exists: 5 }, { search: vi.fn(async () => []) });
+    await expect(quiet.client.fetchUidsSince(since, 'Interview')).resolves.toEqual([]);
+  });
+
+  // "Not in Sent yet" from this map uploads a second copy of a sent message.
+  it('throws instead of an empty Message-ID map for a mailbox that has messages', async () => {
+    const full = makeClient({ path: 'Sent', exists: 5 }, { fetchAll: vi.fn(async () => []) });
+    await expect(full.client.fetchMessageIdToUidMap('Sent')).rejects.toThrow(/listed no messages/);
+    const refused = makeClient({ path: 'Sent', exists: 5 }, { fetchAll: vi.fn(async () => undefined) });
+    await expect(refused.client.fetchMessageIdToUidMap('Sent', { recent: 3 })).rejects.toMatchObject({ code: 'FETCH_UIDS_ERROR' });
+    const empty = makeClient({ path: 'Sent', exists: 0 }, { fetchAll: vi.fn(async () => []) });
+    await expect(empty.client.fetchMessageIdToUidMap('Sent')).resolves.toEqual(new Map());
+    const found = makeClient({ path: 'Sent', exists: 1 }, { fetchAll: vi.fn(async () => [{ uid: 3, envelope: { messageId: '<A@x>' } }, { uid: 0 }]) });
+    await expect(found.client.fetchMessageIdToUidMap('Sent')).resolves.toEqual(new Map([['a@x', 3]]));
+    // The listing that decides whether mail is gone from the server: the same rule.
+    await expect(full.client.fetchMessageIdToUidsMap('Sent')).rejects.toThrow(/listed no messages/);
   });
 
   it('rejects a STATUS command without mailbox data', async () => {
@@ -153,5 +230,32 @@ describe('ImapFlowClient — mailbox anchoring', () => {
     // UID at or above its own UIDNEXT.
     const { client } = makeClient({ path: 'Interview', uidNext: 986, exists: 917 });
     expect(client.getCurrentMailboxState()).toMatchObject({ path: 'Interview', uidNext: 986, exists: 917 });
+  });
+});
+
+describe('ImapFlowClient — what the watch hears of other folders', () => {
+  /** The watching connection of an account without a pool: it does the other jobs, too. */
+  async function watchInbox() {
+    const server = new EventEmitter();
+    const { client } = makeClient({ path: 'INBOX' }, { on: server.on.bind(server) });
+    (client as unknown as { capabilities: string[] }).capabilities = ['IDLE', 'QRESYNC'];
+    const heard: unknown[] = [];
+    await client.startIdle((event) => heard.push(event));
+    return { server, heard };
+  }
+
+  // Breaks: a mail deleted in the Inbox on the phone stays in the list until the next sync.
+  it('says which mail of the watched folder is gone', async () => {
+    const { server, heard } = await watchInbox();
+    server.emit('expunge', { path: 'INBOX', uid: 7, vanished: true });
+    expect(heard).toEqual([{ type: 'expunge', seqNo: undefined, uid: 7 }]);
+  });
+
+  // Breaks: a draft thrown away, or mail deleted from a folder, takes the Inbox mail
+  // that happens to have the same UID out of the list, on a server with QRESYNC.
+  it('does not take the UID of a mail gone from another folder for one of its own', async () => {
+    const { server, heard } = await watchInbox();
+    server.emit('expunge', { path: 'Drafts', uid: 7, vanished: true });
+    expect(heard).toEqual([{ type: 'expunge', seqNo: undefined, uid: undefined }]);
   });
 });

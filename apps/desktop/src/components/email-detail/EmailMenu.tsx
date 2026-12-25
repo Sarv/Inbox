@@ -9,7 +9,6 @@ import {
   Printer,
   Download,
   AlertOctagon,
-  ShieldAlert,
   Filter,
   Languages,
   Code,
@@ -58,8 +57,12 @@ export interface EmailMenuHandlers {
   onDetectSignature: () => void;
 }
 
+/** Other words for an item whose plain name would not say what it reaches here. */
+export type EmailMenuLabels = Partial<Record<'Delete' | 'Archive' | 'Mark as unread' | 'Report spam', string>>;
+
 export interface EmailMenuProps extends EmailMenuHandlers {
   email: any;
+  labels?: EmailMenuLabels;
   className?: string;
 }
 
@@ -72,8 +75,6 @@ export interface MenuItem {
   icon: LucideIcon;
   onSelect: () => void;
 }
-
-const NOTHING = () => {};
 
 /**
  * The message's items, in their sections. One table, so the three-dot menu and
@@ -96,9 +97,8 @@ const EMAIL_MENU_SECTIONS: readonly (readonly {
   ],
   [
     { label: 'Report spam', Icon: AlertOctagon, pick: (h) => h.onReportSpam },
-    // Not wired to anything yet — it has never been. Kept where it was so this
-    // split changes no behaviour; it closes the menu and does nothing else.
-    { label: 'Report phishing', Icon: ShieldAlert, pick: () => NOTHING },
+    // No "Report phishing": there is nowhere to send such a report, and an item
+    // that does nothing tells the reader they have reported a fraud.
   ],
   [
     { label: 'Filter messages like this', Icon: Filter, pick: (h) => h.onFilterLikeThis },
@@ -128,6 +128,7 @@ function Separator() {
 
 export interface EmailMenuPopoverProps extends EmailMenuHandlers {
   anchor: MenuAnchor;
+  labels?: EmailMenuLabels;
   /** Every way the menu closes ends here: a choice, a click away, Escape,
    *  a scroll or a resize. */
   onClose: () => void;
@@ -163,6 +164,7 @@ export function EmailMenuPopover({
   insideRefs = [],
   returnFocusTo,
   label = 'More actions',
+  labels = {},
   id,
   ...handlers
 }: EmailMenuPopoverProps) {
@@ -276,7 +278,7 @@ export function EmailMenuPopover({
       role="menu"
       aria-label={label}
       onKeyDown={onMenuKeyDown}
-      className="fixed w-56 bg-popover border border-border rounded-lg shadow-lg z-[100] py-1 overflow-y-auto"
+      className="fixed w-72 bg-popover border border-border rounded-lg shadow-lg z-[100] py-1 overflow-y-auto"
       style={placement}
     >
       {leadingItems.length > 0 && (
@@ -290,7 +292,7 @@ export function EmailMenuPopover({
               onClick={() => choose(onSelect)}
               className={ITEM_CLASS}
             >
-              <Icon className="h-4 w-4 text-muted-foreground" />
+              <Icon className="h-4 w-4 flex-shrink-0 text-muted-foreground" />
               {itemLabel}
             </button>
           ))}
@@ -309,8 +311,8 @@ export function EmailMenuPopover({
               onClick={() => choose(pick(handlers))}
               className={ITEM_CLASS}
             >
-              <Icon className="h-4 w-4 text-muted-foreground" />
-              {itemLabel}
+              <Icon className="h-4 w-4 flex-shrink-0 text-muted-foreground" />
+              {labels[itemLabel as keyof EmailMenuLabels] ?? itemLabel}
             </button>
           ))}
         </Fragment>

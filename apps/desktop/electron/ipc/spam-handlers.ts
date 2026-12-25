@@ -18,19 +18,20 @@
  * never the caught error's text; that unavailable-account refusal keeps its
  * own sentence and code.
  */
-import { SUSPICIOUS_THRESHOLD, accountLogLabel, type SpamUserVerdict } from '@sarvinbox/core';
+import { SUSPICIOUS_THRESHOLD, accountLogLabel, classifyFolder, hasTag, type SpamUserVerdict } from '@sarvinbox/core';
 import { ipcMain } from 'electron';
 
 import { requireNamedOrActiveStorage, resolveNamedOrActiveAccountTarget } from '../services/account-target';
+import { readOwnAddresses } from '../services/accounts-registry';
 import { reportSenderVerdict } from '../services/reputation-service';
 import { getSpamReputationState, kickSpamReputation } from '../services/spam-reputation-service';
 import { applyUserSpamVerdict, trustSender, type VerdictDeps } from '../services/spam-verdict-actions';
 import { ipcFailure } from '../utils/ipc-failure';
 
-/** What a verdict needs, from an account's storage and engine: the server queue and the report hook with it. */
+/** What a verdict needs, from an account's storage and engine: the server queue, the user's own addresses and the report hook. */
 export function verdictDepsOf(storage: VerdictDeps['storage'], syncEngine: unknown): VerdictDeps {
   const queue = (syncEngine as { operationQueue?: VerdictDeps['queue'] } | null)?.operationQueue ?? null;
-  return { storage, queue, report: (r) => reportSenderVerdict(r) };
+  return { storage, queue, ownAddresses: readOwnAddresses, report: (r) => reportSenderVerdict(r) };
 }
 
 /** What a verdict needs for one account: its storage, its server queue, the report hook. */
@@ -51,7 +52,14 @@ export function registerSpamHandlers(): void {
   ipcMain.handle('spam:listJudged', async (_event, limit?: number, accountId?: string) => {
     try {
       const { storage } = await resolveNamedOrActiveAccountTarget(accountId);
-      return { success: true, data: storage.getSpamJudgedEmails(typeof limit === 'number' ? limit : 200, SUSPICIOUS_THRESHOLD) };
+      const folders = await storage.getFolders();
+      const pathsOf = (kind: 'spam' | 'inbox') => folders.filter((f) => classifyFolder(f) === kind).map((f) => f.path);
+      const [spam, inbox] = [new Set(pathsOf('spam')), pathsOf('inbox')];
+      const judged = storage.getSpamJudgedEmails(typeof limit === 'number' ? limit : 200, SUSPICIOUS_THRESHOLD);
+      // The Inbox by its tag: in Gmail such mail can be filed under All Mail.
+      const placeOf = (row: { folderPath: string; tags: string }) =>
+        spam.has(row.folderPath) ? 'spam' : inbox.some((path) => row.folderPath === path || hasTag(row.tags, path)) ? 'inbox' : 'elsewhere';
+      return { success: true, data: judged.map((row) => ({ ...row, place: placeOf(row) })) };
     } catch (error) {
       return ipcFailure('spam:listJudged', error, 'Could not load the emails the spam filter checked.');
     }
@@ -63,7 +71,7 @@ export function registerSpamHandlers(): void {
       if (verdict !== 'spam' && verdict !== 'ham') return { success: false, error: 'verdict must be spam or ham' };
       const deps = await verdictDepsFor(accountId);
       const outcome = await applyUserSpamVerdict(deps, emailId, verdict);
-      return outcome.success ? { success: true, data: { moved: outcome.moved } } : { success: false, error: outcome.error };
+      return outcome.success ? { success: true, data: { moved: outcome.moved, tags: outcome.tags } } : { success: false, error: outcome.error };
     } catch (error) {
       return ipcFailure(`spam:setUserVerdict ${accountLogLabel(accountId, '(active)')}`, error, 'Could not save your spam verdict for this email.');
     }

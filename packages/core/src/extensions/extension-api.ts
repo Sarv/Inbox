@@ -12,7 +12,7 @@
  * those methods to reach the class — so the alias is deliberate here. */
 
 import { EventBus } from '../pipeline/event-bus';
-import type { PipelineEvent, EventHandler, Unsubscribe, WorkflowResult } from '../pipeline/types';
+import type { EmailSentCopyEvent, PipelineEvent, EventHandler, Unsubscribe, WorkflowResult } from '../pipeline/types';
 import type { EmailRecord } from '../types/models';
 import { logger } from '../utils/logger';
 import { UserFacingError } from '../utils/user-facing-error';
@@ -75,34 +75,34 @@ const NETWORK_METHODS = new Set(['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE'
 /** Accept only the shape the type promises: this arrives from extension code unchecked. */
 function networkRequestFrom(options: unknown): ExtensionNetworkRequest {
   if (options === undefined || options === null) return {};
-  if (typeof options !== 'object') throw new Error('network.fetch: options must be an object');
+  if (typeof options !== 'object') throw new UserFacingError('network.fetch: options must be an object');
   const { method, headers, body, timeoutMs } = options as Record<string, unknown>;
   const request: ExtensionNetworkRequest = {};
   if (method !== undefined) {
     if (typeof method !== 'string' || !NETWORK_METHODS.has(method)) {
-      throw new Error(`network.fetch: unsupported method ${String(method)}`);
+      throw new UserFacingError(`network.fetch: unsupported method ${String(method)}`);
     }
     request.method = method as ExtensionNetworkRequest['method'];
   }
   if (headers !== undefined) {
     if (!headers || typeof headers !== 'object' || Array.isArray(headers)) {
-      throw new Error('network.fetch: headers must be an object of strings');
+      throw new UserFacingError('network.fetch: headers must be an object of strings');
     }
     const entries = Object.entries(headers as Record<string, unknown>);
     if (entries.some(([, value]) => typeof value !== 'string')) {
-      throw new Error('network.fetch: headers must be an object of strings');
+      throw new UserFacingError('network.fetch: headers must be an object of strings');
     }
     request.headers = Object.fromEntries(entries) as Record<string, string>;
   }
   if (body !== undefined) {
     if (typeof body !== 'string' && !(body instanceof Uint8Array)) {
-      throw new Error('network.fetch: body must be a string or a Uint8Array');
+      throw new UserFacingError('network.fetch: body must be a string or a Uint8Array');
     }
     request.body = body;
   }
   if (timeoutMs !== undefined) {
     if (typeof timeoutMs !== 'number' || !Number.isFinite(timeoutMs) || timeoutMs <= 0) {
-      throw new Error('network.fetch: timeoutMs must be a positive number');
+      throw new UserFacingError('network.fetch: timeoutMs must be a positive number');
     }
     request.timeoutMs = timeoutMs;
   }
@@ -460,14 +460,22 @@ export class ExtensionContextImpl implements ExtensionContext {
   private createEventBus(): ExtensionEventBus {
     const eventBus = this.options.eventBus;
     const context = this;
+    // Sent mail that came in with the history or was written here at the send has
+    // an event of its own, which only extensions hear: to them it is synced mail.
+    const listen = <T extends PipelineEvent>(eventType: T['type'], handler: EventHandler<T>): Unsubscribe => {
+      const off = eventBus.on(eventType, handler);
+      if (eventType !== 'email:synced') return off;
+      const offSentCopies = eventBus.on<EmailSentCopyEvent>('email:sent-copy', (event) =>
+        handler({ ...event, type: 'email:synced', isNew: true } as PipelineEvent as T));
+      return () => { off(); offSentCopies(); };
+    };
 
     return {
       on<T extends PipelineEvent>(eventType: T['type'], handler: EventHandler<T>): Unsubscribe {
         // The bus says what is happening in the mailbox, and `email:synced` carries
         // the whole message. Without this, `email:read` means nothing.
         context.requirePermission('email:read', `events.on(${String(eventType)})`);
-        const off = eventBus.on(eventType, handler);
-        return context.trackSubscription(off);
+        return context.trackSubscription(listen(eventType, handler));
       },
 
       once<T extends PipelineEvent>(eventType: T['type'], handler: EventHandler<T>): void {
@@ -477,11 +485,10 @@ export class ExtensionContextImpl implements ExtensionContext {
         // extension's lifetime (mirrors on() above). Forgotten once it has fired, or
         // an extension re-arming one for days would grow this list without end.
         let tracked: Unsubscribe = () => undefined;
-        const off = eventBus.once(eventType, ((event: T) => {
+        tracked = context.trackSubscription(listen<T>(eventType, (event) => {
           tracked();
           return handler(event);
-        }) as EventHandler<T>);
-        tracked = context.trackSubscription(off);
+        }));
       },
     };
   }
@@ -584,17 +591,17 @@ export class ExtensionContextImpl implements ExtensionContext {
         // Settings are held in main and rewritten whole on every change, so they stay
         // small. Bulk data belongs in `context.storage`.
         if (typeof key !== 'string' || key.length > SETTING_MAX_KEY_LENGTH) {
-          throw new Error(`settings.update: a key may be at most ${SETTING_MAX_KEY_LENGTH} characters`);
+          throw new UserFacingError(`settings.update: a key may be at most ${SETTING_MAX_KEY_LENGTH} characters`);
         }
         // Measured before stringifying, because stringifying is the danger: see MAX_MESSAGE_BYTES.
         if (
           messageBytes(value) > MAX_MESSAGE_BYTES ||
           (JSON.stringify(value) ?? '').length > SETTING_MAX_VALUE_LENGTH
         ) {
-          throw new Error(`settings.update: a value may be at most ${SETTING_MAX_VALUE_LENGTH} characters`);
+          throw new UserFacingError(`settings.update: a value may be at most ${SETTING_MAX_VALUE_LENGTH} characters`);
         }
         if (!backend.has(extensionId, key) && (backend.keys?.(extensionId).length ?? 0) >= SETTING_MAX_KEYS) {
-          throw new Error(`settings.update: an extension may have at most ${SETTING_MAX_KEYS} settings`);
+          throw new UserFacingError(`settings.update: an extension may have at most ${SETTING_MAX_KEYS} settings`);
         }
         return backend.update(extensionId, key, value);
       },
@@ -621,8 +628,8 @@ export class ExtensionContextImpl implements ExtensionContext {
    */
   async fetchForExtension(url: unknown, options: unknown): Promise<ExtensionNetworkResult> {
     this.requirePermission('network:fetch', 'network.fetch');
-    if (!this.options.networkBackend) throw new Error('Network access is not available here');
-    if (typeof url !== 'string' || !url) throw new Error('network.fetch: a URL is required');
+    if (!this.options.networkBackend) throw new UserFacingError('Network access is not available here');
+    if (typeof url !== 'string' || !url) throw new UserFacingError('network.fetch: a URL is required');
     return this.options.networkBackend.fetch(this.manifest.id, url, networkRequestFrom(options));
   }
 

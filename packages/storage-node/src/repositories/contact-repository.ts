@@ -9,11 +9,15 @@ import {
   type PaginationOptions,
   type EmailRecord,
   type ContactEnrichmentReview,
-  contactNameForAddress,
+  claimsOwnCompany,
+  companyDomainsOf,
   failedAuthentication,
+  foldText,
   isRoleAddress,
-  parseAddressList,
-  PUBLIC_DOMAINS,
+  normalizePhoneToE164,
+  withoutForeignFacts,
+  yieldToEventLoop,
+  isPublicMailDomain,
   CONTACT_ENRICHMENT_REVIEW_VERSION,
   isIncompleteContactProfile,
 } from '@sarvinbox/core';
@@ -23,6 +27,12 @@ import type { SenderStats, SignaturePattern } from '../sqlite-storage';
 
 import { hasBodyClause } from './agent-eligibility';
 import { BaseRepository, type DatabaseAccessor } from './base-repository';
+import { SQL_LISTED_CONTACT } from './contact-classification';
+import {
+  findBetterNames, isAddressOfName, isSameFullName, nameFromSender, type NamedContact, type NameInMail, type NameRepair,
+} from './contact-names';
+import { withFoldText } from './fold-function';
+import { isExcludedContactAddress, peopleInMail, type MailDirection } from './mail-people';
 
 /*
  * The contact directory is SHARED across accounts and reached through the
@@ -38,6 +48,7 @@ import { BaseRepository, type DatabaseAccessor } from './base-repository';
  */
 const CONTACTS = SHARED('contacts');
 const CONTACT_ACCOUNTS = SHARED('contact_accounts');
+const CONTACT_SPAM_ONLY = SHARED('contact_spam_only');
 const ENRICHMENT_HISTORY = SHARED('contact_enrichment_history');
 const REVIEW_VERSION = `COALESCE(json_extract(CASE WHEN json_valid(c.metadata) THEN c.metadata ELSE '{}' END, '$.contactEnrichmentReview.version'), 0)`;
 const REVIEW_FINGERPRINT = `json_extract(CASE WHEN json_valid(c.metadata) THEN c.metadata ELSE '{}' END, '$.contactEnrichmentReview.signatureFingerprint')`;
@@ -47,6 +58,39 @@ const INCOMPLETE_PROFILE = `(${profileField('fullName')} = '' OR ${profileField(
 
 /** Provenance account id used when a storage was opened with no account. */
 const UNKNOWN_ACCOUNT = 'unknown-account';
+
+/** Words of a contact search that are used; nobody types more, a pasted text can. */
+const MAX_SEARCH_WORDS = 20;
+
+/** One fact out of the profile, or '' when there is none or the profile is damaged. */
+const profileText = (fact: keyof ContactEnrichment): string =>
+  `COALESCE(json_extract(CASE WHEN json_valid(enrichment) THEN enrichment END, '$.${fact}'), '')`;
+/** Fields side by side, a line each, so no word can match across two of them. */
+const linesOf = (...fields: string[]): string => `(${fields.join(' || char(10) || ')})`;
+const PHONE_FIELDS = ["COALESCE(phone, '')", profileText('personalPhone'), profileText('companyPhone')];
+
+/** What a contact is known by. */
+const NAME_TEXT = linesOf('email', "COALESCE(name, '')", "COALESCE(display_name, '')");
+/** Everything the contact list shows of a contact, which is what its search promises to look at. */
+const SEARCHED_TEXT = linesOf(
+  'email', "COALESCE(name, '')", "COALESCE(display_name, '')",
+  "COALESCE(organization, '')", profileText('companyName'), "COALESCE(title, '')", profileText('designation'), ...PHONE_FIELDS,
+);
+/** The phone numbers without the punctuation they are written with. */
+const SEARCHED_DIGITS = [' ', '-', '(', ')', '.'].reduce((sql, mark) => `REPLACE(${sql}, '${mark}', '')`, linesOf(...PHONE_FIELDS));
+
+/** Profile facts that identify one person, so two people never share a value. */
+const PERSONAL_FACTS = ['fullName', 'linkedinUrl', 'twitterUrl', 'githubUrl', 'personalEmail'] as const;
+
+/** The facts a contact can have from a signature in their mail. */
+export const SIGNATURE_FACTS = [
+  'fullName', 'designation', 'department', 'companyName', 'companyAddress', 'companyWebsite', 'linkedinUrl', 'twitterUrl', 'githubUrl',
+  'personalEmail', 'companyPhone', 'personalPhone', 'whatsappNumber',
+] as const;
+export type SignatureFacts = Partial<Record<(typeof SIGNATURE_FACTS)[number], string | null>>;
+
+/** One number however it was written, as phone mining keys it. */
+const phoneKey = (phone: string | null | undefined): string => (phone ? normalizePhoneToE164(phone) || phone.replace(/\D/g, '') : '');
 
 /** A storage opened with no account registry behind it (tests, tools) owns no address. */
 const NO_ADDRESSES: ReadonlySet<string> = new Set();
@@ -78,6 +122,19 @@ export const CONTACT_UPDATE_FIELDS: ReadonlySet<string> = new Set<keyof ContactR
   'enrichedThroughEmailAt', 'enrichmentSource',
   'updatedAt',
 ]);
+
+/** What one mailbox holds for one address, each message counted once. */
+export interface MailCounts {
+  sent: number;
+  received: number;
+  firstSeen: number;
+  lastSeen: number;
+  /** The first name the mail gives the address; only a new or nameless contact takes it. */
+  name: string | null;
+}
+
+/** Contacts written per transaction by {@link ContactRepository.writeMailCounts}. */
+const COUNT_WRITE_CHUNK = 200;
 
 /** Best-effort platform label for a social URL (for the otherSocials blob). */
 function socialPlatformOf(url: string): string {
@@ -129,7 +186,7 @@ export const SQL_ENRICHMENT_CANDIDATES = `
         MAX(e.date) AS newest_email_at
       FROM ${CONTACTS} c
       INNER JOIN emails e ON LOWER(e.from_address) = LOWER(c.email)
-      WHERE c.kind = 'individual'
+      WHERE c.kind = 'individual' AND ${SQL_LISTED_CONTACT}
       GROUP BY c.id
       HAVING
         c.enriched_through_email_at IS NULL
@@ -244,6 +301,18 @@ export class ContactRepository extends BaseRepository {
   }
 
   /**
+   * The user's own company domains, or null when their accounts cannot be read:
+   * then no employer is taken from mail, because it might be the user's own.
+   */
+  private ownCompanyDomains(): string[] | null {
+    try {
+      return companyDomainsOf(this.ownAddresses());
+    } catch {
+      return null; // the registry's reader reports it: see own-contact-names.ts
+    }
+  }
+
+  /**
    * Record what THIS mailbox contributed to a directory row.
    *
    * The directory holds the union; this holds the parts. Without it the union
@@ -280,6 +349,15 @@ export class ContactRepository extends BaseRepository {
       delta.sentCount,
       delta.receivedCount,
     );
+    if (delta.sentCount + delta.receivedCount > 0) this.noteSpamOnlySync(email, false);
+  }
+
+  /** Whether this mailbox has only mail in Spam from an address. See `contact_spam_only`. */
+  noteSpamOnlySync(email: string, spamOnly: boolean): void {
+    this.db.prepare(spamOnly
+      ? `INSERT OR IGNORE INTO ${CONTACT_SPAM_ONLY} (email, account_id) VALUES (?, ?)`
+      : `DELETE FROM ${CONTACT_SPAM_ONLY} WHERE email = ? AND account_id = ?`,
+    ).run(this.normalizeEmailKey(email), this.accountKey());
   }
 
   // ========== Contact Operations ==========
@@ -468,7 +546,7 @@ export class ContactRepository extends BaseRepository {
     );
     const now = this.now();
 
-    const { where, params: filterParams } = this.buildListWhere(options);
+    const { where, params: filterParams, nameMatch } = this.buildListWhere(options);
 
     let sql: string;
     const params: any[] = [];
@@ -482,20 +560,25 @@ export class ContactRepository extends BaseRepository {
       params.push(now);
       sql += where;
       params.push(...filterParams);
-      sql += ` ORDER BY relevance_score ${sortDirection}`;
+      // Somebody found by their name or address stands before the people who
+      // merely work at a company of that name.
+      if (nameMatch) params.push(...nameMatch.params);
+      sql += ` ORDER BY ${nameMatch ? `CASE WHEN ${nameMatch.sql} THEN 0 ELSE 1 END, ` : ''}relevance_score ${sortDirection}, email`;
     } else {
       sql = `SELECT * FROM ${CONTACTS}`;
       sql += where;
       params.push(...filterParams);
-      // By the name on screen: the one the user typed, else the one from mail.
-      const sortKey = sortColumn === 'name' ? "COALESCE(NULLIF(display_name, ''), name)" : sortColumn;
-      sql += ` ORDER BY ${sortKey} ${sortDirection}`;
+      // By the name on screen: the one the user typed, else the one from mail, else the
+      // address; whatever its case and accents ("Łukasz" stands at L). The address second,
+      // so that contacts alike in the first key do not change places between two pages.
+      const sortKey = sortColumn === 'name' ? "fold_text(COALESCE(NULLIF(display_name, ''), NULLIF(name, ''), email))" : sortColumn;
+      sql += ` ORDER BY ${sortKey} ${sortDirection}, email`;
     }
 
     sql += ' LIMIT ? OFFSET ?';
     params.push(options.limit, options.offset);
 
-    const rows = this.db.prepare(sql).all(...params) as any[];
+    const rows = withFoldText(this.db).prepare(sql).all(...params) as any[];
     return rows.map(row => this.rowToContactRecord(row));
   }
 
@@ -505,37 +588,53 @@ export class ContactRepository extends BaseRepository {
   async getCount(search?: string, contactType?: string): Promise<number> {
     const { where, params } = this.buildListWhere({ search, contactType });
     const sql = `SELECT COUNT(*) as count FROM ${CONTACTS}` + where;
-    const row = this.db.prepare(sql).get(...params) as any;
+    const row = withFoldText(this.db).prepare(sql).get(...params) as any;
     return row.count;
   }
 
   /**
    * Compose WHERE clause + params for list/count queries. Shared so the
    * two queries can't drift on filter semantics.
+   *
+   * Every word typed must match one of the things the list shows of a contact,
+   * in any order, whatever its case and accents ({@link withFoldText}).
+   * `nameMatch` is the same search over the name and address only.
    */
-  private buildListWhere(opts: { search?: string; contactType?: string }): { where: string; params: any[] } {
-    const clauses: string[] = [];
+  private buildListWhere(opts: { search?: string; contactType?: string }): {
+    where: string; params: any[]; nameMatch?: { sql: string; params: string[] };
+  } {
+    const clauses: string[] = [SQL_LISTED_CONTACT];
     const params: any[] = [];
-
-    if (opts.search) {
-      clauses.push('(email LIKE ? OR name LIKE ? OR display_name LIKE ?)');
-      const term = `%${opts.search}%`;
-      params.push(term, term, term);
+    const words = [...new Set(foldText(opts.search ?? '').trim().split(/\s+/).filter(Boolean))].slice(0, MAX_SEARCH_WORDS);
+    for (const word of words) {
+      // "+91-98765" is found however the stored number is punctuated.
+      const digits = /^[+\d().-]+$/.test(word) ? word.replace(/\D/g, '') : '';
+      clauses.push(digits.length >= 3
+        ? `(instr(fold_text(${SEARCHED_TEXT}), ?) > 0 OR ${SEARCHED_DIGITS} LIKE ?)`
+        : `instr(fold_text(${SEARCHED_TEXT}), ?) > 0`);
+      params.push(word);
+      if (digits.length >= 3) params.push(`%${digits}%`);
     }
 
     if (opts.contactType) {
       if (opts.contactType === 'unknown') {
         // Include NULLs so fresh/unclassified contacts show up when the
         // user picks "Unknown" from the filter.
-        clauses.push("(contact_type = 'unknown' OR contact_type IS NULL)");
+        clauses.push("COALESCE(NULLIF(contact_type, ''), 'unknown') = 'unknown'");
       } else {
         clauses.push('contact_type = ?');
         params.push(opts.contactType);
       }
     }
 
-    const where = clauses.length > 0 ? ' WHERE ' + clauses.join(' AND ') : '';
-    return { where, params };
+    return {
+      where: ` WHERE ${clauses.join(' AND ')}`,
+      params,
+      nameMatch: words.length === 0 ? undefined : {
+        sql: words.map(() => `instr(fold_text(${NAME_TEXT}), ?) > 0`).join(' AND '),
+        params: words,
+      },
+    };
   }
 
   /**
@@ -584,6 +683,7 @@ export class ContactRepository extends BaseRepository {
     this.db.transaction(() => {
       this.db.prepare(`DELETE FROM ${CONTACTS} WHERE id = ?`).run(id);
       this.db.prepare(`DELETE FROM ${CONTACT_ACCOUNTS} WHERE email = ?`).run(row.email);
+      this.db.prepare(`DELETE FROM ${CONTACT_SPAM_ONLY} WHERE email = ?`).run(row.email);
     })();
   }
 
@@ -591,66 +691,201 @@ export class ContactRepository extends BaseRepository {
    * Check if email should be excluded from contacts
    */
   isExcludedEmail(email: string): boolean {
-    const lowered = this.normalizeEmailKey(email);
-    // Only exclude truly non-deliverable system addresses
-    const excludePatterns = ['mailer-daemon', 'postmaster'];
-    return !lowered.includes('@') || excludePatterns.some(pattern => lowered.includes(pattern));
+    return isExcludedContactAddress(email);
+  }
+
+  /**
+   * Mail in Spam from this address was stored. A contact with other mail stays
+   * as it is; one without any is known from Spam only.
+   */
+  noteSpamSenderSync(address: string | null | undefined): void {
+    const contact = address ? this.getByEmailSync(address) : null;
+    if (contact && !contact.sentCount && !contact.receivedCount) this.noteSpamOnlySync(contact.email, true);
   }
 
   /**
    * Extract contacts from email
    */
-  async extractFromEmail(email: EmailRecord, direction: 'sent' | 'received'): Promise<void> {
+  async extractFromEmail(email: EmailRecord, direction: MailDirection): Promise<void> {
     this.extractFromEmailSync(email, direction);
   }
 
   /**
    * Synchronous core of {@link extractFromEmail} — callable inside a
    * transaction so a whole batch's contact extraction commits once.
+   *
+   * ADDS one message to everyone it counts for (see peopleInMail), so it is for
+   * mail counted for the first time. To count mail again, use the absolute
+   * {@link writeMailCounts}.
    */
-  extractFromEmailSync(email: EmailRecord, direction: 'sent' | 'received'): void {
+  extractFromEmailSync(email: EmailRecord, direction: MailDirection): void {
     const emailDate = email.date || this.now();
-    const contacts: Array<{ email: string; name: string | null; direction: 'sent' | 'received' }> = [];
-
-    if (direction === 'received') {
-      if (email.fromAddress) {
-        // A From that failed authentication may be someone else's: it still
-        // counts as mail from the address, but it does not get to name it.
-        const name = failedAuthentication(email.authStatus) ? null : email.fromName;
-        contacts.push({ email: email.fromAddress, name, direction: 'received' });
-      }
-    } else {
-      // M4 fix: rely solely on the display name that parseAddressList extracts
-      // inline from the To/Cc header. The old positional `toNames[i]` fallback
-      // naive-split `email.toNames` on "," — which shreds a display name that
-      // legally contains a comma (`"VIP, Client",Bob`) and then mis-aligns with
-      // the parsed addresses. The parser already surfaces inline names safely.
-      if (email.toAddress) {
-        parseAddressList(email.toAddress).forEach(({ name, address }) => {
-          if (address) contacts.push({ email: address, name: name || null, direction: 'sent' });
-        });
-      }
-      if (email.ccAddress) {
-        parseAddressList(email.ccAddress).forEach(({ name, address }) => {
-          if (address) contacts.push({ email: address, name: name || null, direction: 'sent' });
-        });
-      }
-    }
-
-    for (const contact of contacts) {
-      if (this.isExcludedEmail(contact.email)) continue;
-
+    for (const person of peopleInMail(email, direction)) {
       this.upsertSync({
-        email: contact.email,
-        // A machine mailbox never wears the name of the human the notification
-        // happens to be about — see contactNameForAddress.
-        name: contactNameForAddress(contact.email, contact.name),
+        ...person,
         firstSeen: emailDate,
         lastSeen: emailDate,
-        sentCount: contact.direction === 'sent' ? 1 : 0,
-        receivedCount: contact.direction === 'received' ? 1 : 0,
+        sentCount: direction === 'sent' ? 1 : 0,
+        receivedCount: direction === 'received' ? 1 : 0,
       });
     }
+  }
+
+  /**
+   * Set what THIS mailbox contributes to each contact to exactly the counts
+   * given, and each contact's own numbers to the sum over all mailboxes.
+   *
+   * Absolute, where {@link upsertSync} adds: running it again changes nothing.
+   * Everyone the mailbox was once credited for and that `counts` does not name
+   * goes to zero. The rows of every OTHER account are read, never written: an
+   * account that is not open keeps what it contributed.
+   *
+   * `create` also adds people the directory does not have and fills in missing
+   * names (the user pressed Scan). Without it only existing contacts are
+   * corrected, so a contact the user deleted stays deleted.
+   *
+   * `formerKeys` are earlier provenance ids of this same mailbox (the database
+   * file's name before the account was known, an id from before it was
+   * canonicalized). Their shares are this mailbox's own mail counted a second
+   * time, so they are folded into the current one.
+   *
+   * `spamSenders` is everyone the mailbox holds mail from in Spam: whoever is
+   * not in `counts` as well is noted as known from Spam only.
+   *
+   * `only` restates these addresses and leaves all others as they are.
+   *
+   * In small transactions with a pause between them. Returns how many contacts
+   * changed.
+   */
+  async writeMailCounts(
+    counts: ReadonlyMap<string, MailCounts>,
+    options: { create: boolean; formerKeys?: readonly string[]; spamSenders?: ReadonlySet<string>; only?: readonly string[] },
+  ): Promise<number> {
+    const key = this.accountKey();
+    const former = (options.formerKeys ?? []).filter((id) => id && id !== key);
+    const marks = former.map(() => '?').join(', ');
+    const credited = this.db.prepare(
+      `SELECT DISTINCT email FROM ${CONTACT_ACCOUNTS}
+        WHERE account_id IN (${['?', ...former.map(() => '?')].join(', ')})`,
+    ).all(key, ...former) as Array<{ email: string }>;
+    const spamSenders = options.spamSenders ?? new Set<string>();
+    const addresses = options.only ?? [...new Set([...counts.keys(), ...credited.map((row) => row.email), ...spamSenders])];
+
+    const find = this.db.prepare(`SELECT id, name FROM ${CONTACTS} WHERE email = ?`);
+    const forget = former.length
+      ? this.db.prepare(`DELETE FROM ${CONTACT_ACCOUNTS} WHERE email = ? AND account_id IN (${marks})`)
+      : null;
+    const share = this.db.prepare(`
+      INSERT INTO ${CONTACT_ACCOUNTS}
+        (email, account_id, first_seen, last_seen, email_count, sent_count, received_count, updated_at)
+      VALUES (@email, @key, @firstSeen, @lastSeen, @emails, @sent, @received, unixepoch())
+      ON CONFLICT(email, account_id) DO UPDATE SET
+        first_seen = MIN(COALESCE(first_seen, excluded.first_seen), COALESCE(excluded.first_seen, first_seen)),
+        last_seen = MAX(COALESCE(last_seen, excluded.last_seen), COALESCE(excluded.last_seen, last_seen)),
+        email_count = excluded.email_count,
+        sent_count = excluded.sent_count,
+        received_count = excluded.received_count,
+        updated_at = unixepoch()
+      WHERE email_count IS NOT excluded.email_count
+         OR sent_count IS NOT excluded.sent_count
+         OR received_count IS NOT excluded.received_count
+    `);
+    const restateTotal = this.totalsWriter();
+
+    let changed = 0;
+    const write = this.db.transaction((chunk: string[]) => {
+      for (const email of chunk) {
+        const counted = counts.get(email);
+        let row = find.get(email) as { id: string; name: string | null } | undefined;
+        if (options.create && counted && (!row || (!row.name && counted.name))) {
+          // Creates the row or fills in the name, under upsertSync's own rules;
+          // the numbers it writes are replaced just below.
+          this.upsertSync({ email, name: counted.name, firstSeen: counted.firstSeen, lastSeen: counted.lastSeen });
+          row = find.get(email) as { id: string; name: string | null };
+        }
+        if (!row) continue;
+        forget?.run(email, ...former);
+        share.run({
+          email, key,
+          firstSeen: counted?.firstSeen ?? null, lastSeen: counted?.lastSeen ?? null,
+          emails: counted ? counted.sent + counted.received : 0,
+          sent: counted?.sent ?? 0, received: counted?.received ?? 0,
+        });
+        if (counted) this.noteSpamOnlySync(email, false);
+        else if (spamSenders.has(email)) this.noteSpamOnlySync(email, true);
+        changed += restateTotal(email);
+      }
+    });
+    for (let i = 0; i < addresses.length; i += COUNT_WRITE_CHUNK) {
+      if (i > 0) await yieldToEventLoop();
+      write(addresses.slice(i, i + COUNT_WRITE_CHUNK));
+    }
+    return changed;
+  }
+
+  /**
+   * Set how much mail this mailbox received from one address, leaving what it
+   * sent there: some of their mail went into Spam or came out of it. `counts` is
+   * their mail outside Spam, undefined when there is none; `inSpam` whether they
+   * have mail in Spam. Everything else is as in {@link writeMailCounts}.
+   */
+  async restateReceived(
+    email: string, counts: MailCounts | undefined, { create, inSpam }: { create: boolean; inSpam: boolean },
+  ): Promise<number> {
+    const share = this.db.prepare(`SELECT sent_count, first_seen, last_seen FROM ${CONTACT_ACCOUNTS} WHERE email = ? AND account_id = ?`)
+      .get(email, this.accountKey()) as { sent_count: number | null; first_seen: number | null; last_seen: number | null } | undefined;
+    const sent = share?.sent_count ?? 0;
+    const now = this.now();
+    const all = counts || sent > 0
+      ? { firstSeen: share?.first_seen ?? now, lastSeen: share?.last_seen ?? now, name: null, received: 0, ...counts, sent }
+      : undefined;
+    return this.writeMailCounts(new Map(all ? [[email, all]] : []), {
+      create, only: [email], spamSenders: new Set(inSpam ? [email] : []),
+    });
+  }
+
+  /** Sets a contact's own numbers to the sum over all accounts; answers how many rows that changed. */
+  private totalsWriter(): (email: string) => number {
+    const total = this.db.prepare(`
+      SELECT COALESCE(SUM(email_count), 0) AS emails, COALESCE(SUM(sent_count), 0) AS sent,
+             COALESCE(SUM(received_count), 0) AS received
+        FROM ${CONTACT_ACCOUNTS} WHERE email = ?
+    `);
+    const store = this.db.prepare(`
+      UPDATE ${CONTACTS} SET email_count = @emails, sent_count = @sent, received_count = @received
+       WHERE email = @email AND (email_count IS NOT @emails OR sent_count IS NOT @sent OR received_count IS NOT @received)
+    `);
+    return (email) => store.run({ email, ...(total.get(email) as object) }).changes;
+  }
+
+  /**
+   * Take off every contact what accounts that are not in `accountIds` had
+   * contributed. The contacts stay. `accountIds` must be every account there is,
+   * from a read that fails loudly; an empty list changes nothing.
+   *
+   * Only shares filed under an account id go. One filed under a database's file
+   * name is an open mailbox's own, until {@link writeMailCounts} folds it in.
+   * Returns how many contacts changed.
+   */
+  async keepOnlySharesOf(accountIds: readonly string[]): Promise<number> {
+    if (accountIds.length === 0) return 0;
+    const gone = `account_id LIKE 'acct-%' AND account_id NOT IN (${accountIds.map(() => '?').join(', ')})`;
+    const emails = this.db.prepare(`SELECT DISTINCT email FROM ${CONTACT_ACCOUNTS} WHERE ${gone}`)
+      .pluck().all(...accountIds) as string[];
+    const forget = this.db.prepare(`DELETE FROM ${CONTACT_ACCOUNTS} WHERE email = ? AND ${gone}`);
+    const restateTotal = this.totalsWriter();
+    let changed = 0;
+    const write = this.db.transaction((chunk: string[]) => {
+      for (const email of chunk) {
+        forget.run(email, ...accountIds);
+        changed += restateTotal(email);
+      }
+    });
+    for (let i = 0; i < emails.length; i += COUNT_WRITE_CHUNK) {
+      if (i > 0) await yieldToEventLoop();
+      write(emails.slice(i, i + COUNT_WRITE_CHUNK));
+    }
+    return changed;
   }
 
   /**
@@ -684,6 +919,246 @@ export class ContactRepository extends BaseRepository {
       }
     })();
     return repaired;
+  }
+
+  /**
+   * Correct names that mail once supplied wrongly, from this mailbox's mail as
+   * it is stored now; {@link findBetterNames} says which. Returns how many
+   * contacts changed. A name the user typed (`display_name`, or in a profile
+   * they saved) is never touched, nor is an address of the user's own. Throws
+   * when the accounts cannot be read, so the correction is not taken as done.
+   */
+  async correctNames(repair: NameRepair): Promise<number> {
+    const own = this.ownAddresses();
+    const typed = (row: { name: string; enrichment: string | null; enrichment_source: string | null }): boolean =>
+      row.enrichment_source === 'user' && this.parseJsonField<ContactEnrichment | null>(row.enrichment, null)?.fullName === row.name;
+    const contacts = (this.db.prepare(`
+      SELECT id, email, name, enrichment_source,
+             CASE WHEN enrichment_source = 'user' THEN enrichment END AS enrichment
+      FROM ${CONTACTS} WHERE COALESCE(name, '') != '' AND COALESCE(kind, 'individual') != 'company'
+    `).all() as Array<NamedContact & { enrichment: string | null; enrichment_source: string | null }>)
+      .filter((row) => !own.has(row.email) && !typed(row));
+    const better = await findBetterNames(() => this.db, contacts, repair);
+
+    let corrected = 0;
+    this.db.transaction(() => {
+      const find = this.db.prepare(`SELECT name, enrichment, enrichment_source FROM ${CONTACTS} WHERE id = ?`);
+      const write = this.db.prepare(`UPDATE ${CONTACTS} SET name = ?, enrichment = ?, updated_at = ? WHERE id = ?`);
+      for (const { id, name: stored } of contacts) {
+        const name = better.get(id);
+        // Read again: the mail was read in steps, and the contact may have changed or gone since.
+        const row = name && find.get(id) as { name: string | null; enrichment: string | null; enrichment_source: string | null } | undefined;
+        if (!row || row.name !== stored) continue;
+        const profile = this.parseJsonField<ContactEnrichment | null>(row.enrichment, null);
+        const follows = row.enrichment_source !== 'user' && profile?.fullName === stored;
+        write.run(name, follows ? JSON.stringify({ ...profile, fullName: name }) : row.enrichment, this.now(), id);
+        corrected += 1;
+      }
+    })();
+    return corrected;
+  }
+
+  /**
+   * Take back facts that older versions filed under the wrong person: the
+   * user's own company and its numbers on somebody outside it, another
+   * company's site or address on a company contact, one person's title and
+   * direct line on a shared mailbox. Returns how many contacts changed.
+   *
+   * Only what breaks those rules goes. A profile the user saved is never
+   * changed, and a title, company or phone that differs from what mail supplied
+   * was typed by the user, so it stays. Running it again changes nothing.
+   *
+   * `nameInMail` looks in every account's mail for what an address calls itself;
+   * without it, only this account's is read.
+   */
+  async repairForeignFacts(
+    ownDomains: readonly string[],
+    nameInMail: NameInMail = (address, accepts) => nameFromSender(this.db, address, accepts),
+  ): Promise<number> {
+    const repairable = `enrichment IS NOT NULL AND COALESCE(kind, 'individual') != 'company' AND COALESCE(enrichment_source, '') != 'user'`;
+    const rows = this.db.prepare(`SELECT * FROM ${CONTACTS} WHERE ${repairable}`).all() as any[];
+    const colleagues = this.detailsAt(rows, ownDomains);
+    let repaired = 0;
+    // Read again: this goes in steps, and the user may have saved the contact since.
+    const now = this.db.prepare(`SELECT * FROM ${CONTACTS} WHERE id = ? AND ${repairable}`);
+    const repairSome = this.db.transaction((some: any[]) => {
+      for (const { id } of some) {
+        const row = now.get(id);
+        if (row && this.repairFactsOf(row, ownDomains, colleagues, nameInMail)) repaired += 1;
+      }
+    });
+    for (let i = 0; i < rows.length; i += COUNT_WRITE_CHUNK) {
+      if (i > 0) await yieldToEventLoop();
+      repairSome(rows.slice(i, i + COUNT_WRITE_CHUNK));
+    }
+    return repaired;
+  }
+
+  /** The numbers (with how often each was seen) and personal details of the people at `ownDomains`. */
+  private detailsAt(rows: any[], ownDomains: readonly string[]): { phones: Map<string, number>; personal: Set<string> } {
+    const phones = new Map<string, number>();
+    const personal = new Set<string>();
+    for (const row of rows) {
+      if (!companyDomainsOf([row.email]).some((domain) => ownDomains.includes(domain))) continue;
+      const facts = this.parseJsonField<ContactEnrichment>(row.enrichment, {});
+      const mined = this.parseJsonField<Record<string, number>>(row.phones_mined, {});
+      for (const phone of [facts.companyPhone, facts.personalPhone, facts.whatsappNumber, row.phone, row.mobile_e164]) {
+        const key = phoneKey(phone);
+        if (key) phones.set(key, Math.max(phones.get(key) ?? 0, mined[key] ?? 1));
+      }
+      for (const key of PERSONAL_FACTS) if (facts[key]) personal.add(`${key}:${facts[key]}`);
+    }
+    return { phones, personal };
+  }
+
+  private repairFactsOf(
+    row: any, ownDomains: readonly string[], colleagues: ReturnType<ContactRepository['detailsAt']>, nameInMail: NameInMail,
+  ): boolean {
+    const before = this.parseJsonField<ContactEnrichment | null>(row.enrichment, null);
+    if (!before) return false;
+    const after = withoutForeignFacts(before, { address: row.email, ownDomains });
+    const outside = !companyDomainsOf([row.email]).some((domain) => ownDomains.includes(domain));
+    // A colleague who also writes from a private address is one person with two
+    // contacts, so what the two share is their own.
+    const { fullName } = before;
+    const isColleagueThemselves = outside && !!fullName && colleagues.personal.has(`fullName:${fullName}`)
+      && (isAddressOfName(row.email, fullName) || nameInMail(row.email, (name) => isSameFullName(name, fullName)) !== null);
+    const mined = this.parseJsonField<Record<string, number>>(row.phones_mined, {});
+    // The same rule as the scan's (withoutInsideNumbers): a colleague may have
+    // quoted this person, so a number seen more often from them is theirs.
+    const isColleagues = (phone: string | null | undefined): boolean => {
+      const key = phoneKey(phone);
+      return outside && !isColleagueThemselves && !!key && colleagues.phones.has(key) && (mined[key] ?? 0) <= colleagues.phones.get(key)!;
+    };
+    for (const key of ['companyPhone', 'personalPhone', 'whatsappNumber'] as const) if (isColleagues(after[key])) after[key] = null;
+    // A profile that showed the user's company was read from a colleague's
+    // signature, so whatever it shares with a colleague is the colleague's too.
+    if (outside && !isColleagueThemselves && claimsOwnCompany(before, ownDomains)) {
+      for (const key of PERSONAL_FACTS) if (after[key] && colleagues.personal.has(`${key}:${after[key]}`)) after[key] = null;
+    }
+
+    const mobileIsColleagues = isColleagues(row.mobile_e164);
+    if (JSON.stringify(after) === JSON.stringify(before) && !mobileIsColleagues) return false;
+    // A column follows its fact only where the two agreed; where they differ the
+    // user typed the column.
+    const follow = (column: string | null, was: string | null | undefined, is: string | null | undefined): string | null =>
+      (column && column === was && !is ? null : column);
+    const phonesGone = (['companyPhone', 'personalPhone', 'whatsappNumber'] as const).filter((key) => before[key] && !after[key]);
+    const phone = phonesGone.some((key) => phoneKey(before[key]) === phoneKey(row.phone))
+      ? after.companyPhone || after.personalPhone || null
+      : row.phone;
+    const title = follow(row.title, before.designation, after.designation);
+    const organization = follow(row.organization, before.companyName, after.companyName);
+    const companyLink = before.companyDomain && !after.companyDomain ? null : row.company_contact_id;
+    // Without the colleague's name, the contact has the one their own mail gives.
+    let name = follow(row.name, before.fullName, after.fullName);
+    if (row.name && !name && this.mailMayName(row.email)) name = nameInMail(row.email, (own) => !isSameFullName(own, row.name));
+    this.db.prepare(`
+      UPDATE ${CONTACTS} SET enrichment = ?, name = ?, title = ?, organization = ?, phone = ?, company_contact_id = ?,
+        mobile_e164 = ?, person_id = ?, phones_mined_through = ?, updated_at = ?
+      WHERE id = ?
+    `).run(
+      JSON.stringify(after), name, title, organization, phone, companyLink,
+      mobileIsColleagues ? null : row.mobile_e164, mobileIsColleagues ? null : row.person_id,
+      // Their own number may be in the same mail: the next Scan reads it again.
+      phonesGone.length > 0 ? null : row.phones_mined_through,
+      this.now(), row.id,
+    );
+    // The open history entry describes the same moment. Left as it was, the next
+    // review would close it as a job this person once had.
+    this.db.prepare(`
+      UPDATE ${ENRICHMENT_HISTORY} SET enrichment = ?, designation = ?, organization = ?, company_contact_id = ?
+      WHERE contact_id = ? AND effective_to IS NULL AND source != 'user'
+    `).run(JSON.stringify(after), title, organization, companyLink, row.id);
+    return true;
+  }
+
+  /**
+   * What contacts have from the signatures in their mail, so that mail can be
+   * read again to confirm or refute it. Profiles the user saved are left out.
+   */
+  getSignatureFacts(): Array<{ id: string; email: string; name: string | null; facts: SignatureFacts }> {
+    const rows = this.db.prepare(`
+      SELECT id, email, name, enrichment FROM ${CONTACTS}
+      WHERE enrichment IS NOT NULL AND COALESCE(kind, 'individual') != 'company' AND COALESCE(enrichment_source, '') != 'user'
+    `).all() as Array<{ id: string; email: string; name: string | null; enrichment: string }>;
+    return rows.flatMap(({ id, email, name, enrichment }) => {
+      const profile = this.parseJsonField<ContactEnrichment | null>(enrichment, null) ?? {};
+      const facts: SignatureFacts = {};
+      for (const key of SIGNATURE_FACTS) if (profile[key] && typeof profile[key] === 'string') facts[key] = profile[key];
+      return Object.keys(facts).length > 0 ? [{ id, email, name, facts }] : [];
+    });
+  }
+
+  /**
+   * Replace facts that were judged wrong: `was` is what was judged, `is` what
+   * their mail really gives (null for nothing). A fact that changed since, one
+   * the user saved and a column the user typed over stay. Returns whether
+   * anything changed.
+   */
+  correctSignatureFacts(
+    id: string, was: SignatureFacts, is: SignatureFacts,
+    nameInMail: NameInMail = (address, accepts) => nameFromSender(this.db, address, accepts),
+  ): boolean {
+    const row = this.db.prepare(`SELECT * FROM ${CONTACTS} WHERE id = ? AND COALESCE(enrichment_source, '') != 'user'`).get(id) as any;
+    const before = this.parseJsonField<ContactEnrichment | null>(row?.enrichment, null);
+    if (!before) return false;
+    const wrong = SIGNATURE_FACTS.filter((key) => key in is && before[key] && before[key] === was[key] && is[key] !== was[key]);
+    if (wrong.length === 0) return false;
+    const after: ContactEnrichment = { ...before };
+    for (const key of wrong) after[key] = is[key] ?? null;
+    const employer = wrong.includes('companyName');
+    // Without the company, what describes it says nothing about this person.
+    if (employer && !after.companyName) {
+      Object.assign(after, { companyDomain: null, companyWebsite: null, companyAddress: null, companyLinkedinUrl: null });
+    }
+    const follow = (column: string | null, key: keyof SignatureFacts): string | null =>
+      (column && column === before[key] ? after[key] ?? null : column);
+    const phonesGone = wrong.filter((key) => /phone|whatsapp/i.test(key)).map((key) => phoneKey(before[key])).filter(Boolean);
+    const phone = phonesGone.includes(phoneKey(row.phone)) ? after.companyPhone || after.personalPhone || null : row.phone;
+    const mobileGone = phonesGone.includes(phoneKey(row.mobile_e164));
+    const title = follow(row.title, 'designation');
+    const organization = follow(row.organization, 'companyName');
+    const companyLink = employer && !after.companyName ? null : row.company_contact_id;
+    let name = follow(row.name, 'fullName');
+    if (row.name && !name && this.mailMayName(row.email)) name = nameInMail(row.email, (own) => !isSameFullName(own, row.name));
+    this.db.transaction(() => {
+      this.db.prepare(`
+        UPDATE ${CONTACTS} SET enrichment = ?, name = ?, title = ?, organization = ?, phone = ?, company_contact_id = ?,
+          mobile_e164 = ?, person_id = ?, phones_mined_through = ?, updated_at = ?
+        WHERE id = ?
+      `).run(
+        JSON.stringify(after), name, title, organization, phone, companyLink,
+        mobileGone ? null : row.mobile_e164, mobileGone ? null : row.person_id,
+        phonesGone.length > 0 ? null : row.phones_mined_through, this.now(), id,
+      );
+      // The open history entry describes the same moment; see repairFactsOf.
+      this.db.prepare(`
+        UPDATE ${ENRICHMENT_HISTORY} SET enrichment = ?, designation = ?, organization = ?, company_contact_id = ?
+        WHERE contact_id = ? AND effective_to IS NULL AND source != 'user'
+      `).run(JSON.stringify(after), title, organization, companyLink, id);
+      // The company's own entry took its name from the same reading.
+      if (employer && after.companyName && row.company_contact_id) {
+        this.db.prepare(`
+          UPDATE ${CONTACTS} SET name = CASE WHEN name = @was THEN @is ELSE name END, organization = @is, updated_at = @now
+          WHERE id = @company AND kind = 'company' AND organization = @was
+        `).run({ was: before.companyName, is: after.companyName, now: this.now(), company: row.company_contact_id });
+      }
+    })();
+    return true;
+  }
+
+  /**
+   * Have the next Scan read the mail of everybody at a free provider again. The
+   * numbers kept from their mail were read before a signature had to name its
+   * sender, and Scan would file them again without looking.
+   */
+  readFreeMailPhonesAgain(): void {
+    const rows = this.db.prepare(`SELECT id, email FROM ${CONTACTS} WHERE phones_mined_through IS NOT NULL`).all() as Array<{ id: string; email: string }>;
+    const again = this.db.prepare(`UPDATE ${CONTACTS} SET phones_mined_through = NULL WHERE id = ?`);
+    this.db.transaction(() => {
+      for (const { id, email } of rows) if (companyDomainsOf([email]).length === 0) again.run(id);
+    })();
   }
 
   // ========== Sender Stats Operations ==========
@@ -781,6 +1256,30 @@ export class ContactRepository extends BaseRepository {
       if (i + CHUNK < entries.length) {
         await new Promise((resolve) => setImmediate(resolve));
       }
+    }
+  }
+
+  /**
+   * Correct how many messages each known sender sent and how many of them were
+   * read, to the counts given. The rest of the row stays: replies and deletions
+   * also hold what the user did with mail that is no longer stored. A sender
+   * without a row does not get one.
+   */
+  async correctReceivedCounts(
+    entries: ReadonlyArray<{ email: string; receivedCount: number; readCount: number }>,
+  ): Promise<void> {
+    const correct = this.db.prepare(`
+      UPDATE sender_stats SET received_count = @received, read_count = @read
+       WHERE email = @email AND (received_count IS NOT @received OR read_count IS NOT @read)
+    `);
+    const write = this.db.transaction((chunk: typeof entries) => {
+      for (const entry of chunk) {
+        correct.run({ email: this.normalizeEmailKey(entry.email), received: entry.receivedCount, read: entry.readCount });
+      }
+    });
+    for (let i = 0; i < entries.length; i += 500) {
+      if (i > 0) await yieldToEventLoop();
+      write(entries.slice(i, i + 500));
     }
   }
 
@@ -1234,11 +1733,20 @@ export class ContactRepository extends BaseRepository {
     const minAgeSec = (opts.minAgeDays ?? 0) * 86400;
     const limit = opts.limit ?? 1000;
 
+    // The user's own addresses are contacts too, and what they "received" from
+    // them is the user's own mail: its words would go to the AI as a signature.
+    let own: string[];
+    try {
+      own = [...this.ownAddresses()];
+    } catch {
+      return []; // the registry's reader reports it, and the next run asks again
+    }
     const excluded = opts.excludeContactIds ?? [];
-    const sql = excluded.length
-      ? SQL_ENRICHMENT_CANDIDATES.replace('GROUP BY c.id', `AND c.id NOT IN (${excluded.map(() => '?').join(',')}) GROUP BY c.id`)
-      : SQL_ENRICHMENT_CANDIDATES;
-    const rows = this.db.prepare(sql).all(...excluded, minAgeSec, limit) as Array<{
+    const leftOut = [['c.id', excluded], ['LOWER(c.email)', own]] as const;
+    const sql = SQL_ENRICHMENT_CANDIDATES.replace('GROUP BY c.id', `${leftOut
+      .filter(([, values]) => values.length > 0)
+      .map(([field, values]) => `AND ${field} NOT IN (${values.map(() => '?').join(',')})`).join(' ')} GROUP BY c.id`);
+    const rows = this.db.prepare(sql).all(...excluded, ...own, minAgeSec, limit) as Array<{
       id: string;
       email: string;
       kind: string;
@@ -1355,7 +1863,12 @@ export class ContactRepository extends BaseRepository {
       const olderRecovery = input.source !== 'user' && previousThrough > input.enrichedThroughEmailAt && legacyRecovery;
       const preserveUser = input.source !== 'user' && contact.enrichmentSource === 'user';
       const source = preserveUser ? 'user' : (input.source ?? 'llm');
-      const enrichment: ContactEnrichment = { ...contact.enrichment, ...input.enrichment };
+      // The last gate for facts read out of mail: what cannot be this contact's
+      // is not written, whoever proposed it. See core's attribution.ts.
+      const incomingFacts = input.source === 'user'
+        ? input.enrichment
+        : withoutForeignFacts(input.enrichment, { address: contact.email, ownDomains: this.ownCompanyDomains() });
+      const enrichment: ContactEnrichment = { ...contact.enrichment, ...incomingFacts };
       for (const [key, value] of Object.entries(contact.enrichment ?? {})) {
         const incoming = (enrichment as Record<string, unknown>)[key];
         const knownValue = value != null && (typeof value !== 'string' || value.trim() !== '') && (!Array.isArray(value) || value.length > 0);
@@ -1408,7 +1921,7 @@ export class ContactRepository extends BaseRepository {
       // here (server-side, authoritative) — not just in the prompt.
       if (olderRecovery && contact.companyContactId) enrichment.companyDomain = contact.enrichment?.companyDomain ?? null;
       const companyDomain =
-        enrichment.companyDomain && PUBLIC_DOMAINS.has(enrichment.companyDomain.toLowerCase())
+        enrichment.companyDomain && isPublicMailDomain(enrichment.companyDomain)
           ? null
           : (enrichment.companyDomain ?? null);
       // Persist the sanitized value so the stored blob/history never keeps a
@@ -1514,7 +2027,7 @@ export class ContactRepository extends BaseRepository {
         newName,
         designation,
         organization,
-        olderRecovery && contact.phone ? contact.phone : enrichment.companyPhone || enrichment.personalPhone || null,
+        olderRecovery && contact.phone ? contact.phone : enrichment.companyPhone || (isRole ? null : enrichment.personalPhone) || null,
         now,
         contact.id,
       );
@@ -1599,7 +2112,7 @@ export class ContactRepository extends BaseRepository {
   async getContactsNeedingAvatar(limit: number, staleBefore: number): Promise<ContactRecord[]> {
     const rows = this.db.prepare(`
       SELECT * FROM ${CONTACTS}
-      WHERE avatar_status IS NULL
+      WHERE avatar_status IS NULL AND ${SQL_LISTED_CONTACT}
         AND email IS NOT NULL AND email != ''
         AND (avatar_checked_at IS NULL OR avatar_checked_at < ?)
       ORDER BY last_seen DESC
@@ -1681,21 +2194,33 @@ export class ContactRepository extends BaseRepository {
   }
 
   /**
+   * How much mail there is from this address, and how much of it has its text:
+   * a change says that there is something new to read.
+   */
+  countInboundTexts(email: string): { mails: number; texts: number } {
+    return this.db.prepare(`
+      SELECT COUNT(*) AS mails, COALESCE(SUM(${hasBodyClause('emails', this.bodyLengthsReady())}), 0) AS texts
+        FROM emails WHERE LOWER(from_address) = LOWER(?)
+    `).get(email) as { mails: number; texts: number };
+  }
+
+  /**
    * Newest inbound email date already mined for each contact, plus the numbers
    * that mining produced. Lets a scan skip contacts with no newer mail while
-   * still feeding their numbers into the domain-wide frequency test.
+   * still feeding their numbers into the domain-wide frequency test. `through`
+   * is 0 for numbers found in mail that has to be read again.
    */
   getPhoneMiningState(): Map<string, { through: number; phones: Record<string, number> }> {
     const rows = this.db.prepare(
       `SELECT LOWER(email) AS email, phones_mined_through, phones_mined
          FROM ${CONTACTS}
-        WHERE phones_mined_through IS NOT NULL`,
-    ).all() as Array<{ email: string; phones_mined_through: number; phones_mined: string | null }>;
+        WHERE phones_mined_through IS NOT NULL OR COALESCE(phones_mined, '{}') != '{}'`,
+    ).all() as Array<{ email: string; phones_mined_through: number | null; phones_mined: string | null }>;
     const out = new Map<string, { through: number; phones: Record<string, number> }>();
     for (const r of rows) {
       let phones: Record<string, number> = {};
       try { if (r.phones_mined) phones = JSON.parse(r.phones_mined); } catch { phones = {}; }
-      out.set(r.email, { through: r.phones_mined_through, phones });
+      out.set(r.email, { through: r.phones_mined_through ?? 0, phones });
     }
     return out;
   }
@@ -1708,8 +2233,13 @@ export class ContactRepository extends BaseRepository {
     return new Map(rows.map((r) => [r.email, r.newest || 0]));
   }
 
-  /** Record what mining saw for a contact, so the next scan can skip them. */
-  setPhoneMiningState(email: string, through: number, phones: Record<string, number>): void {
+  /**
+   * Record what mining saw for a contact, so the next scan can skip them. No
+   * `through` when some of their mail could not be read: then it does not.
+   * What `phones` holds besides the contact's own numbers is the miner's
+   * business (contact-phone-mining.ts); look a number up in it, never list it.
+   */
+  setPhoneMiningState(email: string, through: number | null, phones: Record<string, number>): void {
     this.db.prepare(
       `UPDATE ${CONTACTS} SET phones_mined_through = ?, phones_mined = ? WHERE LOWER(email) = LOWER(?)`,
     ).run(through, JSON.stringify(phones), email);
@@ -1720,32 +2250,41 @@ export class ContactRepository extends BaseRepository {
    * (companyPhone = shared office line, personalPhone = the person's own
    * number). Written by the cross-domain phone classifier during a scan; these
    * fields are authoritative, so the LLM enricher preserves them rather than
-   * overwriting with its own guess.
+   * overwriting with its own guess. Answers whether the contact has a number now
+   * that it did not have; a result that is already there is not written again.
    */
   applyPhoneClassification(
     email: string,
     officePhone: string | null,
     directPhone: string | null,
     linkedinUrl: string | null = null,
-  ): void {
+  ): boolean {
     const row = this.db
       .prepare(`SELECT id, enrichment, phone FROM ${CONTACTS} WHERE LOWER(email) = LOWER(?)`)
       .get(email) as { id: string; enrichment: string | null; phone: string | null } | undefined;
-    if (!row) return;
+    if (!row) return false;
     let enrichment: Record<string, unknown> = {};
     try { if (row.enrichment) enrichment = JSON.parse(row.enrichment); } catch { enrichment = {}; }
     // The classifier is authoritative for phones — fully OWN both fields,
     // writing null when it found nothing. Otherwise a stale value (an old
     // LLM guess, a wrong number) would linger when the new result is null.
+    // A shared mailbox (support@) is signed by whoever answered: no direct line.
+    const direct = isRoleAddress(email) ? null : directPhone || null;
+    const had = [row.phone, enrichment.companyPhone, enrichment.personalPhone];
+    const added = [direct, officePhone].some((number) => !!number && !had.includes(number));
     enrichment.companyPhone = officePhone || null;
-    enrichment.personalPhone = directPhone || null;
+    enrichment.personalPhone = direct;
     // LinkedIn is ADDITIVE — only set when the scan found a profile, so we
     // never clobber an existing (LLM-found) URL with null.
     if (linkedinUrl) enrichment.linkedinUrl = linkedinUrl;
-    const phone = directPhone || officePhone || null;
-    this.db
-      .prepare(`UPDATE ${CONTACTS} SET enrichment = ?, phone = ?, updated_at = ? WHERE id = ?`)
-      .run(JSON.stringify(enrichment), phone, Math.floor(Date.now() / 1000), row.id);
+    const phone = direct || officePhone || null;
+    const written = JSON.stringify(enrichment);
+    if (written !== row.enrichment || phone !== row.phone) {
+      this.db
+        .prepare(`UPDATE ${CONTACTS} SET enrichment = ?, phone = ?, updated_at = ? WHERE id = ?`)
+        .run(written, phone, Math.floor(Date.now() / 1000), row.id);
+    }
+    return added;
   }
 
   /**

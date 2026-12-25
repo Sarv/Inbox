@@ -28,6 +28,7 @@ interface ViewProps {
   messages: readonly ChatMessage[];
   blockRemoteImages?: boolean | ((message: ChatMessage) => boolean);
   onLoadRemoteImages?: (message: ChatMessage) => void;
+  renderFooter?: (message: ChatMessage) => React.ReactNode;
 }
 /** The latest props the stand-in below was rendered with. */
 let lastView: ViewProps | null = null;
@@ -39,7 +40,7 @@ vi.mock('@sarv-in/email-chat-view', async (importOriginal) => ({
   ...(await importOriginal<Record<string, unknown>>()),
   MailChatView: (props: ViewProps) => {
     lastView = props;
-    const { messages, blockRemoteImages, onLoadRemoteImages } = props;
+    const { messages, blockRemoteImages, onLoadRemoteImages, renderFooter } = props;
     return (
       <div data-testid="chat-view">
         {messages.map((message) => (
@@ -53,6 +54,7 @@ vi.mock('@sarv-in/email-chat-view', async (importOriginal) => ({
             <button type="button" data-testid="load-images" onClick={() => onLoadRemoteImages?.(message)}>
               Load images
             </button>
+            {renderFooter?.(message)}
           </div>
         ))}
       </div>
@@ -144,6 +146,10 @@ const install = ({ defer = false } = {}) => {
       }),
       allowImagesForSender: vi.fn(async (key: string, accountId?: string) => {
         (allowed[accountId ?? ''] ??= []).push(key);
+        return { success: true };
+      }),
+      disallowImagesForSender: vi.fn(async (key: string, accountId?: string) => {
+        allowed[accountId ?? ''] = (allowed[accountId ?? ''] ?? []).filter((each) => each !== key);
         return { success: true };
       }),
       getEmailedAddresses: vi.fn(async () => ({ success: true, data: [] })),
@@ -295,6 +301,25 @@ describe('ThreadChatView — "Load images" on a bubble', () => {
     expect(blockOf(view, 'alice-1')).toBe('true');
   });
 
+  // Breaks: a click on "Load images" puts the sender on the allowed list for ever, and nothing
+  // says so or takes it back where it was done.
+  it('says that the sender is remembered, and takes it back on Undo', async () => {
+    install();
+    storeState.viewAccountId = 'acct-b';
+    const view = render(<ThreadChatView ctx={context([BANK, ALICE, BANK_LATER])} />);
+    await flush();
+    expect(view.find('[role="status"]')).toBeNull();
+    clickLoadImages(view, 'bank-1');
+    const note = view.find('[role="status"]')!;
+    expect(note.textContent).toBe('Images from this sender now load automatically. Undo');
+    expect(note.closest('[data-testid="bubble"]')!.getAttribute('data-message-id')).toBe('bank-1');
+
+    await act(async () => { note.querySelector('button')!.click(); });
+    expect(window.electronAPI.emails.disallowImagesForSender).toHaveBeenCalledWith('alerts@axis.bank.in', 'acct-b');
+    expect(blockOf(view, 'bank-2')).toBe('true');
+    expect(view.find('[role="status"]')).toBeNull();
+  });
+
   // Persisted, not just cached: after a relaunch (the renderer cache gone) the
   // sender's NEXT mail auto-loads from the stored list — "future mail".
   it("makes the sender's future mail auto-load after the cache is gone", async () => {
@@ -352,6 +377,7 @@ describe('ThreadChatView — "Load images" on a bubble', () => {
     clickLoadImages(view, quoted.getAttribute('data-message-id')!);
     await flush();
     expect(allowCalls()).toEqual([]);
+    expect(view.find('[role="status"]')).toBeNull(); // nor does it say it did
     expect(blockOf(view, 'carrier')).toBe('true');
 
     // The carrier's own bubble IS Bob's mail: that click is remembered.
@@ -359,10 +385,9 @@ describe('ThreadChatView — "Load images" on a bubble', () => {
     expect(allowCalls()).toEqual([['bob@acme.example', undefined]]);
   });
 
-  // Breaks: a forged From is remembered. The allowlist outranks every guard, so
-  // a click on a message in Spam, or on one that failed its sender check,
-  // would make every later forgery of that address load its tracking pixels —
-  // in every mode. The click loads that bubble (the library's part) and
+  // Breaks: a forged From is remembered: a click on a message in Spam, or on one
+  // that failed its sender check, puts an address somebody else wrote on the
+  // reader's allowed list. The click loads that bubble (the library's part) and
   // remembers nothing.
   it('remembers nothing for a message in Spam or one that failed its sender check', async () => {
     install();
@@ -409,6 +434,7 @@ describe('ThreadChatView — "Load images" on a bubble', () => {
     await act(async () => { await vi.advanceTimersByTimeAsync(PERSIST_RETRY_DELAYS_MS.reduce((a, b) => a + b, 0)); });
     expect(allow).toHaveBeenCalledTimes(1 + PERSIST_RETRY_DELAYS_MS.length);
     expect(blockOf(view, 'bank-2')).toBe('true');
+    expect(view.find('[role="status"]')).toBeNull(); // no claim that it was remembered
   });
 
   // Transient failure: a blip on the first write is retried, and the sender's

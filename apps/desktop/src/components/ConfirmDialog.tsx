@@ -40,7 +40,8 @@ interface DialogState extends ConfirmOptions {
  *   ...
  *   return <>{confirmDialog}{rest}</>;
  *
- * Backdrop click and Escape cancel; Enter confirms.
+ * Backdrop click and Escape cancel; Enter confirms, Cmd/Ctrl+Enter (the send
+ * key) answers nothing.
  */
 export function useConfirm() {
   const [state, setState] = useState<DialogState>({ open: false, message: '' });
@@ -125,6 +126,9 @@ export function ConfirmDialogView({
       if (e.key === 'Escape') { e.preventDefault(); onCancel(); }
       else if (e.key === 'Enter') {
         e.preventDefault();
+        // Cmd/Ctrl+Enter is the send key. Pressed twice, it must not answer the
+        // question the first press raised ("Send without an attachment?").
+        if (e.metaKey || e.ctrlKey) return;
         if (e.target instanceof HTMLButtonElement && dialog.current?.contains(e.target)) e.target.click();
         else onConfirm();
       } else trapDialogTab(e, dialog.current);
@@ -143,6 +147,7 @@ export function ConfirmDialogView({
       onClick={onCancel}
       role="dialog"
       aria-modal="true"
+      data-confirm-dialog
     >
       <div
         className="w-full max-w-sm rounded-lg border border-border bg-background p-5 shadow-xl"

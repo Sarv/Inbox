@@ -26,7 +26,7 @@ export function FollowUpsList() {
     refresh();
   }, [refresh]);
 
-  const width = viewMode === 'no-split' ? 'flex-1' : viewMode === 'horizontal' ? 'w-full h-full' : 'w-96 border-r border-border';
+  const width = viewMode === 'no-split' ? 'flex-1' : viewMode === 'horizontal' ? 'w-full h-full' : 'split-list';
 
   const open = (followUp: AccountFollowUp) => {
     if (followUp.emailId && followUp.threadId) openThread(followUp.emailId, followUp.threadId, followUp.accountId || undefined);
@@ -51,7 +51,7 @@ export function FollowUpsList() {
           return (
             <div
               key={`${followUp.accountId}:${followUp.id}`}
-              className={`list-row group flex items-start gap-3 border-b border-border px-3 py-2 ${
+              className={`list-card group flex items-start gap-3 border-b border-border ${
                 selectedEmailId && selectedEmailId === followUp.emailId ? 'bg-accent' : 'hover:bg-accent/50'
               }`}
             >

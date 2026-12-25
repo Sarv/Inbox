@@ -104,7 +104,8 @@ describe('sendEmailFromMain OpenPGP wiring', () => {
     vi.mocked(getSmtpClient).mockReturnValue(client as never);
     await sendEmailFromMain(OPTIONS);
     expect(h.sendTransformFor).toHaveBeenCalledWith({ encrypt: true, sign: false });
-    expect(client.sendEmail).toHaveBeenCalledWith(OPTIONS, h.transform);
+    // The last value is the name shown in From: none here, since no account is open.
+    expect(client.sendEmail).toHaveBeenCalledWith(OPTIONS, h.transform, null, { onHandedOver: undefined });
   });
 
   // Breaks: after an OAuth token refresh the retry sent the message in plaintext.
@@ -117,6 +118,28 @@ describe('sendEmailFromMain OpenPGP wiring', () => {
     await sendEmailFromMain(OPTIONS);
     expect(client.sendEmail).toHaveBeenCalledTimes(2);
     expect(client.sendEmail.mock.calls.every((call) => (call as unknown[])[1] === h.transform)).toBe(true);
+  });
+});
+
+describe('sendEmailFromMain — a message that was handed over', () => {
+  const OAUTH = { authMethod: 'oauth2', oauthProvider: 'google', username: 'me@example.org' };
+
+  // Breaks: the connection drops after the server got the message, the error reads like a
+  // sign-in problem, and the retry with a fresh token sends the message a second time.
+  it('is not sent again with a fresh token, and is told as not confirmed', async () => {
+    const client = smtpClient([{ success: false, maybeSent: true, transient: false, failure: 'ECONNRESET', error: 'Invalid credentials: token expired' }], OAUTH);
+    vi.mocked(getSmtpClient).mockReturnValue(client as never);
+    expect(await sendEmailFromMain(OPTIONS)).toMatchObject({ success: false, maybeSent: true, transient: false, failure: 'ECONNRESET' });
+    expect(client.sendEmail).toHaveBeenCalledOnce();
+  });
+
+  // Breaks: nobody hears that the message left: after a crash the Outbox sends it again.
+  it('is told to whoever asked, on the first attempt and on the one with a fresh token', async () => {
+    const onHandedOver = vi.fn();
+    const client = smtpClient([{ success: false, error: 'Invalid credentials: token expired' }, { success: false, error: 'still' }], OAUTH);
+    vi.mocked(getSmtpClient).mockReturnValue(client as never);
+    await sendEmailFromMain(OPTIONS, { onHandedOver });
+    expect(client.sendEmail.mock.calls.map((call) => (call as unknown[])[3])).toEqual([{ onHandedOver }, { onHandedOver }]);
   });
 });
 

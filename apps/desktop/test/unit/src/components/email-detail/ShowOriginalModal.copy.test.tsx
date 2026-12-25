@@ -10,7 +10,7 @@ import { fire, render, settle } from '../../../../helpers/render';
  * user the raw RFC822 source either copies the wrong thing or copies silently.
  * The value is read at click time on purpose — the source arrives from the
  * server AFTER the modal first renders, so a value captured at render would
- * put the fallback reconstruction on the clipboard instead of the real source.
+ * put nothing on the clipboard instead of the real source.
  */
 
 const store = vi.hoisted(() => ({
@@ -61,8 +61,7 @@ afterEach(() => {
 const copyButton = () =>
   mounted!.all('button').find((el) => el.getAttribute('aria-label')?.startsWith('Cop')) ?? null;
 
-// The fetched source — not the reconstruction — is what the pane shows, so it
-// is what the clipboard must get.
+// The fetched source is what the pane shows, so it is what the clipboard must get.
 it('copies the fetched raw source and confirms the copy', async () => {
   store.state.rawSourceCache = { 'email-1': 'From: ada@test\r\n\r\nthe real source' };
   mounted = render(<ShowOriginalModal email={email} onClose={() => {}} />);
@@ -76,7 +75,7 @@ it('copies the fetched raw source and confirms the copy', async () => {
 });
 
 // While the source is still in flight the pane shows a loader, not content —
-// copying then would put the placeholder reconstruction on the clipboard.
+// copying then would empty the clipboard.
 it('cannot be clicked while the source is still loading', async () => {
   store.state.rawSourceLoading = new Set(['email-1']);
   mounted = render(<ShowOriginalModal email={email} onClose={() => {}} />);

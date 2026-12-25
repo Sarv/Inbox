@@ -1,9 +1,11 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { MessageProcessor } from '../../../src/imap/message-processor';
+import { getEventBus } from '../../../src/pipeline/event-bus';
 import { FakeEmailStorage, resetFakeStorageIds } from '../../../src/test-support/fake-email-storage';
 import { FakeImapServer, resetFakeMessageIds } from '../../../src/test-support/fake-imap-server';
 import type { IMAPMessage } from '../../../src/types/imap';
+import { hasCidRefs } from '../../../src/utils/cid-images';
 import { BODY_FETCH_DEFERRED } from '../../../src/utils/deferred-fetch-error';
 
 
@@ -167,6 +169,84 @@ describe('fetchBody', () => {
     expect(ctx.db.row(row.id)!.cleanBody).toBe('');
   });
 
+  describe('texts that arrive together', () => {
+    /** Five waiting texts, and the turns of the event loop in which each is read and each is stored. */
+    async function fetchTogether(read?: (parse: () => ReturnType<MessageProcessor['parseBody']>) => ReturnType<MessageProcessor['parseBody']>) {
+      const ctx = setup();
+      const ids = [1, 2, 3, 4, 5].map((n) => `<t${n}@test.local>`);
+      const rows = ids.map((messageId) => ctx.db.seedEmail({
+        folderId: ctx.db.folderId(INBOX), uid: ctx.server.addMessage(INBOX, { subject: messageId, messageId }), tags: `|${INBOX}|`, messageId,
+      }));
+      let turn = 0;
+      let running = true;
+      const count = (): void => { turn += 1; if (running) setImmediate(count); };
+      setImmediate(count);
+      const readIn: number[] = [];
+      const storedIn: number[] = [];
+      const parseBody = ctx.mp.parseBody.bind(ctx.mp);
+      vi.spyOn(ctx.mp, 'parseBody').mockImplementation((source) => {
+        readIn.push(turn);
+        return read ? read(() => parseBody(source)) : parseBody(source);
+      });
+      const storage = ctx.db.asStorage();
+      const updateEmail = storage.updateEmail.bind(storage);
+      vi.spyOn(storage, 'updateEmail').mockImplementation((id, update) => { storedIn.push(turn); return updateEmail(id, update); });
+
+      await Promise.all(rows.map((row) => ctx.mp.fetchBody(ctx.server, INBOX, row.uid!, storage, row.id)));
+      running = false;
+      expect(rows.map((row) => ctx.db.row(row.id)!.cleanBody)).toEqual(ids.map((id) => expect.stringContaining(`Body of ${id}`)));
+      return { readIn, storedIn };
+    }
+
+    // Breaks: several large mails of a new account are read and stored in one go, and
+    // nothing else in the app moves for about a second.
+    it('are read and stored one per turn of the event loop', async () => {
+      const { readIn, storedIn } = await fetchTogether();
+      expect(readIn).toHaveLength(5);
+      expect(new Set([...readIn, ...storedIn]).size).toBe(10);
+    });
+
+    // Breaks: long texts whose reading ends at the same moment are all stored in one go.
+    it('are stored one per turn also when their reading ends together', async () => {
+      let started = 0;
+      let release = (): void => {};
+      const all = new Promise<void>((resolve) => { release = resolve; });
+      const { storedIn } = await fetchTogether(async (parse) => {
+        const parsed = await parse();
+        started += 1;
+        if (started === 5) release();
+        await all;
+        return parsed;
+      });
+      expect(new Set(storedIn).size).toBe(5);
+    });
+  });
+
+  // THE regression: another mail's flag change stood first in the answer and was
+  // taken for this mail, which then had no text and no preview until a later try.
+  it('takes the message it asked for, not the first in the answer', async () => {
+    const ctx = setup();
+    const [other, uid] = ['<other@test.local>', '<a@test.local>'].map((messageId) => ctx.server.addMessage(INBOX, { subject: messageId, messageId }));
+    const row = ctx.db.seedEmail({ folderId: ctx.db.folderId(INBOX), uid, tags: `|${INBOX}|`, messageId: '<a@test.local>' });
+    const real = ctx.server.fetchMessagesByUID.bind(ctx.server);
+    const flagChange = { uid: other, flags: ['\\Seen'], envelope: {} };
+    vi.spyOn(ctx.server, 'fetchMessagesByUID').mockImplementation(async (uids, options) => [flagChange as never, ...await real(uids, options)]);
+
+    const res = await ctx.mp.fetchBody(ctx.server, INBOX, uid, ctx.db.asStorage(), row.id);
+    expect(res!.cleanBody).toContain('Body of <a@test.local>');
+  });
+
+  // Breaks: an answer that names only the other mail counts as "this mail has no text", for good.
+  it('asks again later when the answer does not name the message', async () => {
+    const ctx = setup();
+    const [other, uid] = ['<other@test.local>', '<a@test.local>'].map((messageId) => ctx.server.addMessage(INBOX, { messageId }));
+    const row = ctx.db.seedEmail({ folderId: ctx.db.folderId(INBOX), uid, tags: `|${INBOX}|`, messageId: '<a@test.local>' });
+    vi.spyOn(ctx.server, 'fetchMessagesByUID').mockResolvedValue([{ uid: other, flags: [], envelope: {} } as never]);
+
+    await expect(ctx.mp.fetchBody(ctx.server, INBOX, uid, ctx.db.asStorage(), row.id)).rejects.toMatchObject({ code: 'BODY_FETCH_DEFERRED' });
+    expect(ctx.db.callCount('updateEmail')).toBe(0);
+  });
+
   it('returns null when the server has the message but no body', async () => {
     const ctx = setup();
     const uid = ctx.server.addMessage(INBOX, { messageId: '<a@test.local>', body: '' });
@@ -186,7 +266,7 @@ describe('fetchBody', () => {
     ctx.server.addMessage(INBOX, { subject: 'Newsletter', messageId: '<newsletter@test.local>' }); // uid 1
     const realUid = ctx.server.addMessage(INBOX, { subject: 'Work', messageId: '<work@test.local>' });
     const row = ctx.db.seedEmail({
-      folderId: ctx.db.folderId(INBOX), uid: 1, tags: `|${INBOX}|`, messageId: '<work@test.local>',
+      folderId: ctx.db.folderId(INBOX), uid: 1, tags: `|${INBOX}|`, messageId: '<work@test.local>', subject: 'Work', date: Date.UTC(2026, 0, 1) / 1000,
     });
 
     const res = await ctx.mp.fetchBody(ctx.server, INBOX, 1, ctx.db.asStorage(), row.id);
@@ -204,7 +284,7 @@ describe('fetchBody', () => {
     const ctx = setup();
     const realUid = ctx.server.addMessage(INBOX, { subject: 'Relinked', messageId: '<relinked@test.local>' });
     const row = ctx.db.seedEmail({
-      folderId: ctx.db.folderId(INBOX), uid: 0, tags: `|${INBOX}|`, messageId: '<relinked@test.local>',
+      folderId: ctx.db.folderId(INBOX), uid: 0, tags: `|${INBOX}|`, messageId: '<relinked@test.local>', subject: 'Relinked', date: Date.UTC(2026, 0, 1) / 1000,
     });
 
     // 0 = "no uid" (what the scheduler passes for email.uid ?? 0).
@@ -302,6 +382,50 @@ describe('fetchBody', () => {
     await expect(ctx.mp.fetchBody(ctx.server, INBOX, uid, ctx.db.asStorage(), row.id))
       .rejects.toMatchObject({ code: BODY_FETCH_DEFERRED });
     expect(ctx.db.row(row.id)!.uid).toBe(uid); // row untouched
+  });
+
+  // Breaks (LT-038): the text of new mail is asked for on a connection that has not been told
+  // of the mail yet; its first fetch finds nothing, and the row stays without a preview line.
+  it('asks once more at once when the search names the very UID the fetch did not find', async () => {
+    const ctx = setup();
+    const uid = ctx.server.addMessage(INBOX, { subject: 'Just in', date: new Date(1700000000_000), messageId: '<new@test.local>' });
+    const other = ctx.server.addMessage(INBOX, { subject: 'Another mail', messageId: '<new@test.local>' }); // it is not taken for it
+    const row = ctx.db.seedEmail({ folderId: ctx.db.folderId(INBOX), uid, subject: 'Just in', tags: `|${INBOX}|`, messageId: '<new@test.local>' });
+    const fetch = vi.spyOn(ctx.server, 'fetchMessagesByUID').mockResolvedValueOnce([]);
+
+    const res = await ctx.mp.fetchBody(ctx.server, INBOX, uid, ctx.db.asStorage(), row.id);
+
+    expect(res!.cleanBody).toContain('Body of Just in');
+    expect(ctx.db.row(row.id)).toMatchObject({ uid, cleanBody: expect.stringContaining('Body of Just in') });
+    // Between the two, both are asked who they are.
+    expect(fetch.mock.calls.map(([uids]) => uids)).toEqual([[uid], [uid, other], [uid]]);
+  });
+
+  // The stored UID now names other mail and the search says otherwise too: never that body.
+  it('does not take what the second fetch finds for another message', async () => {
+    const ctx = setup();
+    const uid = ctx.server.addMessage(INBOX, { subject: 'Work', messageId: '<work@test.local>' });
+    const row = ctx.db.seedEmail({ folderId: ctx.db.folderId(INBOX), uid, tags: `|${INBOX}|`, messageId: '<work@test.local>' });
+    vi.spyOn(ctx.server, 'fetchMessagesByUID').mockResolvedValueOnce([])
+      .mockResolvedValueOnce([{ uid, body: 'x', envelope: { messageId: '<other@test.local>' } } as unknown as IMAPMessage]);
+    await expect(ctx.mp.fetchBody(ctx.server, INBOX, uid, ctx.db.asStorage(), row.id)).rejects.toMatchObject({ code: BODY_FETCH_DEFERRED });
+    expect(ctx.db.row(row.id)!.cleanBody).toBe('');
+  });
+
+  // Breaks: the server names two copies; the one at our UID turns out to be other mail, and
+  // the good one beside it is not looked at.
+  it('takes the other copy when its own UID turns out to be another message', async () => {
+    const ctx = setup();
+    const uid = ctx.server.addMessage(INBOX, { subject: 'Work', messageId: '<work@test.local>' });
+    const copy = ctx.server.addMessage(INBOX, { subject: 'Work copy', date: new Date(1700000000_000), messageId: '<work@test.local>' });
+    const row = ctx.db.seedEmail({ folderId: ctx.db.folderId(INBOX), uid, subject: 'Work', tags: `|${INBOX}|`, messageId: '<work@test.local>' });
+    const real = ctx.server.fetchMessagesByUID.bind(ctx.server);
+    vi.spyOn(ctx.server, 'fetchMessagesByUID').mockResolvedValueOnce([])
+      .mockImplementationOnce(async (uids, options) => (await real(uids, options))
+        .map((message) => (message.uid === uid ? { ...message, envelope: { ...message.envelope, messageId: '<other@test.local>' } } : message)));
+    const res = await ctx.mp.fetchBody(ctx.server, INBOX, uid, ctx.db.asStorage(), row.id);
+    expect(res!.cleanBody).toContain('Body of Work copy');
+    expect(ctx.db.row(row.id)!.uid).toBe(copy);
   });
 
   it('still returns a null VERDICT when the search legitimately finds nothing', async () => {
@@ -447,6 +571,25 @@ describe('fetchBody', () => {
 
     // '%PDF-1.4 fake' is 13 bytes decoded from 20 of base64 — plausible, kept.
     expect(JSON.parse(ctx.db.row(row.id)!.attachmentSizes!)).toEqual([13]);
+  });
+
+  // Breaks: the row on screen keeps the sync's guess ("no file"), and a file placed in the text stays unseen until a reload.
+  it('says which files it found and stored, for the rows already on screen', async () => {
+    const ctx = setup();
+    const seed = (messageId: string, body?: string) => {
+      const uid = ctx.server.addMessage(INBOX, { messageId, ...(body ? { body } : {}) });
+      return { uid, row: ctx.db.seedEmail({ folderId: ctx.db.folderId(INBOX), uid, tags: `|${INBOX}|`, messageId, hasAttachments: !body }) };
+    };
+    const withPdf = seed('<pdf@test.local>', withAttachment('<pdf@test.local>').replace('Content-Disposition: attachment', 'Content-Disposition: inline'));
+    const without = seed('<none@test.local>');
+    const filesOf = async ({ uid, row }: typeof withPdf) => {
+      const fetched = await ctx.mp.fetchBody(ctx.server, INBOX, uid, ctx.db.asStorage(), row.id);
+      const { hasAttachments, attachmentCount, attachmentNames, attachmentSizes } = ctx.db.row(row.id)!;
+      expect(fetched!.files).toEqual({ hasAttachments, attachmentCount, attachmentNames, attachmentSizes });
+      return fetched!.files;
+    };
+    expect(await filesOf(withPdf)).toEqual({ hasAttachments: true, attachmentCount: 1, attachmentNames: '["invoice.pdf"]', attachmentSizes: '[13]' });
+    expect(await filesOf(without)).toEqual({ hasAttachments: false, attachmentCount: 0, attachmentNames: '', attachmentSizes: '[]' });
   });
 
   it('CORRECTS a body-structure over-count when the source has no attachments', async () => {
@@ -666,6 +809,21 @@ describe('parseBody — cleanBody for an HTML-only mail', () => {
     expect(parsed.rawBody).toContain('<div>');
   });
 
+  // Breaks: the list previews "<!DOCTYPE html>", and search and AI prompts read
+  // a style sheet, for senders who put their page in the text part as well.
+  it('reads a text part that is itself an HTML page', async () => {
+    const page = '<!DOCTYPE html>\n<html><head><style>p{color:red}</style></head><body><p>Your order &amp; bill</p></body></html>';
+    const mail = (parts: string[]) => crlf(['MIME-Version: 1.0', 'Content-Type: multipart/alternative; boundary=ALT', '', ...parts, '--ALT--', '']);
+    const text = ['--ALT', 'Content-Type: text/plain; charset=utf-8', '', page];
+    const both = await mp.parseBody(mail([...text, '--ALT', 'Content-Type: text/html; charset=utf-8', '', '<p>Your order</p>']));
+    expect(both).toMatchObject({ contentType: 'html', cleanBody: 'Your order & bill' });
+    const alone = await mp.parseBody(mail(text));
+    expect(alone).toMatchObject({ contentType: 'text', cleanBody: 'Your order & bill' });
+    expect(alone.rawBody).toContain('<!DOCTYPE html>'); // what was sent is kept, and shown as text
+    // A text about tags is what the sender wrote.
+    expect((await mp.parseBody(mail(['--ALT', 'Content-Type: text/plain', '', 'Use <html> here']))).cleanBody).toContain('Use <html> here');
+  });
+
   // Regression: when the mail DOES carry a text/plain part, that part is the
   // author's own text and must win over anything derived from the HTML.
   it('prefers the real text/plain part over the derived text', async () => {
@@ -858,14 +1016,19 @@ describe('convertMessage — attachment indicator from BODYSTRUCTURE', () => {
     expect(record.attachmentCount).toBe(1);
   });
 
-  it('does NOT count an inline part, and recurses into nested multiparts', async () => {
+  // CHANGED on purpose with the shared rule in utils/attachment-parts: the old
+  // test left out ANY inline part, which is how a PDF placed in the text was
+  // lost. Only a picture the page can be drawing is left out now.
+  it('does NOT count a picture of the page, and recurses into nested multiparts', async () => {
     const record = await mp.convertMessage(message({
       type: 'multipart',
       parts: [
         {
           type: 'multipart',
+          subtype: 'related',
           parts: [
-            { type: 'image', disposition: { type: 'inline', params: { filename: 'logo.png' } } },
+            { type: 'text', subtype: 'html' },
+            { type: 'image', id: '<logo@x>', disposition: { type: 'inline', params: { filename: 'logo.png' } } },
             { type: 'application', disposition: { type: 'attachment', params: { filename: 'deep.pdf' } } },
           ],
         },
@@ -874,6 +1037,21 @@ describe('convertMessage — attachment indicator from BODYSTRUCTURE', () => {
 
     expect(record.hasAttachments).toBe(true);
     expect(record.attachmentCount).toBe(1); // only deep.pdf
+  });
+
+  // Breaks: a mail whose PDF or photo sits in the text shows no paperclip.
+  it('counts an inline file nothing in the page can be showing', async () => {
+    const record = await mp.convertMessage(message({
+      type: 'multipart',
+      subtype: 'mixed',
+      parts: [
+        { type: 'text', subtype: 'plain' },
+        { type: 'application', subtype: 'pdf', disposition: { type: 'inline', params: { filename: 'offer.pdf' } } },
+        { type: 'image', subtype: 'jpeg', disposition: { type: 'inline', params: { filename: 'photo.jpeg' } } },
+      ],
+    }), 'f', INBOX);
+
+    expect(record.attachmentCount).toBe(2);
   });
 
   it('reports none when the message has no body structure at all', async () => {
@@ -1072,5 +1250,280 @@ describe('fetchBody — the body stage', () => {
     // Still scored — the reasons stay visible — but not tagged.
     expect(ctx.db.row(row.id)!.spamScore).toBe(7);
     expect(ctx.db.tagsOf(row.id)).not.toContain('spam');
+  });
+
+  /** Which messages the background was told to file while `run` ran. */
+  const convicted = async (run: () => Promise<unknown>): Promise<string[]> => {
+    const ids: string[] = [];
+    const off = getEventBus().on('email:spam-by-body', (event) => { ids.push((event as { emailId: string }).emailId); });
+    try { await run(); } finally { off(); }
+    return ids;
+  };
+
+  // Regression: nobody hears that the body took a message over the line, so the phishing
+  // stays in the Inbox for good; or it is told on every open, and filed again after the
+  // user took it back.
+  it('says once that a body took a message over the line', async () => {
+    const ctx = setup();
+    const messageId = '<phish3@test.local>';
+    const uid = ctx.server.addMessage(INBOX, { messageId, body: withDeceptiveLink(messageId) });
+    const row = seedScored(ctx, uid, messageId);
+    const fetch = () => ctx.mp.fetchBody(ctx.server, INBOX, uid, ctx.db.asStorage(), row.id);
+
+    expect(await convicted(fetch)).toEqual([row.id]);
+    expect(ctx.db.tagsOf(row.id)).toContain('spam'); // stored before it is told
+    expect(await convicted(fetch)).toEqual([]);
+  });
+
+  // Regression: mail somebody put into the Inbox (out of the server's Junk folder, which
+  // marks it) or that a first download left there on purpose is filed as if it had just come.
+  it.each([
+    ['it was marked before', { tags: `|${INBOX}|spam|` }],
+    ['its headers alone were enough', { spamScore: 5, spamReasons: JSON.stringify([{ id: 'auth-failed', points: 5, detail: 'x' }]) }],
+    ['the user cleared it', { spamUserVerdict: 'ham' as const }],
+  ])('says nothing when %s', async (_case, over) => {
+    const ctx = setup();
+    const messageId = '<known@test.local>';
+    const uid = ctx.server.addMessage(INBOX, { messageId, body: withDisguisedExecutable(messageId) });
+    const row = ctx.db.seedEmail({
+      folderId: ctx.db.folderId(INBOX), uid, tags: `|${INBOX}|`, messageId, spamScore: 3, spamReasons: HEADER_VERDICT, ...over,
+    });
+    expect(await convicted(() => ctx.mp.fetchBody(ctx.server, INBOX, uid, ctx.db.asStorage(), row.id))).toEqual([]);
+  });
+
+  // Regression: the tags from before the download were written back with the mark, so mail
+  // read, starred or cleared while its body loaded was unread, unstarred or marked again.
+  it('keeps what the user did while the body was loading', async () => {
+    const during = async (change: Record<string, unknown>) => {
+      const ctx = setup();
+      const messageId = '<slow@test.local>';
+      const uid = ctx.server.addMessage(INBOX, { messageId, body: withDisguisedExecutable(messageId) });
+      const row = seedScored(ctx, uid, messageId);
+      const storage = ctx.db.asStorage();
+      // A row that was read does not change by itself, as with the real database.
+      const read = storage.getEmail.bind(storage);
+      storage.getEmail = async (id) => { const found = await read(id); return found && { ...found }; };
+      const download = ctx.server.fetchMessagesByUID.bind(ctx.server);
+      ctx.server.fetchMessagesByUID = async (...args) => {
+        const answer = await download(...args);
+        await storage.updateEmail(row.id, change);
+        return answer;
+      };
+      const told = await convicted(() => ctx.mp.fetchBody(ctx.server, INBOX, uid, storage, row.id));
+      return { tags: ctx.db.tagsOf(row.id), told: told.length };
+    };
+
+    expect(await during({ tags: `|${INBOX}|read|starred|` })).toEqual({ tags: expect.arrayContaining(['read', 'starred', 'spam']), told: 1 });
+    expect(await during({ spamUserVerdict: 'ham' })).toEqual({ tags: [INBOX], told: 0 });
+  });
+});
+
+/**
+ * reader-1 and reader-2: a message is shown whole, or not at all.
+ *
+ * Apple Mail marks every file placed in the text as inline, and the old rule
+ * dropped all inline parts. And a message with no text part at all was stored
+ * as its own SOURCE, so the reader showed headers and base64.
+ */
+describe('parseBody — files placed in the text, and messages without text', () => {
+  const mp = new MessageProcessor({ headersOnly: false });
+  const mail = (type: string, ...lines: string[]): string => crlf([
+    'Message-ID: <one@test.local>', 'Subject: S', 'From: a@test.local', 'MIME-Version: 1.0', `Content-Type: ${type}`, ...lines, '',
+  ]);
+  const file = (type: string, disposition: string, name: string, extra: string[] = []): string[] => [
+    '--B', `Content-Type: ${type}; name="${name}"`, `Content-Disposition: ${disposition}; filename="${name}"`,
+    'Content-Transfer-Encoding: base64', ...extra, '', Buffer.from('%PDF-1.4 fake').toString('base64'),
+  ];
+
+  // Breaks: the PDF somebody dragged into an Apple Mail message is not listed,
+  // and nothing in the reader says it was sent.
+  it('lists a PDF Apple Mail placed between two pieces of text', async () => {
+    const parsed = await mp.parseBody(mail(
+      'multipart/mixed; boundary=B', '',
+      '--B', 'Content-Type: text/html; charset=us-ascii', '', '<html><body>Our offer:</body></html>',
+      ...file('application/pdf', 'inline', 'offer.pdf'),
+      '--B', 'Content-Type: text/html; charset=us-ascii', '', '<html><body>Regards</body></html>', '--B--',
+    ));
+
+    expect(parsed.attachments.map((a) => a.name)).toEqual(['offer.pdf']);
+    expect(parsed.cleanBody).toContain('Our offer');
+    expect(parsed.cleanBody).toContain('Regards');
+  });
+
+  // Breaks: the picture the page already draws is listed again as a file, or a
+  // photo beside it that the page does not use is lost.
+  it('tells a picture the HTML uses from one it does not, outside a related group', async () => {
+    const parsed = await mp.parseBody(mail(
+      'multipart/mixed; boundary=B', '',
+      '--B', 'Content-Type: text/html', '', '<p>Look: <img src="cid:used@x"></p>',
+      ...file('image/png', 'inline', 'used.png', ['Content-ID: <used@x>']),
+      ...file('image/png', 'inline', 'photo.png', ['Content-ID: <photo@x>']), '--B--',
+    ));
+
+    expect(parsed.attachments.map((a) => a.name)).toEqual(['photo.png']);
+    expect(parsed.rawBody).toContain('data:image/png;base64,');
+  });
+
+  // Breaks: a mail that writes ABOUT its picture ("cid:holiday@x") shows thousands of
+  // characters of picture data in the reader and the list preview, and the picture itself
+  // is listed nowhere because the page seems to draw it.
+  it('keeps a Content-ID written in the text as text, and lists the picture', async () => {
+    const parsed = await mp.parseBody(mail(
+      'multipart/mixed; boundary=B', '',
+      '--B', 'Content-Type: text/html', '', '<p>It has the id "cid:holiday@x" (cid:holiday@x).</p>',
+      ...file('image/png', 'inline', 'holiday.png', ['Content-ID: <holiday@x>']), '--B--',
+    ));
+
+    expect(parsed.rawBody).not.toContain('data:');
+    expect(parsed.cleanBody).toBe('It has the id "cid:holiday@x" (cid:holiday@x).');
+    expect(parsed.attachments.map((a) => a.name)).toEqual(['holiday.png']);
+    // Nor is the mail downloaded again on opening, to look for a picture it does not miss.
+    expect(hasCidRefs(parsed.rawBody)).toBe(false);
+  });
+
+  // Breaks: a program hidden behind an inline .pdf name is not judged by the
+  // attachment rules, because the part they skip is one nobody looks at.
+  it('scores an inline file like any other attachment', async () => {
+    const program = Buffer.from([0x4d, 0x5a, 0x90, 0, 3, 0, 0, 0]).toString('base64');
+    const parsed = await mp.parseBody(mail(
+      'multipart/mixed; boundary=B', '', '--B', 'Content-Type: text/plain', '', 'See the report',
+      '--B', 'Content-Type: application/pdf; name="report.pdf"', 'Content-Disposition: inline; filename="report.pdf"',
+      'Content-Transfer-Encoding: base64', '', program, '--B--',
+    ));
+
+    expect(parsed.attachmentSpam?.reasons.length).toBeGreaterThan(0);
+  });
+
+  // Breaks: the reader and the list preview show Message-ID, Received and base64
+  // for every scan, phone photo and bare invitation.
+  it.each([
+    ['only a PDF', mail('application/pdf; name="scan.pdf"', 'Content-Disposition: attachment; filename="scan.pdf"', 'Content-Transfer-Encoding: base64', '', 'JVBERi0xLjQ='), 1],
+    ['only an inline photo', mail('multipart/mixed; boundary=B', '', ...file('image/jpeg', 'inline', 'photo.jpeg'), '--B--'), 1],
+    ['a zero-length text part', mail('text/plain', '', ''), 0],
+    ['spaces only', mail('text/plain', '', '   '), 0],
+    ['an empty HTML page', mail('text/html', '', '   '), 0],
+  ])('stores %s as read and empty, never as its source', async (_what, source, files) => {
+    const parsed = await mp.parseBody(source);
+
+    expect(parsed.bodyEmpty).toBe(true);
+    expect(parsed.cleanBody.trim()).toBe('');
+    expect(parsed.rawBody).toBe('\n');
+    expect(parsed.contentType).toBe('text');
+    expect(parsed.attachments).toHaveLength(files as number);
+  });
+
+  // Breaks: "This message has no text" is shown INSTEAD of the message, in every
+  // view and for good, for each sender who puts a blank text part beside the page.
+  it.each([
+    ['nothing', '', ''],
+    ['a space', '', ' '],
+    ['line breaks', '', '\r\n\r\n'],
+    ['a no-break space', '; charset=utf-8', Buffer.from('\u00a0').toString('latin1')],
+    ['zero-width characters', '; charset=utf-8', Buffer.from('\u200b\u200c\ufeff').toString('latin1')],
+    ['a line break in base64', '\r\nContent-Transfer-Encoding: base64', 'DQo='],
+    ['an empty web page', '', '<html><body></body></html>'],
+  ])('reads the HTML when the text part holds only %s', async (_what, headers, text) => {
+    const parsed = await mp.parseBody(mail(
+      'multipart/alternative; boundary=B', '', '--B', `Content-Type: text/plain${headers}`, '', text,
+      '--B', 'Content-Type: text/html', '', '<p>Hello, the invoice is due on Friday.</p>', '--B--',
+    ));
+
+    expect(parsed.bodyEmpty).toBeUndefined();
+    expect(parsed.cleanBody).toBe('Hello, the invoice is due on Friday.');
+    expect(parsed.rawBody).toContain('the invoice is due');
+    expect(parsed.contentType).toBe('html');
+  });
+
+  // Breaks: a scan or a photo that came without a file name opens as an empty
+  // message, and nothing says that anything was sent.
+  it.each([
+    ['a nameless inline PDF', mail('application/pdf', 'Content-Disposition: inline', 'Content-Transfer-Encoding: base64', '', 'JVBERi0xLjQ='), 'Attachment 1.pdf'],
+    ['a nameless inline photo', mail('multipart/mixed; boundary=B', '', '--B', 'Content-Type: text/plain', '', '', '--B', 'Content-Type: image/jpeg', 'Content-Disposition: inline', 'Content-Transfer-Encoding: base64', '', '/9j/4A==', '--B--'), 'Attachment 2.jpeg'],
+    ['a nameless PDF in a related group', mail('multipart/related; boundary=B', '', '--B', 'Content-Type: application/pdf', 'Content-ID: <a@x>', 'Content-Transfer-Encoding: base64', '', 'JVBERi0xLjQ=', '--B--'), 'Attachment 1.pdf'],
+    ['a named photo in a related group', mail('multipart/related; boundary=B', '', ...file('image/jpeg', 'inline', 'photo.jpeg', ['Content-ID: <p@x>']), '--B--'), 'photo.jpeg'],
+    ['a photo beside a blank page', mail('multipart/related; boundary=B', '', '--B', 'Content-Type: text/html', '', '<html><body><p>&nbsp;</p></body></html>', ...file('image/jpeg', 'inline', 'photo.jpeg', ['Content-ID: <p@x>']), '--B--'), 'photo.jpeg'],
+  ])('lists the file of a message that is only %s', async (_what, source, name) => {
+    const parsed = await mp.parseBody(source);
+
+    expect(parsed.bodyEmpty).toBe(true);
+    expect(parsed.attachments.map((a) => a.name)).toEqual([name]);
+  });
+
+  // Breaks: Outlook's blank page around one attachment shows as a blank reader
+  // with no explanation; or a mail that is one picture claims to have no text.
+  it('says an HTML page with nothing on it is empty, and one with a picture is not', async () => {
+    const blank = await mp.parseBody(mail('text/html', '', '<html><body><p>&nbsp;</p></body></html>'));
+    expect(blank.bodyEmpty).toBe(true);
+    expect(blank.contentType).toBe('html');
+    const picture = await mp.parseBody(mail('text/html', '', '<html><body><img src="https://x.example/a.png"></body></html>'));
+    expect(picture.bodyEmpty).toBeUndefined();
+  });
+
+  // Breaks: an ordinary message is marked empty, or the mark of an old empty
+  // read survives when the body arrives after all.
+  it('stores the state on the row, and clears it when there is text after all', async () => {
+    const ctx = setup();
+    const messageId = '<scan@test.local>';
+    const uid = ctx.server.addMessage(INBOX, {
+      messageId,
+      body: mail('application/pdf; name="scan.pdf"', 'Content-Transfer-Encoding: base64', '', 'JVBERi0xLjQ=').replace('<one@test.local>', messageId),
+    });
+    const row = ctx.db.seedEmail({ folderId: ctx.db.folderId(INBOX), uid, tags: `|${INBOX}|`, messageId, subject: 'S' });
+    // The answer says so too: the window shows it before it reads the row again.
+    expect(await ctx.mp.fetchBody(ctx.server, INBOX, uid, ctx.db.asStorage(), row.id)).toMatchObject({ bodyEmpty: true });
+    expect(ctx.db.row(row.id)).toMatchObject({ bodyEmpty: true, rawBody: '\n', cleanBody: '', attachmentCount: 1, attachmentNames: '["scan.pdf"]' });
+
+    const other = '<text@test.local>';
+    const textUid = ctx.server.addMessage(INBOX, { messageId: other, body: mail('text/plain', '', 'Hello').replace('<one@test.local>', other) });
+    const text = ctx.db.seedEmail({ folderId: ctx.db.folderId(INBOX), uid: textUid, tags: `|${INBOX}|`, messageId: other, subject: 'S', bodyEmpty: true });
+    await ctx.mp.fetchBody(ctx.server, INBOX, textUid, ctx.db.asStorage(), text.id);
+    expect(ctx.db.row(text.id)).toMatchObject({ bodyEmpty: false });
+  });
+});
+
+/** Whether a program wrote the mail, stored on arrival for the follow-ups. */
+describe('convertMessage — automatic replies', () => {
+  const mp = new MessageProcessor({ headersOnly: true });
+  const arrive = async (from: string, rawHeaders?: string) => (await mp.convertMessage({
+    uid: 1, seqNo: 1, flags: [], date: new Date('2026-01-01T00:00:00Z'), size: 1, bodyStructure: undefined, rawHeaders,
+    envelope: { messageId: '<a@test.local>', inReplyTo: null, references: [], subject: 'S', from: [{ address: from, name: '' }], replyTo: [], to: [], cc: [], bcc: [], date: null },
+  } as unknown as IMAPMessage, 'f', INBOX)).autoReply;
+
+  // Breaks: a vacation notice or a bounce is taken for the answer somebody is
+  // waiting for, and the follow-up reminder is dropped.
+  it('marks Auto-Submitted mail and the mail system itself', async () => {
+    expect(await arrive('ann@test.local', 'Auto-Submitted: auto-replied\r\n')).toBe(true);
+    expect(await arrive('MAILER-DAEMON@mx.test.local', 'Subject: x\r\n')).toBe(true);
+    expect(await arrive('postmaster@test.local')).toBe(true);
+  });
+
+  // Breaks: Auto-send answers the notice of an older vacation program, which says what it
+  // is only here, and the two write to each other.
+  it('marks what an older vacation program sent, and not every mail with a precedence', async () => {
+    expect(await arrive('ann@test.local', 'Subject: x\r\nPrecedence: Auto_Reply \r\n')).toBe(true);
+    expect(await arrive('ann@test.local', 'Precedence: bulk\r\n')).toBe(false);
+  });
+
+  // Breaks: Auto-send answers a bounce that does not say it is one, for ever.
+  it('marks what has the empty return path of a bounce', async () => {
+    expect(await arrive('mail@test.local', 'Return-Path: <>\r\n')).toBe(true);
+    expect(await arrive('ann@test.local', 'Return-Path: <ann@test.local>\r\n')).toBe(false);
+  });
+
+  // Breaks: Auto-send answers a mail that asks for no automatic answer; or what the people
+  // of a help desk write counts as a program's, gets no draft, and answers no reminder.
+  it('leaves open who wrote a mail that wants no automatic answer', async () => {
+    expect(await arrive('desk@test.local', 'X-Auto-Response-Suppress: OOF, AutoReply\r\n')).toBeNull();
+    expect(await arrive('desk@test.local', 'X-Auto-Response-Suppress: All\r\nAuto-Submitted: auto-generated\r\n')).toBe(true);
+    expect(await arrive('ann@test.local', 'X-Auto-Response-Suppress: None\r\n')).toBe(false);
+  });
+
+  // Breaks: a real answer is ignored, or "we never saw the headers" is stored as
+  // "a person wrote it".
+  it('says a person wrote it only when the headers were read', async () => {
+    expect(await arrive('ann@test.local', 'Auto-Submitted: no\r\n')).toBe(false);
+    expect(await arrive('ann@test.local', 'Subject: x\r\n')).toBe(false);
+    expect(await arrive('postmaster.smith@test.local', 'Subject: x\r\n')).toBe(false);
+    expect(await arrive('ann@test.local')).toBeNull();
   });
 });

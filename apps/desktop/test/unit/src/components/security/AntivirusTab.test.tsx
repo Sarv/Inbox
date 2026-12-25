@@ -162,6 +162,43 @@ describe('signing in (scanning off)', () => {
     api.getSetup.mockResolvedValue({ success: false, error: 'Profile locked.' });
     await mount();
     expect(alertText()).toContain('Profile locked.');
+    // Regression: "Scanning is off. Add a mail account before turning on scanning." to
+    // someone who has accounts, and scanning on: not read is not the same as none.
+    expect(view.container.textContent).not.toContain('Scanning is off');
+    expect(view.container.textContent).not.toContain('Add a mail account');
+    expect(button('Sign in with Sarv')).toBeUndefined();
+
+    api.getSetup.mockResolvedValue({ success: true, data: on });
+    fire(button('Try again')!, 'click');
+    await settle();
+    expect(view.container.textContent).toContain('Scanning is on');
+    expect(alertText()).toBe('');
+  });
+});
+
+describe('the line under the heading', () => {
+  const line = () => view.find('header p')!.textContent;
+  // Breaks: "Attachments are scanned" above "Scanning is off", or above a scanner that cannot scan.
+  it.each([
+    ['is off', off, undefined],
+    ['waits for a new sign-in', { ...on, signInRejected: true }, undefined],
+    ['is locked', { ...on, savedCredentialsLocked: true }, undefined],
+    ['is on, but its extension did not load', on, { extensionId: 'clamav-scan', available: false, granted: true }],
+  ])('does not say attachments are scanned while scanning %s', async (_what, data, scanner) => {
+    api.getSetup.mockResolvedValue({ success: true, data });
+    (window as unknown as { electronAPI: { antivirus: object } }).electronAPI.antivirus = { ...api, listScanners: async () => ({ success: true, data: scanner ? [scanner] : [] }) };
+    await mount();
+    expect(line()).toBe('Attachments can be scanned at https://av.sarv.com before you view, open or save them, once scanning is set up.');
+  });
+
+  it('says so while it is on, and claims nothing while it is not known', async () => {
+    api.getSetup.mockResolvedValue({ success: true, data: on });
+    await mount();
+    expect(line()).toBe('Attachments are scanned at https://av.sarv.com before you view, open or save them.');
+    view.unmount();
+    api.getSetup.mockResolvedValue({ success: false, error: 'Profile locked.' });
+    await mount();
+    expect(line()).toBe('Scanning of attachments before you view, open or save them.');
   });
 });
 

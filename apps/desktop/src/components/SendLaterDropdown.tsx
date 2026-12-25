@@ -1,4 +1,5 @@
 import type { SendLaterDraft } from '../hooks/useSendLaterDrafts';
+import { SEND_LATER_NOTE } from '../utils/send-later-note';
 import { sendLaterPresets, toEpochSeconds } from '../utils/time-presets';
 
 import { TimePickMenu } from './TimePickMenu';
@@ -25,5 +26,14 @@ export function SendLaterDropdown({ onPick, ...menu }: SendLaterDropdownProps) {
     sublabel: preset.sublabel,
     value: toEpochSeconds(preset.time),
   }));
-  return <TimePickMenu heading="Send later" options={options} onPickOption={onPick} onPickCustom={onPick} {...menu} />;
+  return (
+    <TimePickMenu
+      heading="Send later"
+      options={options}
+      onPickOption={onPick}
+      onPickCustom={onPick}
+      footer={<p className="border-t border-border mt-1 px-3 py-2 text-xs text-muted-foreground">{SEND_LATER_NOTE}</p>}
+      {...menu}
+    />
+  );
 }

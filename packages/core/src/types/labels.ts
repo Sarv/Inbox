@@ -13,6 +13,12 @@ export interface Label {
    * not just inside this app. Local-only labels leave this false.
    */
   syncedToServer?: boolean;
+  /**
+   * The folders that are this label on the mail server, as `getLabels` finds
+   * them among the stored folders (see utils/label-folders): their mail is this
+   * label's. Also a folder that merely has the label's name, whose tag it shares.
+   */
+  serverFolders?: Array<{ id: string; path: string }>;
   createdAt: number;
   updatedAt: number;
 }

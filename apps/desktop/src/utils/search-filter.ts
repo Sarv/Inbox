@@ -1,4 +1,4 @@
-import type { SearchQuery } from '../services/ai-service';
+import type { SearchQuery } from './search-query';
 
 /**
  * Live, client-side re-check of the STATE-based tokens of an active search

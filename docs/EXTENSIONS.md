@@ -54,6 +54,7 @@ my-extension/
   sarvinbox-extension.json   # the manifest — required
   dist/index.js              # the built entry point — required, unless the
                              #   extension is only a panel (see Panels)
+  panel/index.html           # optional - a panel's page, with its css and js
   icon.svg                   # optional - your logo in the catalogue
   screenshot-*.svg           # optional - pictures of it running
   README.md                  # optional
@@ -172,7 +173,7 @@ export default defineConfig({
 });
 ```
 
-**4. Install it.** Settings -> Extensions -> **Install Extension**, and pick the folder. The
+**4. Install it.** On the Extensions page, press **Install from folder** and pick the folder. The
 app validates the manifest, copies the folder into its own extensions
 directory, and activates it. From then on the copy is what runs — reinstall
 after a rebuild while you are developing.
@@ -302,17 +303,21 @@ extension and when telling people what yours does:
   not answer for 30 seconds is killed: do not block for that long. So is one that goes
   past a [limit](#what-an-extension-may-ask-of-the-app). Those two stay off until
   something asks for them again (turning it off and on, or the next launch), and the
-  user is told why, on a card and in Settings. A renderer that crashes, or runs out of
+  user is told why, on a card and on the Extensions page. A renderer that crashes, or runs out of
   memory, is restarted for you, after 2, 15 and then 60 seconds; the user hears about
   it if the third fails. Ten quiet minutes forgive past crashes. Your panel keeps
   working throughout, and so does anything the app does for you rather than your code,
   such as attachment scanning.
+- **An extension that keeps failing is marked.** A workflow, card handler or timer of
+  yours that throws stops nothing. After three of them since it started, its row on the
+  Extensions page stops showing green and says when it last failed. Catch what you
+  expect; what you throw is what the user reads as "had problems".
 - **An extension that takes the whole app down is held back.** That should not be
   possible, and this is the backstop in case it is: extensions start before the window,
   so a crash there happens on every launch and leaves nowhere to turn it off. If the
   app dies while starting extensions, or within a minute of it, on two launches in a
   row, the next launch starts with no extension code running and a card naming what was
-  held back. **Settings, Extensions** has the button to turn them back on, and they
+  held back. The **Extensions** page has the button to turn them back on, and they
   stay held until it is pressed or the app is updated. Their data, settings and
   approvals are not touched, and panels keep working. Quitting, restarting for an
   update and shutting the machine down do not count, however quickly. Killing the app
@@ -449,8 +454,9 @@ it. Everything else is always present and refuses politely without the
 permission.
 
 `context.log` and `console.*` write to the app's log file, within a per-extension
-budget. Warnings and errors are always written. Info and debug lines are
-written only in a development build, or in a release when the app is started
+budget. In a development build you get all of it. In a release a warning or an
+error is written as its class and its length ("An error (TypeError, 43
+characters)"), and an info or debug line not at all, unless the app is started
 with `SARV_DEBUG_EXTENSIONS=1`: an extension often holds mail, and the log file
 must not. Never log the mail you were given, in any case.
 
@@ -458,6 +464,10 @@ must not. Never log the mail you were given, in any case.
 what is happening in the mailbox and `email:synced` carries the whole message.
 Extensions listen and cannot emit: the app acts on these events, and must not be able
 to be told about mail that never arrived.
+
+The user's own sent mail arrives as `email:synced` too, once per message: with a
+Sent folder (or `Sent`) as `event.folder` and without its body. That includes the
+Sent mail that comes in with the history, and a message sent from this app.
 
 ### `context.exports` and capabilities — being callable on demand
 
@@ -605,6 +615,11 @@ malformed fields dropped, `expiresAt` clamped, and the id prefixed with your
 extension id so two extensions cannot replace or dismiss each other's cards. A
 card with no id or no title is dropped entirely. At most three are shown.
 
+A card raised while no window is listening, as when the app is starting, waits for one:
+the newest five do, and one whose `expiresAt` passes meanwhile is dropped. Those that do
+not fit on screen come up as the others are closed. If you leave
+`accountId` out, the app fills in the account the message is in.
+
 ### `context.ui.onAction` — what the reader did with your card
 
 A card without this is a dead end: you can show a code but never learn that
@@ -735,7 +750,7 @@ the manifest, ask for `ui:panel`, and it appears beside the open message:
       {
         "id": "order",
         "title": "Order",
-        "entry": "panel.html",
+        "entry": "panel/index.html",
         "surface": "sidebar",
         "icon": "icon.svg",
         "width": 340,
@@ -750,7 +765,7 @@ the manifest, ask for `ui:panel`, and it appears beside the open message:
 | --- | --- |
 | `id` | Panel id, scoped to your extension. Lowercase, digits, hyphens |
 | `title` | Shown in the panel header |
-| `entry` | The HTML file, relative to your folder. A path that escapes it is refused at load |
+| `entry` | The HTML file, relative to your folder. A path that escapes it is refused at load. Keep it in `panel/`: nothing else is unpacked (see [What goes in the archive](#what-goes-in-the-archive)) |
 | `surface` | `sidebar` (a column beside the message) or `modal` (a dialog) |
 | `icon` | Optional SVG, relative to your folder |
 | `width` | Preferred sidebar width in px, clamped to what the window can give |
@@ -768,14 +783,36 @@ A panel-only extension has no `main` and no background code:
 ```
 order-tracker/
   sarvinbox-extension.json
-  panel.html
-  panel.js
   icon.svg
+  panel/
+    index.html
+    panel.css
+    panel.js
 ```
 
 That is a complete extension — no bundler, no `dist/`, nothing to compile. If
 you do want background code, `main` stays optional: with no `main` the loader
 looks for `index.js`, `dist/index.js` or `src/index.js` in your folder.
+
+### How a panel looks
+
+The app has a light and a dark theme, and `prefers-color-scheme` in your page follows
+the **app's** theme, not the system's. Style both:
+
+```css
+:root { color-scheme: light dark; }
+@media (prefers-color-scheme: dark) { .card { background: #17251f; } }
+```
+
+A page that sets no colours at all gets the app's defaults from the SDK script: text and
+background that fit the theme, and long words that wrap instead of being cut off. The
+moment your page sets a colour, a background or `color-scheme` anywhere, the colours are
+yours alone and nothing is added, so a panel written for a white page stays readable.
+The defaults are in a cascade layer (`sarv-defaults`), so any rule of yours outside a
+layer wins.
+
+An icon is drawn as an image: `currentColor` is black in it, and nearly invisible in the
+dark theme. Give it a colour that reads on both white and near-black.
 
 ### What a panel can do
 
@@ -924,21 +961,41 @@ What the app does with what it finds there:
    unpacked. The digest comes from the same registry as the download URL, so
    this proves the archive is the one the registry published, not who built
    it — there is no publisher signature yet.
-5. **Unpack.** Only `sarvinbox-extension.json`, `dist/*.js`, `icon.svg`,
-   `README.md` and `LICENSE` are extracted; anything else in the archive is
-   ignored.
+5. **Unpack.** Only the files listed under
+   [What goes in the archive](#what-goes-in-the-archive) are extracted; anything
+   else in it is ignored. If a panel page the manifest names is not among them, the
+   install is refused, and the copy already installed stays as it was.
 6. **Re-check.** The manifest inside the archive must declare the same id,
    version and permission set the user was shown. The registry is only an
    index — the manifest is what the host actually loads, so a disagreement
    means the user approved something else, and the install is refused.
 7. **Install.** The folder goes to the extension manager, which validates the
    manifest, checks `engines.sarvinbox` against the running version, copies it
-   into the app's extensions directory and activates it.
+   into the app's extensions directory and activates it. If its own code fails as
+   it starts, a first install is taken back and the user is told why; an update
+   stays installed, with the reason on its row.
 
 The permission list the renderer displayed is sent back to the main process on
 confirm and compared against the registry again. That is what makes the prompt
 a gate rather than decoration, and it catches a registry that changed between
 the dialog opening and Install being clicked.
+
+### What goes in the archive
+
+A `.tar.gz` of the folder's contents, with these paths and no others:
+
+| Path | |
+| --- | --- |
+| `sarvinbox-extension.json` | the manifest |
+| `dist/*.js` | your built code |
+| `panel/*.html`, `*.css`, `*.js`, `*.svg`, `*.png` | panel pages and what they load |
+| `icon.svg` | your logo, and the icon of a panel |
+| `README.md`, `LICENSE` | |
+
+Both folders are flat: `panel/images/x.png` is left out. So is any link, whatever its
+name: only plain files are unpacked. A panel's page therefore has to be in `panel/`, and
+what it loads beside it. An install from a folder copies the folder as it is, so a panel
+kept somewhere else works while you write it and is refused once published.
 
 ### Extensions this build starts with
 
@@ -954,7 +1011,8 @@ the dialog opening and Install being clicked.
 `systemExtensions` are installed and enabled the first time a profile opens.
 There is no prompt for these — the choice was made when the app was built, and
 their permissions are listed in the panel like any other. They can be disabled
-or uninstalled afterwards, and the app does not reinstate one the user removed.
+or uninstalled afterwards, and the app does not reinstate one the user removed:
+each is installed once per profile, which the core database remembers.
 
 `apps/desktop/scripts/prefetch-default-extensions.mjs` downloads and verifies
 them at build time into `build/default-extensions/`, which electron-builder
@@ -963,7 +1021,7 @@ only consulted for an extension the build could not seed.
 
 ### Installing one you are writing
 
-**Settings -> Extensions -> Install from folder** takes any directory
+**Install from folder**, at the foot of the Extensions page, takes any directory
 containing a `sarvinbox-extension.json` and its built `dist/`. That is the
 loop to use while developing — no registry, no release, no checksum. The app
 first shows the same trust notice as the registry prompt and installs nothing

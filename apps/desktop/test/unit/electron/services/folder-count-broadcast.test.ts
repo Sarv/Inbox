@@ -21,16 +21,16 @@ function fakeStorage(): FolderCountSource & { fire: (paths: string[]) => void } 
 }
 
 describe('wireFolderCountBroadcast', () => {
-  it('pushes a badge refresh naming the account, and no folder path', () => {
-    // No folderPath on purpose: the list already reads the read model, so only
-    // the badge was stale. Naming a folder would re-run the open list query too.
+  it('pushes a badge refresh naming the account and the folders that were counted, not as changed folders', () => {
+    // No folderPath on purpose: naming one says its mail changed. A folder whose
+    // list is open shows the same number above it, so it is told by countedFolders.
     const sent: Array<{ channel: string; payload: unknown }> = [];
     const storage = fakeStorage();
     wireFolderCountBroadcast(storage, { send: (channel, payload) => sent.push({ channel, payload }), accountId: () => 'acct-1' });
 
     storage.fire(['INBOX']);
 
-    expect(sent).toEqual([{ channel: FOLDERS_UPDATED_CHANNEL, payload: { accountId: 'acct-1' } }]);
+    expect(sent).toEqual([{ channel: FOLDERS_UPDATED_CHANNEL, payload: { accountId: 'acct-1', countedFolders: ['INBOX'] } }]);
   });
 
   it('resolves the account id at SEND time, not at wire time', () => {
@@ -44,7 +44,7 @@ describe('wireFolderCountBroadcast', () => {
     accountId = 'acct-late';
     storage.fire(['INBOX']);
 
-    expect(sent).toEqual([{ accountId: 'acct-late' }]);
+    expect(sent).toEqual([{ accountId: 'acct-late', countedFolders: ['INBOX'] }]);
   });
 
   it('falls back to an unscoped payload before an account is known', () => {
@@ -56,7 +56,7 @@ describe('wireFolderCountBroadcast', () => {
 
     storage.fire(['INBOX']);
 
-    expect(sent).toEqual([{}]);
+    expect(sent).toEqual([{ countedFolders: ['INBOX'] }]);
   });
 
   it('stays silent when nothing changed', () => {

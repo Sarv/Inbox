@@ -16,7 +16,7 @@ import {
 import { measureParserStackWork } from '../../../src/test-support/parser-stack-work';
 import { OVERLOADED_CONVERSION_DEPTH } from '../../../src/utils/html-text';
 import { MAX_HTML_PARSE_BYTES, SIMPLE_PARSER_OPTIONS } from '../../../src/utils/mail-parse';
-import { parseMail } from '../../../src/utils/parse-mail';
+import { messageFiles, parseMail } from '../../../src/utils/parse-mail';
 
 // parseMail is every parse of a message's source in the app: ingest's body
 // parse and its charset repair, the attachment download fallback, the MIME
@@ -118,6 +118,72 @@ describe('parseMail — ordinary mail parses exactly as simpleParser parsed it',
     for (const [index, source] of sources.entries()) {
       expect(first[index]).toStrictEqual(await reference(source));
     }
+  });
+});
+
+// The one place `text` is not simpleParser's, on purpose: its converter reads the
+// first <body> it finds and nothing else, and here that is the quoted one.
+describe('parseMail — an answer above a quoted whole page', () => {
+  const quoted = '<blockquote><html><head><title>Old title</title></head><body><p>Your old question text</p></body></html></blockquote>';
+  const html = `<div>Yes, I accept the zebra price.</div>${quoted}`;
+
+  // Breaks (LT-040): such a mail shows the reader's own old words in the list, search
+  // does not find the answer, and the AI sorts and answers it without having read it.
+  it('is in the text of an HTML-only mail, above the quote', async () => {
+    const source = htmlOnlyMessage(html);
+    expect((await reference(source)).text).not.toContain('zebra');
+    const parsed = await parseMail(source);
+    expect(parsed.text).toBe('Yes, I accept the zebra price.\n\n> Your old question text');
+    expect(parsed.html).toBe(`${html}\n`);
+  });
+
+  // Breaks: the same for the HTML part of a bounce, or of a mail with a text part beside it.
+  it('is in the text of an HTML part beside a text part', async () => {
+    const [, bounce] = multipartMessages(html)[3] as [string, Buffer];
+    expect((await parseMail(bounce)).text).toContain('Yes, I accept the zebra price.\n\n> Your old question text');
+  });
+});
+
+// The one place `html` is not simpleParser's, on purpose: it puts a picture in place of
+// every "cid:<id>" in the HTML, the words a person reads included.
+describe('parseMail — a Content-ID in the words of a message', () => {
+  const PICTURE = 'data:image/png;base64,iVBORw0K';
+  const withPicture = (html: string, headers = ['Content-ID: <a@x>']): Buffer => Buffer.from([
+    'From: a@x.example', 'MIME-Version: 1.0', 'Content-Type: multipart/mixed; boundary=B', '',
+    '--B', 'Content-Type: text/html', '', html,
+    '--B', 'Content-Type: image/png; name=a.png', 'Content-Disposition: inline; filename=a.png', 'Content-Transfer-Encoding: base64', ...headers, '', 'iVBORw0K', '--B--', '',
+  ].join('\r\n'));
+  const files = async (source: Buffer) => messageFiles(await parseMail(source)).map((file) => file.name);
+
+  // Breaks: those words turn into picture data; or a letter beside them is lost.
+  it.each([
+    ['in a paragraph', '<p>see cid:a@x, or CID:a@x</p>', '<p>see cid&#58;a@x, or CID&#58;a@x</p>'],
+    ['after an entity and a stray bracket', '<p>&lt;img&gt; &amp;cid:a@x 1 < 2 cid:a@x</p >cid:a@x', '<p>&lt;img&gt; &amp;cid&#58;a@x 1 < 2 cid&#58;a@x</p >cid&#58;a@x'],
+    ['twice, and at the end', 'cid:a@x cid:a@x', 'cid&#58;a@x cid&#58;a@x'],
+    ['after a style sheet', '<style>p{color:red}</style>cid:a@x', '<style>p{color:red}</style>cid&#58;a@x'],
+  ])('stays words %s, and the picture is a file', async (_where, html, expected) => {
+    expect((await parseMail(withPicture(html))).html).toBe(expected);
+    expect(await files(withPicture(html))).toEqual(['a.png']);
+  });
+
+  // Breaks: a picture the page draws is blank, or is listed a second time as a file,
+  // because its reference is taken for words.
+  it.each([
+    ['an image', '<img src="cid:a@x">', `<img src="${PICTURE}">`],
+    ['an unclosed image', '<p><img src="cid:a@x" alt="cid"', `<p><img src="${PICTURE}" alt="cid"`],
+    ['a style attribute', '<td style="background:url(\'cid:a@x\')">x</td>', `<td style="background:url('${PICTURE}')">x</td>`],
+    ['a style sheet', '<style>td{background:url("cid:a@x")}</style><td>x</td>', `<style>td{background:url("${PICTURE}")}</style><td>x</td>`],
+    ['Outlook\'s comment', '<!--[if mso]><v:fill src="cid:a@x"/><![endif]-->x', `<!--[if mso]><v:fill src="${PICTURE}"/><![endif]-->x`],
+    ['an image beside its words', '<img src="cid:a@x">cid:a@x', `<img src="${PICTURE}">cid&#58;a@x`],
+  ])('is drawn in %s', async (_where, html, expected) => {
+    expect((await parseMail(withPicture(html))).html).toBe(expected);
+    expect(await files(withPicture(html))).toEqual([]);
+  });
+
+  // Breaks: a mail without such a picture no longer keeps its HTML as written.
+  it('changes nothing in a message whose parts have no Content-ID', async () => {
+    const source = withPicture('<p>cid:a@x</p>', []);
+    expect(await parseMail(source)).toStrictEqual(await reference(source));
   });
 });
 

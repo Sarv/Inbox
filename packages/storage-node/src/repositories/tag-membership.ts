@@ -1,3 +1,6 @@
+import { sanitizeTagName } from '@sarvinbox/core';
+import type Database from 'better-sqlite3';
+
 /**
  * The ONE definition of "this email carries this tag", in SQL.
  *
@@ -77,4 +80,14 @@ function tagMemberIdsSql(): string {
 export function hasTagClause(alias = ''): string {
   const id = alias ? `${alias}.id` : 'id';
   return `${id} IN (${tagMemberIdsSql()})`;
+}
+
+/**
+ * The tags that are labels. On mail such a tag says the user put the label
+ * there, also when a folder on the server has the same path, so it is no proof
+ * that the mail lies in that folder. Throws when the labels cannot be read:
+ * whoever takes tags off mail then takes none.
+ */
+export function labelTagsIn(db: Database.Database): Set<string> {
+  return new Set((db.prepare('SELECT name FROM labels').all() as Array<{ name: string }>).map((label) => sanitizeTagName(label.name)));
 }

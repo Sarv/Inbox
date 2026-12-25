@@ -1,15 +1,22 @@
-import type { SendPgpRequest } from '@sarvinbox/core';
+import type { SendFollowUpRequest, SendPgpRequest } from '@sarvinbox/core';
+import { errorDiagnostic } from '@sarvinbox/core/error-diagnostic';
+import { createLogger } from '@sarvinbox/core/logger';
 import { useState, useRef, useCallback, type MouseEvent as ReactMouseEvent } from 'react';
 
 import { useClickAway } from '../hooks/useClickAway';
 import { useEmailStore } from '../store/email-store';
 import type { LocalCalendarAvailability } from '../types/local-calendar';
+import { freeName, pictureAttachment } from '../utils/compose-attachments';
 import { mergeRecipientEmails } from '../utils/compose-recipients';
 import { editorHtmlToText } from '../utils/editor-text';
 import { currentViewport, placeMenu, type MenuPlacement } from '../utils/menu-placement';
+import type { PgpChoice } from '../utils/pgp-compose';
+import { findSendProblem, type SendProblem } from '../utils/send-check';
 import { getSignatureHtml } from '../utils/signatures';
 
 import { SELECTION_MENU_WIDTH } from './SelectionPolishMenu';
+
+const logger = createLogger('Compose');
 
 export interface AttachmentFile {
     name?: string;
@@ -38,19 +45,27 @@ export interface ComposeDraft {
     aiReasoning?: string;
     /** Agent decision row id — resolved when user sends or discards. */
     agentDecisionId?: string;
+    /** The address it was written as; kept when it is an alias of the account. */
+    from?: string;
     /** The draft was saved encrypted, so it reopens with encryption on. */
     pgpEncrypted?: boolean;
     calendarAvailability?: LocalCalendarAvailability;
     /** Reopened because main refused the send for a locked signing key: show
      *  the unlock prompt, with encrypt/sign as that send asked. */
     pgpUnlock?: SendPgpRequest;
+    /** Encryption and signature as they were: a message brought back never leaves with less. */
+    pgpChoice?: PgpChoice;
+    /** The reminder it had, when a message being written is brought back. */
+    followUp?: SendFollowUpRequest;
 }
 
 export interface UseComposeProps {
     initialDraft?: ComposeDraft;
+    /** A forward is worth sending without a word of one's own. */
+    isForward?: boolean;
 }
 
-export function useCompose({ initialDraft }: UseComposeProps) {
+export function useCompose({ initialDraft, isForward = false }: UseComposeProps) {
     const { sendEmail } = useEmailStore();
 
     const [to, setTo] = useState(initialDraft?.to || '');
@@ -86,12 +101,6 @@ export function useCompose({ initialDraft }: UseComposeProps) {
     // Closes on a press anywhere else — including inside a framed body, which
     // the host document never hears about (useClickAway's window blur).
     useClickAway(contextMenuRef, contextMenuPlacement !== null, closeContextMenu);
-
-    // Focus Editor utility
-    const focusEditor = (selector: string) => {
-        const editor = document.querySelector(`${selector} .ProseMirror, ${selector} [contenteditable="true"]`) as HTMLElement;
-        if (editor) editor.focus();
-    };
 
     /**
      * An editor's right-click. Over a selection, with an AI provider, it opens
@@ -130,7 +139,30 @@ export function useCompose({ initialDraft }: UseComposeProps) {
         setPlainBody(text);
     };
 
-    const mergeEmails = mergeRecipientEmails;
+    /** Who the message goes to: the chips and the text still in the boxes. */
+    const recipients = {
+        to: mergeRecipientEmails(to, pendingTo),
+        cc: mergeRecipientEmails(cc, pendingCc),
+        bcc: mergeRecipientEmails(bcc, pendingBcc),
+    };
+    const sendProblem = findSendProblem({
+        to: { chips: to, typed: pendingTo },
+        cc: { chips: cc, typed: pendingCc },
+        bcc: { chips: bcc, typed: pendingBcc },
+        text: plainBody,
+        html: htmlBody,
+        fileCount: attachments.length,
+        isForward,
+    });
+    // Shown once Send was asked for, and for as long as it is that same problem.
+    const [toldProblem, setToldProblem] = useState<string | null>(null);
+    /** Before a send, by button or key: false, with the reason on screen, when it cannot go as it is. */
+    const readyToSend = (goTo: (field: SendProblem['field']) => void): boolean => {
+        if (!sendProblem) return true;
+        setToldProblem(sendProblem.text);
+        goTo(sendProblem.field);
+        return false;
+    };
 
     const handleAttach = async () => {
         const result = await window.electronAPI.dialog.pickFiles();
@@ -141,7 +173,22 @@ export function useCompose({ initialDraft }: UseComposeProps) {
         }
     };
 
+    // Said beside the files while the pasted picture is one of them.
+    const [attachNotice, setAttachNotice] = useState<string | null>(null);
+    /** Pictures pasted into the text become attachments: the text cannot hold them. */
+    const attachPictures = async (pictures: File[]) => {
+        try {
+            const files = await Promise.all(pictures.map(pictureAttachment));
+            setAttachments(prev => files.reduce((all, file) => [...all, { ...file, filename: freeName(file.filename, all) }], prev));
+            setAttachNotice(files.length === 1 ? 'The picture you pasted is attached to the message.' : 'The pictures you pasted are attached to the message.');
+        } catch (error) {
+            logger.warn('A pasted picture could not be read', errorDiagnostic(error));
+            setAttachNotice('The picture could not be read. Save it as a file and attach it.');
+        }
+    };
+
     const removeAttachment = (index: number) => {
+        setAttachNotice(null);
         setAttachments(prev => prev.filter((_, i) => i !== index));
     };
 
@@ -173,11 +220,15 @@ export function useCompose({ initialDraft }: UseComposeProps) {
 
         // Handlers
         handleEditorChange,
-        mergeEmails,
+        recipients,
+        sendProblem,
+        showSendProblem: sendProblem !== null && sendProblem.text === toldProblem,
+        readyToSend,
         handleAttach,
+        attachPictures,
+        attachNotice,
         removeAttachment,
         getSignature,
-        focusEditor,
 
         // Store
         sendEmail

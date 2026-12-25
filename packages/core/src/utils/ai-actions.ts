@@ -112,10 +112,21 @@ export function iconAiActions(actions: readonly AiAction[] | undefined): AiActio
   return (actions ?? []).filter(action => aiActionShowsIcon(action.kind));
 }
 
+/** `user_action_log.action_value` of a reply Auto-send sent; one without it waits in Drafts. */
+export const AUTO_SENT_ACTION = 'auto-sent';
+
+/**
+ * The same for a reply that was handed to the mail server and never confirmed:
+ * the app ended, or the connection broke, before the answer. It may have reached
+ * the other person, so everything that asks what the agent sent counts it too.
+ */
+export const AUTO_MAYBE_SENT_ACTION = 'auto-maybe-sent';
+
 /**
  * The kind an agent action logged to `user_action_log` stands for. `reply`
  * is a drafted reply unless the pipeline marked it 'auto-sent'. Null: not
- * something the AI did to this email (open, ignore, mute…).
+ * something the AI did to this email (open, ignore, mute…), or nobody knows
+ * whether it did (a reply that may have been sent).
  */
 export function aiActionKindForLoggedAction(actionType: string, actionValue?: string | null): AiActionKind | null {
   switch (actionType) {
@@ -125,7 +136,7 @@ export function aiActionKindForLoggedAction(actionType: string, actionValue?: st
     case 'delete': return 'trash';
     case 'label_add': return 'label';
     case 'label_remove': return 'unlabel';
-    case 'reply': case 'reply_all': return actionValue === 'auto-sent' ? 'sent' : 'draft';
+    case 'reply': case 'reply_all': return actionValue === AUTO_MAYBE_SENT_ACTION ? null : actionValue === AUTO_SENT_ACTION ? 'sent' : 'draft';
     default: return null;
   }
 }

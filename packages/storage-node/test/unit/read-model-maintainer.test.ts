@@ -385,3 +385,120 @@ describe('ReadModelMaintainer — startup refresh', () => {
     expect(calls).toBe(1);
   });
 });
+
+// A new version of the read model stores something else per conversation: the
+// order by the newest message in ANY folder (4), snoozed mail, the account's own
+// Trash and conversations without mail (5). An existing mailbox has to get there
+// without its lists going slow or its new mail waiting behind the whole mailbox.
+describe.each(['3', '4'])('correcting the stored rows of an existing mailbox (v%s -> v5)', (from) => {
+  let db: Database.Database;
+  let m: ReadModelMaintainer;
+  const THREADS = 120;
+
+  /** A mailbox an older build left: complete, its INBOX rows ordered folder-locally. */
+  beforeEach(() => {
+    db = openReadModelTestDb([{ id: 'f-inbox', path: 'INBOX' }, { id: 'f-sent', path: 'Sent' }]);
+    m = new ReadModelMaintainer(() => db);
+    db.transaction(() => {
+      for (let i = 0; i < THREADS; i++) {
+        const thread = `t${String(i).padStart(3, '0')}`;
+        insertEmail(db, thread, 'INBOX', { date: 100 + i, pri: 10 });
+        insertEmail(db, thread, 'Sent|read', { date: 9000 + i, pri: 60 });
+      }
+    })();
+    m.backfillNow();
+    db.exec(`UPDATE thread_folders SET last_message_date = last_message_date - 8900, max_priority_score = 10 WHERE folder_id = 'f-inbox';
+             UPDATE read_model_state SET value = '${from}' WHERE key = 'rollup_version';`);
+  });
+  afterEach(() => { m.stop(); db.close(); });
+
+  type Steps = { correctionStep(budgetMs: number): boolean };
+  const stale = (): number =>
+    (db.prepare("SELECT COUNT(*) c FROM thread_folders WHERE last_message_date < 9000 OR max_priority_score <> 60").get() as { c: number }).c;
+
+  // Breaks: after the update every list falls back to the slow grouped queries,
+  // or new mail stays out of the list until the whole mailbox was rebuilt.
+  it('keeps the lists on the read model and the queue empty while it corrects them', () => {
+    fakeDeferredSteps();
+    expect(stale()).toBe(THREADS);
+    m.start();
+    let steps = 0;
+    while (state(db, 'rollup_version') !== '5' && steps++ < 1000) {
+      expect(state(db, 'status')).toBe('complete');
+      expect(dirtyCount(db)).toBe(0);
+      vi.advanceTimersToNextTimer();
+    }
+    expect(stale()).toBe(0);
+    expect(state(db, 'corrected_to_v5')).toBeNull();
+    // Nothing to do at the next start.
+    m.stop();
+    const writes = db.prepare('SELECT total_changes() c').get();
+    const again = new ReadModelMaintainer(() => db);
+    again.start();
+    vi.runAllTimers();
+    again.stop();
+    expect(db.prepare('SELECT total_changes() c').get()).toEqual(writes);
+  });
+
+  // Breaks: a quit during the correction starts it over, or leaves half the
+  // mailbox in the old order for good.
+  it('resumes where a quit left it', () => {
+    db.prepare("INSERT INTO read_model_state (key, value) VALUES ('corrected_to_v5', 't059')").run();
+    new ReadModelMaintainer(() => db).backfillNow();
+    // Only the ones after the cursor were still to do.
+    expect(stale()).toBe(60);
+    expect(state(db, 'rollup_version')).toBe('5');
+  });
+
+  // Breaks: an update that comes in the middle of the correction to version 4
+  // leaves the conversations that one had already passed with the old rules.
+  it('starts from the first conversation when an older correction was under way', () => {
+    db.prepare("INSERT INTO read_model_state (key, value) VALUES ('reorder_after', 't059')").run();
+    new ReadModelMaintainer(() => db).backfillNow();
+    expect(stale()).toBe(0);
+    expect(state(db, 'reorder_after')).toBeNull();
+  });
+
+  // Breaks: a conversation whose mail was all deleted before this version stays
+  // an empty line in All Email for good.
+  it('removes the rows of conversations that have no mail', () => {
+    db.exec(`INSERT INTO threads (id, subject, first_message_id, last_message_id, last_message_date) VALUES ('t0595', 'gone', 'x', 'x', 5)`);
+    new ReadModelMaintainer(() => db).backfillNow();
+    expect(db.prepare("SELECT COUNT(*) c FROM threads WHERE id = 't0595'").get()).toEqual({ c: 0 });
+    expect(db.prepare('SELECT COUNT(*) c FROM threads').get()).toEqual({ c: THREADS });
+  });
+
+  // Breaks: one long synchronous pass over a big mailbox freezes the window.
+  it('stops a step when its time is up and goes on in the next one', () => {
+    const step = (m as unknown as Steps).correctionStep.bind(m);
+    expect(step(0)).toBe(true);
+    expect(stale()).toBe(THREADS - 1);
+    expect(state(db, 'rollup_version')).toBe(from);
+    let steps = 1;
+    while (step(0) && steps < 1000) steps++;
+    expect(steps).toBe(THREADS);
+    expect(stale()).toBe(0);
+  });
+
+  // Breaks: a database that is busy or closed for a moment is recorded as
+  // corrected, or takes the maintainer down.
+  it('tries again at the next start when a step fails or the database is closed', () => {
+    fakeDeferredSteps();
+    let open = false;
+    const flaky = new ReadModelMaintainer(() => (open ? db : null));
+    expect((flaky as unknown as Steps).correctionStep(0)).toBe(false);
+    open = true;
+    db.exec("CREATE TRIGGER refuse BEFORE INSERT ON thread_folders BEGIN SELECT RAISE(ABORT, 'busy'); END;");
+    flaky.start();
+    vi.runAllTimers();
+    expect(state(db, 'rollup_version')).toBe(from);
+    expect(stale()).toBe(THREADS);
+    flaky.stop();
+    db.exec('DROP TRIGGER refuse');
+    flaky.start();
+    vi.runAllTimers();
+    flaky.stop();
+    expect(stale()).toBe(0);
+    expect(state(db, 'rollup_version')).toBe('5');
+  });
+});

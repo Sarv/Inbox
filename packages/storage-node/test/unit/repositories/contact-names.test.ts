@@ -234,6 +234,36 @@ describe('the mail a contact is reviewed from', () => {
   });
 });
 
+// Breaks: words of the user's own mail go to the AI provider as if they were a contact's signature (audit AI-25).
+describe('who is due for a review of their signature', () => {
+  const written = async (address: string) => {
+    db.prepare(`INSERT OR IGNORE INTO folders (id, name, path) VALUES ('f1', 'INBOX', 'INBOX')`).run();
+    const { id } = await repo.upsert({ email: address, receivedCount: 1 } as never);
+    db.prepare(`INSERT INTO threads (id, subject, first_message_id, last_message_id, last_message_date) VALUES (?, 's', ?, ?, ?)`).run(`t-${address}`, address, address, NOW);
+    db.prepare(`INSERT INTO emails (id, message_id, thread_id, folder_id, tags, subject, from_address, date, clean_body, raw_body, content_type, content_hash)
+        VALUES (?, ?, ?, 'f1', '|INBOX|', 's', ?, ?, 'body', 'body', 'text', ?)`).run(address, `<${address}>`, `t-${address}`, address, NOW, address);
+    return id;
+  };
+  const due = async (options = {}) => (await repo.getEnrichmentCandidates(options)).map((candidate) => candidate.email).sort();
+
+  it('is never one of the user\'s own addresses, in any account', async () => {
+    await written(ME.toUpperCase()); await written(WORK); await written('bob@else.example');
+    const amy = await written('amy@else.example');
+    expect(await due()).toEqual(['amy@else.example', 'bob@else.example']);
+    // Together with the ones that wait, and before the limit is counted.
+    expect(await due({ excludeContactIds: [amy], limit: 1 })).toEqual(['bob@else.example']);
+  });
+
+  it('is nobody while the own addresses cannot be read, and everybody again after', async () => {
+    await written(ME); await written('bob@else.example');
+    const readable = ownAddresses;
+    ownAddresses = unreadable;
+    expect(await due()).toEqual([]);
+    ownAddresses = readable;
+    expect(await due()).toEqual(['bob@else.example']);
+  });
+});
+
 describe('sorting contacts by name', () => {
   // Sorted by the hidden mail name, a renamed contact looks out of order.
   it('uses the name the user typed, else the one from mail', async () => {
@@ -244,5 +274,30 @@ describe('sorting contacts by name', () => {
     await repo.update((await contact('b@x.example')).id, { displayName: '' });
     const sorted = await repo.getAll({ limit: 10, offset: 0, sortBy: 'name', sortOrder: 'asc' });
     expect(sorted.map((row) => row.email)).toEqual(['b@x.example', 'c@x.example', 'a@x.example']);
+  });
+
+  // Breaks: "Łukasz" and "andrea" stand after every other name, where nobody looks for them.
+  it('puts a name where its letters belong, whatever its case and accents', async () => {
+    for (const name of ['Zoe', 'Łukasz Müller', 'andrea', 'Maria', 'Émile', 'Lena', 'Tom']) await repo.upsert({ email: `${name.length}${name.charCodeAt(0)}@x.example`, name });
+    const names = async (sortOrder: 'asc' | 'desc') => (await repo.getAll({ limit: 20, offset: 0, sortBy: 'name', sortOrder })).map((row) => row.name);
+    const alphabet = ['andrea', 'Émile', 'Lena', 'Łukasz Müller', 'Maria', 'Tom', 'Zoe'];
+    expect(await names('asc')).toEqual(alphabet);
+    expect(await names('desc')).toEqual([...alphabet].reverse());
+  });
+
+  // Breaks: everybody without a name is piled up before A, although the list shows them by their address.
+  it('puts somebody without a name where their address belongs', async () => {
+    for (const [email, name] of [['m@x.example', 'Bea'], ['carl.gauss@x.example', null], ['n@x.example', 'Dora']] as const) await repo.upsert({ email, name: name ?? undefined });
+    const sorted = await repo.getAll({ limit: 10, offset: 0, sortBy: 'name', sortOrder: 'asc' });
+    expect(sorted.map((row) => row.email)).toEqual(['m@x.example', 'carl.gauss@x.example', 'n@x.example']);
+  });
+
+  // Breaks: a contact is on two pages, or on none, when several are alike in what is sorted by.
+  it.each(['name', 'emailCount', 'lastSeen', 'relevance'])('keeps every contact on one page when many are alike (%s)', async (sortBy) => {
+    for (const id of ['d', 'b', 'e', 'a', 'c']) await repo.upsert({ email: `${id}@x.example`, name: 'Info' });
+    db.prepare('UPDATE shared.contacts SET last_seen = 1700000000').run();
+    const pages = [];
+    for (const offset of [0, 2, 4]) pages.push(...await repo.getAll({ limit: 2, offset, sortBy, sortOrder: 'desc' }));
+    expect(pages.map((row) => row.email)).toEqual(['a', 'b', 'c', 'd', 'e'].map((id) => `${id}@x.example`));
   });
 });

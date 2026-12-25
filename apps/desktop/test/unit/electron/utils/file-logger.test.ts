@@ -19,11 +19,17 @@ const h = vi.hoisted(() => ({
   streams: [] as Array<{
     opts: Record<string, unknown>;
     lines: string[];
-    flushes: number;
     reopens: number;
     writeThrows: boolean;
-    flushThrows: boolean;
+    destroyThrows: boolean;
+    destroyed: boolean;
+    /** Keep a write in flight: no 'drain' until the test emits it. */
+    stalled: boolean;
+    emit: (event: string, value?: unknown) => void;
   }>,
+  /** The file is still being opened: no 'ready' until the test emits it. */
+  slowOpen: false,
+  sent: [] as unknown[][],
   appListeners: [] as string[],
   appOnThrows: false,
   chmodThrows: false,
@@ -54,25 +60,43 @@ vi.mock('electron', () => ({
   },
 }));
 
+vi.mock('../../../../electron/shared', () => ({
+  sendToWindow: (...args: unknown[]) => { h.sent.push(args); return true; },
+}));
+
 vi.mock('pino', () => ({
   default: {
     destination: (opts: Record<string, unknown>) => {
       const stream = {
         opts,
         lines: [] as string[],
-        flushes: 0,
         reopens: 0,
         writeThrows: false,
-        flushThrows: false,
+        destroyThrows: false,
+        destroyed: false,
+        stalled: false,
+        handlers: new Map<string, Array<(value?: unknown) => void>>(),
+        on(event: string, handler: (value?: unknown) => void) {
+          stream.handlers.set(event, [...(stream.handlers.get(event) ?? []), handler]);
+        },
+        once(event: string, handler: (value?: unknown) => void) {
+          stream.on(event, handler);
+          if (event === 'ready' && !h.slowOpen) stream.emit('ready');
+        },
+        emit(event: string, value?: unknown) {
+          for (const handler of stream.handlers.get(event) ?? []) handler(value);
+        },
         write(line: string) {
           if (stream.writeThrows) throw new Error('disk gone');
           stream.lines.push(line);
+          if (!stream.stalled) stream.emit('drain');
         },
-        flushSync() {
-          stream.flushes += 1;
-          if (stream.flushThrows) throw new Error('flush failed');
-        },
+        flushSync() { throw new Error('the real one never returns on a full disk'); },
         reopen() { stream.reopens += 1; },
+        destroy() {
+          stream.destroyed = true;
+          if (stream.destroyThrows) throw new Error('never opened');
+        },
       };
       h.streams.push(stream);
       return stream;
@@ -105,6 +129,8 @@ beforeAll(() => {
 beforeEach(() => {
   h.streams.length = 0;
   h.appListeners.length = 0;
+  h.sent.length = 0;
+  h.slowOpen = false;
   h.appOnThrows = false;
   h.chmodThrows = false;
   originals = {};
@@ -135,9 +161,23 @@ describe('initFileLogger', () => {
     const path = logger.initFileLogger();
     expect(path).toBe(join(h.userData, 'app.log'));
     expect(stream().opts).toMatchObject({ dest: path, sync: false, mkdir: true });
-    // It announces itself, then flushes so the file proves itself on startup.
     expect(stream().lines.some((l) => l.includes('[file-logger] writing local logs to'))).toBe(true);
-    expect(stream().flushes).toBeGreaterThan(0);
+  });
+
+  // Breaks if an app that ends right after starting leaves no trace: the async
+  // stream has not even opened the file by then.
+  it('writes the first line at once when the stream has not opened the file yet', async () => {
+    h.slowOpen = true;
+    const logger = await load();
+    logger.muteTerminalOutput();
+    const path = logger.initFileLogger()!;
+    expect(readFileSync(path, 'utf8')).toContain('[file-logger] writing local logs to');
+
+    // Once open, the stream gets what came in since, and only that.
+    console.log('while opening');
+    stream().emit('ready');
+    expect(stream().lines).toHaveLength(1);
+    expect(stream().lines[0]).toContain('while opening');
   });
 
   it('is idempotent — a second call returns the same path and opens no new stream', async () => {
@@ -529,6 +569,24 @@ describe('appendExternalLog (renderer → app.log)', () => {
     );
   });
 
+  // Breaks: a line of the window's logger carries two times, two levels, and a
+  // name that is part of the text.
+  it('writes a line of the window\'s logger with one time, one level and its own name', async () => {
+    const logger = await load();
+    logger.initFileLogger();
+    stream().lines.length = 0;
+    logger.appendExternalLog('renderer', 'warn', '', '[2026-06-15 12:00:00.000] [WARN] [emails-slice] something happened');
+    // The brackets of its name go, as those of any name from the window do.
+    logger.appendExternalLog('renderer', 'info', '', `[2026-06-15 12:00:00.000] [INFO] [${'n'.repeat(65)}] no name`);
+    logger.appendExternalLog('renderer', 'info', 'given', '[2026-06-15 12:00:00.000] [INFO] [own] a name was given');
+    const lines = stream().lines.map((line) => line.replace(/^\[[^\]]+\] /, ''));
+    expect(lines).toEqual([
+      '[WARN] [renderer] [emails-slice] something happened\n',
+      '[INFO] [renderer] no name\n',
+      '[INFO] [renderer] [given] a name was given\n',
+    ]);
+  });
+
   it('omits the name segment entirely for a nameless line (raw console.* has no component)', async () => {
     const logger = await load();
     logger.initFileLogger();
@@ -686,21 +744,155 @@ describe('flushFileLogger', () => {
     expect(h.streams).toHaveLength(0);
   });
 
-  it('flushes the buffered tail on demand', async () => {
+  const initMuted = async (): Promise<Logger> => {
     const logger = await load();
     logger.muteTerminalOutput();
     logger.initFileLogger();
-    const before = stream().flushes;
+    return logger;
+  };
+  const onDisk = () => (existsSync(join(h.userData, 'app.log')) ? readFileSync(join(h.userData, 'app.log'), 'utf8') : '');
+
+  // Breaks if the last lines before a quit or a crash are lost: they wait while
+  // the stream is still writing the ones before them.
+  it('writes the waiting tail to the file at once, and only once', async () => {
+    const logger = await initMuted();
+    stream().stalled = true;
+    console.log('in flight');
+    console.log('the last words');
+    console.log('before the end');
+    expect(stream().lines.at(-1)).toContain('in flight');
+
     logger.flushFileLogger();
-    expect(stream().flushes).toBe(before + 1);
+    logger.flushFileLogger();
+
+    expect(onDisk().match(/the last words/g)).toHaveLength(1);
+    expect(onDisk()).toContain('before the end');
+    stream().stalled = false;
+    stream().emit('drain');
+    expect(stream().lines.join('')).not.toContain('the last words');
   });
 
-  it('swallows a failing flush', async () => {
+  it('hands the stream one chunk at a time, in order', async () => {
+    await initMuted();
+    stream().stalled = true;
+    stream().lines.length = 0;
+    for (const text of ['one', 'two', 'three']) console.log(text);
+    expect(stream().lines).toHaveLength(1);
+    stream().emit('drain');
+    expect(stream().lines).toHaveLength(2);
+    expect(stream().lines[1]).toMatch(/two\n.*three\n$/);
+  });
+
+  // Breaks if a flush that cannot write takes the quit (or the crash handler) with it.
+  it('gives up on a tail the disk will not take', async () => {
+    const logger = await initMuted();
+    stream().stalled = true;
+    console.log('in flight');
+    console.log('waiting');
+    mkdirSync(join(h.userData, 'app.log')); // appending to a folder fails
+    expect(() => logger.flushFileLogger()).not.toThrow();
+    expect(stream().destroyed).toBe(true);
+  });
+});
+
+// A full disk used to freeze the app: the failed write became an uncaught
+// exception, whose handler flushed the log, and that flush never returned. The
+// user had to force quit and lost whatever was open in a composer.
+describe('a log file that cannot be written', () => {
+  const full = () => Object.assign(new Error('ENOSPC: no space left on device, write'), { code: 'ENOSPC' });
+  const initMuted = async (): Promise<Logger> => {
     const logger = await load();
     logger.muteTerminalOutput();
     logger.initFileLogger();
-    stream().flushThrows = true;
+    return logger;
+  };
+
+  beforeEach(() => { vi.useFakeTimers(); });
+  afterEach(() => { vi.useRealTimers(); });
+
+  it('turns file logging off and closes the stream, and the same failure told twice changes nothing', async () => {
+    const logger = await initMuted();
+    const failed = stream();
+    failed.emit('error', full());
+    failed.emit('error', full()); // pino emits it again
+    expect(failed.destroyed).toBe(true); // or pino's own exit hook flushes it at quit
+    expect(h.sent).toEqual([['system:disk-full', true]]);
+
+    const before = failed.lines.length;
+    expect(() => { console.log('dropped'); logger.appendExternalLog('renderer', 'info', '', 'dropped too'); }).not.toThrow();
+    expect(failed.lines).toHaveLength(before);
     expect(() => logger.flushFileLogger()).not.toThrow();
+
+    // One failure, one new attempt.
+    vi.advanceTimersByTime(60_000);
+    expect(h.streams).toHaveLength(2);
+    vi.advanceTimersByTime(60 * 60_000);
+    expect(h.streams).toHaveLength(2);
+  });
+
+  // Breaks if a disk that has room again leaves the rest of the run unlogged,
+  // or the notice up.
+  it('tries again after a minute, says how much is missing, and takes the notice back', async () => {
+    await initMuted();
+    stream().stalled = true;
+    console.log('in flight');
+    console.log('waiting');
+    stream().emit('error', full());
+    console.log('while off');
+    h.sent.length = 0;
+
+    vi.advanceTimersByTime(59_999);
+    expect(h.streams).toHaveLength(1);
+    vi.advanceTimersByTime(1);
+
+    expect(h.streams).toHaveLength(2);
+    // The three above, and the line that said file logging stopped.
+    expect(stream().lines[0]).toMatch(/\[WARN\] \[file-logger\] app\.log could not be written for a while: 4 line\(s\) are missing here\n$/);
+    expect(h.sent).toEqual([['system:disk-full', false]]);
+    console.log('back');
+    expect(stream().lines.at(-1)).toContain('back');
+  });
+
+  it('keeps trying every minute while the disk stays full, and keeps count', async () => {
+    await initMuted();
+    stream().emit('error', full());
+    h.slowOpen = true;
+    for (let i = 0; i < 3; i++) {
+      vi.advanceTimersByTime(60_000);
+      expect(h.streams).toHaveLength(2 + i);
+      stream().emit('error', full()); // the file cannot even be opened
+    }
+    expect(h.sent.every(([, on]) => on === true)).toBe(true);
+
+    h.slowOpen = false;
+    vi.advanceTimersByTime(60_000);
+    // Only the four lines about stopping: the announcements that never made it do not count.
+    expect(stream().lines[0]).toContain(' 4 line(s) are missing here');
+    // Events of a stream that is over must not touch the new one.
+    h.streams[0]!.emit('ready');
+    h.streams[0]!.emit('drain');
+    h.streams[0]!.emit('error', full());
+    expect(stream().destroyed).toBe(false);
+  });
+
+  // Breaks if a folder that cannot be written is reported to the user as a full disk.
+  it('says "disk full" only when it is', async () => {
+    await initMuted();
+    stream().destroyThrows = true;
+    stream().emit('error', Object.assign(new Error('EACCES'), { code: 'EACCES' }));
+    expect(h.sent).toEqual([]);
+    vi.advanceTimersByTime(60_000);
+    stream().emit('error', Object.assign(new Error('EDQUOT'), { code: 'EDQUOT' }));
+    expect(h.sent).toContainEqual(['system:disk-full', true]);
+  });
+
+  it('starts from zero when the size of the file cannot be read on the way back', async () => {
+    await initMuted();
+    stream().emit('error', full());
+    rmSync(h.userData, { recursive: true, force: true });
+    vi.advanceTimersByTime(60_000);
+    console.log('back');
+    expect(stream().lines.at(-1)).toContain('back');
   });
 });
 

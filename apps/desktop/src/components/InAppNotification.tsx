@@ -57,7 +57,8 @@ export function InAppNotification() {
   if (toasts.length === 0) return null;
 
   return (
-    <div className="fixed top-4 right-4 z-[250] flex flex-col gap-2 w-[340px] max-w-[calc(100vw-2rem)]">
+    // Below the toolbar of an open mail: over it, a click meant for its menu hit the notice.
+    <div className="fixed top-16 right-4 z-[250] flex flex-col gap-2 w-[340px] max-w-[calc(100vw-2rem)]">
       {toasts.map((t) => (
         <div key={t.id} className="group bg-card border border-border rounded-lg shadow-2xl overflow-hidden animate-in slide-in-from-right-4 fade-in duration-200">
           <div className="flex items-start gap-3 p-3">

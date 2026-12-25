@@ -68,6 +68,8 @@ export class InboxAgentRegistry {
   readonly serverSearched = new Set<string>();
   /** The calendar line read from each invitation email, by the email's id. */
   readonly eventLines = new Map<string, string>();
+  /** Every calendar line shown, an event without an email here included. */
+  readonly calendarLines: string[] = [];
   /** Messages whose body (not just a list row) was read. */
   readonly bodiesRead = new Set<string>();
   /** The ones among them the model opened itself with read_message, oldest first. */
@@ -602,7 +604,7 @@ const listFolders: InboxAgentTool = {
   activity: 'Listing folders',
   definition: {
     name: 'list_folders',
-    description: 'Folders in each selected account, with their message and unread counts.',
+    description: 'Folders in each selected account, with how many messages each holds and how many of its conversations are unread. For the number of unread messages use count_mail.',
     parameters: { type: 'object', additionalProperties: false, properties: { account: FILTER_PROPERTIES.account } },
   },
   async run(raw, context) {
@@ -613,7 +615,7 @@ const listFolders: InboxAgentTool = {
       if (!opened) { lines.push(`${account.email}: could not be opened.`); continue; }
       lines.push(`${account.email}:`);
       for (const folder of opened.folders.slice(0, 200)) {
-        lines.push(`  ${folder.path}${folder.specialUse ? ` (${trimCharsStart(folder.specialUse, '\\').toLowerCase()})` : ''}: ${folder.totalCount} messages, ${folder.unreadCount} unread`);
+        lines.push(`  ${folder.path}${folder.specialUse ? ` (${trimCharsStart(folder.specialUse, '\\').toLowerCase()})` : ''}: ${folder.totalCount} messages, ${folder.unreadCount} unread conversations`);
       }
     }
     return lines.join('\n');
@@ -669,7 +671,7 @@ const readMessage: InboxAgentTool = {
     const coverage = coverageFor(context, account);
     let body = fullBody(email);
     let unavailable = !email.rawBody?.trim() && email.hasBody === false;
-    if (!email.rawBody?.trim() && (!body || email.hasBody === false || body.length <= 256) && opened.mailbox.fetchBody) {
+    if (!email.rawBody?.trim() && !email.bodyEmpty && (!body || email.hasBody === false || body.length <= 256) && opened.mailbox.fetchBody) {
       const folder = opened.folders.find(item => item.id === email.folderId);
       if (folder) {
         context.progress({ stage: 'body', status: 'running', accountId: account.id, emailId: email.id, message: 'Downloading email content', detail: email.subject || '(No subject)' });
@@ -679,8 +681,8 @@ const readMessage: InboxAgentTool = {
           const downloaded = await opened.mailbox.fetchBody(email, folder, { signal });
           context.signal.throwIfAborted();
           const refreshed = await opened.mailbox.storage.getEmail(email.id);
-          email = refreshed && (refreshed.cleanBody?.trim() || refreshed.rawBody?.trim()) ? refreshed : downloaded ?? refreshed ?? email;
-          unavailable = !email.rawBody?.trim() && (!downloaded || downloaded.hasBody === false || downloaded.cleanBody === before.cleanBody);
+          email = refreshed && (refreshed.cleanBody?.trim() || refreshed.rawBody?.trim() || refreshed.bodyEmpty) ? refreshed : downloaded ?? refreshed ?? email;
+          unavailable = !email.rawBody?.trim() && !email.bodyEmpty && (!downloaded || downloaded.hasBody === false || downloaded.cleanBody === before.cleanBody);
         } catch {
           context.signal.throwIfAborted();
           unavailable = true;
@@ -691,7 +693,7 @@ const readMessage: InboxAgentTool = {
     context.registry.opened.add(source.id);
     if (!context.registry.bodiesRead.has(source.id)) {
       context.registry.bodiesRead.add(source.id);
-      if (!body || unavailable) coverage.missingBodies++;
+      if ((!body && !email.bodyEmpty) || unavailable) coverage.missingBodies++;
     }
     countReviewed(context, source);
     const declared = await opened.mailbox.storage.getAttachments(email.id);
@@ -701,7 +703,7 @@ const readMessage: InboxAgentTool = {
     const text = `${header}${unavailable ? 'Content status: original unavailable; the following is only a preview.\n' : ''}\n${shownBody}`;
     context.registry.update(source.id, { text, excerpt: shownBody.slice(0, 1_000) });
     const output = [
-      inboxAssistantEvidenceText({ ...source, text }),
+      inboxAssistantEvidenceText({ ...source, text, dateTimeZone: context.timeZone }),
       names.length ? `Attachments: ${names.join(', ')}` : 'Attachments: none',
       ...(body.length > INBOX_AGENT_LIMITS.bodyChars ? ['(Long body: only the beginning, the end and marked excerpts are shown.)'] : []),
     ].join('\n');
@@ -782,7 +784,7 @@ const readAttachment: InboxAgentTool = {
       text: documentText, excerpt: documentText.slice(0, 1_000),
     }));
     if (!id) throw new InboxAgentToolError('This question has read as many sources as it can.');
-    const output = inboxAssistantEvidenceText({ ...context.registry.get(id)!, text: documentText });
+    const output = inboxAssistantEvidenceText({ ...context.registry.get(id)!, text: documentText, dateTimeZone: context.timeZone });
     context.registry.show(id, output);
     context.progress({ stage: 'attachment', status: 'done', accountId: account.id, emailId: email.id, filename, message: `Read ${filename}` });
     return output;
@@ -1063,6 +1065,7 @@ const listEvents: InboxAgentTool = {
       // email's id too, and the answer links to the invitation.
       const row = email && opened ? messageRow(context, account, opened.folders, opened.mailbox.aliases.map(alias => alias.toLowerCase()), categorySlugs(opened.mailbox), email) : undefined;
       const id = row ? /^S\d+/.exec(row)![0] : undefined;
+      context.registry.calendarLines.push(line);
       if (id) { context.registry.show(id, line); context.registry.eventLines.set(id, line); }
       rows.push(id ? `${line} | Invitation email: ${id}` : line);
     }

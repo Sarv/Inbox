@@ -4,12 +4,14 @@ import { parse } from 'chrono-node';
 import type { InboxAssistantChat } from '../../src/types/inbox-assistant';
 import type { LocalCalendarAvailability, LocalCalendarAvailabilityRequest, LocalCalendarPreferences } from '../../src/types/local-calendar';
 import { addLocalDays, dateInTimeZone, instantToWallClock, localDateDifference, localWeekDay, startOfLocalDate, validLocalDate, validateTimeZone, wallClockToInstant } from '../../src/utils/local-calendar';
+import { currentTimeZoneName } from '../../src/utils/time-zone-names';
 
 export const MEETING_AVAILABILITY_MARKER = '[MEETING_AVAILABILITY]';
 const MEETING = /\b(?:meet(?:ing)?s?|appointments?|availability|schedule|time slots?|video call|phone call|catch up)\b/i;
 const minutes = 60_000;
 const guidance = 'Choose an exact meeting date/time range in the meeting fields so availability can be checked accurately.';
 const DAY_NAMES = ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday'];
+const MONTHS = 'january|february|march|april|may|june|july|august|september|october|november|december';
 const DAY = '(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)s?';
 const CLOCK = '(?:\\d{1,2}(?::\\d{2})?\\s*(?:a\\.?m\\.?|p\\.?m\\.?)?)';
 // CLOCK followed by the whitespace before a separator. The space after a
@@ -183,23 +185,83 @@ function schedulingParts(text: string, zone: string, now: number): ScheduleParts
   return { ...date, times: time.times, duration: duration.duration };
 }
 
+/**
+ * Words that say how to write a reply or when to meet, and nothing of what it is about:
+ * "Draft a polite reply", "At 4pm instead", "Friday morning, 45 minutes".
+ */
+const NO_SUBJECT = new Set([
+  ...'please draft write prepare create compose make do send it this that a an the and or but in to for of with me us him her them'.split(' '),
+  ...'polite short brief friendly formal warm concise professional nice kind simple quick new another reply answer response email mail message tone'.split(' '),
+  ...'instead rather only just at on from between until till before after by not no except earlier later longer shorter sooner around'.split(' '),
+  ...'today tomorrow next week weeks day days weekday weekdays weekend weekends morning mornings afternoon afternoons evening evenings noon midnight lunch'.split(' '),
+  ...'am pm minute minutes min mins hour hours hr hrs half quarter one two three four five six seven eight nine ten eleven twelve utc gmt st nd rd th'.split(' '),
+  ...DAY_NAMES, ...DAY_NAMES.map(day => `${day}s`), ...DAY_NAMES.map(day => day.slice(0, 3)),
+  ...MONTHS.split('|'), ...MONTHS.split('|').map(month => month.slice(0, 3)),
+]);
+
+/**
+ * Whether the last question of the chat still says what the draft is about. Instructions
+ * with a subject of their own ("Thank Rahul for his help") decide alone: read together with
+ * an earlier meeting question, they ended in a meeting proposal, or in a refusal.
+ */
+function followsQuestion(instructions: string): boolean {
+  const words = instructions.replace(/\b[A-Za-z_]+\/[A-Za-z_/]+/g, ' ').toLowerCase().match(/\p{L}+/gu) ?? [];
+  return MEETING.test(instructions) || words.every(word => NO_SUBJECT.has(word));
+}
+
+/** The chat's last question when it is about a meeting and the instructions leave the subject to it. */
+function meetingQuestion(chat: InboxAssistantChat, instructions: string): string {
+  const question = chat.exchanges.at(-1)?.question ?? '';
+  return MEETING.test(question) && followsQuestion(instructions) ? question : '';
+}
+
 export function isMeetingDraft(chat: InboxAssistantChat, instructions: string): boolean {
-  return MEETING.test(instructions) || MEETING.test(chat.exchanges.at(-1)?.question ?? '');
+  return MEETING.test(instructions) || !!meetingQuestion(chat, instructions);
+}
+
+/** Only for a question: in drafting instructions "feel free" and "call him" say nothing about a meeting. */
+const TIME_QUESTION = /\b(?:free|busy|calls?|slots?|termine?n?|besprechung(?:en)?)\b|\u092E\u0940\u091F\u093F\u0902\u0917|\u092C\u0948\u0920\u0915/i;
+
+/**
+ * Whether the chat's last question was about a meeting: it says so, or the agent looked at
+ * the calendar to answer it, whatever language it was in. A draft with a subject of its own is
+ * no meeting proposal then, but it may still offer a time ("suggest three times next week",
+ * in any language): the calendar is read for it, and a time it names must be checked.
+ */
+export function followsMeetingQuestion(chat: InboxAssistantChat): boolean {
+  const last = chat.exchanges.at(-1);
+  return !!last && (MEETING.test(last.question) || TIME_QUESTION.test(last.question) || !!last.diagnostics?.agent?.toolCalls?.list_events);
+}
+
+/** "Offer him two slots", "suggest three times", without the word meeting; not "offer him a refund this time". */
+const ASKS_FOR_TIMES = /\bslots?\b(?!\s+machine)|\b(?:offer|suggest|propose)\b.{0,40}\b(?:(?<!\b(?:this|last|first|next|every|more|same|another|long)\s)times?|dates?|days)\b|\b(?:give|send|name)\b.{0,20}\b(?:two|three|four|five|some|several|few|\d)\s+(?:\S+\s+)?(?:times|dates|days)\b/i;
+/** The same in German and Hindi. */
+const ASKS_FOR_TIMES_ELSEWHERE = /(?<!\p{L})(?:ein(?:en|em|e|er)?\s+(?:\S+\s+)?(?:termin|treffen|besprechung|gespr(?:\u00e4|ae)ch)|termin(?:en?|vorschl(?:\u00e4|ae)gen?|vorschlag)|zeitfenstern?|uhrzeiten|(?:time|samay)\s+(?:\S+\s+)?(?:suggest|batao|bata\s*do|do|dijiye|de\s*do))(?!\p{L})|\u092E\u0940\u091F\u093F\u0902\u0917|\u092C\u0948\u0920\u0915|\u0938\u092E\u092F|\u091F\u093E\u0907\u092E|\u0938\u094D\u0932\u0949\u091F/iu;
+/** Days and hours in German and Hindi, which `schedulingParts` cannot read. */
+const DATES_ELSEWHERE = /(?<!\p{L})(?:heute|(?:\u00fcber|ueber)?morgen|wochen?|monats?|(?:mon|diens|donners|frei|sams|sonn)tags?|mittwochs?|vormittags?|nachmittags?|abends?|uhr|aaj|kal|parso|hafte|agle|agli|baje|somvar|mangalvar|budhvar|guruvar|shukravar|shanivar|ravivar)(?!\p{L})|\u0906\u091C|\u0915\u0932|\u092A\u0930\u0938\u094B\u0902|\u0939\u092B\u093C?\u094D\u0924|\u0905\u0917\u0932|\u092C\u091C\u0947|\u0935\u093E\u0930|\u0938\u0941\u092C\u0939|\u0936\u093E\u092E|\u0926\u094B\u092A\u0939\u0930/iu;
+
+const asksForTimes = (instructions: string): boolean => ASKS_FOR_TIMES.test(instructions) || ASKS_FOR_TIMES_ELSEWHERE.test(instructions);
+
+/** Whether a draft that is no meeting proposal may still offer a time: the chat was about one, or the instructions ask for it. */
+export function mayOfferTimes(chat: InboxAssistantChat, instructions: string): boolean {
+  return followsMeetingQuestion(chat) || asksForTimes(instructions);
 }
 
 /** Resolve only the latest user question and draft instructions, never source email content. */
 export function meetingAvailabilityRequests(
   chat: InboxAssistantChat, instructions: string, preferences: LocalCalendarPreferences,
-  explicit?: LocalCalendarAvailabilityRequest, now = Date.now(),
+  explicit?: LocalCalendarAvailabilityRequest, now = Date.now(), optional = false,
 ): LocalCalendarAvailabilityRequest[] | undefined {
   if (explicit) {
     const duration = explicit.durationMinutes ?? preferences.durationMinutes;
     if (!Number.isSafeInteger(explicit.startMs) || !Number.isSafeInteger(explicit.endMs) || explicit.endMs <= explicit.startMs || explicit.endMs - explicit.startMs > 400 * 86400000 || !Number.isInteger(duration) || duration < 5 || duration > 480) throw new UserFacingError(guidance);
     return [{ ...explicit, durationMinutes: duration, timeZone: validateTimeZone(explicit.timeZone ?? preferences.timeZone), limit: 3 }];
   }
-  const latestQuestion = chat.exchanges.at(-1)?.question ?? '';
-  const question = MEETING.test(latestQuestion) ? latestQuestion : '';
-  if (!MEETING.test(instructions) && !question) return undefined;
+  // A question about something else ("Which lunch place …?") says nothing of when to meet.
+  const question = !optional ? meetingQuestion(chat, instructions) : followsMeetingQuestion(chat) ? chat.exchanges.at(-1)!.question : '';
+  if (!optional && !MEETING.test(instructions) && !question) return undefined;
+  // Times for the wrong week are worse than none: the user picks the window in the form.
+  if (optional && ASKS_FOR_TIMES_ELSEWHERE.test(instructions) && DATES_ELSEWHERE.test(instructions)) ambiguous();
   const zone = instructionZone(instructions) ?? instructionZone(question) ?? validateTimeZone(preferences.timeZone);
   const today = dateInTimeZone(now, zone);
   const original = schedulingParts(question, zone, now);
@@ -239,39 +301,112 @@ export function meetingAvailabilityRequests(
   return requests;
 }
 
-/** Compatibility for callers that can only represent one contiguous date window. */
-export function meetingAvailabilityRequest(...args: Parameters<typeof meetingAvailabilityRequests>): LocalCalendarAvailabilityRequest | undefined {
-  const requests = meetingAvailabilityRequests(...args);
-  if (requests && requests.length !== 1) throw new UserFacingError('This meeting needs several date windows. Choose an exact range in the meeting fields.');
-  return requests?.[0];
-}
-
-export function meetingDraftInstructions(availability: LocalCalendarAvailability): string {
+/** `optional`: the draft may be about something else, and only one that offers a time needs the placeholder. */
+export function meetingDraftInstructions(availability: LocalCalendarAvailability | undefined, optional = false): string {
+  if (!availability) return 'CALENDAR RULE: The calendar was not checked. Do NOT offer, accept or name a date or time to meet.';
   return [
     'CALENDAR RULE: The app checked the selected local calendars. External services and recipient calendars were NOT checked. Do not book a meeting or claim recipient availability.',
-    `Write the normal reply and place the literal ${MEETING_AVAILABILITY_MARKER} on its own line exactly once, before the closing/signature. The app replaces it with verified time options.`,
+    `${optional
+      ? `Only if the drafting instructions want this email to offer, accept or name a time to meet, place the literal ${MEETING_AVAILABILITY_MARKER}`
+      : `Write the normal reply and place the literal ${MEETING_AVAILABILITY_MARKER}`} on its own line exactly once, before the closing/signature. The app replaces it with verified time options.${
+      optional ? ' For any other email leave the placeholder out and offer no time to meet.' : ''}`,
     'Do NOT propose, confirm or repeat scheduling dates/times elsewhere in the body. Do not turn a requested time in the email into a commitment. Keep all scheduling choices inside the placeholder.',
-    `VERIFIED_LOCAL_AVAILABILITY_JSON: ${JSON.stringify({ checkedAt: availability.checkedAt, timeZone: availability.timeZone, durationMinutes: availability.durationMinutes, scope: availability.scope, slots: availability.slots })}`,
+    `VERIFIED_LOCAL_AVAILABILITY_JSON: ${JSON.stringify({ checkedAt: availability.checkedAt, timeZone: currentTimeZoneName(availability.timeZone), durationMinutes: availability.durationMinutes, scope: availability.scope, slots: availability.slots })}`,
   ].join('\n');
+}
+
+/** A time of day, also as German, Dutch, French, Hindi, Japanese, Chinese and Korean mail writes one. */
+const CLOCK_WORDS = /\b(?:\d{1,2}:\d{2}|\d{1,2}\s*(?:[ap]\.?m|o['\u2019]clock|uhr|uur|h\d{2})|half past|quarter (?:past|to)|noon|midnight)\b|(?:\u00E0\s+\d{1,2}\s*h|\d{1,2}\s*(?:\u092C\u091C\u0947|\u6642(?!\u9593)|\u65F6|\u70B9|\uC2DC(?!\uAC04)))/i;
+const MONTH = `(?:${MONTHS}|jan|feb|mar|apr|jun|jul|aug|sept?|oct|nov|dec)`;
+const DATE_WORDS = new RegExp(`\\b(?:today|tomorrow|next week|this week|${DAY}|morning|afternoon|evening|\\d{4}-\\d{2}-\\d{2}|\\d{1,2}[/.]\\d{1,2}(?:[/.]\\d{2,4})?|\\d{1,2}(?:st|nd|rd|th)|${MONTH}\\s+\\d{1,2}|\\d{1,2}\\s+${MONTH})\\b`, 'i');
+const COMMITTED = /\b(?:booked|reserved|confirmed|scheduled|accepted)\b/i;
+
+/**
+ * The AI's own subject for a meeting proposal, unless it could promise a time nobody
+ * checked: a date, a weekday, a clock time, any number of its own ("14 Uhr"), or that
+ * something is settled.
+ */
+export function meetingSubject(subject: string): string {
+  return CLOCK_WORDS.test(subject) || DATE_WORDS.test(subject) || COMMITTED.test(subject) || /(?:^|[^\p{L}\p{N}])\p{N}/u.test(subject) ? 'Meeting availability' : subject;
 }
 
 export function insertVerifiedMeetingTimes(body: string, availability: LocalCalendarAvailability): string {
   if (availability.status !== 'ready') throw new UserFacingError('Select at least one calendar that blocks availability before drafting meeting times.');
-  if (body.split(MEETING_AVAILABILITY_MARKER).length !== 2) throw new UserFacingError('The meeting draft did not preserve the verified availability placeholder. Please try again.');
+  if (body.split(MEETING_AVAILABILITY_MARKER).length !== 2) throw new UserFacingError('The AI wrote this email without the free times from your calendar, so it was not used. Say in the instructions what the email should ask, for example "Ask for a 30-minute meeting next week". If it should not offer times, leave the word "meeting" out.');
   const surrounding = body.replace(MEETING_AVAILABILITY_MARKER, '');
   for (const paragraph of surrounding.split(/\n\s*\n/)) {
-    const clock = /\b(?:\d{1,2}:\d{2}|\d{1,2}\s*[ap]\.?m\.?|noon|midnight)\b/i.test(paragraph);
-    const date = /\b(?:today|tomorrow|next week|this week|monday|tuesday|wednesday|thursday|friday|saturday|sunday|morning|afternoon|evening|\d{4}-\d{2}-\d{2}|\d{1,2}[/.]\d{1,2}(?:[/.]\d{2,4})?|\d{1,2}(?:st|nd|rd|th)|(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+\d{1,2}|\d{1,2}\s+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec))\b/i.test(paragraph);
+    const clock = CLOCK_WORDS.test(paragraph);
+    const date = DATE_WORDS.test(paragraph);
     const scheduling = MEETING.test(paragraph) || /\b(?:available|free|works?|join|connect|talk|book|confirm|(?:can|could)\s+(?:do|make)|how\s+about)\b/i.test(paragraph);
-    const committed = /\b(?:booked|reserved|confirmed|scheduled|accepted)\b/i.test(paragraph) && /\b(?:meeting|appointment|time|slot|call)\b/i.test(paragraph);
+    const committed = COMMITTED.test(paragraph) && /\b(?:meeting|appointment|time|slot|call)\b/i.test(paragraph);
     if (clock || (date && scheduling) || committed) {
       throw new UserFacingError('The AI included an unverified meeting time. Please prepare the draft again.');
     }
   }
   const paragraph = availability.slots.length
-    ? `Would any of these times work for a ${availability.durationMinutes}-minute meeting (${availability.timeZone})?\n${availability.slots.map(slot => `• ${slot.label}`).join('\n')}\nPlease let me know which works for you.`
+    ? `Would any of these times work for a ${availability.durationMinutes}-minute meeting (${currentTimeZoneName(availability.timeZone)})?\n${availability.slots.map(slot => `• ${slot.label}`).join('\n')}\nPlease let me know which works for you.`
     : 'I could not find a suitable opening during that period. Could you suggest a few alternative times? I will confirm before we schedule the meeting.';
   return body.replace(MEETING_AVAILABILITY_MARKER, paragraph);
+}
+
+/** Words that offer or accept a time, in a sentence that names one. Not "your work on Tuesday", nor "feel free". */
+const OFFERS_TIME = new RegExp([
+  '(?<!\\bfeel )\\bfree\\b', '\\bavailable\\b', '\\bworks\\b', '\\bsuits?\\b', '\\b(?:how|what) about\\b', '\\blet[\'\\u2019]?s\\b', '\\bshall (?:we|i)\\b',
+  '\\b(?:can|could|should|would) (?:we|i) (?:do|make|meet|talk|speak|call|connect)\\b', '\\bi (?:can|could) (?:do|make)\\b',
+  '\\b(?:would|will|does|do|can|could|might|may)\\b[^.!?\\n]{0,40}\\bwork\\b',
+  '\\b(?:suggest|propose|offer|schedule|arrange|book|confirm|accept)(?:s|ing)?\\b[^.!?\\n]{0,60}\\b(?:meet|meeting|call|appointment|time|slot|date|day|talk)\\b',
+  '\\b(?:want|like|able|happy|love|glad) to (?:meet|talk|speak|connect)\\b',
+].join('|'), 'i');
+const SETTLED = new RegExp(`${COMMITTED.source}[^.!?\\n]{0,60}\\b(?:meeting|appointment|slot|call)\\b|\\b(?:meeting|appointment|slot|call)\\b[^.!?\\n]{0,60}${COMMITTED.source}`, 'i');
+/** One time of day as minutes on a twelve-hour clock: "5pm", "17:00" and "at 5" are one time. */
+const clockTimes = (text: string): number[] => [...text.matchAll(/(?<!\d)([01]?\d|2[0-4])(?:[:h](\d{2}))?(?!\d)/gi)].map(match => Number(match[1]) % 12 * 60 + Number(match[2] ?? 0));
+
+/**
+ * Check a draft that was not asked for as a meeting proposal, but follows a question about a
+ * meeting, and has no verified times in it: it must not offer or name a time nobody checked.
+ * Only a time the user typed in the instructions may be there ("the contract is due at 5pm"),
+ * and not as an offer. `problem`: why the calendar could not be read, when it could not.
+ */
+export function refuseUncheckedTimes(text: string, instructions: string, problem?: string): void {
+  const typed = new Set(clockTimes(instructions));
+  const typedWords = instructions.toLowerCase();
+  for (const sentence of text.split(/(?<=[.!?])\s+|\n\s*\n/)) {
+    const clocks = [...sentence.matchAll(new RegExp(CLOCK_WORDS, 'gi'))].map(match => match[0].toLowerCase());
+    const unknown = clocks.some(value => { const times = clockTimes(value); return times.length ? times.some(time => !typed.has(time)) : !typedWords.includes(value); });
+    if (unknown || SETTLED.test(sentence) || ((clocks.length || DATE_WORDS.test(sentence)) && OFFERS_TIME.test(sentence))) {
+      // Whoever did ask for times is not told to ask for them.
+      if (!problem && asksForTimes(instructions)) throw new UserFacingError('The AI wrote a time that was not checked against your calendar, so this draft was not used. Try again.');
+      throw new UserFacingError(problem ?? 'The AI wrote a time that was not checked against your calendar, so this draft was not used. To offer times, say so in the instructions, for example "Ask for a 30-minute meeting next week". Otherwise ask for an email without times.');
+    }
+  }
+}
+
+/** A time of day as a person may write it: "5pm" and "17:00", and the bare hours of "at 5" and "between 2 and 4 pm". */
+const DOTTED_TIME = /(?<![\d.])(\d{1,2})\.([0-5]\d)(?=\s*(?:[ap]\.?m|uhr)\b)/gi;
+const HOUR_WORDS = /\b(?:at|by|from|to|and|until|till|between|around|before|after|or|um|gegen|ab|bis|von|und|oder)\s+(\d{1,2})\b|(\d{1,2})\s*[-\u2013]\s*\d/gi;
+function namedTimes(text: string): { clocks: Set<number>; words: Set<string> } {
+  const clocks = new Set([...text.matchAll(HOUR_WORDS)].flatMap(match => clockTimes((match[1] ?? match[2])!)));
+  const words = new Set<string>();
+  for (const [value] of text.matchAll(new RegExp(CLOCK_WORDS, 'gi'))) {
+    const times = clockTimes(value);
+    if (times.length) for (const time of times) clocks.add(time); else words.add(value.toLowerCase());
+  }
+  // "Noon" and "midnight" are the twelve o'clock of `clockTimes`.
+  if (clocks.has(0)) { words.add('noon'); words.add('midnight'); }
+  return { clocks, words };
+}
+
+/**
+ * Any other draft may repeat a time of day from the conversation (its mail, answers and
+ * questions) or from the instructions, in any language. One that is in neither was made up.
+ */
+export function refuseInventedTimes(text: string, instructions: string, conversation: readonly string[]): void {
+  // Mail also writes "10.30"; a price read as a time only lets more through.
+  const known = namedTimes([instructions, ...conversation].join('\n').replace(/(?<![\d.])(\d{1,2})\.([0-5]\d)(?![\d.])/g, '$1:$2'));
+  const named = [...text.replace(DOTTED_TIME, '$1:$2').matchAll(new RegExp(CLOCK_WORDS, 'gi'))].map(match => match[0].toLowerCase());
+  if (named.some(value => { const times = clockTimes(value); return times.length ? times.some(time => !known.clocks.has(time)) : !known.words.has(value); })) {
+    throw new UserFacingError('The AI wrote a time of day that is in neither this conversation nor your instructions, so this draft was not used. Try again. To offer times to meet, say so in the instructions, for example "Ask for a 30-minute meeting next week".');
+  }
 }
 
 /** A proposal is a snapshot, not a reservation. Recheck its exact slots. */

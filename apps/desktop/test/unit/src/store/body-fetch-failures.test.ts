@@ -94,11 +94,12 @@ describe('fetchEmailBody decides from the answer flags', () => {
     expect(syncEmails).not.toHaveBeenCalled();
   });
 
-  // Breaks: a message deleted on the server stays in the list forever.
+  // Breaks: a message deleted on the server stays in the list forever, or the
+  // trouble banner comes up for a sync the user never asked for (`automatic`).
   it('parks a maybe-gone failure and asks the guarded folder sync to reconcile', async () => {
     const { state, syncEmails } = await run({ success: false, error: 'Could not load this message\'s content.', maybeGone: true });
     expect(state.failedBodies.has('e1')).toBe(true);
-    expect(syncEmails).toHaveBeenCalledWith({ folders: ['INBOX'] });
+    expect(syncEmails).toHaveBeenCalledWith({ folders: ['INBOX'], automatic: true });
   });
 
   // Breaks: a failed IPC call (no answer, so no flags) loops forever.

@@ -21,16 +21,18 @@
  */
 
 import type { PipelineEvent } from '../../pipeline/types';
+import { errorClassName } from '../../utils/error-class-name';
+import { failureCause } from '../../utils/error-diagnostic';
 import { createLogger } from '../../utils/logger';
 import { withTimeout } from '../../utils/timeout';
+import { UserFacingError, isUserFacingError } from '../../utils/user-facing-error';
 import type { ExtensionContextImpl } from '../extension-api';
 import type { AntivirusScanSubmitOptions, ExtensionUINotification } from '../types';
 
 import { createFloodBudget, type FloodBudget } from './flood-budget';
-import { createLogBudget, writeExtensionLog, type LogBudget } from './log-budget';
+import { createLogBudget, writeExtensionLog, writeExtensionNotice, type LogBudget } from './log-budget';
 import {
   deserializeError,
-  serializeError,
   type ExtensionChannel,
   type HostCallMethod,
   type HostToSandboxMessage,
@@ -94,6 +96,9 @@ export const MAX_DESCRIPTION_LENGTH = 1_000;
 export const MAX_LABEL_LENGTH = 128;
 export const MAX_LABELS_PER_CHANGE = 32;
 
+/** What an extension or its panel is told when a request failed for a reason not worded for a person (CASA 6.2.1). */
+export const HOST_REQUEST_FAILED = 'Sarv Inbox could not complete this request.';
+
 /** What the user reads when one of those limits stops an extension. */
 const OVER_LIMITS_REASON = 'This extension asked for far more than extensions may keep and was stopped.';
 const FLOOD_REASON = 'This extension sent far too many messages to the app and was stopped.';
@@ -112,6 +117,8 @@ export interface ExtensionBridgeHooks {
   onSandboxClosed(reason?: string, details?: SandboxCloseDetails): void;
   /** The extension failed for want of a Node API the sandbox does not have. */
   onUnsupportedApi?(extensionId: string, api: string): void;
+  /** Something in the extension threw and nothing in it caught that. It is still running. */
+  onUncaughtError?(extensionId: string): void;
 }
 
 export interface ExtensionBridgeOptions {
@@ -373,6 +380,7 @@ export class ExtensionBridge {
         // capped, since each line is a synchronous write on main; info lines
         // stay out of a release log, since an extension is handed mail.
         writeExtensionLog(logger, this.logBudget, { extensionId: this.extensionId, level: message.level, message: message.message, source: 'log' });
+        if (message.uncaught === true) this.hooks.onUncaughtError?.(this.extensionId);
         break;
       case 'unsupported-api':
         if (isKnownNodeApi(message.api)) this.hooks.onUnsupportedApi?.(this.extensionId, message.api);
@@ -484,8 +492,12 @@ export class ExtensionBridge {
     } catch (error) {
       // No stack: its paths would name where the app is installed, and on most
       // machines the user's home directory, to code that has no other way to learn it.
-      const { name, message } = serializeError(error);
-      this.post({ type: 'host-reply', requestId, ok: false, error: { name, message } });
+      // Nor the message of an error not worded for a person: a backend's can
+      // quote a mail server's reply, a path or a database table (CASA 6.2.1).
+      let message = HOST_REQUEST_FAILED;
+      if (isUserFacingError(error)) message = error.message;
+      else writeExtensionNotice(logger, this.logBudget, extensionId, `a host call failed: ${failureCause(error)}`);
+      this.post({ type: 'host-reply', requestId, ok: false, error: { name: errorClassName(error), message } });
     }
   }
 
@@ -582,7 +594,7 @@ export class ExtensionBridge {
         this.hooks.onWorkflowUnregistered(extensionId, args[0] as string);
         return undefined;
       default:
-        throw new Error(`Unknown host call '${method as string}'`);
+        throw new UserFacingError(`Unknown host call '${method as string}'`);
     }
   }
 
@@ -611,11 +623,11 @@ export class ExtensionBridge {
     args: [string, { add?: string[]; remove?: string[] }]
   ): Promise<void> {
     const [emailId, changes] = args;
-    if (typeof emailId !== 'string' || !emailId) throw new Error('mail: an email id is required');
+    if (typeof emailId !== 'string' || !emailId) throw new UserFacingError('mail: an email id is required');
     const tags = [...(changes?.add ?? []), ...(changes?.remove ?? [])];
-    if (tags.length > MAX_LABELS_PER_CHANGE) throw new Error('mail: too many labels in one change');
+    if (tags.length > MAX_LABELS_PER_CHANGE) throw new UserFacingError('mail: too many labels in one change');
     if (tags.some((tag) => typeof tag !== 'string' || tag.length > MAX_LABEL_LENGTH)) {
-      throw new Error(`mail: a label may be at most ${MAX_LABEL_LENGTH} characters`);
+      throw new UserFacingError(`mail: a label may be at most ${MAX_LABEL_LENGTH} characters`);
     }
 
     for (const tag of changes?.add ?? []) {
@@ -636,7 +648,7 @@ export class ExtensionBridge {
    */
   private requireAI(context: ExtensionContextImpl) {
     if (!context.ai) {
-      throw new Error(
+      throw new UserFacingError(
         "Permission denied: Extension requires 'ai:use' permission for operation 'ai'"
       );
     }
@@ -661,8 +673,12 @@ export class ExtensionBridge {
       // able to hold up the pipeline that published the event. Failures are
       // logged against the extension instead of rejecting into the emitter.
       void this.invoke(extensionId, 'event.dispatch', [subscriptionId, event, once]).catch(
-        (error: Error) =>
-          logger.warn(`[Extension:${extensionId}] handler for ${eventType} failed: ${error.message}`)
+        (error: Error) => {
+          // An event carries mail, and the error's words can quote it: the kind of
+          // failure always, the words only in a debug log.
+          writeExtensionNotice(logger, this.logBudget, extensionId, `a handler for ${event.type} failed: ${failureCause(error)}`);
+          writeExtensionLog(logger, this.logBudget, { extensionId, level: 'debug', message: error.message, source: 'log' });
+        }
       );
     };
 

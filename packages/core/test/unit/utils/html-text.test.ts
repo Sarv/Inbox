@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import { heavyTestTimeout } from '../../../src/test-support/heavy-test-timeout';
-import { htmlMiningWindow, htmlToPlainText, repairedCleanBody, stripHtmlTags } from '../../../src/utils/html-text';
+import { htmlMiningWindow, htmlToPlainText, repairedCleanBody, startsAsHtmlPage, stripHtmlTags, textOfTextPart } from '../../../src/utils/html-text';
 import { MAX_HTML_PARSE_BYTES } from '../../../src/utils/mail-parse';
 
 
@@ -314,5 +314,20 @@ describe('htmlMiningWindow', () => {
     expect(htmlMiningWindow(undefined as unknown as string, 100)).toBe('');
     expect(htmlMiningWindow('<p>abc</p>', 0)).toBe('<p>abc</p>');
     expect(htmlMiningWindow('<p>abc</p>', -5)).toBe('<p>abc</p>');
+  });
+});
+
+// Breaks: a plain email that quotes "<html>" loses its lines, or a page sent as text is read as words with tags in them,
+// and the signature under it (name, title, phone) is lost.
+describe('a text part that is a whole page', () => {
+  it('is one only when it starts as a page', () => {
+    for (const page of ['<!DOCTYPE html><p>Hi</p>', '\n  <!doctype  HTML>', '<html>', ' <HTML lang="en">']) expect(startsAsHtmlPage(page)).toBe(true);
+    for (const words of ['', 'Hi <html>', '<htmlx>', '<p>Hi</p>', '<!DOCTYPE htmlish>']) expect(startsAsHtmlPage(words)).toBe(false);
+  });
+
+  it('is read as its words, and other text as it was written', () => {
+    expect(textOfTextPart('<html><body><p>Regards,</p><p>Asha</p></body></html>')).toMatch(/Regards,\s+Asha/);
+    expect(textOfTextPart('Use the <html> tag.\nAsha')).toBe('Use the <html> tag.\nAsha');
+    expect(textOfTextPart(null)).toBe('');
   });
 });

@@ -144,6 +144,8 @@ const REJECTION_LABELS: Record<string, string> = {
   missing_exact_quote: 'quote not found in the email',
   unsupported_number_or_currency: 'number or currency not in the quote',
   personal_sent_attribution: 'said you sent a message you received',
+  change_not_made: 'said a change was made that was not',
+  event_status: 'said the opposite of the calendar about an event',
 };
 const PLAN_FAILURE_LABELS: Record<string, string> = {
   invalid_json: 'the AI reply was not valid JSON', invalid_shape: 'the AI reply was not a usable search plan', too_large: 'the AI reply was too large',

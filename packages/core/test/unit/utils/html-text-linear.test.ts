@@ -76,6 +76,8 @@ const HOSTILE_BODIES: Array<[string, (n: number) => string]> = [
   // Each `</p>` with no paragraph open searches the whole stack, then opens
   // and closes one: 1.5 MB of this held the parse for 48 s before the fix.
   ['paragraph ends that close nothing, deep inside elements', (n) => `${'<div>word '.repeat(n)}${'</p>'.repeat(n)}`],
+  // Each of these pages in a page is a tag to take out (`withoutInnerPageFrames`).
+  ['page after page, none of them closed', (n) => '<html><body>word '.repeat(n / 2) + 'word <body>'.repeat(n / 2)],
 ];
 
 const READERS: Array<[string, (html: string) => string]> = [
@@ -117,6 +119,44 @@ describe('html-text helpers — a hostile body is read in linear work', { timeou
       const twice = await measureParserStackWork(() => read(body(1200)));
       expect(twice.entries).toBeGreaterThan(3.5 * once.entries);
     }
+  });
+});
+
+describe('html-text helpers — words outside the body of a page', () => {
+  const QUOTED = '<blockquote><html><head><title>Old title</title><style>p{color:red}</style></head><body><p>Your old question</p></body></html></blockquote>';
+
+  // Breaks (LT-040): the list shows, search finds and the AI reads only the quoted
+  // question of such a mail, never the answer above it or a line under it.
+  it.each([
+    ['above a quoted page', `<div>Yes, I accept.</div>${QUOTED}`, 'Yes, I accept.\n\n> Your old question'],
+    ['under a quoted page', `${QUOTED}<div>Yes, I accept.</div>`, '> Your old question\n\nYes, I accept.'],
+    ['under a page whose body is never closed', '<blockquote><html><body><p>Old</blockquote>Mine', '> Old\n\nMine'],
+    ['after the end of the page', '<html><head><title>T</title></head><body><p>Hello</p></body></html><p>Sent through the list</p>', 'Hello\n\nSent through the list'],
+    ['right beside the page', 'Mine<html><body>theirs</body ></html>', 'Mine theirs'],
+    ['around pages written in capitals, with a body tag cut off', 'Mine<HTML><BODY CLASS="a>b">theirs</BODY', 'Mine theirs'],
+  ])('reads what stands %s', (_where, html, text) => {
+    expect(linear.htmlToPlainText(html)).toBe(text);
+  });
+
+  // Breaks: the text of ordinary mail changes, and old mail reads differently from
+  // new: what is outside the body here is nothing a reader sees.
+  it.each([
+    ['a page', '<!DOCTYPE html><html><head><title>T</title><style>p{}</style></head>\n<body><p>Hello</p></body>\n</html>\n'],
+    ['a page with settings of Office in its head', '<html><head><xml><o:PixelsPerInch>96</o:PixelsPerInch></xml></head><body>Hello</body></html>'],
+    ['padding before the page', '<div>&nbsp;&#8203;&zwnj;</div><html><body>Hello</body></html>'],
+    ['a fragment', '<p>Hello</p>'],
+    ['a fragment that writes about the tag', '<p>Use &lt;body&gt;</p><!-- <body> -->'],
+  ])('leaves %s as it was written', (_name, html) => {
+    expect(linear.htmlForTextConversion(html)).toBe(html);
+  });
+
+  // Breaks: a very long thread, flattened before it is converted, still loses the answer above it.
+  it('reads the answer above a quoted page that is flattened', () => {
+    const html = `<div>Mine</div><blockquote><html><body>${'<blockquote>'.repeat(500)}${'word '.repeat(60_000)}</body></html></blockquote>`;
+    expect(linear.conversionLoad(html)).toBeGreaterThan(linear.MAX_CONVERSION_LOAD);
+    const text = linear.htmlToPlainText(html);
+    expect(text.startsWith('Mine')).toBe(true);
+    expect(text.match(/word/g)).toHaveLength(60_000);
   });
 });
 
