@@ -4,8 +4,12 @@ import { simpleParser } from 'mailparser';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { SMTPClient } from '../../../src/smtp/smtp-client';
+import { heavyTestTimeout } from '../../../src/test-support/heavy-test-timeout';
 import type { SendEmailOptions } from '../../../src/types/smtp';
 import { setLogSink } from '../../../src/utils/logger';
+
+// Room for a slow CI runner, never a bound on the work: see heavy-test-timeout.ts.
+vi.setConfig({ testTimeout: heavyTestTimeout(900) });
 
 // The REAL nodemailer against a real socket: whether "the server has the whole
 // message" is noted at the right moment is nodemailer's behaviour, and a stub

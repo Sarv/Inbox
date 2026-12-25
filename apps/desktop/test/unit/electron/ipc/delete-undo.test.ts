@@ -45,12 +45,16 @@ vi.mock('../../../../electron/services/accounts-registry', () => ({
   resolveAccountIdentity: () => ({ email: 'Asha@acme.example', name: '', aliases: ['asha@acme.example', 'asha@other.example'], sendAs: h.sendAs }),
 }));
 
+import { heavyTestTimeout } from '../../../../../../packages/core/src/test-support/heavy-test-timeout';
 import { captureLogs, type CapturedLogs } from '../../../../../../packages/core/src/test-support/log-capture';
 import { ALREADY_IN_TRASH_MESSAGE, registerEmailHandlers } from '../../../../electron/ipc/email-handlers';
 import { verdictRows } from '../../../../electron/services/header-backfill';
 import { BEING_DELETED_MESSAGE, CHANGE_NOT_STORED_MESSAGE, MOVED_ON_MESSAGE, STILL_MOVING_MESSAGE, UNDO_TOO_LATE_MESSAGE, UNDO_WINDOW_MS } from '../../../../electron/services/held-mail-change';
 import { UNDO_DELETE_MS } from '../../../../src/store/slices/email-actions-slice';
 import { openMailActionAccount, type MailActionAccount } from '../../../helpers/mail-action-harness';
+
+// Room for a slow CI runner, never a bound on the work: see heavy-test-timeout.ts.
+vi.setConfig({ testTimeout: heavyTestTimeout(700) });
 
 const call = (channel: string, ...args: unknown[]) => h.handlers.get(channel)!({}, ...args);
 

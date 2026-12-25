@@ -4,9 +4,13 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { afterEach, beforeEach, expect, it } from 'vitest';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 
+import { heavyTestTimeout } from '../../../core/src/test-support/heavy-test-timeout';
 import { SQLiteStorage } from '../../src/sqlite-storage';
+
+// Room for a slow CI runner, never a bound on the work: see heavy-test-timeout.ts.
+vi.setConfig({ testTimeout: heavyTestTimeout(800) });
 
 let dir: string;
 let storage: SQLiteStorage;

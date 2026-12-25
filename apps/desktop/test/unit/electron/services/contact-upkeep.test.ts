@@ -30,6 +30,7 @@ vi.mock('../../../../electron/shared', () => ({
   getAllAccountRuntimes: () => h.open.map(({ accountId, storage }) => [accountId, { storage }]),
 }));
 
+import { heavyTestTimeout } from '../../../../../../packages/core/src/test-support/heavy-test-timeout';
 import { captureLogs, type CapturedLogs } from '../../../../../../packages/core/src/test-support/log-capture';
 import { registerContactsHandlers } from '../../../../electron/ipc/contacts-handlers';
 import { resetFakeCoreDb, state as coreDb } from '../../../../electron/services/__testing__/fake-core-db';
@@ -38,6 +39,9 @@ import { readOwnAddresses, upsertRegistryAccount } from '../../../../electron/se
 import { startContactClassificationRefresh, stopContactClassificationRefresh } from '../../../../electron/services/contact-classification-service';
 import { formerAccountKeys, runContactUpkeep, startContactUpkeep, stopContactUpkeep } from '../../../../electron/services/contact-upkeep';
 import { contactDirectory, mailRecord, settle, T0, type ContactDirectory } from '../../../helpers/contact-directory';
+
+// Room for a slow CI runner, never a bound on the work: see heavy-test-timeout.ts.
+vi.setConfig({ testTimeout: heavyTestTimeout(800) });
 
 const WORK = 'acct-sentinel-acme-test--imap-acme-test';
 const WORK_BEFORE = 'acct-sentinel-acme-test';

@@ -57,6 +57,7 @@ vi.mock('@sarvinbox/core', async (importOriginal) => ({
   createLogger: () => ({ info: () => {}, warn: () => {}, error: () => {}, debug: () => {} }),
 }));
 
+import { heavyTestTimeout } from '../../../../../../packages/core/src/test-support/heavy-test-timeout';
 import {
   accountAttachmentDir,
   AttachmentError,
@@ -74,6 +75,9 @@ import {
   seedAttachmentCache,
   storeCachedAttachment,
 } from '../../../../electron/services/attachment-cache';
+
+// Room for a slow CI runner, never a bound on the work: see heavy-test-timeout.ts.
+vi.setConfig({ testTimeout: heavyTestTimeout(800) });
 
 const TMP = mkdtempSync(join(tmpdir(), 'attachment-store-'));
 afterAll(() => rmSync(TMP, { recursive: true, force: true }));

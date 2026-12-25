@@ -19,6 +19,7 @@ import type { EmailRecord, FolderRecord } from '@sarvinbox/core';
 import type Database from 'better-sqlite3';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { heavyTestTimeout } from '../../../core/src/test-support/heavy-test-timeout';
 import * as emailRepoModule from '../../src/repositories/email-repository';
 import { TestDatabaseCtor } from '../../src/test-support/test-db';
 
@@ -33,6 +34,9 @@ nodeModule._load = function (request, parent, isMain) {
 
 // eslint-disable-next-line import/first
 import { SQLiteStorage } from '../../src/sqlite-storage';
+
+// Room for a slow CI runner, never a bound on the work: see heavy-test-timeout.ts.
+vi.setConfig({ testTimeout: heavyTestTimeout(700) });
 /* eslint-enable import/order */
 
 const T0 = 1_700_000_000;

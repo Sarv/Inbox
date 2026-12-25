@@ -8,9 +8,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('../../../../electron/services/core-db', () => ({ getCoreDb: () => { throw new Error('Use an isolated calendar database.'); } }));
 
+import { heavyTestTimeout } from '../../../../../../packages/core/src/test-support/heavy-test-timeout';
 import { LocalCalendarInvitationService } from '../../../../electron/services/local-calendar-invitations';
 import { LocalCalendarService } from '../../../../electron/services/local-calendar-service';
 import { invitationIcs, type InvitationIcsOptions } from '../../../helpers/invitation-ics';
+
+// Room for a slow CI runner, never a bound on the work: see heavy-test-timeout.ts.
+vi.setConfig({ testTimeout: heavyTestTimeout(700) });
 
 const NOW = Date.parse('2026-01-05T08:00Z');
 const FIRST = Date.parse('2026-01-06T10:00Z');

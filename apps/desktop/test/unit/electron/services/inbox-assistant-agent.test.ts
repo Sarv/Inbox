@@ -1,9 +1,13 @@
 import type { EmailRecord } from '@sarvinbox/core';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { heavyTestTimeout } from '../../../../../../packages/core/src/test-support/heavy-test-timeout';
 import { compactInboxAgentMessages, INBOX_AGENT_BUDGET } from '../../../../electron/services/inbox-assistant-agent';
 import { inboxAssistantRunSummary } from '../../../../electron/services/inbox-assistant-diagnostics';
 import { createAssistantHarness, lastToolResult, NO_FACTS, type AgentReply, type AgentTurn, type AssistantHarness } from '../../../helpers/assistant-harness';
+
+// Room for a slow CI runner, never a bound on the work: see heavy-test-timeout.ts.
+vi.setConfig({ testTimeout: heavyTestTimeout(1_700) });
 
 // The Inbox Agent as a loop (docs/INBOX_AGENT_HARNESS.md, Phase 1): the model
 // picks tools, the host runs them over REAL account databases, and the answer

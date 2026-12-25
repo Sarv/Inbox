@@ -114,6 +114,7 @@ vi.mock('../../../../electron/services/pipeline-ai-config-store', () => ({
   savePipelineAIConfig: vi.fn(), loadPipelineAIConfigSync: vi.fn(() => null), clearPipelineAIConfig: vi.fn(),
 }));
 
+import { heavyTestTimeout } from '../../../../../../packages/core/src/test-support/heavy-test-timeout';
 import { sendEmailFromMain } from '../../../../electron/ipc/smtp-handlers';
 import { forgetUnsentMessage, keepUnsentMessage } from '../../../../electron/services/compose-journal';
 import {
@@ -128,6 +129,9 @@ import {
   updatePipelineAIConfig,
 } from '../../../../electron/services/unified-pipeline-service';
 import { openTestAccount, type TestAccount } from '../../../helpers/account-storage';
+
+// Room for a slow CI runner, never a bound on the work: see heavy-test-timeout.ts.
+vi.setConfig({ testTimeout: heavyTestTimeout(1_200) });
 
 const T0 = 1_780_000_000;
 const T = 'thread-budget';

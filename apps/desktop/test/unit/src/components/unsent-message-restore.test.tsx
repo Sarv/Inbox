@@ -1,9 +1,14 @@
 // @vitest-environment happy-dom
+
 import '../../../helpers/dompurify-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { heavyTestTimeout } from '../../../../../../packages/core/src/test-support/heavy-test-timeout';
 import type { EmailStore, StoredAccount } from '../../../../src/store/types';
 import { act, cleanup, fire, render, settle, typeInto } from '../../../helpers/render';
+
+// Room for a slow CI runner, never a bound on the work: see heavy-test-timeout.ts.
+vi.setConfig({ testTimeout: heavyTestTimeout(1_300) });
 
 /**
  * Write, lose the app, start it again: the real composers, autosave, compose

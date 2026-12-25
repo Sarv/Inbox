@@ -1,11 +1,15 @@
 import { belongsToSection, isExcludedFolderCopy, sectionMembership, unreadInList } from '@sarvinbox/core';
 import type Database from 'better-sqlite3';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { heavyTestTimeout } from '../../../../core/src/test-support/heavy-test-timeout';
 import { ReadModelMaintainer } from '../../../src/read-model-maintainer';
 import { EmailRepository } from '../../../src/repositories/email-repository';
 import { fromSource, listSection } from '../../../src/test-support/list-section';
 import { openTestDb } from '../../../src/test-support/test-db';
+
+// Room for a slow CI runner, never a bound on the work: see heavy-test-timeout.ts.
+vi.setConfig({ testTimeout: heavyTestTimeout(1_300) });
 
 // Proves the read-model fast path (thread_folders) returns the SAME thread set as
 // the legacy GROUP BY path for every section + a quick-filter — the parity that

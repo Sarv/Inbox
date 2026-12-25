@@ -1,8 +1,12 @@
 // @vitest-environment happy-dom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { heavyTestTimeout } from '../../../../../../packages/core/src/test-support/heavy-test-timeout';
 import { ComposeToolbar } from '../../../../src/components/ComposeToolbar';
 import { fire, render, settle, typeInto } from '../../../helpers/render';
+
+// Room for a slow CI runner, never a bound on the work: see heavy-test-timeout.ts.
+vi.setConfig({ testTimeout: heavyTestTimeout(800) });
 
 // What breaks if this suite goes red: the Send-later pick a composer is holding.
 // The menu unmounts on any click outside it, so the draft has to live out here

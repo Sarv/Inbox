@@ -2,9 +2,13 @@ import { inspect } from 'node:util';
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { heavyTestTimeout } from '../../../../../../../packages/core/src/test-support/heavy-test-timeout';
 import { listedFolderId } from '../../../../../src/store/listed-folder';
 import type { EmailStore } from '../../../../../src/store/types';
 import { toldInNotices } from '../../../../helpers/action-notices';
+
+// Room for a slow CI runner, never a bound on the work: see heavy-test-timeout.ts.
+vi.setConfig({ testTimeout: heavyTestTimeout(900) });
 
 // Which mailbox an action goes to, and what the window does with the answer.
 //

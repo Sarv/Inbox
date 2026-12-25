@@ -78,11 +78,15 @@ vi.mock('../../../../electron/services/conversation-extraction-scheduler', () =>
 vi.mock('../../../../electron/services/pipeline-ai-config-store', () => ({ clearPipelineAIConfig: vi.fn() }));
 vi.mock('../../../../electron/services/unified-pipeline-service', () => ({ onCategoryDefinitionUpserted: vi.fn() }));
 
+import { heavyTestTimeout } from '../../../../../../packages/core/src/test-support/heavy-test-timeout';
 import { registerAIHandlers, UNNAMED_MAILBOX_LABEL } from '../../../../electron/ipc/ai-handlers';
 import { ACCOUNT_UNAVAILABLE_MESSAGE } from '../../../../electron/services/account-target';
 import { ensureAccountRuntime } from '../../../../electron/services/accounts-runtime';
 import { setBackgroundSplitEnabled } from '../../../../electron/services/conversation-extraction-scheduler';
 import { openTestAccount, type TestAccount } from '../../../helpers/account-storage';
+
+// Room for a slow CI runner, never a bound on the work: see heavy-test-timeout.ts.
+vi.setConfig({ testTimeout: heavyTestTimeout(800) });
 
 registerAIHandlers();
 

@@ -20,9 +20,13 @@ vi.mock('../../../../electron/shared', () => ({
   getSyncEngine: () => (h.withoutEngine ? null : h.account.engine()),
 }));
 
+import { heavyTestTimeout } from '../../../../../../packages/core/src/test-support/heavy-test-timeout';
 import { captureLogs, type CapturedLogs } from '../../../../../../packages/core/src/test-support/log-capture';
 import { registerFilterHandlers, SOME_NOT_FILTERED_MESSAGE } from '../../../../electron/ipc/filter-handlers';
 import { openMailActionAccount, type MailActionAccount } from '../../../helpers/mail-action-harness';
+
+// Room for a slow CI runner, never a bound on the work: see heavy-test-timeout.ts.
+vi.setConfig({ testTimeout: heavyTestTimeout(900) });
 
 const call = (channel: string, ...args: unknown[]) => h.handlers.get(channel)!({}, ...args);
 const from = (value: string): FilterCondition => ({ field: 'from', operator: 'contains', value });

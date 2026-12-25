@@ -6,8 +6,12 @@ import type { EmailRecord, FolderRecord } from '@sarvinbox/core';
 import { SQLiteStorage } from '@sarvinbox/storage-node';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { heavyTestTimeout } from '../../../../../../packages/core/src/test-support/heavy-test-timeout';
 import { captureLogs } from '../../../../../../packages/core/src/test-support/log-capture';
 import * as fakeCoreDb from '../../../../electron/services/__testing__/fake-core-db';
+
+// Room for a slow CI runner, never a bound on the work: see heavy-test-timeout.ts.
+vi.setConfig({ testTimeout: heavyTestTimeout(800) });
 
 /**
  * AI Assist (Settings → AI → Email Agent) is the ONE switch that lets the

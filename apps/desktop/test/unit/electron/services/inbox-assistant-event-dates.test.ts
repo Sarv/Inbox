@@ -1,12 +1,16 @@
 import type { EmailRecord, FolderRecord, SearchQuery } from '@sarvinbox/core';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import { heavyTestTimeout } from '../../../../../../packages/core/src/test-support/heavy-test-timeout';
 import { INCOMPLETE_SEARCH_WARNING, OMITTED_WARNING, planInboxAssistantSearch, type InboxAssistantSearchPlan } from '../../../../electron/services/inbox-assistant-answer';
 import { inboxAssistantRunSummary } from '../../../../electron/services/inbox-assistant-diagnostics';
 import { researchInboxAssistant, type AssistantResearchMailbox, type AssistantResearchStorage } from '../../../../electron/services/inbox-assistant-retrieval';
 import type { InboxAssistantAccount, InboxAssistantRunDiagnostics } from '../../../../src/types/inbox-assistant';
 import { createAssistantHarness, HARNESS_ACCOUNTS, lastToolResult, NO_FACTS, type AgentReply, type AssistantHarness, type ScriptedAI } from '../../../helpers/assistant-harness';
 import { emailRecord } from '../../../helpers/email-fixtures';
+
+// Room for a slow CI runner, never a bound on the work: see heavy-test-timeout.ts.
+vi.setConfig({ testTimeout: heavyTestTimeout(1_500) });
 
 // Deep search for a question about an EVENT ("the meeting with Anthropic
 // yesterday"). Reported 2026-12-22 (Asia/Kolkata): the event's date was used as

@@ -5,9 +5,13 @@ import { join } from 'node:path';
 import type Database from 'better-sqlite3';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { heavyTestTimeout } from '../../../core/src/test-support/heavy-test-timeout';
 import { applyDbKey } from '../../src/db-encryption';
 import { isDatabaseDamage, isDbHeaderBroken, isFileRefused, provesKey, readDbHeader, watchForDamage } from '../../src/db-health';
 import { openTestDb } from '../../src/test-support/test-db';
+
+// Room for a slow CI runner, never a bound on the work: see heavy-test-timeout.ts.
+vi.setConfig({ testTimeout: heavyTestTimeout(1_200) });
 
 // What breaks if this file fails: a mailbox that is damaged looks like one that is
 // merely locked (nobody is told), or one that is merely locked, or opened with the

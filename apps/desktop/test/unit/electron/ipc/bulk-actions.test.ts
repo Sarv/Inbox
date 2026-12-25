@@ -46,12 +46,16 @@ vi.mock('../../../../electron/services/accounts-registry', () => ({
   readOwnAddresses: () => h.ownAddresses(),
 }));
 
+import { heavyTestTimeout } from '../../../../../../packages/core/src/test-support/heavy-test-timeout';
 import { captureLogs, type CapturedLogs } from '../../../../../../packages/core/src/test-support/log-capture';
 import { NO_ARCHIVE_FOLDER_MESSAGE, registerEmailHandlers } from '../../../../electron/ipc/email-handlers';
 import { registerFolderHandlers } from '../../../../electron/ipc/folder-handlers';
 import { CHANGE_NOT_STORED_MESSAGE } from '../../../../electron/services/held-mail-change';
 import { NO_SPAM_FOLDER_MESSAGE, OWN_MAIL_NOT_SPAM_MESSAGE, settleSenders } from '../../../../electron/services/spam-verdict-actions';
 import { openMailActionAccount, type MailActionAccount } from '../../../helpers/mail-action-harness';
+
+// Room for a slow CI runner, never a bound on the work: see heavy-test-timeout.ts.
+vi.setConfig({ testTimeout: heavyTestTimeout(900) });
 
 const call = (channel: string, ...args: unknown[]) => h.handlers.get(channel)!({}, ...args);
 const bulk = (ids: string[], action: string, accountId?: string) => call('emails:bulkAction', ids, action, accountId);

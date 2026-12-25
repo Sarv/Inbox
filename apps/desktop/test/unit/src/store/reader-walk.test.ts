@@ -1,6 +1,7 @@
 // @vitest-environment happy-dom
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { heavyTestTimeout } from '../../../../../../packages/core/src/test-support/heavy-test-timeout';
 import { fileConversations, openScope, removeConversations } from '../../../../src/store/conversation-actions';
 import { useEmailStore } from '../../../../src/store/email-store';
 import { needsReaderPage, readerPlace, turnReaderPage } from '../../../../src/store/reader-place';
@@ -8,6 +9,9 @@ import { forgetReadRows, pickMail, readOn, wasPicked } from '../../../../src/sto
 import { placedSections } from '../../../../src/store/section-rows';
 import { useSelectionStore } from '../../../../src/store/selection-store';
 import { createMailWindow, mail, MAILBOX_FOLDERS } from '../../../helpers/mail-window';
+
+// Room for a slow CI runner, never a bound on the work: see heavy-test-timeout.ts.
+vi.setConfig({ testTimeout: heavyTestTimeout(700) });
 
 /**
  * Reading on with Older through an inbox in sections, or a list of unread mail,

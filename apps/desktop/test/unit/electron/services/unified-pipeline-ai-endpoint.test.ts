@@ -6,7 +6,11 @@ import { AI_KEY_UNAVAILABLE_MESSAGE, type EmailRecord, type FolderRecord } from 
 import { SQLiteStorage } from '@sarvinbox/storage-node';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { heavyTestTimeout } from '../../../../../../packages/core/src/test-support/heavy-test-timeout';
 import * as fakeCoreDb from '../../../../electron/services/__testing__/fake-core-db';
+
+// Room for a slow CI runner, never a bound on the work: see heavy-test-timeout.ts.
+vi.setConfig({ testTimeout: heavyTestTimeout(1_000) });
 
 /**
  * CASA audit I-7: main refuses an AI provider address that is not HTTPS (plain

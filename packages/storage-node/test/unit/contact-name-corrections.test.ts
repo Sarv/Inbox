@@ -4,9 +4,13 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import type { EmailRecord } from '@sarvinbox/core';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { heavyTestTimeout } from '../../../core/src/test-support/heavy-test-timeout';
 import { SQLiteStorage } from '../../src/sqlite-storage';
+
+// Room for a slow CI runner, never a bound on the work: see heavy-test-timeout.ts.
+vi.setConfig({ testTimeout: heavyTestTimeout(1_000) });
 
 const T0 = 1_770_000_000;
 const ME = 'me@home.example';
