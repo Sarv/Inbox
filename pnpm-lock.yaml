@@ -123,8 +123,8 @@ importers:
         specifier: ^0.4.1
         version: 0.4.1(react-dom@19.3.0)(react@19.3.0)
       '@sarv-in/mailguard':
-        specifier: ^0.4.4
-        version: 0.4.4(@peculiar/x509@2.2.0)(asn1js@3.0.10)(reflect-metadata@0.2.2)
+        specifier: ^0.4.5
+        version: 0.4.5(@peculiar/x509@2.2.0)(asn1js@3.0.10)(reflect-metadata@0.2.2)
       '@sarvinbox/core':
         specifier: workspace:*
         version: link:../../packages/core
@@ -380,8 +380,8 @@ importers:
         specifier: ^2.1.0
         version: 2.2.0
       '@sarv-in/mailguard':
-        specifier: ^0.4.4
-        version: 0.4.4(@peculiar/x509@2.2.0)(asn1js@3.0.10)(reflect-metadata@0.2.2)
+        specifier: ^0.4.5
+        version: 0.4.5(@peculiar/x509@2.2.0)(asn1js@3.0.10)(reflect-metadata@0.2.2)
       '@zone-eu/mailsplit':
         specifier: ^5.4.19
         version: 5.4.19
@@ -516,8 +516,8 @@ importers:
   packages/extension-sdk:
     dependencies:
       '@sarv-in/mailguard':
-        specifier: ^0.4.4
-        version: 0.4.4(@peculiar/x509@2.2.0)(asn1js@3.0.10)(reflect-metadata@0.2.2)
+        specifier: ^0.4.5
+        version: 0.4.5(@peculiar/x509@2.2.0)(asn1js@3.0.10)(reflect-metadata@0.2.2)
       html-to-text:
         specifier: ^10.0.1
         version: 10.0.1
@@ -2750,8 +2750,8 @@ packages:
       react-dom: 19.3.0(react@19.3.0)
     dev: false
 
-  /@sarv-in/mailguard@0.4.4(@peculiar/x509@2.2.0)(asn1js@3.0.10)(reflect-metadata@0.2.2):
-    resolution: {integrity: sha512-WHNP7vHnR5HAtRtdv0ZTd/Orci1CJAb5V0WYFgKl0rfIjvRhvB6dhqc7Mm9scZCLF7vLNXf9KpFCNUPQi4afqw==}
+  /@sarv-in/mailguard@0.4.5(@peculiar/x509@2.2.0)(asn1js@3.0.10)(reflect-metadata@0.2.2):
+    resolution: {integrity: sha512-qljCFhwEetgSaFuKGgJCq752x0W75/psbqXgrkIUJSRyIQu+F00O/kqOR2hVn81KgUQ0NW0AfvkO1JprT2DHnw==}
     engines: {node: '>=20'}
     peerDependencies:
       '@peculiar/x509': ^2.1.0
