@@ -162,6 +162,33 @@ describe.each(ALL)('%s, brought back after it was sent', (_name, composer) => {
       expect(reminder(view)?.getAttribute('aria-pressed')).toBe(String(choice === 'In 1 day'));
     }
   });
+
+  // Breaks: a window puts the cursor in its first field a moment after it opened,
+  // also when the user has clicked somewhere in it by then. What they type next goes
+  // into the To field.
+  it('leaves the cursor where the user has put it in the first moment', async () => {
+    const view = await open(composer(WRITTEN));
+    reminder(view)!.focus();
+    await new Promise((resolve) => { setTimeout(resolve, 250); }); // all three have placed theirs by 150 ms
+    expect(document.activeElement).toBe(reminder(view));
+  });
+});
+
+// Breaks: a new window opens without the cursor in it, or a reply in one takes the
+// cursor away from the subject the user has just clicked.
+it.each([['new', '[data-to-input] input'], ['reply', '.ProseMirror']] as const)('the popup (%s) takes the cursor once it is open, and only if it is free', async (mode, first) => {
+  const opened = () => open(<ComposeEmail mode={mode} draft={WRITTEN as never} onClose={vi.fn()} />);
+  const later = () => new Promise((resolve) => { setTimeout(resolve, 250); });
+  let view = await opened();
+  await later();
+  expect(view.find(first)!.contains(document.activeElement)).toBe(true);
+  cleanup();
+
+  view = await opened();
+  const subject = view.find('[data-compose-subject]') as HTMLElement;
+  subject.focus();
+  await later();
+  expect(document.activeElement).toBe(subject);
 });
 
 // Breaks: as above, for the wish that only the popup has.

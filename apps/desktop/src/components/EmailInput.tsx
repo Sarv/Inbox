@@ -5,6 +5,7 @@ import { createLogger } from '@sarvinbox/core/logger';
 import { X } from 'lucide-react';
 import { useState, KeyboardEvent, useId, useRef, useEffect, useCallback, useMemo } from 'react';
 
+import { composerHasCursor } from '../hooks/useComposerKeys';
 import { useEscapeToClose } from '../hooks/useEscapeToClose';
 import { formatRecipient, readRecipientText, recipientEntries, recipientName } from '../utils/recipient-text';
 
@@ -263,7 +264,7 @@ export function EmailInput({ value, onChange, label, placeholder, autoFocus, onT
   useEffect(() => {
     if (!autoFocus) return;
     const timer = setTimeout(() => {
-      inputRef.current?.focus();
+      if (!composerHasCursor(inputRef.current)) inputRef.current?.focus();
     }, 120);
     return () => clearTimeout(timer);
   }, []);

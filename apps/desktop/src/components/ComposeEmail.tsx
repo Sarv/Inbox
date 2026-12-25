@@ -12,7 +12,7 @@ import { useState, useEffect, useEffectEvent, useMemo } from 'react';
 
 import { useAnswersEncrypted } from '../hooks/useAnswersEncrypted';
 import { useCloseComposePrompt } from '../hooks/useCloseComposePrompt';
-import { useComposerKeys } from '../hooks/useComposerKeys';
+import { composerHasCursor, useComposerKeys } from '../hooks/useComposerKeys';
 import { useDraftAutosave } from '../hooks/useDraftAutosave';
 import { useForwardAttachments } from '../hooks/useForwardAttachments';
 import { usePgpCompose } from '../hooks/usePgpCompose';
@@ -506,9 +506,9 @@ function PopupComposer({ mode, replyToEmail, draft: givenDraft, draftBody, opene
   // Auto-focus body editor for reply/replyAll (To is already pre-filled)
   useEffect(() => {
     if (mode !== 'reply' && mode !== 'replyAll') return;
-    const timer = setTimeout(focusEditor, 150);
+    const timer = setTimeout(() => { if (!composerHasCursor(rootRef.current)) focusEditor(); }, 150);
     return () => clearTimeout(timer);
-  }, [mode, focusEditor]);
+  }, [mode, rootRef, focusEditor]);
 
   const getTitle = () => {
     switch (mode) {

@@ -14,6 +14,16 @@ export function focusTextIn(root: Element | null): boolean {
   return !!field;
 }
 
+/**
+ * Whether the cursor is somewhere in the composer `inside` belongs to already: its
+ * first field takes it a moment after opening, and must not take it from where the
+ * user has clicked by then.
+ */
+export function composerHasCursor(inside: Element | null): boolean {
+  const composer = inside?.closest('[data-composer]');
+  return !!composer && composer !== document.activeElement && composer.contains(document.activeElement);
+}
+
 export interface ComposerKeysOptions {
   /** Collapsed to its title bar: no key may act on a message the user cannot see. */
   minimized: boolean;
