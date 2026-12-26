@@ -6,14 +6,15 @@
 
 import path from 'path';
 
-import { FAILURE_CODES, UserFacingError, folderLogLabel, errorDiagnostic, failureCause, isConnectionError, isNetworkTimeoutError, fetchBodyQueued, withFolderSelected, sanitizeIcsText, createLogger, setEmailReadFlag, applyReadFlagCountDelta, hasCidRefs, isTrashFolder, isStarredFolder, findFolderByType, resolveStandardFolder, withFiledCounts, buildImapSearchCriteria, hasServerSearchableCriteria, addTag, removeTag, hasTag, isLocalSentMirror, needsAttachmentMetadata, messageIdSearchValue, safeAttachmentFilename, type ParsedSearchQuery, type UserActionType } from '@sarvinbox/core';
+import { addressTokens, bodyFieldsOf, fileFieldsOf, classifyFolder, FAILURE_CODES, UserFacingError, folderLogLabel, errorDiagnostic, failureCause, isConnectionError, isNetworkTimeoutError, fetchBodyQueued, withFolderSelected, sanitizeIcsText, createLogger, setEmailReadFlag, applyReadFlagCountDelta, hasCidRefs, isTrashFolder, isStarredFolder, findFolderByType, resolveStandardFolder, withFiledCounts, buildImapSearchCriteria, hasServerSearchableCriteria, addTag, removeTag, hasTag, isLocalSentMirror, needsAttachmentMetadata, isFindableId, messageIdKey, uidsByStoredId, safeAttachmentFilename, isUserFacingError, hasAuthenticationVerdict, type EmailRecord, type HeldOperation, type OperationQueue, type ParsedSearchQuery, type UserActionType } from '@sarvinbox/core';
 import { app, ipcMain, dialog, shell, type IpcMainInvokeEvent } from 'electron';
 import ICAL from 'ical.js';
 
 import { resolveNamedOrActiveAccountTarget, requireTargetAccountId } from '../services/account-target';
+import { readOwnAddresses, resolveAccountIdentity, savedImapServer } from '../services/accounts-registry';
 import { getAntivirusScanService } from '../services/antivirus-scan-service';
 import { MAX_ATTACHMENT_BYTES, readCachedAttachment, resolveAttachmentFile } from '../services/attachment-cache';
-import { AttachmentDownloadProtection, downloadScanners, setAttachmentOperationProtection, writeProtectedAttachment } from '../services/attachment-download-protection';
+import { AttachmentDownloadProtection, setAttachmentOperationProtection, writeProtectedAttachment } from '../services/attachment-download-protection';
 import { AttachmentPreviewProtection, setAttachmentPreviewProtection } from '../services/attachment-preview-protection';
 import { AttachmentSavedFiles } from '../services/attachment-saved-files';
 import { confirmUnscannedAttachment } from '../services/attachment-unscanned-warning';
@@ -25,13 +26,26 @@ import {
   getManualBodyDownloadState,
 } from '../services/body-prefetch-scheduler';
 import { changeEmailCategory } from '../services/classification-actions';
+import { fileThenSend } from '../services/file-then-send';
 import { getHeaderBackfillState, kickHeaderBackfill } from '../services/header-backfill';
-import { reportSenderVerdict } from '../services/reputation-service';
-import { applyUserSpamVerdict } from '../services/spam-verdict-actions';
-import { getSyncEngine, getMainWindow, getExtensionManager, getAccountIdForStorage, requireStorage, requireSyncEngine } from '../shared';
-import { ipcFailure, ipcFailureAnswer } from '../utils/ipc-failure';
+import {
+  CHANGE_NOT_STORED_MESSAGE, hasServerIdentity, previousPlace, rememberHeldChange, STILL_MOVING_MESSAGE, stillBeingMoved, storeThenFile, undoHeldChange, UNDO_WINDOW_MS,
+  waitsForServer, withdrawDeleteForever, type HeldChangeQueue,
+} from '../services/held-mail-change';
+import { LateSentCopies } from '../services/late-sent-copies';
+import { keepInInbox } from '../services/late-spam-filing';
+import { noteMailOpened } from '../services/opened-mail';
+import { refileGroup, serverTargets, type BulkItem, type RefileHooks, type RefileStorage } from '../services/refile-messages';
+import { scannersInUse } from '../services/scanners-in-use';
+import { serverSearchWords } from '../services/search-place';
+import {
+  applyUserSpamVerdict, NO_SPAM_FOLDER_MESSAGE, OWN_MAIL_NOT_SPAM_MESSAGE, planReport, settleSenders, storeVerdict,
+} from '../services/spam-verdict-actions';
+import { getSyncEngine, getMainWindow, getAccountIdForStorage, requireStorage, requireSyncEngine, sendToWindow } from '../shared';
+import { ipcFailure, ipcFailureAnswer, publicErrorMessage } from '../utils/ipc-failure';
 
 import { logUserAction } from './agent-handlers';
+import { verdictDepsOf } from './spam-handlers';
 
 const logger = createLogger('email-handlers');
 
@@ -40,6 +54,8 @@ export const BODY_FETCH_FAILED_MESSAGE = "Could not load this message's content.
 
 /** emails:searchServer's answer for a named folder this account does not have. */
 export const SEARCH_FOLDER_UNAVAILABLE_MESSAGE = 'This folder is not available for a server search.';
+/** What a server search that could not run is answered with: no connection, or a sync holds it. */
+export const SERVER_SEARCH_OFFLINE_MESSAGE = 'The mail server could not be searched. It may be offline or busy. Try again.';
 
 /**
  * The attachment handlers' answer for a failure nothing more specific
@@ -344,19 +360,6 @@ function parseSearchOperators(query: string): {
 }
 
 /**
- * The server UIDs of the rows a bulk move sends, with each row's id beside it.
- * Moves re-file the local rows first (which clears their UIDs), so the row id
- * is how the queue learns which message each UID is: after a server-side
- * UIDVALIDITY reset it finds the message again by its Message-ID instead of
- * moving whatever the old number names now. Rows with no server UID are local
- * only and have nothing to send.
- */
-function serverTargets(items: ReadonlyArray<{ id: string; uid?: number | null }>): { uids: number[]; ids: string[] } {
-  const sendable = items.filter((item): item is { id: string; uid: number } => typeof item.uid === 'number' && item.uid > 0);
-  return { uids: sendable.map((item) => item.uid), ids: sendable.map((item) => item.id) };
-}
-
-/**
  * Shared core for user-initiated Move / Copy to an ARBITRARY folder (the toolbar
  * and bulk-bar pickers). Single source of truth so move and copy — and their
  * single vs bulk callers — can't drift apart on the delicate tag/UID handling.
@@ -365,9 +368,9 @@ function serverTargets(items: ReadonlyArray<{ id: string; uid?: number | null }>
  * - COPY leaves the source untouched and just ADDS the destination tag, so the
  *   message ends up in BOTH folders (on Gmail this is "also apply this label").
  *
- * The local DB is updated synchronously (instant UI); the IMAP op is enqueued
- * fire-and-forget (persist-first, replays on reconnect) after resolving the real
- * UID by Message-ID. Caller is responsible for recounting folders once at the end.
+ * The change is stored for the server first, then made here (instant UI), then
+ * sent; this resolves once it is made here. Caller is responsible for recounting
+ * folders once at the end.
  */
 async function placeEmailInFolder(
   storage: ReturnType<typeof requireStorage>,
@@ -377,59 +380,63 @@ async function placeEmailInFolder(
   destFolder: any,
   mode: 'move' | 'copy',
 ): Promise<void> {
-  // 1. Local DB (instant UI feedback).
-  let tags = email.tags || '';
-  if (mode === 'move' && sourceFolder?.path && tags.includes('|' + sourceFolder.path + '|')) {
-    tags = tags.replace('|' + sourceFolder.path + '|', '|');
-  }
-  if (destFolder.path && !tags.includes('|' + destFolder.path + '|')) {
-    const list = tags.split('|').filter(Boolean);
-    list.push(destFolder.path);
-    tags = '|' + list.join('|') + '|';
-  }
+  const own = email.tags || '||';
+  const tags = addTag(mode === 'move' && sourceFolder?.path ? removeTag(own, sourceFolder.path) : own, destFolder.path);
   const patch: any = { tags };
   if (mode === 'move') patch.folderId = destFolder.id; // copy KEEPS the source placement
-  await storage.updateEmail(email.id, patch);
-
-  // 2. Background IMAP op — enqueue REGARDLESS of connection state (the queue
-  //    persists it and replays on reconnect; gating on isConnected() would
-  //    silently drop offline moves that a later resync then reverts). Resolve the
-  //    real UID by Message-ID when connected (the stored UID can be stale after a
-  //    prior move); offline, fall back to the stored uid so the op still queues.
-  if (!sourceFolder) return;
-  const pool = (syncEngine as any)?.connectionPool;
-  const opQueue = (syncEngine as any)?.operationQueue;
-  void (async () => {
-    try {
-      let uid = email.uid;
-      if (syncEngine?.isConnected() && pool && email.messageId) {
-        const { client: conn, release } = await pool.acquire();
-        try {
-          const msgId = messageIdSearchValue(email.messageId);
-          const uids = await withFolderSelected<number[]>(conn, sourceFolder.path, () =>
-            conn.search({ header: [{ name: 'Message-ID', value: msgId }] }));
-          if (uids.length > 0) {
-            uid = uids[0];
-          } else {
-            // Never the Message-ID itself: it is mail metadata (often the sender's host).
-            logger.warn(`[Main] Message not found by Message-ID in ${folderLogLabel(sourceFolder.path)}, skipping IMAP ${mode}`);
-            return;
-          }
-        } finally {
-          release();
-        }
-      }
-      if (uid) {
-        // The row's id goes with the op: this uid may come from a live search
-        // rather than the stored row, and the move has re-filed the row already.
-        if (mode === 'move') await opQueue?.move(sourceFolder.path, uid, destFolder.path, email.id);
-        else await opQueue?.copy(sourceFolder.path, uid, destFolder.path, email.id);
-      }
-    } catch (err) {
-      logger.error(`[Main] IMAP ${mode} failed:`, errorDiagnostic(err));
-    }
-  })();
+  if (sourceFolder && !(email.uid > 0)) {
+    await placeUnnumbered(storage, syncEngine, email, sourceFolder, destFolder, mode, patch);
+    return;
+  }
+  const file = () => storage.updateEmail(email.id, patch);
+  if (!sourceFolder) return file();
+  const queue = (syncEngine as any)?.operationQueue as Pick<OperationQueue, 'move' | 'copy'> | undefined;
+  if (!queue) throw new UserFacingError(CHANGE_NOT_STORED_MESSAGE);
+  // Whatever the connection state: the queue stores the change and replays it on
+  // reconnect. The row's id goes with it, and with that its Message-ID: a number
+  // that has become another message's by the time the change runs is not used.
+  await fileThenSend((hooks) => queue[mode](sourceFolder.path, email.uid, destFolder.path, email.id, hooks), file);
 }
+
+/**
+ * Move or copy a row that has no number in its folder: most often an earlier
+ * move or delete of it still waits for the server, so it is not there yet
+ * either. The change is queued by Message-ID, behind the one that waits, and
+ * finds the message once that one has run. It used to be answered as done with
+ * nothing queued: mail taken back out of Trash was in Trash again after the
+ * next connect.
+ */
+async function placeUnnumbered(
+  storage: ReturnType<typeof requireStorage>,
+  syncEngine: ReturnType<typeof getSyncEngine>,
+  email: any,
+  sourceFolder: any,
+  destFolder: any,
+  mode: 'move' | 'copy',
+  patch: Partial<EmailRecord>,
+): Promise<void> {
+  const file = () => storage.updateEmail(email.id, patch);
+  if (!hasServerIdentity(email)) {
+    // Only this copy exists — unless a move of it, by its old number, waits:
+    // then nothing could find it again afterwards.
+    if (await waitsForServer(storage, email)) throw new UserFacingError(STILL_MOVING_MESSAGE);
+    await file();
+    return;
+  }
+  const queue = heldQueueOf(syncEngine);
+  if (!queue) throw new UserFacingError(CHANGE_NOT_STORED_MESSAGE);
+  await storeThenFile(queue, {
+    type: mode, folderPath: sourceFolder.path, uid: 0, emailId: email.id, messageId: email.messageId, data: { destPath: destFolder.path },
+  }, file);
+}
+
+/** The bulk actions that only change one flag: its tag, its direction, and what they are called elsewhere. */
+const FLAG_ACTIONS = {
+  markRead: { tag: 'read', on: true, learnAs: 'read', queue: 'bulkMarkAsRead' },
+  markUnread: { tag: 'read', on: false, learnAs: 'unread', queue: 'bulkMarkAsUnread' },
+  star: { tag: 'starred', on: true, learnAs: 'star', queue: 'bulkStar' },
+  unstar: { tag: 'starred', on: false, learnAs: 'unstar', queue: 'bulkUnstar' },
+} as const;
 
 /** Resolve + validate an email and a destination folder, then place it (move/copy). */
 /**
@@ -452,8 +459,41 @@ export async function moveOrCopyOne(
   const destFolder = await storage.getFolder(destinationFolderId);
   if (!destFolder) return { ok: false, error: 'Destination folder not found' };
   const sourceFolder = await storage.getFolder(email.folderId);
+  if (mode === 'move' && email.folderId === destFolder.id) return { ok: true }; // it is there already
+  const queue = heldQueueOf(syncEngine);
+  if (queue && sourceFolder && isPermanentDeleteSource(sourceFolder)) await withdrawDeleteForever(storage, queue, email, sourceFolder.path);
   await placeEmailInFolder(storage, syncEngine, email, sourceFolder, destFolder, mode);
+  if (mode === 'move' && classifyFolder(destFolder) === 'inbox') await keepInInbox(storage, [emailId]);
   return { ok: true };
+}
+
+type RestorableEmail = Pick<EmailRecord, 'tags' | 'fromAddress' | 'toAddress' | 'ccAddress' | 'authStatus' | 'originIp' | 'spamScore'>;
+type FilingFolder = { id: string; path: string };
+
+/**
+ * Which folder an email out of Trash belongs in: a draft in Drafts, mail this
+ * account sent in Sent, everything else (and what has no such folder) in the
+ * Inbox. Anyone can write the user's address into a From line, so that alone
+ * is not "sent": a received copy carries the mail server's sender check, or a
+ * spam score (mail stored from Sent has none) together with the machine it came
+ * from or the user's own address as its recipient (a scanner in the office that
+ * sends as the user). The score alone says nothing: sent mail gets one as well
+ * when it is first read in Trash.
+ */
+async function restoreTargetFinder(
+  storage: ReturnType<typeof requireStorage>, inbox: FilingFolder,
+): Promise<(email: RestorableEmail) => FilingFolder> {
+  const [drafts, sent] = await Promise.all([resolveStandardFolder(storage as any, 'drafts'), resolveStandardFolder(storage as any, 'sent')]);
+  const me = resolveAccountIdentity(storage);
+  const own = new Set([me.email, ...(me.sendAs ?? [])].filter(Boolean).map((address) => address.toLowerCase()));
+  const isOwn = (address: string) => own.has(address.toLowerCase());
+  return (email) => {
+    if (hasTag(email.tags || '||', 'draft')) return drafts ?? inbox;
+    const isToOwn = () => addressTokens(`${email.toAddress || ''} ${email.ccAddress || ''}`).some(isOwn);
+    const received = hasAuthenticationVerdict(email.authStatus) || (email.spamScore != null && (!!email.originIp || isToOwn()));
+    const sentHere = !received && isOwn(email.fromAddress || '');
+    return (sentHere && sent) || inbox;
+  };
 }
 
 /**
@@ -476,6 +516,7 @@ export async function restoreEmailsFromTrash(
   const inbox = folders.find((f: any) => f.path === 'INBOX') ?? findFolderByType(folders as any, 'inbox');
   if (!inbox) return { restoredIds: [], failedIds: [...emailIds] };
 
+  const targetOf = await restoreTargetFinder(storage, inbox as FilingFolder);
   const trashFolders = folders.filter((f: any) => isTrashFolder(f));
   const restoredIds: string[] = [];
   const failedIds: string[] = [];
@@ -490,64 +531,62 @@ export async function restoreEmailsFromTrash(
       }
 
       const primaryIsTrash = email.folderId === trash.id;
+      const queue = heldQueueOf(syncEngine);
+      if (primaryIsTrash && queue) await withdrawDeleteForever(storage, queue, email, trash.path);
       let trashUid: number | null = null;
       // A Message-ID SEARCH is necessary when Trash is secondary: its UID is
       // in a different mailbox from `email.uid`. It also corrects a stale
       // primary Trash UID after an earlier server-side move.
-      const realMessageId = email.messageId && !email.messageId.startsWith('<missing-')
-        ? email.messageId.replace(/^<|>$/g, '')
-        : null;
-      if (syncEngine?.isConnected() && realMessageId) {
+      const canBeFound = isFindableId(email.messageId);
+      if (syncEngine?.isConnected() && canBeFound) {
         const pool = (syncEngine as any).connectionPool;
         if (pool) {
           const { client, release } = await pool.acquire();
           try {
-            const uids = await withFolderSelected<number[]>(client, trash.path, () =>
-              client.search({ header: [{ name: 'Message-ID', value: realMessageId }] }));
-            trashUid = uids[0] ?? null;
+            const uids = await withFolderSelected<number[]>(client, trash.path, async () =>
+              (await uidsByStoredId(client, storage, trash.path, [email.messageId])).get(messageIdKey(email.messageId)) ?? []);
+            trashUid = (primaryIsTrash ? uids.find((uid) => uid === email.uid) : undefined) ?? uids[0] ?? null;
           } finally {
             release();
           }
         } else {
-          trashUid = await syncEngine.fetchUidByMessageId(trash.path, realMessageId);
+          trashUid = await syncEngine.fetchUidByMessageId(trash.path, email.messageId);
         }
       } else if (primaryIsTrash && typeof email.uid === 'number' && email.uid > 0) {
         trashUid = email.uid;
       }
 
+      const target = targetOf(email);
+      const restoredRow = { folderId: target.id, tags: addTag(removeTag(email.tags || '||', trash.path), target.path), uid: null };
+      // The delete itself still waits in the queue: the restore goes behind it,
+      // and finds the message in Trash by its Message-ID.
+      if (trashUid == null && primaryIsTrash && !(email.uid > 0) && canBeFound && queue && await waitsForServer(storage, email)) {
+        await storeThenFile(queue, {
+          type: 'move', folderPath: trash.path, uid: 0, emailId: id, messageId: email.messageId, data: { destPath: target.path },
+        }, () => storage.updateEmail(id, restoredRow as any));
+        restoredIds.push(id);
+        continue;
+      }
+
       // A primary UID from All Mail/Inbox must never be used as a Trash UID.
       // If a connected SEARCH says the server copy is absent, do not report a
       // successful restore while leaving it in Trash on the server.
-      // A NULL primary Trash UID may be a move still waiting in the queue.
-      // A local-only restore would leave that move scheduled and re-trash the
-      // message on reconnect. Wait until its actual Trash copy is addressable.
+      // A local-only restore of a row without a Trash number would leave the
+      // server copy there. Wait until it is addressable.
       if (trashUid == null || !syncEngine) {
         failedIds.push(id);
         continue;
       }
 
-      // Keep UID NULL until MOVE supplies an Inbox UID. The queue remaps by
-      // this row's identity; a Trash UID can collide with unrelated Inbox mail.
-      await storage.updateEmail(id, {
-        folderId: inbox.id,
-        tags: addTag(removeTag(email.tags || '||', trash.path), inbox.path),
-        uid: null,
-      } as any);
-
-      try {
-        const outcome = await syncEngine.move(trash.path, trashUid, inbox.path, id);
-        if (outcome === 'failed') throw new Error('IMAP restore failed');
-      } catch (error) {
-        // Only a rejected request rolls back. Once persisted or accepted, the
-        // queue owns completion and a later local recount cannot undo it.
-        try {
-          await storage.updateEmail(id, {
-            folderId: email.folderId, tags: email.tags, uid: email.uid ?? null,
-          } as any);
-        } catch (rollbackError) {
-          logger.error(`[Main] Restore rollback failed for ${id}:`, errorDiagnostic(rollbackError));
-        }
-        throw error;
+      // By the row's id the queue gives it the number it has in its new folder: a
+      // Trash UID can collide with unrelated mail there. A refused restore leaves
+      // the email in Trash, here as on the server.
+      const outcome = await refileGroup(storage as unknown as RefileStorage,
+        [{ id, uid: trashUid, folderId: trash.id, folderPath: trash.path, email }], target,
+        ([uid], _ids, hooks) => syncEngine.move(trash.path, uid, target.path, id, hooks));
+      if (outcome === 'failed') {
+        failedIds.push(id);
+        continue;
       }
       restoredIds.push(id);
     } catch (error) {
@@ -557,42 +596,69 @@ export async function restoreEmailsFromTrash(
   }
 
   if (restoredIds.length > 0) {
+    await keepInInbox(storage, restoredIds);
     try { await storage.recalculateFolderCounts(); }
     catch (error) { logger.error('[Main] Restore folder recount failed:', errorDiagnostic(error)); }
   }
   return { restoredIds, failedIds };
 }
 
-/**
- * Report a bulk verdict to the reputation service once per sender domain —
- * a thread of forty messages from one sender is one opinion, not forty.
- * Gated inside reportSenderVerdict by the user's opt-in.
- */
-function reportVerdictsOnce(emails: Array<{ fromAddress?: string | null; originIp?: string | null }>, verdict: 'spam' | 'ham'): void {
-  const seen = new Set<string>();
-  for (const e of emails) {
-    const at = (e.fromAddress || '').lastIndexOf('@');
-    const domain = at >= 0 ? (e.fromAddress || '').slice(at + 1).trim().toLowerCase() : '';
-    const key = domain || e.originIp || '';
-    if (!key || seen.has(key)) continue;
-    seen.add(key);
-    reportSenderVerdict({ domain: domain || null, ip: e.originIp ?? null, verdict });
+/** The account has no folder the action could file the mail in. Nothing was changed. */
+export const NO_ARCHIVE_FOLDER_MESSAGE =
+  'This account has no Archive folder, so nothing was archived. Create a folder named Archive, for example in your webmail, and try again.';
+
+/** The mail server said no to a change, and the change was taken back here. */
+export const CHANGE_REFUSED_MESSAGE = 'The mail server did not accept this change.';
+
+/** A move to Trash of mail that is there already (the window's list was out of date). */
+export const ALREADY_IN_TRASH_MESSAGE = 'This email is already in Trash. Open Trash to delete it forever.';
+
+/** Recount after an action. Awaited, so the window's follow-up loadFolders()
+ *  reads fresh counts; a recount hiccup never fails the action itself. */
+async function recountFolders(storage: ReturnType<typeof requireStorage>): Promise<void> {
+  try {
+    await storage.recalculateFolderCounts();
+  } catch (err) {
+    logger.error('[email-handlers] recalculateFolderCounts failed:', errorDiagnostic(err));
   }
 }
 
 /**
- * Move one stored email to Trash: re-file the row (folder and tags), recount,
- * queue the server move, and record the action for learning once the queue
- * accepted it. emails:moveToTrash runs it, and so does emails:delete for a
- * confirmed "delete forever" of a row whose own folder is not Trash (a thread
- * sibling shown in the Trash view, a Gmail row tagged Trash before its folder
- * was re-pointed) — the same outcome the bulk path gives that row.
+ * Tell the window which rows of a request stand in their new folder. A slow
+ * server follows much later, and the next page can be read here meanwhile. This
+ * is no answer: rows the server refuses come back.
+ */
+function tellPlaced(event: IpcMainInvokeEvent | undefined, progress: { requestId?: string; action: string; accountId?: string; emailIds: string[] }): void {
+  if (!progress.requestId || !event?.sender || progress.emailIds.length === 0) return;
+  try {
+    event.sender.send('emails:bulkActionProgress', progress);
+  } catch (error) {
+    // Closing the renderer must not turn a successful local placement into a
+    // failed mail operation.
+    logger.warn('[Main] Bulk action progress delivery failed:', errorDiagnostic(error));
+  }
+}
+
+/** An account's operation queue, as the held changes use it. */
+const heldQueueOf = (syncEngine: ReturnType<typeof getSyncEngine>): HeldChangeQueue | null =>
+  (syncEngine as unknown as { operationQueue?: HeldChangeQueue } | null)?.operationQueue ?? null;
+
+/**
+ * Move one stored email to Trash, with Undo: the server move is written to the
+ * account's durable queue first (held for the Undo time, see
+ * held-mail-change.ts), then the row is re-filed, so the delete survives a quit
+ * a second later and works offline. A delete that cannot be written down
+ * changes nothing. The action is recorded for learning once the Undo time is
+ * over. emails:moveToTrash runs it, and so does emails:delete for a confirmed
+ * "delete forever" of a row whose own folder is not Trash (a thread sibling
+ * shown in the Trash view, a Gmail row tagged Trash before its folder was
+ * re-pointed) — the same outcome the bulk path gives that row.
  */
 async function moveEmailToTrash(
   storage: ReturnType<typeof requireStorage>,
   syncEngine: ReturnType<typeof getSyncEngine>,
   email: NonNullable<Awaited<ReturnType<ReturnType<typeof requireStorage>['getEmail']>>>,
-): Promise<{ success: true } | { success: false; error: string }> {
+): Promise<{ success: true; undoId?: string } | { success: false; error: string }> {
   // Find trash folder (exact classification, not a path substring) — through
   // the shared resolver, so a server publishing two names for one Trash
   // files the message under the one the app actually shows.
@@ -601,51 +667,42 @@ async function moveEmailToTrash(
   if (!trashFolder) {
     return { success: false, error: 'Trash folder not found' };
   }
-  if (email.folderId === trashFolder.id) return { success: true };
+  if (email.folderId === trashFolder.id) return { success: false, error: ALREADY_IN_TRASH_MESSAGE };
 
-  // 1. Update local DB immediately (instant UI feedback)
   const sourceFolder = await storage.getFolder(email.folderId);
-  let tags = email.tags || '';
-  if (sourceFolder?.path && tags.includes('|' + sourceFolder.path + '|')) {
-    tags = tags.replace('|' + sourceFolder.path + '|', '|');
+  const place = previousPlace(email, sourceFolder, trashFolder.path);
+  const queue = heldQueueOf(syncEngine);
+  const tags = addTag(sourceFolder ? removeTag(email.tags || '||', sourceFolder.path) : email.tags || '||', trashFolder.path);
+  const file = () => storage.updateEmail(email.id, { folderId: trashFolder.id, tags });
+  let operation: HeldOperation | null = null;
+  let operationId: number | null = null;
+  if (sourceFolder && hasServerIdentity(email)) {
+    if (!queue) return { success: false, error: CHANGE_NOT_STORED_MESSAGE };
+    const uid = email.uid > 0 ? email.uid : 0;
+    operation = {
+      type: 'moveToTrash', folderPath: sourceFolder.path, uid, emailId: email.id, messageId: email.messageId,
+      // Which row gets the number the mail has in Trash.
+      ...(uid ? { data: { emailIdsByUid: { [uid]: email.id } } } : {}),
+    };
+    // Shown as deleted only when stored, and stored only when shown as deleted.
+    operationId = await storeThenFile(queue, operation, file);
+  } else {
+    await file();
   }
-  if (!tags.includes('|' + trashFolder.path + '|')) {
-    const list = tags.split('|').filter(Boolean);
-    list.push(trashFolder.path);
-    tags = '|' + list.join('|') + '|';
-  }
+  await recountFolders(storage);
 
-  await storage.updateEmail(email.id, { folderId: trashFolder.id, tags });
-
-  // Recount folder unread (thread-based)
-  // Await so the renderer's follow-up loadFolders() reads the fresh counts
-  // instead of racing this recompute (fire-and-forget could be read stale,
-  // stranding the sidebar badge). Errors are swallowed — a recount hiccup
-  // must never fail the operation itself.
-  try {
-    await storage.recalculateFolderCounts();
-  } catch (err) {
-    logger.error('[email-handlers] recalculateFolderCounts failed:', errorDiagnostic(err));
-  }
-
-  // 2. Queue IMAP operation in background (fire-and-forget). Enqueue
-  // REGARDLESS of connection state — the operationQueue persists the op and
-  // replays it on reconnect (gating on isConnected() dropped offline
-  // actions). Source folder + source uid are captured above, before the
-  // updateEmail() that changed folderId.
-  let accepted = true;
-  if (email.uid && sourceFolder) {
-    const opQueue = (syncEngine as any)?.operationQueue;
-    try { accepted = await opQueue?.moveToTrash(sourceFolder.path, email.uid, email.id) !== 'failed'; }
-    catch (error) { accepted = false; logger.error('[Main] IMAP trash move failed:', errorDiagnostic(error)); }
-  }
-
-  if (accepted) await logUserAction(email.id, 'delete', {
-    threadId: email.threadId, senderAddress: email.fromAddress,
-    actionValue: JSON.stringify({ destination: trashFolder.path }),
-  }, storage);
-
-  return { success: true };
+  const undoId = rememberHeldChange({
+    storage, queue,
+    filedIn: { id: trashFolder.id, path: trashFolder.path },
+    rows: [{ ...place, operationId, operation }],
+    settle: async () => {
+      await logUserAction(email.id, 'delete', {
+        threadId: email.threadId, senderAddress: email.fromAddress,
+        actionValue: JSON.stringify({ destination: trashFolder.path }),
+      }, storage);
+    },
+  });
+  return { success: true, undoId };
 }
 
 /** A sealed cache entry's plaintext, for a read that can be cancelled. */
@@ -658,6 +715,13 @@ async function readCachedAttachmentFor(source: string, signal: AbortSignal, maxB
   }
   return content;
 }
+
+/** The replies a delete could not take along yet: see late-sent-copies.ts. */
+const lateSentCopies = new LateSentCopies({
+  resolve: (accountId: string) => resolveNamedOrActiveAccountTarget(accountId),
+  moveToTrash: moveEmailToTrash,
+  onMoved: (accountId, folderPath) => { sendToWindow('folders:updated', { accountId, folderPath }); },
+});
 
 export function registerEmailHandlers(): void {
   const requireDownloadCaller = (event: IpcMainInvokeEvent) => {
@@ -672,7 +736,7 @@ export function registerEmailHandlers(): void {
     revealPath: filePath => shell.showItemInFolder(filePath),
   });
   const downloadDependencies = {
-    scanners: () => downloadScanners(getExtensionManager()),
+    scanners: scannersInUse,
     checkSetup: (extensionId, accountId) => getAntivirusScanService().getAttachmentSetupRequirement(extensionId, accountId),
     confirmUnscanned: confirmUnscannedAttachment,
     scan: (extensionId, messageId, accountId, filename, options) =>
@@ -757,13 +821,17 @@ export function registerEmailHandlers(): void {
   });
 
   /**
-   * Get emails from folder
+   * One page of a folder, and how many conversations it holds. The window makes
+   * one row of a conversation, so it is what a page is cut by and what "of N"
+   * counts: by message, the folder said "1-25 of 5", listed one conversation on
+   * two pages, and Older led nowhere.
    */
   ipcMain.handle('emails:list', async (_event, folderId: string, limit = 100, offset = 0) => {
     try {
       const storage = requireStorage();
 
       const folder = await storage.getFolder(folderId);
+      if (!folder) return { success: true, data: [], total: 0 };
 
       // A provider's Starred mailbox (Gmail's [Gmail]/Starred, a "Flagged" folder)
       // lists the flagged mail. Decided by the folder's role, by the one rule the
@@ -773,27 +841,13 @@ export function registerEmailHandlers(): void {
       // Server stars reach these rows through the folder sync's syncFlags (\Flagged
       // ⇄ the `starred` tag, with pending local ops left alone), which opening the
       // folder already runs — so no second, hand-rolled star pass belongs here.
-      if (folder && isStarredFolder(folder)) {
-        logger.info('[Main] Loading starred emails (virtual folder)');
-
-        const emails = await storage.searchEmails({
-          query: '',
-          isFlagged: true,
-          limit,
-          offset,
-          sortBy: 'date',
-          sortOrder: 'desc',
-        });
-        return { success: true, data: emails };
+      if (isStarredFolder(folder)) {
+        const [data, total] = await Promise.all([storage.getStarredEmails({ limit, offset }), storage.getStarredCount()]);
+        return { success: true, data, total };
       }
 
-      // Folder views (Sent, custom folders) show a FLAT per-message list — one row
-      // per mail, with a message-level "of N" count that matches the server (and
-      // webmail). Thread-collapsing here was confusing (a Sent folder read as
-      // conversations, with a message-vs-thread "1-54 of 44" count). Collapsing is
-      // kept only for the sectioned inbox, which is thread-based by design.
-      const emails = await storage.getEmailsByFolder(folderId, { limit, offset });
-      return { success: true, data: emails };
+      const { emails, total } = await storage.getFolderConversations(folder.path, { limit, offset });
+      return { success: true, data: emails, total };
     } catch (error) {
       return ipcFailure('emails:list', error, 'Could not load the emails in this folder.');
     }
@@ -802,10 +856,10 @@ export function registerEmailHandlers(): void {
   /**
    * Get email by ID
    */
-  ipcMain.handle('emails:get', async (_event, emailId: string) => {
+  ipcMain.handle('emails:get', async (_event, emailId: string, accountId?: string) => {
     try {
-      const storage = requireStorage();
-      const syncEngine = getSyncEngine();
+      // The account the row is of: All Inboxes shows the mail of every one.
+      const { storage, syncEngine } = await resolveNamedOrActiveAccountTarget(accountId);
 
       let email = await storage.getEmail(emailId);
 
@@ -957,49 +1011,19 @@ export function registerEmailHandlers(): void {
   });
 
   /**
-   * Fetch the full raw RFC822 source of one message for "Show Original".
-   * The app discards the true source at import (keeps only the HTML body), so
-   * this re-fetches it from the server on demand. Returns success:false with a
-   * reason when it can't (offline / no UID) so the UI falls back to the
-   * enriched local reconstruction.
-   */
-  ipcMain.handle('emails:getRawSource', async (_event, emailId: string) => {
-    try {
-      deferBodyPrefetch();
-
-      const storage = requireStorage();
-      const syncEngine = requireSyncEngine();
-
-      const email = await storage.getEmail(emailId);
-      if (!email) {
-        return { success: false, error: 'Email not found' };
-      }
-      if (!syncEngine.isConnected()) {
-        return { success: false, error: 'Not connected to IMAP' };
-      }
-      const folder = await storage.getFolder(email.folderId);
-      if (!folder || !email.uid) {
-        return { success: false, error: 'Cannot determine folder/UID' };
-      }
-
-      const source = await syncEngine.getRawSource(emailId, folder.path, email.uid);
-      return { success: true, data: source };
-    } catch (error) {
-      return ipcFailure('emails:getRawSource', error, 'Could not load the original message.');
-    }
-  });
-
-  /**
    * Fetch bodies for multiple emails in batch
    * Fires all fetches concurrently and sends progressive IPC updates
    */
-  ipcMain.handle('emails:fetchBodiesBatch', async (_event, emailIds: string[]) => {
+  // `accountId`: whose mail it is, for the rows of All Inboxes. Another account's
+  // ids are in no other database, so without it their bodies never came.
+  ipcMain.handle('emails:fetchBodiesBatch', async (_event, emailIds: string[], accountId?: string) => {
     try {
-      const storage = requireStorage();
-      const syncEngine = requireSyncEngine();
+      const { storage, syncEngine } = accountId
+        ? await resolveNamedOrActiveAccountTarget(accountId)
+        : { storage: requireStorage(), syncEngine: requireSyncEngine() };
       const mainWindow = getMainWindow();
 
-      if (!syncEngine.isConnected()) {
+      if (!syncEngine?.isConnected()) {
         return { success: false, error: 'Not connected to IMAP' };
       }
 
@@ -1023,7 +1047,11 @@ export function registerEmailHandlers(): void {
           if (connectionLost) return null;
           const email = await storage.getEmail(emailId);
           if (!email) return null;
-          if (email.rawBody) return email;
+          if (email.rawBody) {
+            // Stored by the background download meanwhile: the row that asks has no text yet.
+            mainWindow?.webContents.send('body:fetched', { id: email.id, ...bodyFieldsOf(email), ...fileFieldsOf(email) });
+            return email;
+          }
 
           const folder = await storage.getFolder(email.folderId);
           if (!folder || !email.uid) return null;
@@ -1040,9 +1068,8 @@ export function registerEmailHandlers(): void {
 
           const updatedEmail = {
             ...email,
-            rawBody: fetchResult.rawBody,
-            cleanBody: fetchResult.cleanBody,
-            contentType: fetchResult.contentType,
+            ...bodyFieldsOf(fetchResult),
+            ...fetchResult.files,
           };
 
           // Send progressive update to renderer immediately
@@ -1130,9 +1157,8 @@ export function registerEmailHandlers(): void {
             // full row we just wrote.
             const updated = {
               ...email,
-              rawBody: fetchResult.rawBody,
-              cleanBody: fetchResult.cleanBody,
-              contentType: fetchResult.contentType,
+              ...bodyFieldsOf(fetchResult),
+              ...fetchResult.files,
             };
             if (mainWindow && !mainWindow.isDestroyed()) {
               mainWindow.webContents.send('body:fetched', updated);
@@ -1155,15 +1181,17 @@ export function registerEmailHandlers(): void {
   });
 
   /**
-   * Get thread emails
+   * Get thread emails. `openFolderPath`: the folder they are opened from, which
+   * counts only when it is this account's Trash or Spam (see getByThread).
    */
-  ipcMain.handle('emails:thread', async (_event, threadId: string, accountId?: string) => {
+  ipcMain.handle('emails:thread', async (_event, threadId: string, accountId?: string, openFolderPath?: string) => {
     try {
       // A citation can open a thread outside the active mailbox. A named
       // account must never fall back to another account with the same IDs.
       if (accountId !== undefined) requireTargetAccountId(accountId);
       const { storage } = await resolveNamedOrActiveAccountTarget(accountId);
-      let emails = await storage.getEmailsByThread(threadId);
+      let emails = await (typeof openFolderPath === 'string'
+        ? storage.getEmailsByThread(threadId, openFolderPath) : storage.getEmailsByThread(threadId));
       // Older messages may have no thread ID. Source links use their message
       // ID as the conversation key, still resolved inside this same mailbox.
       if (!emails.length) {
@@ -1174,6 +1202,7 @@ export function registerEmailHandlers(): void {
         requireTargetAccountId(accountId);
         if ((await resolveNamedOrActiveAccountTarget(accountId)).storage !== storage) throw new UserFacingError('The thread account changed while loading.');
       }
+      noteMailOpened(emails.map((email) => email.id));
       return { success: true, data: emails };
     } catch (error) {
       return ipcFailure('emails:thread', error, 'Could not load this conversation.');
@@ -1212,10 +1241,10 @@ export function registerEmailHandlers(): void {
   /**
    * Get important emails
    */
-  ipcMain.handle('emails:getImportant', async (_event, limit = 100, offset = 0) => {
+  ipcMain.handle('emails:getImportant', async (_event, limit = 100, offset = 0, priorityFirst?: boolean) => {
     try {
       const storage = requireStorage();
-      const emails = await storage.getImportantEmails({ limit, offset });
+      const emails = await storage.getImportantEmails({ limit, offset, priorityFirst: priorityFirst === true });
       return { success: true, data: emails };
     } catch (error) {
       return ipcFailure('emails:getImportant', error, 'Could not load your important emails.');
@@ -1346,7 +1375,9 @@ export function registerEmailHandlers(): void {
    * when that's thin (or the user explicitly asks), it calls here to run an IMAP
    * UID SEARCH on the server and pull the newest missing matches into the local
    * DB — after which the renderer just re-runs its normal local search and the
-   * new rows appear. Returns a summary so the UI can report what turned up.
+   * new rows appear. Returns a summary so the UI can report what turned up, and
+   * the matches that search has to take on the server's word (`emailIds`, for
+   * `SearchQuery.serverMatchIds`): mail matched by a text that is not here.
    *
    * Scoped to one folder (INBOX when none is named): imapflow's SEARCH acts on
    * the selected mailbox. A named folder this account does not have is refused,
@@ -1364,9 +1395,8 @@ export function registerEmailHandlers(): void {
     ) => {
       try {
         const { storage, syncEngine } = await resolveNamedOrActiveAccountTarget(params.accountId);
-        if (!syncEngine) return { success: false, error: 'No sync engine for account' };
-        if (typeof (syncEngine as any).serverSearch !== 'function') {
-          return { success: false, error: 'Server search unsupported' };
+        if (typeof (syncEngine as any)?.serverSearch !== 'function') {
+          return { success: false, error: SERVER_SEARCH_OFFLINE_MESSAGE };
         }
 
         let folderPath = 'INBOX';
@@ -1376,18 +1406,29 @@ export function registerEmailHandlers(): void {
           folderPath = folder.path;
         }
 
-        const criteria = buildImapSearchCriteria(params.query ?? {});
+        const criteria = buildImapSearchCriteria(serverSearchWords(params.query ?? {}, storage));
         if (!hasServerSearchableCriteria(criteria)) {
-          return { success: true, data: { skipped: true, matched: 0, alreadyLocal: 0, inserted: 0, folderPath } };
+          return { success: true, data: { skipped: true, matched: 0, alreadyLocal: 0, inserted: 0, folderPath, emailIds: [], more: false } };
         }
 
-        const result = await (syncEngine as any).serverSearch(folderPath, criteria, { maxFetch: params.maxFetch });
+        const result = await (syncEngine as any).serverSearch(folderPath, criteria, { maxFetch: params.maxFetch, withUids: true });
         if (!result) {
-          return { success: false, error: 'Server search unavailable (offline or busy)' };
+          return { success: false, error: SERVER_SEARCH_OFFLINE_MESSAGE };
         }
-        return { success: true, data: { skipped: false, ...result, folderPath } };
+        const { uids = [], ...counts } = result as { matched: number; alreadyLocal: number; inserted: number; uids?: number[] };
+        const folder = await storage.getFolderByPath(folderPath);
+        return {
+          success: true,
+          data: {
+            skipped: false, ...counts, folderPath,
+            // Matches whose text is not here: the local search cannot find them by itself.
+            emailIds: folder ? storage.serverMatchedEmailIds(folder.id, uids, params.query?.textQuery) : [],
+            // `uids` are the newest matches only.
+            more: counts.matched > uids.length,
+          },
+        };
       } catch (error) {
-        return ipcFailure('emails:searchServer', error, 'Could not search the mail server.');
+        return ipcFailure('emails:searchServer', error, 'Could not search the mail server. Try again.');
       }
     },
   );
@@ -1423,12 +1464,9 @@ export function registerEmailHandlers(): void {
       if (syncEngine) {
         try {
           const folder = await storage.getFolder(email.folderId);
-          if (folder && email.uid) {
-            if (read) {
-              accepted = await syncEngine.markAsRead(folder.path, email.uid) !== 'failed';
-            } else {
-              accepted = await syncEngine.markAsUnread(folder.path, email.uid) !== 'failed';
-            }
+          // Without a number here (0) the queue goes by the Message-ID.
+          if (folder && hasServerIdentity(email)) {
+            accepted = await syncEngine.markAsRead(folder.path, email.uid || 0, read, emailId) !== 'failed';
           }
         } catch (syncError) {
           accepted = false;
@@ -1479,8 +1517,8 @@ export function registerEmailHandlers(): void {
       if (syncEngine) {
         try {
           const folder = await storage.getFolder(email.folderId);
-          if (folder && email.uid) {
-            accepted = await syncEngine.markAsStarred(folder.path, email.uid, starred) !== 'failed';
+          if (folder && hasServerIdentity(email)) {
+            accepted = await syncEngine.markAsStarred(folder.path, email.uid || 0, starred, emailId) !== 'failed';
           }
         } catch (syncError) {
           accepted = false;
@@ -1519,10 +1557,10 @@ export function registerEmailHandlers(): void {
 
   ipcMain.handle('emails:setCategory', async (_event, emailId: string, slug: string, on: boolean, accountId?: string) => {
     try {
-      const { storage, syncEngine } = await resolveNamedOrActiveAccountTarget(accountId);
+      const { storage, syncEngine, accountId: owner } = await resolveNamedOrActiveAccountTarget(accountId);
       const previous = slug === 'important' ? await storage.getEmail(emailId) : null;
       const wasImportant = previous ? hasTag(previous.tags || '||', 'important') : on;
-      const result = await changeEmailCategory(storage, syncEngine, emailId, slug, on);
+      const result = await changeEmailCategory(storage, syncEngine, emailId, slug, on, savedImapServer(owner));
       const email = await storage.getEmail(emailId);
       if (previous && wasImportant !== on) await logUserAction(emailId, on ? 'important' : 'unimportant', {
         threadId: email?.threadId, senderAddress: email?.fromAddress,
@@ -1580,32 +1618,95 @@ export function registerEmailHandlers(): void {
     }
   });
 
-  /** Bulk Move / Copy many emails to one destination folder (toolbar/bulk-bar picker). */
-  ipcMain.handle('emails:bulkMoveToFolder', async (_event, emailIds: string[], destinationFolderId: string, accountId?: string) => {
-    try {
-      const { storage, syncEngine } = await resolveNamedOrActiveAccountTarget(accountId);
-      let moved = 0;
-      for (const id of emailIds) {
-        const res = await moveOrCopyOne(storage, syncEngine, id, destinationFolderId, 'move');
-        if (res.ok) moved++;
+  /**
+   * Bulk Move / Copy many emails to one destination folder (toolbar/bulk-bar
+   * picker). Answers which ones it could not place, so the window puts exactly
+   * those rows back instead of reading "success" as "all of them". The answer
+   * waits for the mail server; that the mail stands in the folder here is told
+   * before (`tellPlaced`).
+   */
+  const placeMany = async (
+    event: IpcMainInvokeEvent, emailIds: string[], destinationFolderId: string, accountId: string | undefined, mode: 'move' | 'copy', requestId?: string,
+  ) => {
+    const { storage, syncEngine } = await resolveNamedOrActiveAccountTarget(accountId);
+    const processedIds: string[] = [];
+    const failedIds: string[] = [];
+    let error: string | undefined;
+    const fail = (ids: string[], caught: unknown) => {
+      failedIds.push(...ids);
+      // A sentence written for the user (the email is still on its way, say) is the reason to show.
+      if (isUserFacingError(caught)) error = publicErrorMessage(caught, '');
+      logger.error(`[email-handlers] bulk ${mode} failed for ${ids.length} message(s):`, errorDiagnostic(caught));
+    };
+
+    const queue = heldQueueOf(syncEngine);
+    const folderById = new Map((await storage.getFolders()).map((folder) => [folder.id, folder]));
+    const dest = folderById.get(destinationFolderId);
+    const groups = new Map<string, BulkItem[]>();
+    for (const id of new Set(emailIds)) {
+      try {
+        const email = await storage.getEmail(id);
+        const source = email && folderById.get(email.folderId);
+        if (!queue || !dest || !source || !(email.uid > 0) || (mode === 'move' && source.id === dest.id)) {
+          // Alone: nothing the server can be told by number together with others.
+          const res = await moveOrCopyOne(storage, syncEngine, id, destinationFolderId, mode);
+          if (res.ok) processedIds.push(id);
+          else { failedIds.push(id); error = res.error; }
+          continue;
+        }
+        if (isPermanentDeleteSource(source)) await withdrawDeleteForever(storage, queue, email, source.path);
+        const items = groups.get(source.path) ?? [];
+        items.push({ id, uid: email.uid, folderId: source.id, folderPath: source.path, email });
+        groups.set(source.path, items);
+      } catch (caught) {
+        fail([id], caught);
       }
-      try { await storage.recalculateFolderCounts(); } catch (err) { logger.error('[email-handlers] recalculateFolderCounts failed:', errorDiagnostic(err)); }
-      return { success: true, data: { moved } };
+    }
+    // Counted and told once, when the mail of every folder stands in its new place.
+    const waiting = new Set(groups.keys());
+    const placedIds = [...processedIds];
+    let counted: Promise<void> | undefined;
+    const notePlaced = (path: string, ids: string[]) => {
+      if (!waiting.delete(path)) return;
+      placedIds.push(...ids);
+      if (waiting.size === 0) counted = recountFolders(storage).then(() => tellPlaced(event, { requestId, action: mode, accountId, emailIds: placedIds }));
+    };
+    // The mail of one folder goes as ONE change, stored whole before the first
+    // row moves, and the folders go side by side, so that none waits to be stored
+    // until the server is through with another. One by one, a quit half way left
+    // the rest moved here only, or not at all, and nothing said so.
+    await Promise.all([...groups].map(async ([path, items]) => {
+      const ids = items.map((item) => item.id);
+      const outcome = await refileGroup(storage as unknown as RefileStorage, items, dest!,
+        (uids, rowIds, hooks) => (mode === 'move'
+          ? syncEngine!.bulkMove(path, uids, dest!.path, rowIds, hooks)
+          : syncEngine!.bulkCopy(path, uids, dest!.path, rowIds, hooks)),
+        {
+          isCopy: mode === 'copy',
+          onPlaced: async () => {
+            if (mode === 'move' && classifyFolder(dest!) === 'inbox') await keepInInbox(storage, ids);
+            notePlaced(path, ids);
+          },
+          onRefused: () => { error = CHANGE_REFUSED_MESSAGE; },
+        });
+      notePlaced(path, []); // one that could not be stored holds up no other
+      (outcome === 'failed' ? failedIds : processedIds).push(...ids);
+    }));
+    await counted;
+    if (!counted || failedIds.length > 0) await recountFolders(storage);
+    return { success: failedIds.length === 0, data: { processedIds, failedIds }, ...(error ? { error } : {}) };
+  };
+  ipcMain.handle('emails:bulkMoveToFolder', async (event, emailIds: string[], destinationFolderId: string, accountId?: string, requestId?: string) => {
+    try {
+      return await placeMany(event, emailIds, destinationFolderId, accountId, 'move', requestId);
     } catch (error) {
       return ipcFailure('emails:bulkMoveToFolder', error, 'Could not move the emails.');
     }
   });
 
-  ipcMain.handle('emails:bulkCopyToFolder', async (_event, emailIds: string[], destinationFolderId: string, accountId?: string) => {
+  ipcMain.handle('emails:bulkCopyToFolder', async (event, emailIds: string[], destinationFolderId: string, accountId?: string, requestId?: string) => {
     try {
-      const { storage, syncEngine } = await resolveNamedOrActiveAccountTarget(accountId);
-      let copied = 0;
-      for (const id of emailIds) {
-        const res = await moveOrCopyOne(storage, syncEngine, id, destinationFolderId, 'copy');
-        if (res.ok) copied++;
-      }
-      try { await storage.recalculateFolderCounts(); } catch (err) { logger.error('[email-handlers] recalculateFolderCounts failed:', errorDiagnostic(err)); }
-      return { success: true, data: { copied } };
+      return await placeMany(event, emailIds, destinationFolderId, accountId, 'copy', requestId);
     } catch (error) {
       return ipcFailure('emails:bulkCopyToFolder', error, 'Could not copy the emails.');
     }
@@ -1627,13 +1728,15 @@ export function registerEmailHandlers(): void {
    */
   ipcMain.handle('emails:moveToTrash', async (_event, emailId: string, accountId?: string) => {
     try {
-      const { storage, syncEngine } = await resolveNamedOrActiveAccountTarget(accountId);
+      const { storage, syncEngine, accountId: owner } = await resolveNamedOrActiveAccountTarget(accountId);
 
       const email = await storage.getEmail(emailId);
       if (!email) {
         return { ...EMAIL_GONE_ANSWER };
       }
-      return await moveEmailToTrash(storage, syncEngine, email);
+      const moved = await moveEmailToTrash(storage, syncEngine, email);
+      if (moved.success) lateSentCopies.noteDeleted(owner, [email]);
+      return moved;
     } catch (error) {
       return ipcFailure('emails:moveToTrash', error, 'Could not move the email to Trash.');
     }
@@ -1643,16 +1746,14 @@ export function registerEmailHandlers(): void {
    * Move email to spam — the user's verdict. The local re-file, the queued
    * server move, the spammer list, the stored verdict and the (opt-in) report
    * all live in applyUserSpamVerdict, shared with Not spam and the Spam tab.
+   * `wholeConversation`: the message is all there is on screen of the
+   * conversation that was reported, not one picked out of it.
    */
-  ipcMain.handle('emails:moveToSpam', async (_event, emailId: string, accountId?: string) => {
+  ipcMain.handle('emails:moveToSpam', async (_event, emailId: string, accountId?: string, wholeConversation?: boolean) => {
     try {
       const { storage, syncEngine } = await resolveNamedOrActiveAccountTarget(accountId);
-      const outcome = await applyUserSpamVerdict({
-        storage,
-        queue: (syncEngine as any)?.operationQueue ?? null,
-        report: (r) => reportSenderVerdict(r),
-      }, emailId, 'spam');
-      if (!outcome.success || !outcome.email) return { success: false, error: outcome.error ?? 'Email not found' };
+      const outcome = await applyUserSpamVerdict(verdictDepsOf(storage as any, syncEngine), emailId, 'spam', { wholeConversation: wholeConversation === true });
+      if (!outcome.success || !outcome.email) return outcome.gone ? { ...EMAIL_GONE_ANSWER } : { success: false, error: outcome.error };
 
       // Log action for agent learning
       await logUserAction(emailId, 'spam', {
@@ -1672,12 +1773,9 @@ export function registerEmailHandlers(): void {
   ipcMain.handle('emails:moveFromSpam', async (_event, emailId: string, accountId?: string) => {
     try {
       const { storage, syncEngine } = await resolveNamedOrActiveAccountTarget(accountId);
-      const outcome = await applyUserSpamVerdict({
-        storage,
-        queue: (syncEngine as any)?.operationQueue ?? null,
-        report: (r) => reportSenderVerdict(r),
-      }, emailId, 'ham');
-      return outcome.success ? { success: true } : { success: false, error: outcome.error ?? 'Email not found' };
+      const outcome = await applyUserSpamVerdict(verdictDepsOf(storage as any, syncEngine), emailId, 'ham');
+      if (outcome.success) return { success: true };
+      return outcome.gone ? { ...EMAIL_GONE_ANSWER } : { success: false, error: outcome.error };
     } catch (error) {
       return ipcFailure('emails:moveFromSpam', error, 'Could not move the email out of Spam.');
     }
@@ -1692,29 +1790,31 @@ export function registerEmailHandlers(): void {
 
       const email = await storage.getEmail(emailId);
       if (!email) {
-        return { success: false, error: 'Email not found' };
+        return { ...EMAIL_GONE_ANSWER };
       }
 
       const archiveFolder = await resolveStandardFolder(storage as any, 'archive') as any;
 
       if (!archiveFolder) {
-        return { success: false, error: 'Archive folder not found' };
+        return { success: false, error: NO_ARCHIVE_FOLDER_MESSAGE };
       }
       if (email.folderId === archiveFolder.id) return { success: true };
 
-      // 1. Update local DB immediately (instant UI feedback)
       const srcFolder = await storage.getFolder(email.folderId);
-      let tags = email.tags || '';
-      if (srcFolder?.path && tags.includes('|' + srcFolder.path + '|')) {
-        tags = tags.replace('|' + srcFolder.path + '|', '|');
-      }
-      if (!tags.includes('|' + archiveFolder.path + '|')) {
-        const list = tags.split('|').filter(Boolean);
-        list.push(archiveFolder.path);
-        tags = '|' + list.join('|') + '|';
-      }
+      const own = email.tags || '||';
+      const tags = addTag(srcFolder ? removeTag(own, srcFolder.path) : own, archiveFolder.path);
+      const file = () => storage.updateEmail(emailId, { folderId: archiveFolder.id, tags });
 
-      await storage.updateEmail(emailId, { folderId: archiveFolder.id, tags });
+      // Stored for the server first, whatever the connection state (the queue
+      // replays it on reconnect), then made here, then sent.
+      let accepted: Promise<boolean> | true = true;
+      if (hasServerIdentity(email) && srcFolder) {
+        const queue = (syncEngine as any)?.operationQueue as Pick<OperationQueue, 'archive'> | undefined;
+        if (!queue) return { success: false, error: CHANGE_NOT_STORED_MESSAGE };
+        ({ accepted } = await fileThenSend((hooks) => queue.archive(srcFolder.path, email.uid || 0, emailId, hooks), file));
+      } else {
+        await file();
+      }
 
       // Recount folder unread (thread-based)
       // Await so the renderer's follow-up loadFolders() reads the fresh counts
@@ -1727,19 +1827,7 @@ export function registerEmailHandlers(): void {
         logger.error('[email-handlers] recalculateFolderCounts failed:', errorDiagnostic(err));
       }
 
-      // 2. Queue IMAP operation in background (fire-and-forget). Enqueue
-      // REGARDLESS of connection state — the operationQueue persists the op and
-      // replays it on reconnect (gating on isConnected() dropped offline
-      // actions). Source folder + source uid are captured above, before the
-      // updateEmail() that changed folderId.
-      let accepted = true;
-      if (email.uid && srcFolder) {
-        const opQueue = (syncEngine as any)?.operationQueue;
-        try { accepted = await opQueue?.archive(srcFolder.path, email.uid, emailId) !== 'failed'; }
-        catch (error) { accepted = false; logger.error('[Main] IMAP archive move failed:', errorDiagnostic(error)); }
-      }
-
-      if (accepted) await logUserAction(emailId, 'archive', {
+      if (await accepted) await logUserAction(emailId, 'archive', {
         threadId: email.threadId, senderAddress: email.fromAddress,
       }, storage);
 
@@ -1767,7 +1855,7 @@ export function registerEmailHandlers(): void {
    */
   ipcMain.handle('emails:delete', async (_event, emailId: string, accountId?: string, allowPermanent?: boolean) => {
     try {
-      const { storage, syncEngine } = await resolveNamedOrActiveAccountTarget(accountId);
+      const { storage, syncEngine, accountId: targetAccountId } = await resolveNamedOrActiveAccountTarget(accountId);
 
       if (allowPermanent !== true) {
         logger.warn('[email-handlers] emails:delete refused: permanent delete not confirmed by the renderer');
@@ -1787,39 +1875,57 @@ export function registerEmailHandlers(): void {
       if (!isPermanentDeleteSource(folder)) {
         logger.info(`[email-handlers] emails:delete: row is filed in ${folderLogLabel(folder.path)}, not Trash — moving it to Trash instead`);
         const moved = await moveEmailToTrash(storage, syncEngine, email);
-        return moved.success ? { success: true, movedToTrash: true } : moved;
+        return moved.success ? { ...moved, movedToTrash: true } : moved;
       }
 
-      // Preserve the source identity for learning, but do not teach from an
-      // expunge the server/durable queue rejected. Capture the named storage
-      // before either asynchronous operation can change the active mailbox.
-      if (email.uid) {
-        const opQueue = (syncEngine as any)?.operationQueue;
-        if (!opQueue) return { success: false, error: 'This account is not ready to queue deletion. Try again.' };
-        if (await opQueue.delete(folder.path, email.uid) === 'failed') return { success: false, error: 'The email could not be deleted.' };
+      const finish = async () => {
+        await logUserAction(emailId, 'delete', {
+          threadId: email.threadId, senderAddress: email.fromAddress,
+          actionValue: JSON.stringify({ permanent: true }),
+        }, storage);
+        await storage.deleteEmail(emailId);
+        await recountFolders(storage);
+      };
+      // Never on the server and nothing to find it by: only this copy exists,
+      // so there is no server change to hold and to take back.
+      if (!hasServerIdentity(email)) {
+        await finish();
+        return { success: true };
       }
-      await logUserAction(emailId, 'delete', {
-        threadId: email.threadId, senderAddress: email.fromAddress,
-        actionValue: JSON.stringify({ permanent: true }),
-      }, storage);
-
-      // 1. Delete from local storage immediately (instant UI feedback)
-      await storage.deleteEmail(emailId);
-
-      // Recount folder unread (thread-based)
-      // Await so the renderer's follow-up loadFolders() reads the fresh counts
-      // instead of racing this recompute (fire-and-forget could be read stale,
-      // stranding the sidebar badge). Errors are swallowed — a recount hiccup
-      // must never fail the operation itself.
-      try {
-        await storage.recalculateFolderCounts();
-      } catch (err) {
-        logger.error('[email-handlers] recalculateFolderCounts failed:', errorDiagnostic(err));
-      }
-
-      return { success: true };
+      const queue = heldQueueOf(syncEngine);
+      if (!queue) return { success: false, error: CHANGE_NOT_STORED_MESSAGE };
+      // The server delete is on disk from here on (and only from this Trash
+      // folder), held for the Undo time. The local copy goes when that time is
+      // over; the window hides it until then. After a quit in between, the
+      // server deletes it at the next connect and Trash follows on its sync.
+      const [operationId] = await queue.hold([{
+        type: 'delete', folderPath: folder.path, uid: email.uid > 0 ? email.uid : 0, emailId, messageId: email.messageId,
+      }], UNDO_WINDOW_MS);
+      const undoId = rememberHeldChange({
+        storage, queue, filedIn: null,
+        rows: [{ ...previousPlace(email, folder), operationId }],
+        settle: async () => {
+          await finish();
+          // The list may have been read again meanwhile, with the row in it.
+          sendToWindow('folders:updated', { accountId: targetAccountId ?? undefined, folderPath: folder.path });
+        },
+      });
+      return { success: true, undoId };
     } catch (error) {
       return ipcFailure('emails:delete', error, 'Could not delete the email.');
+    }
+  });
+
+  /**
+   * Undo of a delete: the id is the one emails:moveToTrash or emails:delete
+   * answered, and names its own account, email and queue row (held-mail-change.ts).
+   */
+  ipcMain.handle('emails:undoDelete', async (_event, undoId: string) => {
+    try {
+      await undoHeldChange(undoId);
+      return { success: true };
+    } catch (error) {
+      return ipcFailure('emails:undoDelete', error, 'Could not undo this. If the email is in Trash, you can move it back from there.');
     }
   });
 
@@ -2064,16 +2170,31 @@ export function registerEmailHandlers(): void {
     const processedIds: string[] = [];
     const queuedIds: string[] = [];
     const failedIds: string[] = [];
+    /** Chosen, but not what the action is for (the user's own replies in a spam report). */
+    const skippedIds: string[] = [];
+    /** Causes the user can do something about, each said once. */
+    const reasons = new Set<string>();
+    const answer = () => {
+      const failed = [...new Set(failedIds)];
+      /** In the order the user's selection has: the folder groups end in any order. */
+      const inOrder = (ids: string[]) => { const wanted = new Set(ids); return emailIds.filter((id) => wanted.has(id)); };
+      return {
+        success: failed.length === 0,
+        data: {
+          processedIds: inOrder(processedIds).filter((id) => !failed.includes(id)), queuedIds: inOrder(queuedIds), failedIds: failed,
+          ...(skippedIds.length > 0 ? { skippedIds } : {}),
+        },
+        ...(reasons.size > 0 ? { error: [...reasons].join(' ') } : {}),
+      };
+    };
     try {
       // Route to the rows' OWNING account (unified "All Inboxes" groups its
       // selection by account and calls this once per account) so cross-account
       // bulk actions actually hit the right DB + IMAP engine, instead of only
       // ever the active account (which silently skipped other accounts' rows).
-      const { storage, syncEngine } = await resolveNamedOrActiveAccountTarget(accountId);
+      const { storage, syncEngine, accountId: owner } = await resolveNamedOrActiveAccountTarget(accountId);
 
-      if (emailIds.length === 0) {
-        return { success: true };
-      }
+      if (emailIds.length === 0) return answer();
 
       // Load the folder list ONCE and reuse it for every lookup below (per-email
       // folder resolution + the trash/archive/spam target lookups) instead of
@@ -2087,11 +2208,10 @@ export function registerEmailHandlers(): void {
       // Load all emails and group by source folder. Fetch every email in ONE
       // batched query indexed by id instead of a sequential getEmail per id
       // (N+1). Iterate emailIds so grouping order is preserved.
-      const emailsByFolder = new Map<string, Array<{ id: string; uid?: number; folderId: string; folderPath: string; email: any }>>();
+      const emailsByFolder = new Map<string, BulkItem[]>();
 
       const emails = await storage.getEmailsByIds(emailIds);
       const emailById = new Map(emails.map((e) => [e.id, e]));
-      const uidsFor = (ids: string[]) => ids.map(id => emailById.get(id)?.uid).filter((uid): uid is number => typeof uid === 'number' && uid > 0);
       // Learn only from accepted, changed rows of this captured mailbox. A
       // single bulk click must teach the same facts as individual actions.
       // Agent/system callers use their own action services and provenance.
@@ -2105,16 +2225,6 @@ export function registerEmailHandlers(): void {
           }, storage);
         }
       };
-      const queueAndLearn = async (ids: string[], actionType: UserActionType, enqueue?: () => Promise<unknown>, details?: Record<string, string | boolean>) => {
-        if (!ids.length) return;
-        let accepted = true;
-        try { if (enqueue) accepted = await enqueue() !== 'failed'; }
-        catch (error) { accepted = false; logger.error(`[Main] Bulk IMAP ${bulkActionForLog(action)} failed:`, errorDiagnostic(error)); }
-        // UID-less rows were changed locally and have no server operation to
-        // reject. A rejected enqueue must not become human preference evidence.
-        await learn(accepted ? ids : ids.filter(id => !emailById.get(id)?.uid), actionType, details);
-      };
-
       // A selected row may have vanished during sync. Report it as unprocessed
       // rather than acknowledging a successful operation on another mailbox.
       const missingIds = emailIds.filter((id) => !emailById.has(id));
@@ -2123,14 +2233,27 @@ export function registerEmailHandlers(): void {
         logger.warn(`[bulkAction] ${bulkActionForLog(action)}: ${missingIds.length} of ${emailIds.length} selected rows unavailable in the owning account`);
       }
 
+      // A report of a whole conversation includes the user's own replies. They
+      // are not spam and stay where they are; when nothing else was chosen, say so.
+      const report = action === 'spam' ? planReport({ ownAddresses: readOwnAddresses }, emails, allFolders) : null;
+      if (report && report.ownIds.size > 0) {
+        if (report.ownIds.size < emails.length) skippedIds.push(...report.ownIds);
+        else { failedIds.push(...report.ownIds); reasons.add(OWN_MAIL_NOT_SPAM_MESSAGE); }
+      }
+
+      const MOVE_ACTIONS = new Set(['delete', 'archive', 'spam', 'notspam']);
+      const notNow = MOVE_ACTIONS.has(action) ? await stillBeingMoved(storage, emails) : new Set<string>();
+      if (notNow.size > 0) { failedIds.push(...notNow); reasons.add(STILL_MOVING_MESSAGE); }
+
       for (const emailId of emailIds) {
+        if (report?.ownIds.has(emailId) || notNow.has(emailId)) continue;
         const email = emailById.get(emailId);
         // Do NOT skip rows without a server UID. Their LOCAL state (read/star/
         // folder tag) must still change — otherwise a bulk action silently
         // no-ops on them and they linger (e.g. "mark all read" leaving uid-less
         // rows unread forever, which then keep inflating the folder's recomputed
-        // unread count). Only the per-folder IMAP op below is UID-gated. This
-        // mirrors the single-email markRead handler, which already does this.
+        // unread count). The per-folder IMAP op below finds one that has a
+        // Message-ID by that, as the single-email markRead handler does.
         if (!email) continue;
 
         const folder = folderById.get(email.folderId);
@@ -2157,27 +2280,60 @@ export function registerEmailHandlers(): void {
       // full-table recount.
       const flippedReadIds: string[] = [];
 
-      // Process each folder group
-      for (const [folderPath, items] of emailsByFolder) {
-        // Local ops below run over ALL items (including uid-less rows); the IMAP
-        // ops take only real server UIDs, so a uid-less row updates locally but
-        // isn't (can't be) pushed to the server.
-        const uids = items.map(item => item.uid).filter((u): u is number => typeof u === 'number' && u > 0);
+      /** Move rows of one folder to `dest`, and note for the answer what became of
+       *  them. `selected` are the rows the user chose there, already moved or not. */
+      const moveOut = async (
+        moving: BulkItem[], selected: BulkItem[], dest: { id: string; path: string },
+        enqueue: Parameters<typeof refileGroup>[3], learnAs: UserActionType | null,
+        hooks?: RefileHooks,
+      ): Promise<boolean> => {
+        const movingIds = moving.map((item) => item.id);
+        const outcome = moving.length > 0 ? await refileGroup(storage as unknown as RefileStorage, moving, dest, enqueue, {
+          ...hooks,
+          onPlaced: async () => {
+            await hooks?.onPlaced?.();
+            tellPlaced(_event, { requestId, action, accountId, emailIds: movingIds });
+          },
+          onRefused,
+        }) : 'success';
+        if (outcome === 'failed') failedIds.push(...movingIds);
+        processedIds.push(...selected.map((item) => item.id));
+        if (outcome === 'queued') queuedIds.push(...movingIds);
+        if (outcome !== 'failed' && learnAs) await learn(movingIds, learnAs, { destination: dest.path });
+        return outcome !== 'failed';
+      };
+
+      const onRefused = () => { reasons.add(CHANGE_REFUSED_MESSAGE); };
+
+      // Reported mail whose verdict held: its senders are settled together below.
+      const judged: any[] = [];
+
+      // The folder groups run side by side: every one is stored at once, and only
+      // then do they wait for the server, in turn. One after another, a quit while
+      // the server worked on the first left the others undone, though the list
+      // had shown them as done.
+      await Promise.all([...emailsByFolder].map(async ([folderPath, items]) => {
+        // Local ops below run over ALL items; the IMAP ops take those the server
+        // can be asked about (serverTargets), by number or by Message-ID. The
+        // rest is updated locally only.
 
         // Update local DB based on action
+        try {
         switch (action) {
           case 'delete': {
-            // Only rows with a real server UID can be reflected to the server. Running
-            // the LOCAL delete/trash over uid-less rows too (a mirror/label membership
-            // not yet resynced, or a just-repointed primary whose uid was nulled) would
-            // remove them locally while their server copy survives — the "delete did
-            // nothing on the server" mismatch. Drive the local mutation from the SAME
-            // uid-bearing set as the IMAP op (`uids`); leave uid-less rows in place so
-            // they reconcile via sync, not a silent local-only delete.
-            const deletable = items.filter((i) => typeof i.uid === 'number' && i.uid > 0);
+            // Only rows the server can be told about are deleted: by number, or
+            // by Message-ID when the number is not known here (a move that still
+            // waits, a folder just numbered anew). Removing one with neither
+            // locally while its server copy survives would be the "delete did
+            // nothing on the server" mismatch, so it is left in place for the
+            // sync to settle. The local change is driven by the SAME set as the
+            // IMAP op.
+            const { uids, ids: targetIds } = serverTargets(items);
+            const tellable = new Set(targetIds);
+            const deletable = items.filter((i) => tellable.has(i.id));
             failedIds.push(...items.filter((i) => !deletable.includes(i)).map((i) => i.id));
             if (deletable.length < items.length) {
-              logger.warn(`[bulkAction] ${folderLogLabel(folderPath)}: ${items.length - deletable.length} uid-less row(s) left in place for delete (no server UID — avoids a local/server mismatch)`);
+              logger.warn(`[bulkAction] ${folderLogLabel(folderPath)}: ${items.length - deletable.length} row(s) left in place for delete (neither a server UID nor a Message-ID — avoids a local/server mismatch)`);
             }
             // Permanent expunge ONLY when the source folder truly IS Trash (exact
             // classification, never a `path.includes('trash')` substring that
@@ -2196,12 +2352,14 @@ export function registerEmailHandlers(): void {
             }
             if (isTrash && allowPermanent === true) {
               let outcome: string;
+              let isStored = false;
               try {
                 // Acknowledge only after the server accepts or the durable queue
                 // persists the request. A rejected enqueue must leave Trash intact.
-                outcome = await syncEngine.bulkDelete(folderPath, uids);
+                outcome = await syncEngine.bulkDelete(folderPath, uids, targetIds, { file: async () => { isStored = true; }, takesBack: true });
                 if (outcome === 'failed') throw new Error('IMAP delete failed');
               } catch (error) {
+                if (isStored) onRefused();
                 failedIds.push(...deletable.map((i) => i.id));
                 logger.error('[Main] Bulk IMAP delete failed:', errorDiagnostic(error));
                 break;
@@ -2221,49 +2379,19 @@ export function registerEmailHandlers(): void {
                 failedIds.push(...deletable.map((i) => i.id));
                 break;
               }
-              const placed: typeof deletable = [];
               const changedIds = deletable.filter(item => item.folderId !== trashFolder.id).map(item => item.id);
-              let outcome: string;
-              try {
-                for (const item of deletable) {
-                  const tags = addTag(removeTag(item.email.tags || '||', folderPath), trashFolder.path);
-                  // Never put a source mailbox UID into Trash. Destination
-                  // remapping uses row ids, even during persisted queue replay.
-                  await storage.updateEmail(item.id, { folderId: trashFolder.id, tags, uid: null } as any);
-                  placed.push(item);
-                }
-                if (requestId && _event?.sender) {
-                  // The next page can be read locally while IMAP is still moving
-                  // this group. Progress is not a final acknowledgement: failures
-                  // below still restore the original rows.
-                  try {
-                    _event.sender.send('emails:bulkActionProgress', {
-                      requestId, action, accountId, emailIds: deletable.map((item) => item.id),
-                    });
-                  } catch (error) {
-                    // Closing the renderer must not turn a successful local
-                    // placement into a failed mail operation.
-                    logger.warn('[Main] Bulk action progress delivery failed:', errorDiagnostic(error));
-                  }
-                }
-                outcome = await syncEngine.bulkMoveToTrash(folderPath, uids, deletable.map((i) => i.id));
-                if (outcome === 'failed') throw new Error('IMAP trash move failed');
-              } catch (error) {
+              const outcome = await refileGroup(storage as unknown as RefileStorage, deletable, trashFolder,
+                (movedUids, ids, hooks) => syncEngine.bulkMoveToTrash(folderPath, movedUids, ids, hooks), {
+                  onRefused,
+                  onPlaced: () => tellPlaced(_event, { requestId, action, accountId, emailIds: deletable.map((item) => item.id) }),
+                });
+              if (outcome === 'failed') {
                 failedIds.push(...deletable.map((i) => i.id));
-                for (const item of placed) {
-                  try {
-                    await storage.updateEmail(item.id, {
-                      folderId: item.email.folderId, tags: item.email.tags, uid: item.uid ?? null,
-                    } as any);
-                  } catch (rollbackError) {
-                    logger.error('[Main] Bulk trash rollback failed:', errorDiagnostic(rollbackError));
-                  }
-                }
-                logger.error('[Main] Bulk IMAP trash move failed:', errorDiagnostic(error));
                 break;
               }
               processedIds.push(...deletable.map((i) => i.id));
               if (outcome === 'queued') queuedIds.push(...deletable.map((i) => i.id));
+              lateSentCopies.noteDeleted(owner, deletable.map((item) => item.email));
               await learn(changedIds, 'delete', { destination: trashFolder.path });
             }
             break;
@@ -2271,194 +2399,119 @@ export function registerEmailHandlers(): void {
 
           case 'archive': {
             const archiveFolder = findFolderByType(allFolders as any, 'archive') as any;
-            if (!archiveFolder) break;
-            const changed = items.filter(item => item.folderId !== archiveFolder.id);
-            if (archiveFolder) {
-              for (const item of changed) {
-                let tags = item.email.tags || '';
-                if (tags.includes('|' + folderPath + '|')) {
-                  tags = tags.replace('|' + folderPath + '|', '|');
-                }
-                if (!tags.includes('|' + archiveFolder.path + '|')) {
-                  const list = tags.split('|').filter(Boolean);
-                  list.push(archiveFolder.path);
-                  tags = '|' + list.join('|') + '|';
-                }
-                await storage.updateEmail(item.id, { folderId: archiveFolder.id, tags });
-              }
+            if (!archiveFolder) {
+              failedIds.push(...items.map((item) => item.id));
+              reasons.add(NO_ARCHIVE_FOLDER_MESSAGE);
+              break;
             }
-            // Enqueue REGARDLESS of connection state — the operationQueue
-            // persists the op and replays it on reconnect (gating on
-            // isConnected() dropped offline actions). folderPath + uids are the
-            // source location, captured before the mutations above.
-            const target = serverTargets(changed);
-            await queueAndLearn(changed.map(item => item.id), 'archive', syncEngine && target.uids.length
-              ? () => syncEngine.bulkArchive(folderPath, target.uids, target.ids) : undefined, { destination: archiveFolder.path });
+            await moveOut(items.filter(item => item.folderId !== archiveFolder.id), items, archiveFolder,
+              (movedUids, ids, hooks) => syncEngine?.bulkArchive(folderPath, movedUids, ids, hooks), 'archive');
             break;
           }
 
-          case 'spam': {
-            const spamFolder = findFolderByType(allFolders as any, 'spam') as any;
-            const changed = spamFolder ? items.filter(item => item.folderId !== spamFolder.id) : [];
-            if (spamFolder) {
-              for (const item of changed) {
-                let tags = item.email.tags || '';
-                if (tags.includes('|' + folderPath + '|')) {
-                  tags = tags.replace('|' + folderPath + '|', '|');
-                }
-                if (!tags.includes('|' + spamFolder.path + '|')) {
-                  const list = tags.split('|').filter(Boolean);
-                  list.push(spamFolder.path);
-                  tags = '|' + list.join('|') + '|';
-                }
-                await storage.updateEmail(item.id, { folderId: spamFolder.id, tags });
-                // The user's word, stored: the filter never un-files a 'spam'.
-                storage.setSpamUserVerdict(item.id, 'spam').catch(() => { });
-                // Register sender as spammer
-                if (item.email.fromAddress) {
-                  storage.addSpammer({
-                    email: item.email.fromAddress,
-                    name: item.email.fromName || undefined,
-                    reason: 'Marked as spam by user',
-                  }).catch(() => { });
-                }
-              }
-              reportVerdictsOnce(changed.map((i) => i.email), 'spam');
-            }
-            // Enqueue REGARDLESS of connection state — the operationQueue
-            // persists the op and replays it on reconnect (gating on
-            // isConnected() dropped offline actions). folderPath + uids are the
-            // source location, captured before the mutations above.
-            const target = serverTargets(changed);
-            await queueAndLearn(changed.map(item => item.id), 'spam', syncEngine && target.uids.length
-              ? () => syncEngine.bulkMoveToSpam(folderPath, target.uids, target.ids) : undefined, { destination: spamFolder?.path ?? '' });
-            break;
-          }
-
+          case 'spam':
           case 'notspam': {
-            // Move a whole thread OUT of spam back to Inbox in one action
-            // (mirrors the single emails:moveFromSpam handler for each message).
-            const folders = allFolders;
-            const inboxFolder = folders.find((f: any) =>
-              f.path === 'INBOX' || f.path?.toLowerCase() === 'inbox'
-            );
-            if (inboxFolder) {
+            // Report spam / Not spam: what each does to a message, and to its
+            // sender, is spam-verdict-actions'. The whole group moves with ONE
+            // bulk server move: per-message moves drain about one a second and
+            // let a Spam resync show again what has not moved yet.
+            const verdict = action === 'spam' ? 'spam' : 'ham';
+            const dest = findFolderByType(allFolders as any, action === 'spam' ? 'spam' : 'inbox') as any;
+            if (!dest) {
+              failedIds.push(...items.map((item) => item.id));
+              if (action === 'spam') reasons.add(NO_SPAM_FOLDER_MESSAGE);
+              break;
+            }
+            const inSpam = classifyFolder(folderById.get(items[0].folderId)) === 'spam';
+            // "Not spam" takes mail out of Spam only; elsewhere it just clears the tag.
+            const moving = inSpam === (action === 'notspam') ? items : [];
+            const tagsOf = (tags: string) => (action === 'spam' ? addTag : removeTag)(tags, 'spam');
+            const storeVerdicts = async () => { for (const item of items) await storeVerdict(storage, item.id, verdict); };
+            const accepted = await moveOut(moving, items, dest, (movedUids, ids, hooks) => (action === 'spam'
+              ? syncEngine?.bulkMoveToSpam(folderPath, movedUids, ids, hooks)
+              : syncEngine?.bulkMove(folderPath, movedUids, dest.path, ids, hooks)), action === 'spam' ? 'spam' : null, {
+              tagsOf,
+              onPlaced: storeVerdicts,
+              onPutBack: async (back) => { for (const item of back) await storeVerdict(storage, item.id, item.email.spamUserVerdict ?? null); },
+            });
+            if (moving.length === 0) {
               for (const item of items) {
-                let tags = item.email.tags || '';
-                if (tags.includes('|' + folderPath + '|')) {
-                  tags = tags.replace('|' + folderPath + '|', '|');
-                }
-                if (!tags.includes('|' + inboxFolder.path + '|')) {
-                  const list = tags.split('|').filter(Boolean);
-                  list.push(inboxFolder.path);
-                  tags = '|' + list.join('|') + '|';
-                }
-                await storage.updateEmail(item.id, { folderId: inboxFolder.id, tags });
-                // The user's word, stored: the filter never files a 'ham' again.
-                storage.setSpamUserVerdict(item.id, 'ham').catch(() => { });
-                // Un-register the sender as a spammer (mirrors moveFromSpam).
-                if (item.email.fromAddress) {
-                  storage.removeSpammer(item.email.fromAddress).catch(() => { });
-                }
+                const tags = tagsOf(item.email.tags || '||');
+                if (tags !== (item.email.tags || '||')) await storage.updateEmail(item.id, { tags });
               }
-              reportVerdictsOnce(items.map((i) => i.email), 'ham');
-              // ONE bulk IMAP move for the whole thread (moveMessages over all
-              // UIDs). Per-UID move() calls drain ~1/sec and let a mid-move Spam
-              // resync re-show the not-yet-moved messages ("moves one at a time").
-              // Enqueue REGARDLESS of connection state — the operationQueue
-              // persists the op and replays it on reconnect (gating on
-              // isConnected() dropped offline actions). folderPath + uids are
-              // the source location, captured before the mutations above.
-              if (syncEngine) {
-                const target = serverTargets(items);
-                syncEngine.bulkMove(folderPath, target.uids, inboxFolder.path, target.ids).catch((err: any) => {
-                  logger.error('[Main] Bulk IMAP move-from-spam failed:', errorDiagnostic(err));
-                });
+              await storeVerdicts();
+            }
+            if (accepted) judged.push(...items.map((item) => item.email));
+            break;
+          }
+
+          case 'markRead':
+          case 'markUnread':
+          case 'star':
+          case 'unstar': {
+            const { tag, on, learnAs, queue } = FLAG_ACTIONS[action];
+            const changed = items.filter((item) => hasTag(item.email.tags || '||', tag) !== on);
+            const updates = changed.map((item) => ({
+              id: item.id, tags: (on ? addTag : removeTag)(item.email.tags || '||', tag),
+              ...(tag === 'read' ? { fromAddress: item.email.fromAddress, wasRead: !on, nowRead: on } : {}),
+            }));
+            await storage.bulkUpdateTags(updates);
+            // Handed over whatever the connection state: the queue stores the
+            // flag and replays it on reconnect. Without a stored op the next
+            // sync, where the server wins, flips every one of these rows back.
+            const flagTargets = serverTargets(changed);
+            let accepted = true;
+            let isStored = false;
+            if (flagTargets.uids.length > 0) {
+              try {
+                // No engine yet (the account is still starting): the local change stands.
+                const outcome = await (syncEngine?.[queue](folderPath, flagTargets.uids, flagTargets.ids, { file: async () => { isStored = true; }, takesBack: true }) as Promise<unknown> | undefined);
+                accepted = outcome !== 'failed';
+                if (outcome === 'queued') queuedIds.push(...changed.map((item) => item.id));
+              } catch (error) {
+                accepted = false;
+                logger.error(`[Main] Bulk IMAP ${bulkActionForLog(action)} failed:`, errorDiagnostic(error));
               }
             }
-            break;
-          }
-
-          case 'markRead': {
-            const updates = items
-              .filter((item: any) => !(item.email.tags || '||').includes('|read|'))
-              .map((item: any) => {
-                const tagList = (item.email.tags || '||').split('|').filter((t: string) => t.length > 0);
-                tagList.push('read');
-                return { id: item.id, tags: '|' + tagList.join('|') + '|', fromAddress: item.email.fromAddress, wasRead: false, nowRead: true };
-              });
-            await storage.bulkUpdateTags(updates);
-            for (const u of updates) flippedReadIds.push(u.id);
-            // Enqueue REGARDLESS of connection state — the operationQueue
-            // persists the op and replays it on reconnect (gating on
-            // isConnected() dropped offline actions). Worse here than for a
-            // move: the local rows ARE marked read, but with no pending op the
-            // flag never reaches the server AND syncFlags' pending-UID guard
-            // never covers them, so the next server-wins reconcile flips every
-            // one of them back to unread. Matches the single-email markRead
-            // handler, which is already unconditional.
-            const changedUids = uidsFor(updates.map(update => update.id));
-            await queueAndLearn(updates.map(update => update.id), 'read', syncEngine && changedUids.length
-              ? () => syncEngine.bulkMarkAsRead(folderPath, changedUids) : undefined);
-            break;
-          }
-
-          case 'markUnread': {
-            const updates = items
-              .filter((item: any) => (item.email.tags || '||').includes('|read|'))
-              .map((item: any) => {
-                const tagList = (item.email.tags || '||').split('|').filter((t: string) => t.length > 0 && t !== 'read');
-                return { id: item.id, tags: tagList.length > 0 ? '|' + tagList.join('|') + '|' : '||', fromAddress: item.email.fromAddress, wasRead: true, nowRead: false };
-              });
-            await storage.bulkUpdateTags(updates);
-            for (const u of updates) flippedReadIds.push(u.id);
-            // Enqueue REGARDLESS of connection state — see the markRead case.
-            const changedUids = uidsFor(updates.map(update => update.id));
-            await queueAndLearn(updates.map(update => update.id), 'unread', syncEngine && changedUids.length
-              ? () => syncEngine.bulkMarkAsUnread(folderPath, changedUids) : undefined);
-            break;
-          }
-
-          case 'star': {
-            const updates = items
-              .filter((item: any) => !(item.email.tags || '||').includes('|starred|'))
-              .map((item: any) => {
-                const tagList = (item.email.tags || '||').split('|').filter((t: string) => t.length > 0);
-                tagList.push('starred');
-                return { id: item.id, tags: '|' + tagList.join('|') + '|' };
-              });
-            await storage.bulkUpdateTags(updates);
-            // Enqueue REGARDLESS of connection state — see the markRead case.
-            // A dropped star reverts the same way a dropped read does.
-            const changedUids = uidsFor(updates.map(update => update.id));
-            await queueAndLearn(updates.map(update => update.id), 'star', syncEngine && changedUids.length
-              ? () => syncEngine.bulkStar(folderPath, changedUids) : undefined);
-            break;
-          }
-
-          case 'unstar': {
-            const updates = items
-              .filter((item: any) => (item.email.tags || '||').includes('|starred|'))
-              .map((item: any) => {
-                const tagList = (item.email.tags || '||').split('|').filter((t: string) => t.length > 0 && t !== 'starred');
-                return { id: item.id, tags: tagList.length > 0 ? '|' + tagList.join('|') + '|' : '||' };
-              });
-            await storage.bulkUpdateTags(updates);
-            // Enqueue REGARDLESS of connection state — see the markRead case.
-            const changedUids = uidsFor(updates.map(update => update.id));
-            await queueAndLearn(updates.map(update => update.id), 'unstar', syncEngine && changedUids.length
-              ? () => syncEngine.bulkUnstar(folderPath, changedUids) : undefined);
+            if (!accepted) {
+              // The server will not have it, so neither may the list: take the
+              // mark back from the rows it was told about, and only the mark. What
+              // the user did to them since stays. The others were only ever changed here.
+              if (isStored) onRefused();
+              failedIds.push(...flagTargets.ids);
+              const marked = (await storage.getEmailsByIds(flagTargets.ids)).filter((email) => hasTag(email.tags || '||', tag) === on);
+              await storage.bulkUpdateTags(marked.map((email) => ({
+                id: email.id, tags: (on ? removeTag : addTag)(email.tags || '||', tag),
+                ...(tag === 'read' ? { fromAddress: email.fromAddress, wasRead: on, nowRead: !on } : {}),
+              })));
+            }
+            processedIds.push(...items.map((item) => item.id));
+            // A rejected change must not become evidence of a preference.
+            const kept = changed.filter((item) => !failedIds.includes(item.id)).map((item) => item.id);
+            if (tag === 'read') flippedReadIds.push(...kept);
+            await learn(kept, learnAs);
             break;
           }
         }
+        } catch (error) {
+          // One folder's failure is that folder's: the rest of the selection
+          // still gets its action.
+          failedIds.push(...items.map((item) => item.id).filter((id) => !processedIds.includes(id)));
+          logger.error(`[Main] Bulk ${bulkActionForLog(action)} in ${folderLogLabel(folderPath)} failed:`, errorDiagnostic(error));
+        }
+      }));
+
+      if (judged.length > 0) {
+        await settleSenders(verdictDepsOf(storage as any, syncEngine), judged, action === 'spam' ? 'spam' : 'ham', report?.ownAddresses, { wholeConversations: true });
       }
 
-      // Diagnostic: rows with no server UID are handled locally only (no IMAP
-      // op). Historically these were skipped entirely, so "mark all read" left
-      // them unread forever and the folder badge never dropped.
-      const uidlessCount = [...emailsByFolder.values()].reduce((n, items) => n + items.filter((i) => !i.uid).length, 0);
-      if (uidlessCount > 0 && action !== 'delete') {
-        logger.info(`[bulkAction] ${bulkActionForLog(action)}: ${uidlessCount} row(s) had no server UID — updated locally only`);
+      // Diagnostic: rows the server cannot be asked about (neither a UID nor a
+      // Message-ID) are handled locally only (no IMAP op). Historically these
+      // were skipped entirely, so "mark all read" left them unread forever and
+      // the folder badge never dropped.
+      const localOnlyCount = [...emailsByFolder.values()].reduce((n, items) => n + items.length - serverTargets(items).ids.length, 0);
+      if (localOnlyCount > 0 && action !== 'delete') {
+        logger.info(`[bulkAction] ${bulkActionForLog(action)}: ${localOnlyCount} row(s) had neither a server UID nor a Message-ID — updated locally only`);
       }
 
       // Fix folder unread counts.
@@ -2466,7 +2519,6 @@ export function registerEmailHandlers(): void {
       // instead of racing this recompute (fire-and-forget could be read stale,
       // stranding the sidebar badge). Errors are swallowed — a recount hiccup
       // must never fail the operation itself.
-      const MOVE_ACTIONS = new Set(['delete', 'archive', 'spam', 'notspam', 'trash']);
       const isReadAction = action === 'markRead' || action === 'markUnread';
       try {
         if (isReadAction && flippedReadIds.length > 0) {
@@ -2494,20 +2546,12 @@ export function registerEmailHandlers(): void {
         logger.error('[email-handlers] folder unread recount failed:', errorDiagnostic(err));
       }
 
-      if (action === 'delete') {
-        logger.info(`[bulkAction] delete: selected=${emailIds.length}, accepted=${processedIds.length}, queued=${queuedIds.length}, failed=${failedIds.length}`);
-        return {
-          success: failedIds.length === 0,
-          data: { processedIds, queuedIds, failedIds },
-          ...(failedIds.length > 0 ? { error: `${failedIds.length} messages could not be deleted` } : {}),
-        };
-      }
-      return { success: true };
+      const result = answer();
+      logger.info(`[bulkAction] ${bulkActionForLog(action)}: selected=${emailIds.length}, accepted=${result.data.processedIds.length}, queued=${queuedIds.length}, failed=${result.data.failedIds.length}`);
+      return result;
     } catch (error) {
       return ipcFailure('emails:bulkAction', error, 'Could not apply that action to the selected emails.', {
-        ...(action === 'delete' ? { data: {
-          processedIds, queuedIds, failedIds: emailIds.filter((id) => !processedIds.includes(id)),
-        } } : {}),
+        data: { processedIds, queuedIds, failedIds: emailIds.filter((id) => !processedIds.includes(id)) },
       });
     }
   });

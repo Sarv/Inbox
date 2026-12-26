@@ -10,13 +10,15 @@
  * of truth for those settings while keeping localStorage as the fast, synchronous
  * read cache the rest of the app already uses:
  *
- *   1. RESTORE  — on boot, any managed key missing from localStorage but present
- *      in the DB is written back into localStorage (byte-for-byte), so the
- *      existing sync readers just work.
+ *   1. RESTORE  — on boot, any managed key missing from localStorage, or damaged
+ *      there (see expectedShape), but present in the DB is written back into
+ *      localStorage (byte-for-byte), so the existing sync readers just work.
  *   2. MIGRATE  — any managed key present in localStorage but not yet in the DB
  *      is pushed to the DB (first-run migration for existing users).
  *   3. SEED     — on a truly fresh profile (no settings anywhere) the default
  *      settings blob is written to BOTH, so the DB is created with sane defaults.
+ *      A profile from before the category mirroring default changed gets the
+ *      choice it had until then written down once (keepMirrorChoice).
  *   4. MIRROR   — `localStorage.setItem`/`removeItem` are wrapped so every future
  *      write to a managed key is mirrored to the DB automatically (single point,
  *      covers every writer without touching call sites).
@@ -24,12 +26,16 @@
  * Secrets and the account registry are handled elsewhere (vault / account_registry)
  * and are deliberately NOT managed here.
  */
+import { createLogger } from '@sarvinbox/core/logger';
 import { senderIdentityPolicyFromSettings } from '@sarvinbox/core/sender-identity-policy';
 
 import { defaultSettings } from '../components/settings/types';
-import { SETTINGS_WRITTEN_EVENT } from '../config/inbox-types';
+import { categoryLabelsOfOlderVersion, storedCategoryLabelChoice } from '../config/category-label-choice';
+import { SETTINGS_KEY, SETTINGS_WRITTEN_EVENT } from '../config/inbox-types';
 import { MANAGED_APP_SETTING_KEYS, isManagedAppSettingKey } from '../config/managed-app-settings';
 import { warnIfNotStored } from '../utils/durable-mirror';
+
+const log = createLogger('AppSettingsSync');
 
 // The durable settings (and what is deliberately left out) are listed in
 // config/managed-app-settings.ts — main refuses every other key.
@@ -44,6 +50,45 @@ function getApi(): SettingsApi | null {
   const api = (window as any)?.electronAPI?.appSettings;
   return api && typeof api.getAllSync === 'function' ? (api as SettingsApi) : null;
 }
+
+/** Whether someone has used this profile before: it has accounts, or any setting of its own. */
+function isUsedProfile(dbValues: Record<string, string>): boolean {
+  return localStorage.getItem('sarvinbox-accounts') != null
+    || MANAGED_APP_SETTING_KEYS.some((key) => localStorage.getItem(key) != null || dbValues[key] != null);
+}
+
+/**
+ * The settings with the mirroring choice written down, for a profile that has
+ * none: until now "nothing stored" meant ON, and it means OFF for new profiles,
+ * so leaving it out would switch an existing user's mirroring off in silence.
+ * Null when there is nothing to do, and for settings that cannot be read: those
+ * are never overwritten.
+ */
+function keepMirrorChoice(stored: string): Record<string, unknown> | null {
+  let settings: unknown;
+  try { settings = JSON.parse(stored); } catch { return null; }
+  if (!settings || typeof settings !== 'object' || Array.isArray(settings)) return null;
+  if (storedCategoryLabelChoice(settings)) return null;
+  return { ...settings, categoryLabels: categoryLabelsOfOlderVersion(settings) };
+}
+
+/** What a stored text holds: an object, a list, or neither (plain text, or damaged). */
+function shapeOf(text: string): 'object' | 'list' | null {
+  try {
+    const value: unknown = JSON.parse(text);
+    if (Array.isArray(value)) return 'list';
+    return value && typeof value === 'object' ? 'object' : null;
+  } catch { return null; }
+}
+
+/**
+ * What a setting must hold: the settings blob is always an object, any other
+ * setting what its copy in the DB holds (null when nothing can be said). The
+ * window's copy is damaged when it holds something else. A damaged copy is never
+ * sent to the DB: it would take the good one there with it.
+ */
+const expectedShape = (key: string, inDb: string | undefined): 'object' | 'list' | null =>
+  key === SETTINGS_KEY ? 'object' : inDb == null ? null : shapeOf(inDb);
 
 /** Reconcile localStorage <-> DB once, then install the write mirror. */
 function initAppSettingsSync(): void {
@@ -61,14 +106,22 @@ function initAppSettingsSync(): void {
   for (const key of MANAGED_APP_SETTING_KEYS) {
     const lsVal = localStorage.getItem(key);
     const dbVal = dbValues[key];
+    if (lsVal === dbVal) continue;
+    const expected = expectedShape(key, dbVal);
 
     if (lsVal == null && dbVal != null) {
       // RESTORE: localStorage lost it, the DB still has it.
       try { nativeSet(key, dbVal); } catch { /* ignore */ }
+    } else if (expected && lsVal != null && shapeOf(lsVal) !== expected) {
+      // RESTORE: localStorage's copy is damaged. Without a good one in the DB it
+      // stays as it is, and Settings says so.
+      const good = dbVal != null && shapeOf(dbVal) === expected ? dbVal : null;
+      log.warn(`The stored ${key} cannot be read${good ? ', so the copy in the database was put back' : ''}`);
+      if (good) { try { nativeSet(key, good); } catch { /* ignore */ } }
     } else if (lsVal != null && dbVal == null) {
       // MIGRATE: existing user's localStorage value → durable DB.
       warnIfNotStored('A setting', api.set(key, lsVal));
-    } else if (lsVal != null && dbVal != null && lsVal !== dbVal) {
+    } else if (lsVal != null && dbVal != null) {
       // Both present but diverged (e.g. a DB write failed on a prior run).
       // localStorage is what the user last saw at runtime — treat it as
       // authoritative and re-push so the DB catches up.
@@ -77,10 +130,17 @@ function initAppSettingsSync(): void {
   }
 
   // SEED defaults on a fresh profile: no settings blob anywhere → create it in
-  // both, so the core DB is created with sane defaults.
-  if (localStorage.getItem('sarvinbox-settings') == null && dbValues['sarvinbox-settings'] == null) {
+  // both, so the core DB is created with sane defaults. An existing profile gets
+  // the one default that changed since written down as it was.
+  const stored = localStorage.getItem('sarvinbox-settings');
+  const seed = stored == null
+    ? (dbValues['sarvinbox-settings'] == null
+      ? { ...defaultSettings, ...(isUsedProfile(dbValues) ? { categoryLabels: categoryLabelsOfOlderVersion(null) } : {}) }
+      : null)
+    : keepMirrorChoice(stored);
+  if (seed) {
     try {
-      const raw = JSON.stringify(defaultSettings);
+      const raw = JSON.stringify(seed);
       nativeSet('sarvinbox-settings', raw);
       warnIfNotStored('A setting', api.set('sarvinbox-settings', raw));
     } catch { /* ignore */ }

@@ -2,7 +2,10 @@ import { describe, it, expect } from 'vitest';
 
 import type { FilterAction, FilterCondition, FilterRule } from '../../../src/types/filters';
 import type { EmailRecord } from '../../../src/types/models';
-import { collectFilterActions, computeFilterActionResult, emailMatchesRule, filterSkipsAI } from '../../../src/utils/filters';
+import { conversationFoldersOf } from '../../../src/utils/conversation-membership';
+import {
+  collectFilterActions, computeFilterActionResult, emailMatchesRule, filtersActOn, filterSkipsAI, rulesWithoutText, storedEmailMatches,
+} from '../../../src/utils/filters';
 
 // Filter rules run on EVERY ingested message and can mark read / move / delete.
 // A false positive silently files away real mail, so each operator, the AND/OR
@@ -389,6 +392,75 @@ describe('computeFilterActionResult', () => {
   it('returns the email untouched for an empty action list', () => {
     expect(computeFilterActionResult(inboxEmail(), [], folders))
       .toEqual({ tags: '|INBOX|', folderId: 'f-inbox', changed: false });
+  });
+});
+
+describe('which mail filters act on', () => {
+  const gmail = [
+    { path: 'INBOX', specialUse: '\\Inbox' }, { path: '[Gmail]/All Mail', specialUse: '\\All' }, { path: '[Gmail]/Sent Mail', specialUse: '\\Sent' },
+    { path: '[Gmail]/Drafts', specialUse: '\\Drafts' }, { path: '[Gmail]/Trash', specialUse: '\\Trash' }, { path: '[Gmail]/Spam', specialUse: '\\Junk' },
+    { path: 'Work', specialUse: null }, { path: 'Outbox', specialUse: null }, { path: 'Gesendet', specialUse: '\\Sent' },
+  ];
+  const members = conversationFoldersOf(gmail);
+  const acts = (path: string, tags: string | null = `|${path}|`) => filtersActOn({ tags }, gmail.find((f) => f.path === path), members);
+
+  // Breaks: a rule files the user's sent mail, drafts, deleted mail or spam.
+  it('is received mail, by the folder it is in', () => {
+    expect(gmail.filter((f) => acts(f.path)).map((f) => f.path)).toEqual(['INBOX', '[Gmail]/All Mail', 'Work']);
+    expect(acts('INBOX', null)).toBe(true);
+    // A folder this account no longer lists: nobody knows what the mail is.
+    expect(acts('Gone')).toBe(false);
+  });
+
+  // Breaks: Gmail delivers sent mail through All Mail, and a rule takes it from there.
+  it('is not a sent copy or a draft that is told by its tag, but is mail sent to oneself', () => {
+    expect(acts('[Gmail]/All Mail', '|[Gmail]/All Mail|[Gmail]/Sent Mail|')).toBe(false);
+    expect(acts('Work', '|Work|Gesendet|')).toBe(false);
+    expect(acts('[Gmail]/All Mail', '|[Gmail]/All Mail|[Gmail]/Drafts|')).toBe(false);
+    expect(acts('Work', '|Work|draft|')).toBe(false);
+    expect(acts('[Gmail]/All Mail', '|[Gmail]/All Mail|[Gmail]/Sent Mail|INBOX|')).toBe(true);
+    expect(acts('INBOX', '|INBOX|[Gmail]/Sent Mail|')).toBe(true);
+  });
+});
+
+describe('rules while the text of an email is not there', () => {
+  const from = cond('from', 'contains', 'acme');
+  const noUnsubscribe = cond('body', 'notContains', 'unsubscribe');
+  const names = (rules: FilterRule[]) => rules.map((r) => [r.id, r.conditions.map((c) => c.field)]);
+
+  // Breaks: "Body does not contain X" holds for every email whose text is
+  // missing, so the rule deletes or files mail it should not touch.
+  it('are decided without their Body conditions, or not at all', () => {
+    expect(names(rulesWithoutText([
+      rule({ id: 'plain', conditions: [from] }),
+      rule({ id: 'all', conditions: [from, noUnsubscribe] }),
+      rule({ id: 'any', matchType: 'any', conditions: [noUnsubscribe, from] }),
+      rule({ id: 'any-body-only', matchType: 'any', conditions: [noUnsubscribe] }),
+    ]))).toEqual([['plain', ['from']], ['any', ['from']]]);
+  });
+
+  it('apply in full to stored mail once its text is there', () => {
+    const archive = rule({ conditions: [from, noUnsubscribe], actions: [{ type: 'archive' }] });
+    expect(storedEmailMatches(makeEmail({ cleanBody: '' }), archive)).toBe(false);
+    expect(storedEmailMatches(makeEmail({ cleanBody: 'click to unsubscribe' }), archive)).toBe(false);
+    expect(storedEmailMatches(makeEmail(), archive)).toBe(true);
+    expect(storedEmailMatches(makeEmail({ cleanBody: '' }), { ...archive, matchType: 'any' })).toBe(true);
+  });
+
+  // Breaks: a scan or photo sent without a word counts as "not downloaded" for ever,
+  // and "Body does not contain unsubscribe" never applies to it.
+  it('apply in full to an email that was read and has no text', () => {
+    const archive = rule({ conditions: [from, noUnsubscribe], actions: [{ type: 'archive' }] });
+    expect(storedEmailMatches(makeEmail({ cleanBody: '', bodyEmpty: true }), archive)).toBe(true);
+    expect(storedEmailMatches(makeEmail({ cleanBody: '', bodyEmpty: true }), rule({ conditions: [from, cond('body', 'contains', 'invoice')] }))).toBe(false);
+  });
+
+  // The privacy promise: breaks when "Skip AI checks" with a Body condition stops
+  // working, and the AI reads mail the user kept from it.
+  it('leaves "Skip AI checks" by the text as it was', () => {
+    const rules = [rule({ conditions: [cond('body', 'contains', 'invoice')], actions: [{ type: 'skipAI' }] })];
+    expect(filterSkipsAI(makeEmail(), rules)).toBe(true);
+    expect(filterSkipsAI(makeEmail({ cleanBody: 'hello' }), rules)).toBe(false);
   });
 });
 

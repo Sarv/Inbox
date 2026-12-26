@@ -1,6 +1,6 @@
 import { OutgoingMimeError, getLogLevel, setLogLevel, setLogSink, type OutgoingMimeContext } from '@sarvinbox/core';
 import { PGP_FAILURE_MESSAGE } from '@sarvinbox/core/pgp';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('electron', () => ({ safeStorage: {} }));
 vi.mock('../../../../electron/services/core-db', () => ({
@@ -15,7 +15,9 @@ import type { PgpKeyring } from '../../../../electron/services/pgp-keyring';
 import {
   attachAutocrypt,
   autocryptSink,
+  gatherKeyChanges,
   getPgpKeyring,
+  KEYS_CHANGED_DELAY_MS,
   readPgpPrefsFromSettings,
   sendTransformFor,
 } from '../../../../electron/services/pgp-service';
@@ -96,8 +98,29 @@ describe('sendTransformFor', () => {
   });
 });
 
+describe('gatherKeyChanges', () => {
+  afterEach(() => vi.useRealTimers());
+
+  // Breaks: a first sync that teaches hundreds of keys makes every open composer
+  // look its recipients up hundreds of times; or a change after the first is lost.
+  it('announces a burst once, and the next change again', () => {
+    vi.useFakeTimers();
+    const announce = vi.fn();
+    const changed = gatherKeyChanges(announce);
+    for (let i = 0; i < 500; i++) changed();
+    expect(announce).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(KEYS_CHANGED_DELAY_MS);
+    expect(announce).toHaveBeenCalledTimes(1);
+    vi.advanceTimersByTime(60_000);
+    expect(announce).toHaveBeenCalledTimes(1);
+    changed();
+    vi.advanceTimersByTime(KEYS_CHANGED_DELAY_MS);
+    expect(announce).toHaveBeenCalledTimes(2);
+  });
+});
+
 describe('autocryptSink', () => {
-  const sighting = { fromAddress: 'bob@example.org', header: 'addr=bob@example.org; keydata=AA', sentAt: '2026-01-01T00:00:00.000Z' };
+  const sighting = { fromAddress: 'bob@example.org', header: 'addr=bob@example.org; keydata=AA', sentAt: '2026-01-01T00:00:00.000Z', vouched: true };
 
   // Breaks: a sender's Autocrypt header never reached the keyring.
   it('hands each sighting to the keyring', async () => {

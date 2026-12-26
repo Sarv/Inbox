@@ -76,6 +76,15 @@ const api = {
   setSignByDefault: vi.fn(),
   importContactKeys: vi.fn(),
   deleteContactKey: vi.fn(),
+  confirmContactKey: vi.fn(),
+  onKeysChanged: vi.fn(),
+};
+/** What main sends when a key came, changed or went. */
+const keyListeners = new Set<() => void>();
+const keysChanged = async () => {
+  await act(async () => { for (const listener of keyListeners) listener(); });
+  await settle();
+  await settle();
 };
 const storageStatus = vi.fn();
 const protectedStorage: SecureStorageStatus = {
@@ -108,10 +117,19 @@ const submit = async (form: Element | null | undefined) => {
   await settle();
 };
 const formOf = (element: Element | null) => element?.closest('form');
+/** A new passphrase as the user gives it: the same in both fields. */
+const chooseNew = (view: Mounted, label: string, passphrase: string, repeated = passphrase) => {
+  typeInto(view.byLabel(label), passphrase);
+  typeInto(view.byLabel('Repeat the passphrase'), repeated);
+};
+const NEW = 'a long passphrase';
+/** The heading of the section something is shown in. */
+const sectionOf = (element: Element | null) => element?.closest('.pb-6')?.querySelector('h3')?.textContent;
 
 beforeEach(() => {
   Object.values(api).forEach((fn) => fn.mockReset());
   updateSetting.mockReset();
+  api.onKeysChanged.mockImplementation((listener: () => void) => { keyListeners.add(listener); return () => keyListeners.delete(listener); });
   api.status.mockResolvedValue(ok({ keychainAvailable: true }));
   api.listOwnKeys.mockResolvedValue(ok([ownKey()]));
   api.listContactKeys.mockResolvedValue(ok([contactKey]));
@@ -154,7 +172,7 @@ describe('EncryptionTab', () => {
     api.listContactKeys.mockResolvedValue(ok([]));
     const view = await mount();
     expect(view.container.textContent).toContain('You have no OpenPGP key yet');
-    expect(view.container.textContent).toContain('OS-backed key storage is currently unavailable');
+    expect(view.container.textContent).toContain('This computer cannot protect saved keys just now, so a new key needs a passphrase of its own');
     expect(view.container.textContent).toContain('No keys yet');
   });
 
@@ -165,7 +183,7 @@ describe('EncryptionTab', () => {
     const own = view.find(`[data-own-key="${FP}"]`)?.textContent ?? '';
     expect(own).toContain('Some saved OpenPGP key data is unprotected');
     expect(own).not.toContain('Protected by your system keychain');
-    expect(view.container.textContent).toContain('New keys require their own passphrase');
+    expect(view.container.textContent).toContain('a new key needs a passphrase of its own');
   });
 
   it('keeps saved encrypted OpenPGP keys protected while Mac Keychain access is unavailable', async () => {
@@ -175,7 +193,7 @@ describe('EncryptionTab', () => {
     const own = view.find(`[data-own-key="${FP}"]`)?.textContent ?? '';
     expect(own).toContain('Saved with encryption');
     expect(own).not.toMatch(/unprotected|no keychain|Not protected/);
-    expect(view.container.textContent).toContain('New keys require their own passphrase');
+    expect(view.container.textContent).toContain('a new key needs a passphrase of its own');
   });
 
   it('does not guess saved OpenPGP protection when the storage metadata check fails', async () => {
@@ -226,12 +244,41 @@ describe('EncryptionTab', () => {
     expect(create.disabled).toBe(true);
     await submit(formOf(create));
     expect(api.generateKey).not.toHaveBeenCalled();
-    typeInto(view.byLabel('Passphrase for the new key'), 'secret');
+    chooseNew(view, 'Passphrase for the new key', NEW);
     await submit(formOf(create));
-    expect(api.generateKey).toHaveBeenCalledWith({ name: '', email: 'me@work.example', passphrase: 'secret' });
+    expect(api.generateKey).toHaveBeenCalledWith({ name: '', email: 'me@work.example', passphrase: NEW });
     expect(view.find('[role="alert"]')?.textContent).toBe('Too weak');
     // A failed create keeps what was typed.
-    expect((view.byLabel('Passphrase for the new key') as HTMLInputElement).value).toBe('secret');
+    expect((view.byLabel('Passphrase for the new key') as HTMLInputElement).value).toBe(NEW);
+  });
+
+  // Breaks: a slip in the only passphrase field makes the key useless after the next start,
+  // and with it every mail encrypted to it; or one character is taken for a passphrase.
+  it('asks twice for the passphrase of a new key, and for a long enough one', async () => {
+    api.status.mockResolvedValue(ok({ keychainAvailable: false }));
+    api.generateKey.mockResolvedValue(ok(ownKey()));
+    const view = await mount();
+    const create = buttonNamed(view, 'Create key') as HTMLButtonElement;
+    const rule = () => view.find('[data-passphrase-rule]')?.textContent;
+    for (const [first, second, said] of [
+      ['a', 'a', 'Use at least 12 characters.'],
+      [NEW, '', 'The two passphrases are not the same.'],
+      [NEW, 'a long passphrasw', 'The two passphrases are not the same.'],
+    ] as const) {
+      chooseNew(view, 'Passphrase for the new key', first, second);
+      expect(rule()).toContain(said);
+      expect(create.disabled).toBe(true);
+      await submit(formOf(create));
+    }
+    expect(api.generateKey).not.toHaveBeenCalled();
+
+    chooseNew(view, 'Passphrase for the new key', NEW);
+    expect(create.disabled).toBe(false);
+    await submit(formOf(create));
+    expect(api.generateKey).toHaveBeenCalledTimes(1);
+    // Neither field keeps it once the key is there.
+    expect((view.byLabel('Passphrase for the new key') as HTMLInputElement).value).toBe('');
+    expect((view.byLabel('Repeat the passphrase') as HTMLInputElement).value).toBe('');
   });
 
   // Breaks: a user with no account is offered an empty address list.
@@ -303,9 +350,9 @@ describe('EncryptionTab', () => {
     await submit(formOf(buttonNamed(view, 'Create key')));
     expect(view.find('[role="alert"]')?.textContent).toBe(PGP_FAILURE_MESSAGE);
     expect((buttonNamed(view, 'Create key') as HTMLButtonElement).disabled).toBe(true);
-    typeInto(view.byLabel('Passphrase for the new key'), 'secret');
+    chooseNew(view, 'Passphrase for the new key', NEW);
     await submit(formOf(buttonNamed(view, 'Create key')));
-    expect(api.generateKey).toHaveBeenLastCalledWith({ name: '', email: 'me@work.example', passphrase: 'secret' });
+    expect(api.generateKey).toHaveBeenLastCalledWith({ name: '', email: 'me@work.example', passphrase: NEW });
   });
 
   // Breaks: a key file cannot be picked, or an unreadable file fails silently.
@@ -320,11 +367,37 @@ describe('EncryptionTab', () => {
     await pick({ text: async () => 'ARMORED' });
     expect((view.byLabel('Paste your private key') as HTMLTextAreaElement).value).toBe('ARMORED');
     await pick({ text: async () => Promise.reject(new Error('cannot read')) });
-    expect(view.container.textContent).toContain('cannot read');
+    // Changed deliberately: the error's own text ('cannot read') used to be shown.
+    expect(view.container.textContent).toContain('This file could not be read. Choose it again, or paste the key.');
+    expect(view.container.textContent).not.toContain('cannot read');
     // Cancelling the picker clears the error and leaves the box alone.
     Object.defineProperty(input, 'files', { value: [], configurable: true });
     await act(async () => input.dispatchEvent(new Event('change', { bubbles: true })));
-    expect(view.container.textContent).not.toContain('cannot read');
+    expect(view.container.textContent).not.toContain('This file could not be read');
+  });
+
+  // Breaks: a bare "Choose file" control stays beside the box, or the same file cannot be
+  // chosen again after it failed (a browser says nothing about an unchanged choice).
+  it('has one clear button for the file, inside the form for people who have a key', async () => {
+    const view = await mount();
+    const input = view.byLabel('Choose a file with your private key') as HTMLInputElement;
+    expect(input.className).toBe('sr-only');
+    expect(input.closest('label')?.textContent).toBe('Choose a file…');
+    const box = input.closest('details')!;
+    expect(box.open).toBe(false);
+    expect(box.querySelector('summary')?.textContent).toBe('I already have a key from another program');
+    expect(view.byLabel('Choose a file with a public key')?.closest('details')?.querySelector('summary')?.textContent).toBe('Someone gave me their key');
+    let cleared = false;
+    Object.defineProperty(input, 'files', { value: [{ text: async () => 'KEY' }], configurable: true });
+    Object.defineProperty(input, 'value', { get: () => '', set: (next: string) => { cleared = next === ''; }, configurable: true });
+    await act(async () => input.dispatchEvent(new Event('change', { bubbles: true })));
+    expect(cleared).toBe(true);
+  });
+
+  // Breaks: people who will never use encryption think that they must set it up.
+  it('says first that most people do not need the page', async () => {
+    const view = await mount();
+    expect(view.container.textContent).toMatch(/^Most people do not need this page\. Here you can lock a message/);
   });
 
   // Breaks: a pasted public key is not imported, or an empty box sends an empty import.
@@ -375,10 +448,15 @@ describe('EncryptionTab', () => {
     await click(buttonNamed(view, 'Back up secret key'));
     const field = view.byLabel('Passphrase for the backup file');
     await submit(formOf(field));
-    expect(api.exportOwnKey).not.toHaveBeenCalled();
-    typeInto(field, 'backup-pw');
+    // Breaks: a slip here, and the backup cannot be opened on the day it is needed.
+    chooseNew(view, 'Passphrase for the backup file', NEW, 'a long passphrasw');
     await submit(formOf(field));
-    expect(api.exportOwnKey).toHaveBeenCalledWith(FP, 'backup-pw');
+    chooseNew(view, 'Passphrase for the backup file', 'backup-pw');
+    await submit(formOf(field));
+    expect(api.exportOwnKey).not.toHaveBeenCalled();
+    chooseNew(view, 'Passphrase for the backup file', NEW);
+    await submit(formOf(field));
+    expect(api.exportOwnKey).toHaveBeenCalledWith(FP, NEW);
     expect(view.find('[role="status"]')?.textContent).toBe('Backup saved to /keys/me.asc');
   });
 
@@ -391,19 +469,21 @@ describe('EncryptionTab', () => {
     api.unlock.mockResolvedValue(ok(undefined));
     const view = await mount();
     await click(buttonNamed(view, 'Back up secret key'));
-    typeInto(view.byLabel('Passphrase for the backup file'), 'backup-pw');
+    chooseNew(view, 'Passphrase for the backup file', NEW);
     await submit(formOf(view.byLabel('Passphrase for the backup file')));
     expect(view.find('[role="alert"]')?.textContent).toBe(PGP_FAILURE_MESSAGE);
     expect(view.byLabel('Passphrase for the backup file')).toBeNull();
     const unlockField = view.byLabel('Passphrase of this key') as HTMLInputElement;
     expect(unlockField.value).toBe('');
+    // An existing passphrase is entered, not chosen: once, whatever its length.
+    expect(view.byLabel('Repeat the passphrase')).toBeNull();
     expect(view.container.textContent).toContain(UNLOCK_HINT);
 
     typeInto(unlockField, 'key-pw');
     await submit(formOf(unlockField));
     expect(api.unlock).toHaveBeenCalledWith(FP, 'key-pw');
     await click(buttonNamed(view, 'Back up secret key'));
-    typeInto(view.byLabel('Passphrase for the backup file'), 'backup-pw');
+    chooseNew(view, 'Passphrase for the backup file', NEW);
     await submit(formOf(view.byLabel('Passphrase for the backup file')));
     expect(view.find('[role="status"]')?.textContent).toBe('Backup saved to /keys/me.asc');
   });
@@ -413,7 +493,7 @@ describe('EncryptionTab', () => {
     api.exportOwnKey.mockResolvedValue(pgpFail());
     const view = await mount();
     await click(buttonNamed(view, 'Back up secret key'));
-    typeInto(view.byLabel('Passphrase for the backup file'), 'backup-pw');
+    chooseNew(view, 'Passphrase for the backup file', NEW);
     await submit(formOf(view.byLabel('Passphrase for the backup file')));
     expect(view.find('[role="alert"]')?.textContent).toBe(PGP_FAILURE_MESSAGE);
     expect(view.byLabel('Passphrase for the backup file')).not.toBeNull();
@@ -470,6 +550,49 @@ describe('EncryptionTab', () => {
     expect((remove() as HTMLButtonElement).disabled).toBe(false);
   });
 
+  // Breaks (LT-135): the page says "No keys yet" for as long as it is open, although a mail has
+  // brought one; or a list that cannot be read again wipes the keys on screen.
+  it('shows a key that arrives while the page is open', async () => {
+    api.listContactKeys.mockResolvedValue(ok([]));
+    const view = await mount();
+    expect(view.container.textContent).toContain('No keys yet');
+    api.listContactKeys.mockResolvedValue(ok([contactKey]));
+    await keysChanged();
+    expect(view.find('[data-contact-key]')?.textContent).toContain('gee@example.org');
+
+    for (const broken of [() => Promise.resolve(pgpFail()), () => Promise.reject(new Error('gone'))]) {
+      api.listOwnKeys.mockImplementation(broken);
+      api.listContactKeys.mockImplementation(broken);
+      await keysChanged();
+      expect(view.find('[data-contact-key]')).not.toBeNull();
+      expect(view.find('[data-own-key]')).not.toBeNull();
+      expect(view.find('[role="alert"]')?.textContent).toBe(PGP_FAILURE_MESSAGE);
+    }
+    view.unmount();
+    expect(keyListeners.size).toBe(0);
+  });
+
+  // Breaks (LT-006): a key that came with a mail nobody vouched for looks like any other, cannot be
+  // confirmed, or is confirmed without the question.
+  it('confirms an unproven key after the user compared it, and offers that for no other', async () => {
+    api.confirmContactKey.mockResolvedValue(ok(true));
+    const view = await mount();
+    expect(buttonNamed(view, 'Confirm…')).toBeNull();
+    view.unmount();
+    api.listContactKeys.mockResolvedValue(ok([{ ...contactKey, source: 'autocrypt' }]));
+    mounted = await mount();
+    expect(mounted.find('[data-contact-key]')?.textContent).toContain('not confirmed');
+    const inDialog = (text: string) => [...(mounted!.find('[role="dialog"]')?.querySelectorAll('button') ?? [])].find((button) => button.textContent === text) ?? null;
+    await click(buttonNamed(mounted, 'Confirm…'));
+    expect(mounted.find('[role="dialog"]')?.textContent).toContain(Array(10).fill('BBBB').join(' '));
+    await click(inDialog('Cancel'));
+    expect(api.confirmContactKey).not.toHaveBeenCalled();
+    await click(buttonNamed(mounted, 'Confirm…'));
+    await click(inDialog('It is the same'));
+    expect(api.confirmContactKey).toHaveBeenCalledWith('gee@example.org', 'B'.repeat(40));
+    expect(mounted.find('[role="status"]')?.textContent).toBe('Key confirmed');
+  });
+
   // Breaks: the privacy switches do not save — keyserver lookups stay on, or auto-encrypt cannot be turned off.
   it('saves the key-discovery switches through settings', async () => {
     const view = await mount();
@@ -484,5 +607,64 @@ describe('EncryptionTab', () => {
       ['pgpAutoEncrypt', false],
       ['pgpWkdLookup', false],
     ]);
+  });
+
+  // Breaks: Import, Remove, Unlock … seem to do nothing: what came of it stood at the top of
+  // the page, far above the button.
+  it('says what came of an action where it was started', async () => {
+    const view = await mount();
+    const said = () => view.find('[role="status"]') ?? view.find('[role="alert"]');
+
+    api.importContactKeys.mockResolvedValueOnce(pgpFail()).mockResolvedValueOnce(ok([contactKey]));
+    typeInto(view.byLabel('Paste a public key'), 'PUBLIC');
+    for (const text of [PGP_FAILURE_MESSAGE, 'Imported a key for gee@example.org']) {
+      await submit(formOf(view.byLabel('Paste a public key')));
+      expect(said()?.textContent).toBe(text);
+      expect(sectionOf(said())).toBe("Other people's keys");
+      // Right after the form, not above a long list of people's keys.
+      expect(formOf(view.byLabel('Paste a public key'))?.closest('details')?.nextElementSibling).toBe(said());
+    }
+
+    api.importOwnKey.mockResolvedValue(pgpFail());
+    typeInto(view.byLabel('Paste your private key'), 'PRIVATE');
+    await submit(formOf(view.byLabel('Paste your private key')));
+    expect(sectionOf(said())).toBe('Import your key');
+
+    api.generateKey.mockResolvedValue(ok(ownKey()));
+    await submit(formOf(buttonNamed(view, 'Create key')));
+    expect(sectionOf(said())).toBe('Create a key');
+
+    api.exportPublicKey.mockResolvedValue(ok({ saved: true, filePath: '/keys/pub.asc' }));
+    await click(buttonNamed(view, 'Export public key'));
+    expect(said()?.closest('[data-own-key]')?.getAttribute('data-own-key')).toBe(FP);
+
+    // One message at a time: the newest.
+    expect(view.all('[role="status"], [role="alert"]')).toHaveLength(1);
+  });
+
+  // Breaks: a deleted key takes the word that it is deleted with it; a failed removal is said
+  // somewhere else than at the key that is still there.
+  it('says that a key is gone in its section, and that it is not at the key', async () => {
+    const view = await mount();
+    const said = () => view.find('[role="status"]') ?? view.find('[role="alert"]');
+
+    api.deleteContactKey.mockResolvedValueOnce(pgpFail()).mockResolvedValueOnce(ok(true));
+    const remove = async () => {
+      await click(view.find('[data-contact-key] button'));
+      await click(buttonNamed(view, 'Remove')); // the question's own button comes first
+    };
+    await remove();
+    expect(said()?.closest('[data-contact-key]')).not.toBeNull();
+    api.listContactKeys.mockResolvedValue(ok([]));
+    await remove();
+    expect(said()?.textContent).toBe('Key removed');
+    expect(sectionOf(said())).toBe("Other people's keys");
+
+    api.deleteOwnKey.mockResolvedValue(ok(true));
+    api.listOwnKeys.mockResolvedValue(ok([]));
+    await click(buttonNamed(view, 'Delete'));
+    await click(buttonNamed(view, 'Delete key'));
+    expect(said()?.textContent).toBe('Key deleted');
+    expect(sectionOf(said())).toBe('Your keys');
   });
 });

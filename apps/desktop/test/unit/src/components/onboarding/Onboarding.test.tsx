@@ -85,6 +85,23 @@ describe('provider-first onboarding orchestration', () => {
     expect(aiProps.active).toBe(true);
   });
 
+  // Breaks: "Set up AI later" puts a tick on AI and Model, as if they were set up.
+  it('marks a skipped step as skipped, never as done', async () => {
+    const steps = () => [...document.querySelectorAll('ol li')].map((step) => `${step.querySelector('.lucide-check') ? 'tick' : step.querySelector('.lucide-minus') ? 'dash' : 'number'} ${step.lastElementChild?.textContent}`);
+    render(<Onboarding onComplete={vi.fn()} />);
+    await callback(() => emailProps.onConnected(email));
+    expect(steps()).toEqual(['tick Email', 'tick Connect', 'number AI', 'number Model', 'number Antivirus', 'number Ready']);
+    click('Skip AI');
+    expect(steps().slice(2, 5)).toEqual(['dash AIskipped', 'dash Modelskipped', 'number Antivirus']);
+    click('Skip antivirus');
+    expect(steps()[4]).toBe('dash Antivirusskipped');
+    // Gone back to one: it is the step being done now, not a skipped one.
+    click('Edit antivirus');
+    expect(steps()[4]).toBe('number Antivirus');
+    await callback(() => avProps.onComplete({ enabled: true, providerName: 'Sarv Antivirus' }));
+    expect(steps()[4]).toBe('tick Antivirus');
+  });
+
   it('only enables the tested model when setup finishes', async () => {
     render(<Onboarding onComplete={vi.fn()} />);
     await callback(() => emailProps.onConnected(email));

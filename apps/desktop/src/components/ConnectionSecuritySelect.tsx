@@ -4,7 +4,7 @@ import {
   type ConnectionSecurity,
 } from '@sarvinbox/core/connection-security';
 
-import { defaultPort } from '../config/email-providers';
+import { defaultPort, portForSecurity } from '../config/email-providers';
 
 /**
  * Whether the form may offer None for the server the user typed: only a server
@@ -48,6 +48,7 @@ export function RemotePlaintextHint({ host, security }: { host: string; security
 export function ConnectionSecuritySelect({
   server,
   host,
+  port,
   value,
   onChange,
   className,
@@ -56,9 +57,11 @@ export function ConnectionSecuritySelect({
   server: 'imap' | 'smtp';
   /** The server address as typed in the form: decides whether None may be chosen. */
   host: string;
+  /** The port as typed in the form: kept when it is the user's own (portForSecurity). */
+  port: string;
   value: ConnectionSecurity;
-  /** Called with the new security and its default port for this server. */
-  onChange: (security: ConnectionSecurity, port: number) => void;
+  /** Called with the new security and the port to show with it. */
+  onChange: (security: ConnectionSecurity, port: string) => void;
   className?: string;
   disabled?: boolean;
 }) {
@@ -73,7 +76,7 @@ export function ConnectionSecuritySelect({
         disabled={disabled}
         onChange={(event) => {
           const security = event.target.value as ConnectionSecurity;
-          onChange(security, defaultPort(server, security));
+          onChange(security, portForSecurity(server, port, value, security));
         }}
         className={className}
       >

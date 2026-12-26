@@ -278,6 +278,8 @@ describe('messageDomains', () => {
     expect(messageDomains({ fromAddress: 'a@Brand.Example', replyTo: 'b@reply.example' })).toEqual(['brand.example', 'reply.example']);
     expect(messageDomains({ fromAddress: 'a@brand.example', replyTo: 'c@BRAND.example' })).toEqual(['brand.example']);
     expect(messageDomains({ fromAddress: 'nope', replyTo: null })).toEqual([]);
+    // Every Reply-To counts, or a listed one hides behind a clean first one.
+    expect(messageDomains({ fromAddress: 'a@brand.example', replyTo: 'b@one.example, c@Two.example' })).toEqual(['brand.example', 'one.example', 'two.example']);
   });
 });
 

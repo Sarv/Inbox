@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { fieldSizesForLog, hostForLog, setFieldNamesForLog, toOneLine, urlSchemeForLog, valueShapeForLog } from '../../../src/utils/log-text';
+import { fieldSizesForLog, hostForLog, messageIdForLog, setFieldNamesForLog, toOneLine, urlSchemeForLog, valueShapeForLog } from '../../../src/utils/log-text';
 
 // Shared by app.log's renderer-forwarded records and main's Sarv catalog
 // failure lines (server text). Breaks: a crafted or hostile string forges a
@@ -149,6 +149,21 @@ describe('fieldSizesForLog', () => {
 // Breaks: a server name the window sent (a compromised window, or a saved
 // setting) starts a fake line in app.log — e.g. a host ending in
 // "\n[ERROR] [main] …" — or floods it with a megabyte "host".
+// Breaks: a log line about sent mail or a draft names the domain of the mailbox it came from.
+describe('messageIdForLog', () => {
+  it('keeps the unique part and leaves the domain out', () => {
+    expect(messageIdForLog('<draft-1a2b.3@acme.example>')).toBe('draft-1a2b.3');
+    expect(messageIdForLog('draft-1a2b.3@acme.example')).toBe('draft-1a2b.3'); // as a stored row's id
+    expect(messageIdForLog('<a@b@acme.example>')).toBe('a');
+    expect(messageIdForLog('thread-0f1e')).toBe('thread-0f1e');
+  });
+  it('is one short line, and says when there is none', () => {
+    expect(messageIdForLog(`<x\n[ERROR] forged${'y'.repeat(200)}@z>`)).toMatch(/^x\\n\[ERROR\] forgedy+$/);
+    expect(messageIdForLog(`<${'y'.repeat(200)}@z>`)).toHaveLength(64);
+    for (const none of [undefined, null, '', 42]) expect(messageIdForLog(none)).toBe('none');
+  });
+});
+
 describe('hostForLog', () => {
   it('keeps a real server name as it is', () => {
     expect(hostForLog('imap.example.org')).toBe('imap.example.org');

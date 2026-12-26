@@ -48,6 +48,7 @@ vi.mock('../../../../electron/services/account-target', () => ({ resolveNamedOrA
 
 import { registerDraftHandlers, deleteDraftsForThread } from '../../../../electron/ipc/draft-handlers';
 import { resolveNamedOrActiveAccountTarget } from '../../../../electron/services/account-target';
+import { agentWrote } from '../../../helpers/agent-drafts';
 
 /** A storage whose raw handle answers the draft queries, and which records the
  *  read-model catch-up the badge depends on. */
@@ -61,6 +62,8 @@ function makeStorage(rows: Array<{ message_id: string; uid: number }>) {
         run: () => ({ changes: rows.length }),
       }),
     },
+    // The AI's own drafts: a conversation-wide delete takes no others.
+    ...agentWrote(...rows.map((row) => row.message_id)),
     getFolders: async () => [{ id: 'f1', name: 'Drafts', path: 'Drafts', type: 'drafts' }],
   };
 }
@@ -68,7 +71,7 @@ function makeStorage(rows: Array<{ message_id: string; uid: number }>) {
 const onlineEngine = (client: unknown) => ({
   isConnected: () => true,
   deleteEmail: vi.fn(async () => ({ success: true })),
-  getClient: () => client,
+  onSpareConnection: (work: any) => work(client),
 });
 
 describe('discarding a draft refreshes the folder badge', () => {
@@ -108,7 +111,7 @@ describe('discarding a draft refreshes the folder badge', () => {
       syncEngine: {
         isConnected: () => true,
         deleteEmail: vi.fn(async () => ({ success: true })),
-        getClient: () => ({
+        onSpareConnection: (work: any) => work({
           selectFolder: async () => { throw new Error('connection closed'); },
         }),
       },

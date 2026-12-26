@@ -31,6 +31,14 @@ afterEach(() => {
   document.body.innerHTML = '';
 });
 
+describe('where the notices are', () => {
+  // THE regression (5-29): new mail arrives, and a click meant for the open mail's menu opens another mail.
+  it('leaves the toolbar of an open mail (56 px) free', () => {
+    act(() => onNotice!({ id: 'mail-1', title: 'Ann', body: 'Lunch', emailId: 'm1' }));
+    expect(mounted.find('.fixed')!.classList.contains('top-16')).toBe(true);
+  });
+});
+
 describe('in-app calendar reminder targets', () => {
   it('opens the exact recurring occurrence and dismisses its toast without invoking mail navigation', () => {
     const events: unknown[] = [];

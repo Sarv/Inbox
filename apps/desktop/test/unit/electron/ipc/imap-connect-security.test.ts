@@ -53,6 +53,7 @@ const h = vi.hoisted(() => {
       onReconnecting: on('reconnecting'),
       onReconnectFailed: on('reconnect-failed'),
       onAuthError: on('auth-error'),
+      on: vi.fn(),
       onSecurityError: on('security-error'),
     },
   };
@@ -75,11 +76,18 @@ vi.mock('@sarvinbox/core', async () => ({
   ...(await import('../../../../../../packages/core/src/utils/tls')),
   withTimeout: (p: Promise<unknown>) => p,
   accountIdFor: (user: string, host?: string) => (host ? `acct-${user}--${host}` : `acct-${user}`),
-  ImapFlowClient: class {},
+  // The try-out connection changed settings get first (and the credential probe): the server takes them.
+  ImapFlowClient: class {
+    setShuttingDown() { /* no-op */ }
+    on() { /* no-op */ }
+    connect = async () => {};
+    disconnect = async () => {};
+  },
   isAuthError: () => false,
   isQuotaError: () => false,
   // The real rule (pure): which failures were refused before any credential was sent.
   isSecurityRefusalError: (await import('../../../../../../packages/core/src/imap/imap-errors')).isSecurityRefusalError,
+  isConnectTimeoutError: (await import('../../../../../../packages/core/src/imap/imap-errors')).isConnectTimeoutError,
   isStartTlsUnavailableError: (e: { code?: string } | undefined) => e?.code === 'STARTTLS_UNAVAILABLE',
   STARTTLS_UNAVAILABLE: 'STARTTLS_UNAVAILABLE',
   isTerminalOAuthError: () => false,
@@ -92,7 +100,7 @@ vi.mock('@sarvinbox/core', async () => ({
 vi.mock('../../../../electron/services/core-db', async () => await import('../../../../electron/services/__testing__/fake-core-db'));
 vi.mock('../../../../electron/services/accounts-registry', () => ({ readRegistryAccounts: () => h.registry }));
 vi.mock('../../../../electron/services/quota-backoff', () => ({
-  createQuotaBackoff: () => ({ remainingMs: () => h.quotaRemainingMs, park: vi.fn(), clear: vi.fn(), parkOnError: () => h.parked }),
+  createQuotaBackoff: () => ({ remainingMs: () => h.quotaRemainingMs, forgetTimeout: vi.fn(), networkChanged: vi.fn(), park: vi.fn(), clear: vi.fn(), parkOnError: () => h.parked }),
 }));
 vi.mock('../../../../electron/shared', () => ({
   getStorage: () => null,
@@ -101,8 +109,8 @@ vi.mock('../../../../electron/shared', () => ({
   getSyncEngine: () => (h.noActiveEngine ? null : h.active ?? h.engine),
   getSyncEngineFor: () => h.engine,
   requireSyncEngine: () => h.engine,
-  getMainWindow: () => ({ isDestroyed: () => false, webContents: { send: (channel: string, payload?: unknown, code?: unknown) => h.sent.push(code === undefined ? [channel, payload] : [channel, payload, code]) } }),
-  sendToWindow: vi.fn(),
+  getMainWindow: () => null,
+  sendToWindow: (channel: string, payload?: unknown, code?: unknown) => { h.sent.push(code === undefined ? [channel, payload] : [channel, payload, code]); return true; },
   getCurrentAccountId: () => h.current,
   setCurrentAccount: vi.fn(),
   getIsQuitting: () => false,
@@ -115,7 +123,7 @@ vi.mock('../../../../electron/services/accounts-runtime', () => ({
 }));
 vi.mock('../../../../electron/services/oauth-service', () => ({ getValidAccessToken: vi.fn(), attachImapBearer: (c: unknown) => c }));
 vi.mock('../../../../electron/services/body-prefetch-scheduler', () => ({ kickBodyPrefetchScheduler: vi.fn() }));
-vi.mock('../../../../electron/services/backfill-scheduler', () => ({ kickBackfillScheduler: vi.fn() }));
+vi.mock('../../../../electron/services/backfill-scheduler', () => ({ kickBackfillScheduler: vi.fn(), wakeBackfillIfBehind: vi.fn(async () => {}) }));
 vi.mock('../../../../electron/services/connection-health', () => ({ markConnectionUnstable: vi.fn() }));
 vi.mock('../../../../electron/services/imap-account-store', () => ({
   saveImapAccount: h.saveImapAccount, loadImapAccount: vi.fn(), clearImapAccount: h.clearImapAccount,
@@ -153,7 +161,7 @@ afterEach(() => { logs.stop(); });
 beforeEach(() => {
   h.handlers.clear();
   // Not h.listeners: sync-handlers bridges each engine's events ONCE per
-  // process (disconnectBridged), so they stay registered across tests.
+  // process (connectionBridged), so they stay registered across tests.
   h.sent.length = 0;
   h.quotaRemainingMs = 0;
   h.parked = { reason: null };

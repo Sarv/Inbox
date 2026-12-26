@@ -14,6 +14,8 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { captureLogs, type CapturedLogs } from '../../../../../../packages/core/src/test-support/log-capture';
 import { UserFacingError as SourceUserFacingError } from '../../../../../../packages/core/src/utils/user-facing-error';
 import {
+  ACCOUNT_FORM_MESSAGES,
+  accountFormFailureAnswer,
   FAILURE_MESSAGES,
   IPC_GENERIC_FAILURE_MESSAGE,
   ipcFailure,
@@ -203,4 +205,69 @@ describe('ipcFailure — the answer and its one log line', () => {
 // cause, or stops being a sentence.
 it('the generic sentence is fixed words', () => {
   expect(IPC_GENERIC_FAILURE_MESSAGE).toBe('Sarv Inbox could not complete that request. Please try again.');
+});
+
+describe('accountFormFailureAnswer — a connect with settings the user just typed', () => {
+  const FORM_FALLBACK = 'Could not sign in with these settings.';
+  const answer = (error: unknown, offline = false) => accountFormFailureAnswer(error, FORM_FALLBACK, offline);
+  const failed = (message: string, extra: Record<string, unknown> = {}) => Object.assign(new Error(message), extra);
+
+  // Breaks: a typing mistake in the server name, a wrong port or the wrong
+  // security reads "Check your internet connection" (or the password), and the
+  // user looks for the fault in the wrong place.
+  it.each([
+    ['a name no server has (IMAP)', failed('getaddrinfo ENOTFOUND imap.typo.test', { code: 'CONNECTION_ERROR' }), ACCOUNT_FORM_MESSAGES.nameNotFound, 'NETWORK_UNREACHABLE'],
+    ['a name no server has (SMTP)', failed('getaddrinfo ENOTFOUND smtp.typo.test', { code: 'EDNS' }), ACCOUNT_FORM_MESSAGES.nameNotFound, 'NETWORK_UNREACHABLE'],
+    ['a port nothing answers on (IMAP)', failed('Failed to establish connection in required time', { code: 'CONNECTION_ERROR' }), ACCOUNT_FORM_MESSAGES.noAnswer, 'NETWORK_TIMEOUT'],
+    ['a port nothing answers on (SMTP)', failed('Connection timeout', { code: 'ETIMEDOUT', timeoutType: 'CONNECT_TIMEOUT' }), ACCOUNT_FORM_MESSAGES.noAnswer, 'NETWORK_TIMEOUT'],
+    ['a port that never greets (IMAP)', failed('Failed to receive greeting from server in required time. Maybe should use TLS?', { code: 'CONNECTION_ERROR' }), ACCOUNT_FORM_MESSAGES.noGreeting, 'NETWORK_TIMEOUT'],
+    ['a port that never greets (SMTP)', failed('Greeting never received', { code: 'ETIMEDOUT', timeoutType: 'GREETING_TIMEOUT' }), ACCOUNT_FORM_MESSAGES.noGreeting, 'NETWORK_TIMEOUT'],
+  ])('names the setting to check: %s', (_name, error, message, code) => {
+    expect(answer(error)).toEqual({ success: false, error: message, code });
+  });
+
+  // Breaks: SSL/TLS on a plain port says "Check the server, port and password",
+  // with no word about the security that is wrong.
+  it.each([
+    'write EPROTO 80C2:error:0A00010B:SSL routines:ssl3_get_record:wrong version number:../deps/openssl/openssl/ssl/record/ssl3_record.c:354:',
+    'write EPROTO 429:error:100000f7:SSL routines:OPENSSL_internal:WRONG_VERSION_NUMBER:../../third_party/boringssl/src/ssl/tls_record.cc:127:',
+  ])('says the port has no SSL/TLS, whichever TLS library speaks', (message) => {
+    expect(answer(failed(message, { code: 'ESOCKET' }))).toEqual({ success: false, error: ACCOUNT_FORM_MESSAGES.notTls });
+    expect(answer(failed(message, { code: 'ESOCKET' }), true).error).toBe(ACCOUNT_FORM_MESSAGES.notTls);
+  });
+
+  // Breaks: with the network off a right server name is called wrong.
+  it('blames the connection, not the settings, while the computer is offline', () => {
+    expect(answer(failed('getaddrinfo ENOTFOUND imap.right.test'), true)).toEqual({ success: false, error: FAILURE_MESSAGES.NETWORK_UNREACHABLE, code: 'NETWORK_UNREACHABLE' });
+    expect(answer(failed('Failed to establish connection in required time'), true).error).toBe(FAILURE_MESSAGES.NETWORK_TIMEOUT);
+  });
+
+  // Breaks: a wrong password, a certificate or a refused port is told as a wrong
+  // name; a sign-in that takes long is told as a wrong port.
+  it('leaves every other failure its own sentence and code', () => {
+    expect(answer(failed('Invalid login: ENOTFOUND', { code: 'EAUTH' })).code).toBe('AUTH_REFUSED');
+    expect(answer(failed('connect ECONNREFUSED 127.0.0.1:1'))).toEqual({ success: false, error: FAILURE_MESSAGES.CONNECTION_REFUSED, code: 'CONNECTION_REFUSED' });
+    expect(answer(new TimeoutError('IMAP connect timed out')).error).toBe(FAILURE_MESSAGES.NETWORK_TIMEOUT);
+    expect(answer(failed('Failed to upgrade connection in required time')).error).toBe(FAILURE_MESSAGES.NETWORK_TIMEOUT);
+    expect(answer(failed('getaddrinfo EAI_AGAIN imap.x.test')).error).toBe(FAILURE_MESSAGES.NETWORK_UNREACHABLE);
+    expect(answer(new UserFacingError('Our own words about ENOTFOUND.')).error).toBe('Our own words about ENOTFOUND.');
+    expect(answer('not an error').error).toBe(FORM_FALLBACK);
+  });
+
+  // Breaks: the answer loses what the window acts on (`settingsKept`), or shows
+  // the server's name or reply (CASA 6.2.1).
+  it('keeps the extra fields and never the error text', () => {
+    const planted = accountFormFailureAnswer(failed(`getaddrinfo ENOTFOUND ${SENTINEL}`), FORM_FALLBACK, false, { settingsKept: true });
+    expect(planted).toEqual({ success: false, error: ACCOUNT_FORM_MESSAGES.nameNotFound, code: 'NETWORK_UNREACHABLE', settingsKept: true });
+    expect(JSON.stringify(planted)).not.toContain('sentinel');
+  });
+});
+
+// Breaks: a sending server that accepts the connection and never greets (a
+// firewall, SSL expected) reads as an unknown failure instead of a timeout.
+describe('nodemailer timeouts', () => {
+  it('are recognised by their code when the words do not say so', () => {
+    expect(publicFailure(Object.assign(new Error('Greeting never received'), { code: 'ETIMEDOUT' }), FALLBACK))
+      .toEqual({ message: FAILURE_MESSAGES.NETWORK_TIMEOUT, code: 'NETWORK_TIMEOUT', source: 'classified' });
+  });
 });

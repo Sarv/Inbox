@@ -1,13 +1,29 @@
+import { errorDiagnostic } from '@sarvinbox/core/error-diagnostic';
+import { createLogger } from '@sarvinbox/core/logger';
 import { Loader2, Trash2, Plus, AlertCircle } from 'lucide-react';
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 
+import { useUnsavedText } from '../../hooks/useUnsavedText';
+import { useEmailStore } from '../../store/email-store';
+import { reloadTrustedSenders } from '../../utils/trusted-senders';
 import { useConfirm } from '../ConfirmDialog';
+import { OpenAccountLabel } from '../OpenAccountLabel';
 import { Pagination } from '../Pagination';
 import { Tooltip } from '../Tooltip';
 
 import type { SpammerRecord } from './types';
 
+const log = createLogger('BlockedSendersPanel');
+
 const DEFAULT_PAGE_SIZE = 20;
+
+const BLOCK_FAILED_MESSAGE = 'Could not block the sender. Try again.';
+const LOAD_FAILED_MESSAGE = 'Could not load your blocked senders.';
+const UNBLOCK_FAILED_MESSAGE = 'Could not unblock the sender. Try again.';
+
+const TYPED_HERE = 'Manually added in settings';
+/** Reasons that mean the sender was blocked by name, not by a report of their mail: here, or through the Inbox Agent. */
+const BLOCKED_BY_NAME = new Set([TYPED_HERE, 'Blocked by user']);
 
 /**
  * Blocked-senders manager (backed by the `spammers` table via electronAPI).
@@ -16,6 +32,8 @@ const DEFAULT_PAGE_SIZE = 20;
  */
 export function BlockedSendersPanel() {
   const { confirm, confirmDialog } = useConfirm();
+  // The list belongs to the account that is open, which can change while this is on screen.
+  const accountId = useEmailStore((s) => s.activeAccountId);
   const [spammers, setSpammers] = useState<SpammerRecord[]>([]);
   const [total, setTotal] = useState(0);
   const [loading, setLoading] = useState(false);
@@ -25,33 +43,51 @@ export function BlockedSendersPanel() {
   const [newEmail, setNewEmail] = useState('');
   const [newName, setNewName] = useState('');
   const [adding, setAdding] = useState(false);
+  /** Why the last sender was not blocked (one of your own addresses, a failed write). */
+  const [addError, setAddError] = useState<string | null>(null);
+  /** The list could not be read, or a sender not unblocked. An unread list is not an empty one. */
+  const [listError, setListError] = useState<string | null>(null);
+  const [unread, setUnread] = useState(false);
 
+  /** The newest request. An answer to an older one is another account's list, or another search's. */
+  const request = useRef(0);
   const load = async () => {
+    const mine = ++request.current;
+    const outdated = () => mine !== request.current;
     setLoading(true);
+    setListError(null);
     try {
       const result = await window.electronAPI.spammers.list({
         limit: pageSize,
         offset: (page - 1) * pageSize,
         search: search.trim() || undefined,
       });
+      if (outdated()) return;
       if (result.success && result.data) {
         const list = Array.isArray(result.data.spammers) ? result.data.spammers : [];
         setSpammers(list);
         setTotal(result.data.total ?? list.length);
+        setUnread(false);
+      } else {
+        setUnread(true);
+        setListError(result.error ?? LOAD_FAILED_MESSAGE);
       }
     } catch (error) {
-      console.error('Failed to load blocked senders:', error);
+      log.error('loading the blocked senders failed:', errorDiagnostic(error));
+      if (outdated()) return;
+      setUnread(true);
+      setListError(LOAD_FAILED_MESSAGE);
     } finally {
-      setLoading(false);
+      if (!outdated()) setLoading(false);
     }
   };
 
-  // Refetch whenever the page window, page size, or search changes. `load`
-  // reads the latest state on each run, so [page, pageSize, search] are the
-  // only real triggers.
+  // Refetch whenever the account, page window, page size, or search changes.
+  // `load` reads the latest state on each run, so these are the only real triggers.
   useEffect(() => {
     load();
-  }, [page, pageSize, search]);
+  }, [accountId, page, pageSize, search]);
+  useEffect(() => { setPage(1); }, [accountId]);
 
   // Searching / resizing the page should always start from page 1.
   const onSearchChange = (value: string) => {
@@ -63,23 +99,31 @@ export function BlockedSendersPanel() {
     setPage(1);
   };
 
+  useUnsavedText(!!(newEmail.trim() || newName.trim()));
+
   const handleAdd = async () => {
     if (!newEmail.trim()) return;
     setAdding(true);
+    setAddError(null);
     try {
       const result = await window.electronAPI.spammers.add({
         email: newEmail.trim().toLowerCase(),
         name: newName.trim() || undefined,
-        reason: 'Manually added in settings',
+        reason: TYPED_HERE,
       });
       if (result.success) {
         setNewEmail('');
         setNewName('');
         // Newest sorts first — jump to page 1 to reveal it (reload if already there).
         if (page === 1) load(); else setPage(1);
+        // Blocking also ended any trust in the sender.
+        void reloadTrustedSenders();
+      } else {
+        setAddError(result.error ?? BLOCK_FAILED_MESSAGE);
       }
     } catch (error) {
-      console.error('Failed to block sender:', error);
+      log.error('blocking a sender failed:', errorDiagnostic(error));
+      setAddError(BLOCK_FAILED_MESSAGE);
     } finally {
       setAdding(false);
     }
@@ -92,6 +136,7 @@ export function BlockedSendersPanel() {
       confirmLabel: 'Unblock',
     });
     if (!ok) return;
+    setListError(null);
     try {
       const result = await window.electronAPI.spammers.remove(email);
       if (result.success) {
@@ -99,18 +144,24 @@ export function BlockedSendersPanel() {
         // otherwise reload the current window so totals/pagination stay correct.
         if (spammers.length === 1 && page > 1) setPage(page - 1);
         else load();
+      } else {
+        setListError(result.error ?? UNBLOCK_FAILED_MESSAGE);
       }
     } catch (error) {
-      console.error('Failed to unblock sender:', error);
+      log.error('unblocking a sender failed:', errorDiagnostic(error));
+      setListError(UNBLOCK_FAILED_MESSAGE);
     }
   };
 
   return (
     <div>
       {confirmDialog}
+      <h3 className="text-sm font-semibold uppercase tracking-wider text-muted-foreground mb-3">
+        Blocked senders <OpenAccountLabel />
+      </h3>
       <p className="text-sm text-muted-foreground mb-4">
         Emails from blocked senders are automatically moved to spam. When you mark an email as spam, its
-        sender is added here.
+        sender is added here, unless the email was forged in the name of someone you know. Each account has its own list.
       </p>
 
       {/* Add */}
@@ -140,6 +191,7 @@ export function BlockedSendersPanel() {
             Block
           </button>
         </div>
+        {addError && <p role="alert" className="mt-2 text-sm text-destructive">{addError}</p>}
       </div>
 
       {/* Search */}
@@ -151,11 +203,19 @@ export function BlockedSendersPanel() {
         className="w-full px-3 py-2 mb-4 border border-border rounded-md bg-background text-sm focus:outline-none focus:ring-2 focus:ring-primary/50"
       />
 
+      {listError && <p role="alert" className="mb-4 text-sm text-destructive">{listError}</p>}
+
       {/* List */}
       <div className="border border-border rounded-lg overflow-hidden">
         {loading ? (
           <div className="flex items-center justify-center py-8">
             <Loader2 className="h-6 w-6 animate-spin text-muted-foreground" />
+          </div>
+        ) : unread ? (
+          <div className="flex justify-center py-8">
+            <button onClick={() => void load()} className="px-3 py-1.5 text-sm rounded-md border border-border hover:bg-accent">
+              Try again
+            </button>
           </div>
         ) : spammers.length === 0 ? (
           <div className="flex flex-col items-center justify-center py-8 text-muted-foreground">
@@ -180,7 +240,7 @@ export function BlockedSendersPanel() {
                     {spammer.domain && (
                       <span className="text-xs text-muted-foreground">Domain: {spammer.domain}</span>
                     )}
-                    <span className="text-xs text-muted-foreground">Reported {spammer.reportedCount}x</span>
+                    <span className="text-xs text-muted-foreground">{BLOCKED_BY_NAME.has(spammer.reason ?? '') ? 'Blocked by you' : `Reported ${spammer.reportedCount}x`}</span>
                     <span className="text-xs text-muted-foreground">
                       Added: {new Date(spammer.firstReportedAt * 1000).toLocaleDateString()}
                     </span>

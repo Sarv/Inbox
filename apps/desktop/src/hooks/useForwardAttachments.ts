@@ -5,9 +5,11 @@ import { loadForwardAttachments, type AttachmentSource } from '../utils/compose-
 
 /** Owns original-file loading for both forward composers. Drafts already carry
  * the user's chosen files, and a completed load never reruns on metadata edits. */
-export function useForwardAttachments({ source, restoredDraft, setAttachments }: {
+export function useForwardAttachments({ source, restoredDraft, setAttachments, opening = 0 }: {
   source?: AttachmentSource;
   restoredDraft: boolean;
+  /** Goes up when an encrypted original is opened again (useQuotedOriginal `attempt`): its files come out of it. */
+  opening?: number;
   setAttachments: Dispatch<SetStateAction<AttachmentFile[]>>;
 }) {
   const active = !!source && !restoredDraft;
@@ -43,7 +45,7 @@ export function useForwardAttachments({ source, restoredDraft, setAttachments }:
     // The source identity owns this load. A body/metadata refresh must not put
     // back a file the user removed after loading it.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [key, attempt, setAttachments]);
+  }, [key, attempt, opening, setAttachments]);
 
   const loading = active && (status.key !== key || status.loading);
   const error = active && status.key === key && status.error;

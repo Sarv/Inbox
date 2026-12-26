@@ -65,7 +65,8 @@ interface Work {
   finishedAt?: number;
   /** Why the scan gave no verdict, once `run` has recorded it. */
   failure?: ScanFailureReason;
-  download?: { content?: Buffer; onProgress?: (phase: 'downloading' | 'uploading' | 'scanning', bytes?: AttachmentTransferBytes) => void };
+  /** `given`: bytes the caller already holds, scanned instead of what the server would send. */
+  download?: { given?: Buffer; content?: Buffer; onProgress?: (phase: 'downloading' | 'uploading' | 'scanning', bytes?: AttachmentTransferBytes) => void };
 }
 export interface VerifiedAttachmentDownload {
   content: Buffer;
@@ -429,9 +430,13 @@ export class AntivirusScanService implements ExtensionSecurityBackend {
     return structuredClone(job);
   }
 
-  /** Trusted download entry: scan once, then save the exact bytes that earned the verdict. */
+  /**
+   * Trusted download entry: scan once, then save the exact bytes that earned the verdict.
+   * With `content` those bytes are the caller's (a file inside a message that is saved
+   * whole), so the server is not asked for them by name.
+   */
   async scanAttachmentForDownload(extensionId: string, messageId: string, accountId: string, filename: string,
-    options: { signal?: AbortSignal; onProgress?: (phase: 'downloading' | 'uploading' | 'scanning', bytes?: AttachmentTransferBytes) => void } = {}): Promise<VerifiedAttachmentDownload> {
+    options: { signal?: AbortSignal; onProgress?: (phase: 'downloading' | 'uploading' | 'scanning', bytes?: AttachmentTransferBytes) => void; content?: Buffer } = {}): Promise<VerifiedAttachmentDownload> {
     const generation = this.generation(extensionId);
     const accountGeneration = this.accountGenerations.get(accountId) ?? 0;
     const assertLookupCurrent = () => {
@@ -469,7 +474,9 @@ export class AntivirusScanService implements ExtensionSecurityBackend {
     const metadataTimeout = setTimeout(() => metadataAbort.abort(), 30_000);
     let sources: ScanSource[];
     try {
-      sources = await waitForAbortableOperation(this.deps.sources(messageId, accountId, metadataSignal), metadataSignal);
+      sources = options.content
+        ? [{ accountId, messageId, kind: 'attachment', displayName: filename.slice(0, 512), partFilename: filename, byteLength: options.content.length }]
+        : await waitForAbortableOperation(this.deps.sources(messageId, accountId, metadataSignal), metadataSignal);
     } catch {
       if (options.signal?.aborted) throw cancelled();
       throw new UserFacingError(metadataAbort.signal.aborted
@@ -499,7 +506,7 @@ export class AntivirusScanService implements ExtensionSecurityBackend {
     const job: AntivirusScanJob = { id: randomUUID(), state: 'preparing', createdAt: this.iso(), updatedAt: this.iso(),
       items: [{ targetId: target.targetId, kind: 'attachment', displayName: target.displayName, status: 'pending' }] };
     const work: Work = { job, extensionId, config, generation, targets: [target], abort: new AbortController(),
-      transport: this.transport(config), download: { onProgress: options.onProgress } };
+      transport: this.transport(config), download: { given: options.content, onProgress: options.onProgress } };
     const abort = () => work.abort.abort();
     options.signal?.addEventListener('abort', abort, { once: true });
     if (options.signal?.aborted) abort();
@@ -547,7 +554,9 @@ export class AntivirusScanService implements ExtensionSecurityBackend {
         let lastProgress = 0;
         let content: Buffer;
         try {
-          content = await (work.download
+          // A copy: this buffer is wiped once it is sent.
+          if (work.download?.given) content = Buffer.from(work.download.given);
+          else content = await (work.download
             ? this.deps.read(target, cap.maxItemBytes, work.abort.signal, transferredBytes => {
               if (!work.abort.signal.aborted && Date.now() - lastProgress >= 100) {
                 lastProgress = Date.now();

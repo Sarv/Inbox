@@ -42,6 +42,13 @@ module.exports = {
           foreground: 'hsl(var(--card-foreground))',
         },
       },
+      // text-destructive (and its hover: and /70 forms) is not the red of a button.
+      textColor: {
+        destructive: {
+          DEFAULT: 'hsl(var(--destructive-text))',
+          foreground: 'hsl(var(--destructive-foreground))',
+        },
+      },
       borderRadius: {
         lg: 'var(--radius)',
         md: 'calc(var(--radius) - 2px)',

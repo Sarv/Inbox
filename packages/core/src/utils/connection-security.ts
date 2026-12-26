@@ -153,3 +153,30 @@ export function limitTransport<C extends TransportResolvable>(config: C, granted
     ...(requested.allowPlaintext && !granted.allowPlaintext ? { security: 'starttls' } : {}),
   } as C;
 }
+
+/** The part of a mail connection's config that decides what it dials and as whom. */
+export interface ConnectionSettings extends SecurityResolvable {
+  host?: unknown;
+  port?: unknown;
+  username?: unknown;
+}
+
+const settingText = (value: unknown): string => (typeof value === 'string' ? value.trim().toLowerCase() : '');
+
+/**
+ * Whether two configs dial the same server the same way: host, port, connection
+ * security, user name and how they sign in. Told apart so a change the user
+ * makes can be tried out before it replaces settings that work, and dropped
+ * again when it fails.
+ *
+ * Secrets are not compared (a saved config carries none), nor the approved
+ * certificate, which is main's and may change while the settings do not.
+ */
+export function sameConnectionSettings(a: ConnectionSettings | null | undefined, b: ConnectionSettings | null | undefined): boolean {
+  if (!a || !b) return false;
+  return settingText(a.host) === settingText(b.host)
+    && Number(a.port) === Number(b.port)
+    && settingText(a.username) === settingText(b.username)
+    && (a.authMethod === 'oauth2') === (b.authMethod === 'oauth2')
+    && resolveConnectionSecurity(a) === resolveConnectionSecurity(b);
+}

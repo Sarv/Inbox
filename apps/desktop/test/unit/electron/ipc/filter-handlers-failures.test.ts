@@ -18,12 +18,13 @@ vi.mock('electron', () => ({
   ipcMain: { handle: (name: string, fn: (...a: unknown[]) => unknown) => h.handlers.set(name, fn) },
 }));
 vi.mock('../../../../electron/shared', () => ({
+  getCurrentAccountId: () => null,
   requireStorage: () => h.storage,
   getSyncEngine: () => null,
 }));
 vi.mock('../../../../electron/services/filter-matching', () => ({
-  emailsMatchingRule: () => h.matching(),
-  scanEmailsForFilter: () => [],
+  emailsMatchingRule: async () => h.matching(),
+  pagesMatchingRule: async function* () { yield* [] as never[]; },
 }));
 
 import { captureLogs, type CapturedLogs } from '../../../../../../packages/core/src/test-support/log-capture';

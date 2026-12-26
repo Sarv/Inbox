@@ -1,6 +1,6 @@
 // @vitest-environment happy-dom
 // The library splits bodies with the DOM, so these tests need a real DOMParser.
-import type { ChatMessage } from '@sarv-in/email-chat-view';
+import { parseAddressList, type ChatMessage } from '@sarv-in/email-chat-view';
 import type { FirstSplitPart } from '@sarvinbox/core/first-split';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
@@ -11,9 +11,12 @@ import {
   composeAiTurns,
   coversContent,
   firstEmailFacts,
+  hasLargeBody,
+  LARGE_BODY_CHARS,
 } from '../../../../../src/components/email-detail/ai-view-compose';
 import {
   attachmentsOf,
+  isThreadSegmentWarm,
   normalizedContent,
   ownerEmailOf,
   threadTurns,
@@ -116,6 +119,26 @@ describe('composeAiTurns', () => {
     const composed = composeAiTurns({ standard, first: loopedInEmail(), parts: LOOPED_PARTS, currentUserEmail: ME });
     expect(composed.map((each) => each.id)).toEqual(['e1#ai1', 'e1#ai2', 'e1#ai3', 'e1', 'e2']);
     expect(composed.every((each) => each.id === 'e2' || each.applied?.includes(AI_SPLIT_MARKER))).toBe(true);
+  });
+
+  // Breaks (LT-064): the AI view calls the people of the first email "Singh," and gives
+  // the next one her first name, where the standard view has them right.
+  it('names the people of the first email as the standard view does', () => {
+    const named = { toAddress: 'neha@acme.example, bob@acme.example', toNames: '"Singh, Neha", Bob', ccAddress: 'raj@acme.example', ccNames: '"Rao, Raj"' };
+    for (const first of [
+      email({ ...loopedInEmail(), ...named }),
+      // As the user's own mail has them, in the list of addresses.
+      email({ ...loopedInEmail(), toAddress: '"Singh, Neha" <neha@acme.example>, Bob <bob@acme.example>', toNames: '', ccAddress: '"Rao, Raj" <raj@acme.example>', ccNames: '' }),
+    ]) {
+      const standard = threadTurns([first], { currentUserEmail: ME });
+      const own = composeAiTurns({ standard, first, parts: LOOPED_PARTS, currentUserEmail: ME }).find((each) => each.id === 'e1')!;
+      const people = (turnOf: ChatMessage) => [parseAddressList(turnOf.toAddress, turnOf.toNames), parseAddressList(turnOf.ccAddress, turnOf.ccNames)];
+      expect(people(own)).toEqual([
+        [{ address: 'neha@acme.example', name: 'Singh,\u00a0Neha' }, { address: 'bob@acme.example', name: 'Bob' }],
+        [{ address: 'raj@acme.example', name: 'Rao,\u00a0Raj' }],
+      ]);
+      expect(people(own)).toEqual(people(standard.turns.find((each) => each.id === 'e1')!));
+    }
   });
 
   // Empty parts is "no usable split": the AI view must then be exactly
@@ -418,6 +441,30 @@ describe('firstEmailFacts', () => {
     expect(firstEmailFacts(e1, 2)).toMatchObject({ quoteCount: 1, countSource: 'split' });
   });
 
+  // Breaks: opening a mail of several megabytes holds the window for seconds.
+  // Its quotes are counted by their markers; nothing splits it unasked.
+  it('counts a very large body by its markers and does not split it', () => {
+    const chain = [
+      '<p>See below.</p>',
+      `<p>${'Many ordinary words. '.repeat(LARGE_BODY_CHARS / 20)}</p>`,
+      '<p>On Tue, 3 Mar 2026 at 10:00, Alice Chen &lt;alice@acme.example&gt; wrote:</p>',
+      `<blockquote><p>${ALICE_TEXT}</p></blockquote>`,
+    ].join('');
+    const large = email({ id: 'large', date: ELEVEN_AM, rawBody: chain });
+    expect(hasLargeBody(large)).toBe(true);
+    expect(firstEmailFacts(large, 2)).toEqual({ kind: 'known', asSent: false, quoteCount: 1, countSource: 'marker' });
+    expect(isThreadSegmentWarm(large)).toBe(false);
+  });
+
+  // Breaks: every list refresh behind an open mail reads the whole mail again.
+  it('remembers the answer for an unchanged message, and asks again when it changed', () => {
+    const first = loopedInEmail({ id: 'kept' });
+    const facts = firstEmailFacts(first, 2);
+    expect(firstEmailFacts({ ...first, isStarred: true } as typeof first, 3)).toBe(facts);
+    expect(firstEmailFacts({ ...first, rawBody: '<p>No quotes.</p>' }, 2)).toMatchObject({ quoteCount: 0 });
+    expect(firstEmailFacts(first, 1)).not.toBe(facts);
+  });
+
   // Designed bulk mail is shown as sent and never split.
   it('gives 0 for as-sent bulk mail', () => {
     const digest = email({
@@ -432,9 +479,9 @@ describe('firstEmailFacts', () => {
     expect(aiEligibilityFor(facts)).toBe('none');
   });
 
-  // Plain text has no markup for the structural split; its `>` nesting and
-  // attribution lines still say how many messages it carries.
-  it('falls back to the marker count for a plain-text chain', () => {
+  // Breaks: a looped-in chain sent as plain text is never offered the AI split.
+  // The split reads its quotes since text reaches it as HTML (plainTextToChatHtml).
+  it('counts the messages a plain-text chain quotes', () => {
     const text = [
       'Looping you in.',
       '',
@@ -445,8 +492,23 @@ describe('firstEmailFacts', () => {
       '>> Friday works.',
     ].join('\n');
     const facts = firstEmailFacts(email({ id: 't1', contentType: 'text', rawBody: text }), 2);
-    expect(facts).toMatchObject({ kind: 'known', countSource: 'marker' });
-    expect(facts.kind === 'known' && facts.quoteCount).toBeGreaterThanOrEqual(2);
+    expect(facts).toMatchObject({ kind: 'known', countSource: 'split', quoteCount: 2 });
+    expect(aiEligibilityFor(facts)).toBe('auto');
+  });
+
+  // Breaks: the same for a chain answered below its quotes, where the split
+  // leaves the message whole and only the marks say what it carries.
+  it('falls back to the marker count when the split finds no quoted turn', () => {
+    const text = [
+      'On Tue, 3 Mar 2026 at 09:00, Carol Diaz <carol@acme.example> wrote:',
+      '> Finance can share the sheet.',
+      '> On Mon, 2 Mar 2026 at 18:00, Bob Ray <bob@acme.example> wrote:',
+      '>> Friday works.',
+      '',
+      'Looping you in.',
+    ].join('\n');
+    const facts = firstEmailFacts(email({ id: 't2', contentType: 'text', rawBody: text }), 2);
+    expect(facts).toMatchObject({ kind: 'known', countSource: 'marker', quoteCount: 2 });
   });
 
   it('gives 0 for a plain message', () => {

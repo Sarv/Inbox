@@ -30,6 +30,31 @@ describe('FolderIcon — the star goes by the folder\'s role', () => {
     expect(iconOf({ path })).toBe('lucide-folder');
   });
 
+  // THE regression (R-34): an account in another language had the plain folder
+  // for Sent, Drafts, Archive and Trash, because the icon went by English words.
+  it.each([
+    ['Gesendet', '\\Sent', 'lucide-send'],
+    ['Entw&APw-rfe', '\\Drafts', 'lucide-file-text'],
+    ['Archiv', '\\Archive', 'lucide-archive'],
+    ['Papierkorb', '\\Trash', 'lucide-trash2'],
+    ['Unerw&APw-nscht', '\\Junk', 'lucide-ban'],
+    ['[Gmail]/Alle Nachrichten', '\\All', 'lucide-mail'],
+    ['[Gmail]/Wichtig', '\\Important', 'lucide-chevron-right'],
+  ])('gives %s, flagged %s, its icon', (path, specialUse, icon) => {
+    expect(iconOf({ path, specialUse })).toBe(icon);
+  });
+
+  // Breaks: a folder of the user's looks like a system folder because of a few letters.
+  it.each(['Absent', 'Unimportant', 'Drafting team', 'Undeleted', 'Presentations'])('gives the user\'s %s the plain folder icon', (path) => {
+    expect(iconOf({ path })).toBe('lucide-folder');
+  });
+
+  // Breaks: a server that keeps every folder under INBOX and flags none loses its icons.
+  it('knows a system folder under INBOX', () => {
+    expect(iconOf({ path: 'INBOX.Sent' })).toBe('lucide-send');
+    expect(iconOf({ path: 'INBOX.Projects' })).toBe('lucide-folder');
+  });
+
   // Breaks if moving the icon picker out of Sidebar changed any other role's icon.
   it.each([
     ['INBOX', 'lucide-inbox'],

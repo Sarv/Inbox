@@ -224,31 +224,48 @@ const STANDARD_FOLDER_LABELS: Partial<Record<StandardFolderType, string>> = {
   inbox: 'Inbox', sent: 'Sent', drafts: 'Drafts', archive: 'Archive', spam: 'Spam', trash: 'Trash',
 };
 
+/** A folder's name or path without what some servers put before every folder: "INBOX." or "INBOX/", and Gmail's "[Gmail]/". */
+const withoutServerPrefix = (name: string): string => name.replace(/^(inbox[./]|\[(gmail|google mail)\]\/)(?=.)/i, '');
+
 /**
  * What to show the user for a folder: its role's canonical label when it has
- * one, otherwise the server's own name minus Gmail's "[Gmail]/" prefix.
+ * one, otherwise the server's own name minus the server's prefix. Among
+ * the folders of its account, a second one of a role ("Archives" beside
+ * "Archive") goes by its own name, as in the sidebar.
  */
-export function folderDisplayName(folder: ClassifiableFolder & { name: string }): string {
+export function folderDisplayName(folder: ClassifiableFolder & { name: string }, among: readonly ClassifiableFolder[] = []): string {
   const type = classifyFolder(folder);
-  return (type && STANDARD_FOLDER_LABELS[type]) || folder.name.replace('[Gmail]/', '');
+  const isListed = among.some((other) => other.path === folder.path);
+  const holder = isListed ? sidebarSystemFolders(among).find((system) => classifyFolder(system) === type) : undefined;
+  const label = type && (!holder || holder.path === folder.path) ? STANDARD_FOLDER_LABELS[type] : undefined;
+  return label || withoutServerPrefix(folder.name);
 }
 
 /**
- * Provider folder patterns to hide from UI
- * These folders are synced but not shown in sidebar
+ * Every folder's name in a list that shows them all: what the sidebar calls a
+ * folder with a role, and for the user's own the way to it (two of them can both
+ * be named "2026"), without the prefix some servers put before every folder.
+ * Two folders never show the same name: then each shows its whole path.
+ */
+export function folderPathNames<F extends ClassifiableFolder & { id: string; name: string }>(folders: readonly F[]): Map<string, string> {
+  const roles = new Set<F>(sidebarSystemFolders(folders));
+  const names = folders.map((folder) => roles.has(folder) || folder.path.toLowerCase() === 'inbox'
+    ? folderDisplayName(folder) : withoutServerPrefix(folder.path || folder.name));
+  const times = new Map<string, number>();
+  for (const name of names) times.set(name, (times.get(name) ?? 0) + 1);
+  return new Map(folders.map((folder, i) => [folder.id, times.get(names[i]) === 1 ? names[i] : folder.path || folder.name]));
+}
+
+/**
+ * Gmail's own copies of mail that is listed elsewhere: they are synced, but not
+ * shown in the sidebar. Whole paths, never a name on its own: "Archive" and
+ * "Important" are ordinary folders on every other server, and hiding them left
+ * no way to the mail in them but a search.
  */
 export const HIDDEN_PROVIDER_FOLDERS: string[] = [
-  // Gmail
   '[Gmail]/All Mail',
   '[Gmail]/Important',
   '[Gmail]/Starred',
-
-  // Outlook
-  'Archive',
-
-  // Generic patterns (case-insensitive matching)
-  'All Mail',
-  'Important',
 ];
 
 /**
@@ -257,11 +274,13 @@ export const HIDDEN_PROVIDER_FOLDERS: string[] = [
  * like the rest of this config). They're surfaced at the TOP of the app as AI
  * categories, so we hide the mirrored server folders from the sidebar's FOLDERS
  * list — only the user's real folders and user-created labels belong there.
- * Matches the parent itself and anything nested under it (any delimiter).
+ * Matches the parent itself and anything nested under it (any delimiter), also
+ * on a server that puts "INBOX." before every folder.
  */
 export const AI_LABEL_PARENT = 'Sarv Inbox';
 export function isAiLabelFolder(path: string): boolean {
-  return path === AI_LABEL_PARENT || /^Sarv Inbox[\\/.]/.test(path);
+  const name = withoutServerPrefix(path);
+  return name === AI_LABEL_PARENT || /^Sarv Inbox[\\/.]/.test(name);
 }
 
 /**
@@ -394,14 +413,55 @@ export const VIRTUAL_FOLDERS: VirtualFolder[] = [
   },
 ];
 
-/**
- * Check if a folder path should be hidden from UI
- */
-export function shouldHideFolder(folderPath: string): boolean {
-  const lowerPath = folderPath.toLowerCase();
+/** Gmail's namespace for its own mailboxes; "[Google Mail]" in some countries. */
+const isGmailOwnPath = (path: string): boolean =>
+  ['[gmail]/', '[google mail]/'].some((prefix) => path.toLowerCase().startsWith(prefix));
 
-  return HIDDEN_PROVIDER_FOLDERS.some(pattern => {
-    const lowerPattern = pattern.toLowerCase();
-    return lowerPath === lowerPattern || lowerPath.endsWith('/' + lowerPattern);
+/**
+ * Is this one of the provider's own copies of mail listed elsewhere (Gmail's All
+ * Mail, Important and Starred under any language, or a server's \\All and
+ * \\Important)? A folder the user made is never one, whatever its name.
+ */
+export function shouldHideFolder(folder: ClassifiableFolder): boolean {
+  const flag = (folder.specialUse ?? '').toLowerCase();
+  if (flag === '\\all' || flag === '\\important') return true;
+  if (flag === '\\flagged' && isGmailOwnPath(folder.path)) return true;
+  return HIDDEN_PROVIDER_FOLDERS.some((hidden) => hidden.toLowerCase() === folder.path.toLowerCase());
+}
+
+/** The roles the sidebar lists under System, in order. */
+const SYSTEM_FOLDER_ORDER = ['sent', 'drafts', 'archive', 'spam', 'trash'] as const;
+
+/**
+ * The folder of each system role, one per role: a provider can show two
+ * mailboxes for the same one (Gmail's "[Gmail]/Sent Mail" and a stray "Sent"),
+ * and findFolderByType prefers the one the server flagged.
+ */
+export function sidebarSystemFolders<F extends ClassifiableFolder>(folders: readonly F[]): F[] {
+  const visible = folders.filter((folder) => !shouldHideFolder(folder));
+  // Gmail archives into All Mail: a label its user named "Archive" is not it.
+  const archivesElsewhere = folders.some((folder) => shouldHideFolder(folder) && classifyFolder(folder) === 'archive');
+  return SYSTEM_FOLDER_ORDER.flatMap((type) => {
+    const folder = findFolderByType(visible, type);
+    return folder && !(type === 'archive' && archivesElsewhere && !folder.specialUse) ? [folder] : [];
   });
+}
+
+/**
+ * Is this folder a second name for a system folder the sidebar lists already?
+ * Only then is it left out. A folder inside one of the user's own
+ * ("Projects/Archive"), and one that provably holds other mail than the listed
+ * one, must stay in reach.
+ */
+export function repeatsSystemFolder(folder: ClassifiableFolder, systemFolders: readonly ClassifiableFolder[]): boolean {
+  const type = classifyFolder(folder);
+  const listed = systemFolders.find((system) => classifyFolder(system) === type);
+  if (!listed || !type) return false;
+  const own = isGmailOwnPath(folder.path) || folder.path.toLowerCase().startsWith('inbox/');
+  if (folder.path.split('/').length > (own ? 2 : 1)) return false;
+  if (isGmailOwnPath(listed.path)) return true;
+  // Two UIDVALIDITY values are the server's word that these are two mailboxes.
+  // It is known from their first sync, long before both are downloaded.
+  if (folder.uidValidity && listed.uidValidity && folder.uidValidity !== listed.uidValidity) return false;
+  return !bothHoldTheirOwnMail(folder, listed);
 }

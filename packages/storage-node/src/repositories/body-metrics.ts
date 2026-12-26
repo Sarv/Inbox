@@ -155,6 +155,22 @@ export function rawBodyLengthExpression(alias = '', ready = false): string {
 }
 
 /**
+ * How much a message's attachments weigh, for the search size filter: they are
+ * not in the stored body, so a mail of 2.7 MB counted as its few lines of text.
+ * Sizes not read yet (they come with the body) count nothing, so such a mail is
+ * still found by its text rather than left out of the search.
+ */
+export function attachmentBytesExpression(alias = ''): string {
+  const sizes = col(alias, 'attachment_sizes');
+  return `(CASE WHEN json_valid(${sizes}) THEN (SELECT COALESCE(SUM(value), 0) FROM json_each(${sizes}) WHERE type IN ('integer', 'real') AND value > 0) ELSE 0 END)`;
+}
+
+/** Size of the readable text, the part of a body the search index holds; the two forms as for {@link rawBodyLengthExpression}. */
+export function cleanBodyLengthExpression(alias = '', ready = false): string {
+  return ready ? col(alias, 'clean_body_len') : `LENGTH(TRIM(${cleanBodyExpression(alias)}))`;
+}
+
+/**
  * Has this DB finished computing the length columns for every row?
  *
  * Per-DB, not global: each account has its own database and its own backfill

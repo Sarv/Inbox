@@ -21,11 +21,31 @@ describe('listHeaderTitle', () => {
     expect(listHeaderTitle({ folder: { path: '[Gmail]/All Mail', name: '[Gmail]/All Mail' } })).toBe('Archive');
   });
 
+  // Breaks: Archives is opened from the sidebar and the bar says "Archive", the
+  // name of another folder.
+  it('names a second folder of a role as the sidebar does', () => {
+    const folders = [{ path: 'Archive', name: 'Archive' }, { path: 'Archives', name: 'Archives' }];
+    expect(folders.map((folder) => listHeaderTitle({ folder, folders }))).toEqual(['Archive', 'Archives']);
+  });
+
   it('names the virtual views from the one list the sidebar uses', () => {
     expect(listHeaderTitle({ virtualFolder: 'virtual-all' })).toBe('All Email');
     expect(listHeaderTitle({ virtualFolder: 'virtual-starred' })).toBe('Starred');
     expect(listHeaderTitle({ virtualFolder: 'virtual-important' })).toBe('Important');
     expect(listHeaderTitle({ virtualFolder: 'virtual-unified' })).toBe('All Inboxes');
+  });
+
+  // Breaks: a label's list has no title and no pager at all: nothing says what is
+  // listed, how much there is, or how to reach the second page.
+  it('names a label as the user wrote it', () => {
+    expect(listHeaderTitle({ virtualFolder: 'label:Bills' })).toBe('Bills');
+    expect(listHeaderTitle({ virtualFolder: 'label:Trips: 2027' })).toBe('Trips: 2027');
+  });
+
+  // THE regression (LT-075): "Category 7739f22d" as the title of the page of a category named 旅行.
+  it('takes the name the user gave a category, and its slug only without one', () => {
+    expect(listHeaderTitle({ aiCategory: 'category_7739f22d', aiCategoryName: '旅行' })).toBe('旅行');
+    expect(listHeaderTitle({ aiCategory: 'invoice', aiCategoryName: null })).toBe('Invoice');
   });
 
   it('title-cases an AI category slug', () => {

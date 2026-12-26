@@ -3,6 +3,8 @@ import { useEffect, useState } from 'react';
 
 import { getAIHealth, subscribeAIHealth, type AIHealth } from '../services/ai-service';
 
+import { IconButton } from './Tooltip';
+
 /**
  * Inline banner shown when the AI provider has failed (bad key, unreachable,
  * persistent error). AI background loops pause while inactive; clicking "Fix"
@@ -23,10 +25,10 @@ export function AIStatusBanner({ onFix }: { onFix: () => void }) {
   return (
     <div className="flex items-center gap-3 px-4 py-2 bg-amber-500/10 border-b border-amber-500/30 text-sm text-amber-800 dark:text-amber-300">
       <AlertTriangle className="h-4 w-4 flex-shrink-0 text-amber-600 dark:text-amber-400" />
-      <span className="flex-1 min-w-0 truncate">
+      <span className="flex-1 min-w-0 break-words">
         <span className="font-semibold">AI is inactive.</span>{' '}
-        <span className="opacity-90">{health.reason}</span>{' '}
-        <span className="opacity-70">AI features are paused until the provider is fixed.</span>
+        <span className="opacity-90">{health.reason}</span>
+        {!/\bpaused\b/i.test(health.reason) && <span className="opacity-70"> AI features are paused until the provider is fixed.</span>}
       </span>
       <button
         onClick={onFix}
@@ -35,13 +37,13 @@ export function AIStatusBanner({ onFix }: { onFix: () => void }) {
         <Wrench className="h-3.5 w-3.5" />
         Fix
       </button>
-      <button
+      <IconButton
+        icon={<X className="h-3.5 w-3.5" />}
+        tooltip="Dismiss (AI stays inactive until fixed)"
         onClick={() => setDismissed(true)}
-        className="p-1 rounded hover:bg-amber-500/20 transition-colors flex-shrink-0"
-        title="Dismiss (AI stays inactive until fixed)"
-      >
-        <X className="h-3.5 w-3.5" />
-      </button>
+        size="sm"
+        className="flex-shrink-0"
+      />
     </div>
   );
 }

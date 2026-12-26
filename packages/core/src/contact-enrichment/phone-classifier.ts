@@ -8,17 +8,14 @@
 
 import { trimTrailingSlashes } from '../utils/trailing-slash';
 
+import { companyDomainsOf, type SignatureContext } from './attribution';
 import { contactLinkKind, normalizeContactUrl } from './contact-links';
 import { normalizePhoneToE164 } from './phone-normalizer';
+import { isPublicMailDomain } from './public-domains';
 import { splitByAuthor } from './quote-attribution';
 import { extractSignals } from './signal-extractor';
 
-/** Free/public mail providers — each user is independent, so no "org number" logic. */
-export const PUBLIC_DOMAINS = new Set([
-  'gmail.com', 'googlemail.com', 'outlook.com', 'hotmail.com', 'live.com', 'msn.com',
-  'yahoo.com', 'yahoo.co.in', 'yahoo.co.uk', 'icloud.com', 'me.com', 'aol.com',
-  'proton.me', 'protonmail.com', 'rediffmail.com', 'zoho.com', 'gmx.com', 'mail.com',
-]);
+export { isPublicMailDomain } from './public-domains';
 
 export interface SenderPhones {
   email: string;
@@ -188,7 +185,7 @@ export interface MinedContactSignals {
  * Output is byte-for-byte identical to calling the two functions separately;
  * prefer this whenever a caller needs both signals for the same bodies.
  */
-export function mineContactSignals(bodies: string[], fromAddress: string): MinedContactSignals {
+export function mineContactSignals(bodies: string[], fromAddress: string, context?: SignatureContext): MinedContactSignals {
   const phones: SenderPhones['phones'] = new Map();
   const scores: Record<string, number> = {};
   const personal = new Map<string, number>();
@@ -199,7 +196,7 @@ export function mineContactSignals(bodies: string[], fromAddress: string): Mined
   for (const body of bodies) {
     if (!body) continue;
     let s: ReturnType<typeof extractSignals> | null = null;
-    try { s = extractSignals(body, fromAddress); } catch { s = null; }
+    try { s = extractSignals(body, fromAddress, context); } catch { s = null; }
     if (!s) continue;
     accumulatePhones(phones, s.phones);
     accumulateLinkedIn(personal, company, s.linkedinUrls);
@@ -271,7 +268,7 @@ export function classifyDomainUrls(senders: SenderUrls[]): {
   const byDomain = new Map<string, SenderUrls[]>();
 
   for (const s of senders) {
-    if (!s.domain || PUBLIC_DOMAINS.has(s.domain)) {
+    if (!s.domain || isPublicMailDomain(s.domain)) {
       // No org concept — everything the sender carries is personal.
       perEmail.set(s.email, {
         twitter: topByCount(s.twitter),
@@ -336,6 +333,7 @@ export function classifyDomainUrls(senders: SenderUrls[]): {
 export function mineAttributedPhones(
   bodies: string[],
   fromAddress: string,
+  context: Pick<SignatureContext, 'ownDomains' | 'senderName'> = {},
 ): Map<string, SenderPhones['phones']> {
   const byAuthor = new Map<string, SenderPhones['phones']>();
   const self = (fromAddress || '').toLowerCase().trim();
@@ -354,7 +352,8 @@ export function mineAttributedPhones(
       try {
         // Extract as if this segment were that author's own mail. Their
         // signature is the trailing block, which is precisely what we want.
-        phones = extractSignals(seg.text, seg.author).phones;
+        // The quote header names them; the sender's own name is the caller's.
+        phones = extractSignals(seg.text, seg.author, { ...context, senderName: seg.authorName ?? (seg.author === self ? context.senderName : null) }).phones;
       } catch {
         phones = [];
       }
@@ -366,6 +365,28 @@ export function mineAttributedPhones(
     }
   }
   return byAuthor;
+}
+
+/**
+ * Take the user's own company's numbers away from outside senders.
+ *
+ * A number that people at the user's company carry at least as often as an
+ * outsider does is theirs, quoted into the outsider's mail. The outsider keeps
+ * a number they carry more often themselves: a colleague may have quoted it.
+ */
+export function withoutInsideNumbers(senders: SenderPhones[], ownDomains: readonly string[]): SenderPhones[] {
+  if (ownDomains.length === 0) return senders;
+  const inside = new Map<string, number>();
+  const isInside = (sender: SenderPhones) => companyDomainsOf([sender.email]).some((domain) => ownDomains.includes(domain));
+  for (const sender of senders) {
+    if (!isInside(sender)) continue;
+    for (const [key, { count }] of sender.phones) inside.set(key, Math.max(inside.get(key) ?? 0, count));
+  }
+  if (inside.size === 0) return senders;
+  return senders.map((sender) => (isInside(sender) ? sender : {
+    ...sender,
+    phones: new Map([...sender.phones].filter(([key, { count }]) => count > (inside.get(key) ?? 0))),
+  }));
 }
 
 /**
@@ -406,7 +427,7 @@ export function classifyDomainPhones(senders: SenderPhones[]): Map<string, Class
   const byDomain = new Map<string, SenderPhones[]>();
 
   for (const s of senders) {
-    if (!s.domain || PUBLIC_DOMAINS.has(s.domain)) {
+    if (!s.domain || isPublicMailDomain(s.domain)) {
       result.set(s.email, { officePhone: null, directPhone: mostRecurring(s.phones) });
       continue;
     }

@@ -36,14 +36,89 @@ export type ComposeMimeOptions = ConstructorParameters<typeof MailComposer>[0];
  * Build a message with MailComposer, never reading a file or a URL for any of
  * its parts: the ONE way the app turns message options into MIME bytes (the
  * send path and the draft path both use it).
+ *
+ * `purpose: 'draft'` is the only way to a Bcc header: the user's own draft copy
+ * keeps the people they put there, so it reopens with them on any device. A
+ * message that is sent never carries one, whatever its options say.
  */
-export function composeMime(options: ComposeMimeOptions): Promise<Buffer> {
+export function composeMime(options: ComposeMimeOptions, purpose: 'send' | 'draft' = 'send'): Promise<Buffer> {
   return new Promise<Buffer>((resolve, reject) => {
-    new MailComposer({ ...options, ...NO_EXTERNAL_CONTENT }).compile().build((error: Error | null, message: Buffer) => {
+    const root = new MailComposer({ ...options, ...NO_EXTERNAL_CONTENT }).compile();
+    root.keepBcc = purpose === 'draft';
+    root.build((error: Error | null, message: Buffer) => {
       if (error) reject(error);
       else resolve(message);
     });
   });
+}
+
+/** One picture of an HTML body, as the part of the message that carries it. */
+export interface InlinePicture {
+  cid: string;
+  filename: string;
+  contentType: string;
+  content: Buffer;
+  contentDisposition: 'inline';
+}
+
+/** How far before a `src` its `<img` is looked for: more attributes than that are not ours. */
+const IMG_TAG_REACH = 4096;
+
+/** Whether the text up to here is an `<img` tag that has just come to its `src=`. */
+function atImageSource(html: string, quoteAt: number): boolean {
+  const before = html.slice(Math.max(0, quoteAt - IMG_TAG_REACH), quoteAt);
+  if (!/^[\s"']src=$/i.test(before.slice(-5))) return false;
+  const tag = before.slice(before.lastIndexOf('<'));
+  return /^<img\s/i.test(tag) && !tag.includes('>');
+}
+
+/** The picture of a `data:` URI, or null when it is not one this can read. */
+function pictureOf(uri: string): { contentType: string; content: Buffer } | null {
+  const comma = uri.indexOf(',');
+  if (comma < 0) return null;
+  const [contentType = '', ...parameters] = uri.slice('data:'.length, comma).split(';').map((part) => part.trim().toLowerCase());
+  const data = uri.slice(comma + 1);
+  try {
+    const content = parameters.includes('base64') ? Buffer.from(data, 'base64') : Buffer.from(decodeURIComponent(data), 'utf8');
+    return content.length > 0 ? { contentType, content } : null;
+  } catch {
+    return null; // not percent-encoded text either
+  }
+}
+
+/**
+ * The HTML of a message with every picture written into it (a signature's logo,
+ * a pasted screenshot, a forwarded picture) moved into a part of its own that
+ * the HTML names (`cid:`). Gmail and Outlook show nothing for a picture written
+ * into the HTML as a `data:` URI, so the recipient saw an empty box.
+ *
+ * One pass from start to end; a picture used twice is carried once. Whatever it
+ * cannot read, and `data:` text that is not an `<img>`'s source, stays as it is.
+ */
+export function withPicturesAsParts(html: string, idDomain: string): { html: string; pictures: InlinePicture[] } {
+  const pictures = new Map<string, InlinePicture>();
+  const run = Math.random().toString(36).slice(2, 12);
+  let out = '';
+  let copied = 0;
+  for (const { index: start } of html.matchAll(/data:image\//gi)) {
+    const quote = html[start - 1];
+    if (start < copied || (quote !== '"' && quote !== "'") || !atImageSource(html, start - 1)) continue;
+    const end = html.indexOf(quote, start);
+    if (end < 0) break;
+    const uri = html.slice(start, end);
+    let picture = pictures.get(uri);
+    if (!picture) {
+      const read = pictureOf(uri);
+      if (!read) continue;
+      const number = pictures.size + 1;
+      const extension = /^image\/([a-z0-9]+)/.exec(read.contentType)?.[1]?.replace('jpeg', 'jpg') ?? 'img';
+      picture = { ...read, cid: `picture${number}.${run}@${idDomain}`, filename: `picture${number}.${extension}`, contentDisposition: 'inline' };
+      pictures.set(uri, picture);
+    }
+    out += `${html.slice(copied, start)}cid:${picture.cid}`;
+    copied = end;
+  }
+  return { html: out + html.slice(copied), pictures: [...pictures.values()] };
 }
 
 /** What the user is told when a send has a part that is not plain content. */

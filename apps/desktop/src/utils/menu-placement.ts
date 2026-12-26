@@ -10,8 +10,8 @@
  * off-screen.
  */
 
-/** The message menu's width, matching its `w-56`. */
-export const MENU_WIDTH = 224;
+/** The message menu's width, matching its `w-72`: its longest entry stands on one line. */
+export const MENU_WIDTH = 288;
 /** The margin a menu keeps from every viewport edge. */
 const EDGE = 8;
 /** Below this much room under the anchor, the menu may open upward instead. */
@@ -21,10 +21,11 @@ const BUTTON_GAP = 4;
 
 /**
  * Where a menu opens from: a trigger's box (the three-dot button), or a point
- * (a right-click, in viewport coordinates).
+ * (a right-click, in viewport coordinates). A box can name the edge the menu
+ * shares with it: 'right' (the default) or 'left'.
  */
 export type MenuAnchor =
-  | { kind: 'rect'; rect: Pick<DOMRect, 'top' | 'bottom' | 'right'> }
+  | { kind: 'rect'; rect: Pick<DOMRect, 'top' | 'bottom' | 'right'> & Partial<Pick<DOMRect, 'left'>>; edge?: 'left' | 'right' }
   | { kind: 'point'; x: number; y: number };
 
 export interface MenuViewport {
@@ -52,10 +53,11 @@ function placeVertically(
   bottom: number,
   viewportHeight: number,
   gap: number,
+  wanted: number,
 ): Omit<MenuPlacement, 'left'> {
   const spaceBelow = viewportHeight - bottom - EDGE;
   const spaceAbove = top - EDGE;
-  if (spaceBelow >= MIN_DOWN || spaceBelow >= spaceAbove) {
+  if (spaceBelow >= wanted || spaceBelow >= spaceAbove) {
     return { top: bottom + gap, maxHeight: Math.max(0, spaceBelow) };
   }
   return { bottom: viewportHeight - top + gap, maxHeight: Math.max(0, spaceAbove) };
@@ -64,23 +66,29 @@ function placeVertically(
 /**
  * Where a menu of `width` goes, for an anchor in a viewport.
  *
- * - A button: right-aligned to it, kept off the left edge.
+ * - A button: along its right (or left) edge, kept inside the viewport. One
+ *   that was scrolled out of view leaves its menu at that edge.
  * - A point: the menu's corner on the pointer, like a native context menu —
  *   flipped to the pointer's left when it would run off the right edge, and
  *   clamped inside the viewport either way. A point can arrive from outside the
  *   visible area (a frame's coordinates translated into the page), and a menu
  *   drawn off-screen is a menu the reader cannot close by choosing from it.
+ *
+ * `wanted` is the room under a button that is enough to open downward: a short
+ * menu passes its own height, so it is not cut where it fits above.
  */
 export function placeMenu(
   anchor: MenuAnchor,
   viewport: MenuViewport,
   width: number = MENU_WIDTH,
+  wanted: number = MIN_DOWN,
 ): MenuPlacement {
   if (anchor.kind === 'rect') {
-    const { rect } = anchor;
+    const left = anchor.edge === 'left' ? anchor.rect.left ?? anchor.rect.right : anchor.rect.right - width;
+    const inside = (y: number) => Math.min(Math.max(y, 0), viewport.height);
     return {
-      left: Math.max(EDGE, rect.right - width),
-      ...placeVertically(rect.top, rect.bottom, viewport.height, BUTTON_GAP),
+      left: Math.max(EDGE, Math.min(left, viewport.width - width - EDGE)),
+      ...placeVertically(inside(anchor.rect.top), inside(anchor.rect.bottom), viewport.height, BUTTON_GAP, wanted),
     };
   }
   const x = Math.min(Math.max(anchor.x, EDGE), viewport.width - EDGE);
@@ -91,7 +99,7 @@ export function placeMenu(
   const preferred = x + width + EDGE <= viewport.width ? x : x - width;
   return {
     left: Math.max(EDGE, preferred),
-    ...placeVertically(y, y, viewport.height, 0),
+    ...placeVertically(y, y, viewport.height, 0, wanted),
   };
 }
 

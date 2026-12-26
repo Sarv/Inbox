@@ -1,4 +1,4 @@
-import { addTag, hasTag, removeTag, setEmailReadFlag, UserFacingError } from '@sarvinbox/core';
+import { addTag, hasTag, removeTag, setEmailReadFlag, UserFacingError, type ActionHooks } from '@sarvinbox/core';
 
 type QueueResult = 'success' | 'queued' | 'failed';
 type ReadStorage = Parameters<typeof setEmailReadFlag>[0] & {
@@ -9,15 +9,17 @@ export interface AssistantReadReceipt {
   appliedIds: string[];
   queuedIds: string[];
   failedIds: string[];
+  /** By email, the entry the activity log keeps of the change, for an Undo to name. */
+  logged?: Record<string, string>;
 }
 
 export interface AssistantReadTarget {
   storage: ReadStorage;
   engine: {
-    bulkMarkAsRead(path: string, uids: number[]): Promise<QueueResult>;
-    bulkMarkAsUnread(path: string, uids: number[]): Promise<QueueResult>;
-    bulkStar?(path: string, uids: number[]): Promise<QueueResult>;
-    bulkUnstar?(path: string, uids: number[]): Promise<QueueResult>;
+    bulkMarkAsRead(path: string, uids: number[], emailIds?: string[], hooks?: ActionHooks): Promise<QueueResult>;
+    bulkMarkAsUnread(path: string, uids: number[], emailIds?: string[], hooks?: ActionHooks): Promise<QueueResult>;
+    bulkStar?(path: string, uids: number[], emailIds?: string[], hooks?: ActionHooks): Promise<QueueResult>;
+    bulkUnstar?(path: string, uids: number[], emailIds?: string[], hooks?: ActionHooks): Promise<QueueResult>;
   } | null;
   assertCurrent(): Promise<void>;
   /** Called once per message whose flag changed, with its new value. */
@@ -79,7 +81,8 @@ async function changeAssistantFlag(
       const engine = target.engine;
       const queue = flag === 'read' ? (read ? engine.bulkMarkAsRead : engine.bulkMarkAsUnread) : (read ? engine.bulkStar : engine.bulkUnstar);
       if (!queue) throw new UserFacingError('This account cannot save star changes for sync.');
-      const result = await queue.call(engine, path, uids);
+      // A refused flag is reported as not set, so it may not stay in the Outbox either.
+      const result = await queue.call(engine, path, uids, items.map(item => item.id), { takesBack: true });
       if (result === 'failed') throw new UserFacingError('Could not save the change for sync.');
       await target.assertCurrent();
       for (const item of items) {

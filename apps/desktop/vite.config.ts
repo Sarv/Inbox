@@ -96,9 +96,15 @@ export default defineConfig(({ mode }) => ({
           // own default argv, repeated because passing any argv replaces it.
           // Unset, nothing changes: no port is opened in a normal dev run.
           const port = process.env.INBOX_DEBUG_PORT;
-          options.startup(
-            port ? ['.', '--no-sandbox', `--remote-debugging-port=${port}`] : undefined,
-          );
+          // `INBOX_USER_DATA_DIR=/some/empty/folder pnpm dev:desktop` runs
+          // against that folder instead of the real dev profile, which is how
+          // the first-run screens are tested without touching a real mailbox.
+          const profileDir = process.env.INBOX_USER_DATA_DIR;
+          const extra = [
+            ...(port ? [`--remote-debugging-port=${port}`] : []),
+            ...(profileDir ? [`--user-data-dir=${resolve(profileDir)}`] : []),
+          ];
+          options.startup(extra.length > 0 ? ['.', '--no-sandbox', ...extra] : undefined);
         },
         vite: {
           define: definesFor('main', mode),

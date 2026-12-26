@@ -2,7 +2,11 @@ import { getLogLevel, setLogLevel, setLogSink, type EmailRecord, type FolderReco
 import { describe, expect, it, vi } from 'vitest';
 
 import { captureLogs } from '../../../../../../packages/core/src/test-support/log-capture';
-import { applyUserSpamVerdict, revertUserSpamVerdict, senderDomainOf, trustSender, type VerdictStorage } from '../../../../electron/services/spam-verdict-actions';
+import { applyUserSpamVerdict, NO_SPAM_FOLDER_MESSAGE, revertUserSpamVerdict, senderDomainOf, trustSender, type VerdictStorage } from '../../../../electron/services/spam-verdict-actions';
+import { queueAnswers } from '../../../helpers/queue-answers';
+
+/** The change made here, which the queue runs once the server move is on disk. */
+const FILES = { file: expect.any(Function) };
 
 /**
  * Report spam / Not spam, the one implementation behind three doors.
@@ -44,13 +48,18 @@ function harness(e: EmailRecord | null, folders: FolderRecord[] = [INBOX, SPAM, 
     untrustSender: vi.fn(async (a) => { calls.push(`untrust ${a}`); }),
     setSpamUserVerdict: vi.fn(async (id, v) => { calls.push(`verdict ${id} ${v}`); }),
     recalculateFolderCounts: vi.fn(async () => { calls.push('recount'); }),
+    // Nobody the user knows, and no other mail in the conversation.
+    isTrustedSender: async () => false,
+    getSenderStats: async () => null,
+    getSpammers: async () => [],
+    getThreadLightRowsSync: () => [],
   };
   const queue = {
-    moveToSpam: vi.fn<(folder: string, uid: number) => Promise<unknown>>().mockResolvedValue(undefined),
-    move: vi.fn<(folder: string, uid: number, target: string) => Promise<unknown>>().mockResolvedValue(undefined),
+    moveToSpam: vi.fn(queueAnswers()),
+    move: vi.fn(queueAnswers()),
   };
   const reports: SenderReport[] = [];
-  return { storage, queue, calls, reports, deps: { storage, queue, report: (r: SenderReport) => { reports.push(r); } } };
+  return { storage, queue, calls, reports, deps: { storage, queue, ownAddresses: () => new Set(['me@company.test']), report: (r: SenderReport) => { reports.push(r); } } };
 }
 
 describe('applyUserSpamVerdict — spam', () => {
@@ -59,20 +68,21 @@ describe('applyUserSpamVerdict — spam', () => {
     const out = await applyUserSpamVerdict(h.deps, 'e1', 'spam');
     expect(out).toMatchObject({ success: true, moved: true });
     expect(h.storage.updateEmail).toHaveBeenCalledWith('e1', { tags: '|spam|Spam|', folderId: 'f-spam' });
-    expect(h.queue.moveToSpam).toHaveBeenCalledWith('INBOX', 42, 'e1'); // CHANGED: + the row's id (re-filed before the move; how the queue knows the message)
+    expect(h.queue.moveToSpam).toHaveBeenCalledWith('INBOX', 42, 'e1', FILES); // CHANGED: + the row's id (re-filed before the move; how the queue knows the message)
     expect(h.calls).toContain('addSpammer spammer@evil.example');
     expect(h.calls).toContain('verdict e1 spam');
     expect(h.calls).toContain('recount');
     expect(h.reports).toEqual([{ domain: 'evil.example', ip: '5.6.7.8', verdict: 'spam' }]);
   });
 
-  it('still records the verdict, tag and block when the account has no spam folder, without a server move', async () => {
+  // CHANGED (mail-list-15): this used to answer success for a message that
+  // stayed in the Inbox, tagged spam and so missing from every category. Breaks:
+  // the window takes the row away and the next refresh brings it back, unexplained.
+  it('changes nothing and says why when the account has no spam folder', async () => {
     const h = harness(email(), [INBOX, ARCHIVE]);
-    const out = await applyUserSpamVerdict(h.deps, 'e1', 'spam');
-    expect(out.moved).toBe(false);
-    expect(h.storage.updateEmail).toHaveBeenCalledWith('e1', { tags: '|INBOX|spam|', folderId: 'f-inbox' });
+    expect(await applyUserSpamVerdict(h.deps, 'e1', 'spam')).toEqual({ success: false, error: NO_SPAM_FOLDER_MESSAGE, moved: false });
+    expect(h.calls).toEqual([]);
     expect(h.queue.moveToSpam).not.toHaveBeenCalled();
-    expect(h.calls).toContain('verdict e1 spam');
   });
 });
 
@@ -82,7 +92,7 @@ describe('applyUserSpamVerdict — not spam', () => {
     const out = await applyUserSpamVerdict(h.deps, 'e1', 'ham');
     expect(out.moved).toBe(true);
     expect(h.storage.updateEmail).toHaveBeenCalledWith('e1', { tags: '|read|INBOX|', folderId: 'f-inbox' });
-    expect(h.queue.move).toHaveBeenCalledWith('Spam', 42, 'INBOX', 'e1'); // CHANGED: + the row's id (re-filed before the move; how the queue knows the message)
+    expect(h.queue.move).toHaveBeenCalledWith('Spam', 42, 'INBOX', 'e1', FILES); // CHANGED: + the row's id (re-filed before the move; how the queue knows the message)
     expect(h.calls).toContain('removeSpammer spammer@evil.example');
     expect(h.calls).toContain('verdict e1 ham');
     expect(h.reports).toEqual([{ domain: 'evil.example', ip: '5.6.7.8', verdict: 'ham' }]);
@@ -110,7 +120,7 @@ describe('applyUserSpamVerdict — not spam', () => {
 describe('applyUserSpamVerdict — edges', () => {
   it('fails cleanly for an unknown message', async () => {
     const h = harness(null);
-    expect(await applyUserSpamVerdict(h.deps, 'nope', 'spam')).toEqual({ success: false, error: 'Email not found', moved: false });
+    expect(await applyUserSpamVerdict(h.deps, 'nope', 'spam')).toEqual({ success: false, error: 'Email not found', gone: true, moved: false });
     expect(h.calls).toEqual([]);
   });
 
@@ -145,9 +155,9 @@ describe('applyUserSpamVerdict — remaining branches', () => {
 
   it('finds INBOX by path when no folder carries the special-use, and reports through no channel when none is wired', async () => {
     const h = harness(email({ folderId: 'f-spam', tags: '|spam|Spam|', fromName: null }), [PLAIN_INBOX, SPAM]);
-    const out = await applyUserSpamVerdict({ storage: h.storage, queue: h.queue }, 'e1', 'ham');
+    const out = await applyUserSpamVerdict({ storage: h.storage, queue: h.queue, ownAddresses: h.deps.ownAddresses }, 'e1', 'ham');
     expect(out.moved).toBe(true);
-    expect(h.queue.move).toHaveBeenCalledWith('Spam', 42, 'INBOX', 'e1'); // CHANGED: + the row's id (re-filed before the move; how the queue knows the message)
+    expect(h.queue.move).toHaveBeenCalledWith('Spam', 42, 'INBOX', 'e1', FILES); // CHANGED: + the row's id (re-filed before the move; how the queue knows the message)
     expect(h.reports).toEqual([]);
   });
 
@@ -172,7 +182,7 @@ describe('applyUserSpamVerdict — remaining branches', () => {
   it('survives a recount failure and a failing server op', async () => {
     const h = harness(email());
     (h.storage.recalculateFolderCounts as ReturnType<typeof vi.fn>).mockRejectedValue(new Error('busy'));
-    h.queue.moveToSpam.mockRejectedValue(new Error('socket closed'));
+    h.queue.moveToSpam.mockImplementation(queueAnswers(() => { throw new Error('NO refused'); }));
     const out = await applyUserSpamVerdict(h.deps, 'e1', 'spam');
     await new Promise((r) => setTimeout(r, 0));
     expect(out.success).toBe(true);
@@ -224,7 +234,7 @@ describe('applyUserSpamVerdict — failures of the verdict store and the server 
     const SENTINEL = 'sentinel-server-reply';
     const h = harness(email());
     (h.storage.setSpamUserVerdict as ReturnType<typeof vi.fn>).mockRejectedValue(new Error(`${SENTINEL} store`));
-    h.queue.moveToSpam.mockRejectedValue(Object.assign(new Error(`NO [TRYCREATE] ${SENTINEL}`), { code: 'TRYCREATE' }));
+    h.queue.moveToSpam.mockImplementation(queueAnswers(() => { throw Object.assign(new Error(`NO [TRYCREATE] ${SENTINEL}`), { code: 'TRYCREATE' }); }));
     const logs = captureLogs({ setLogSink, setLogLevel, getLogLevel });
     try {
       expect(await applyUserSpamVerdict(h.deps, 'e1', 'spam')).toMatchObject({ success: true });
@@ -232,7 +242,7 @@ describe('applyUserSpamVerdict — failures of the verdict store and the server 
 
       expect(logs.containing(SENTINEL)).toEqual([]);
       expect(logs.containing('could not store the verdict for e1')).toHaveLength(1);
-      expect(logs.containing('IMAP move (spam) failed')).toEqual([expect.stringContaining('TRYCREATE')]);
+      expect(logs.containing('The mail server did not take a change')).toEqual([expect.stringContaining('TRYCREATE')]);
     } finally {
       logs.stop();
     }
@@ -296,9 +306,18 @@ describe('revertUserSpamVerdict', () => {
     // read stays: a flag changed since the verdict is the user's.
     expect(h.storage.updateEmail).toHaveBeenCalledWith('e1', { tags: '|read|INBOX|', folderId: 'f-inbox' });
     expect(h.calls).toEqual(expect.arrayContaining(['verdict e1 null', 'removeSpammer spammer@evil.example', 'trust spammer@evil.example', 'recount']));
-    expect(h.queue.move).toHaveBeenCalledWith('Spam', 77, 'INBOX', 'e1'); // CHANGED: + the row's id (re-filed before the move; how the queue knows the message)
+    expect(h.queue.move).toHaveBeenCalledWith('Spam', 77, 'INBOX', 'e1', FILES); // CHANGED: + the row's id (re-filed before the move; how the queue knows the message)
     // Undo is never reported anywhere.
     expect(h.reports).toEqual([]);
+  });
+
+  // Breaks: Undo of the Inbox Agent's report brings a snoozed mail back into the Inbox today, not on its day.
+  it('gives a snoozed message its snooze back', async () => {
+    const h = harness(email({ folderId: 'f-spam', tags: '|spam|Spam|read|', uid: 77 }));
+    await revertUserSpamVerdict(h.deps, { ...before, tags: '|INBOX|snoozed|', snoozeUntil: 1_900_000_000 });
+    expect(h.storage.updateEmail).toHaveBeenCalledWith('e1', {
+      tags: '|read|INBOX|snoozed|', folderId: 'f-inbox', snoozeUntil: 1_900_000_000, snoozeOriginalTags: '|INBOX|',
+    });
   });
 
   it('puts back a "not spam" verdict: spam tag, folder, earlier verdict and spammer listing', async () => {
@@ -308,7 +327,7 @@ describe('revertUserSpamVerdict', () => {
     expect(out.success).toBe(true);
     expect(h.storage.updateEmail).toHaveBeenCalledWith('e1', { tags: '|spam|Spam|', folderId: 'f-spam' });
     expect(h.calls).toEqual(expect.arrayContaining(['verdict e1 spam', 'addSpammer spammer@evil.example', 'untrust spammer@evil.example']));
-    expect(h.queue.move).toHaveBeenCalledWith('INBOX', 9, 'Spam', 'e1'); // CHANGED: + the row's id (re-filed before the move; how the queue knows the message)
+    expect(h.queue.move).toHaveBeenCalledWith('INBOX', 9, 'Spam', 'e1', FILES); // CHANGED: + the row's id (re-filed before the move; how the queue knows the message)
   });
 
   it('restores a verdict on mail that never moved (no spam folder) without a server move or a sender change when none was given', async () => {
@@ -337,7 +356,7 @@ describe('revertUserSpamVerdict', () => {
     const h = harness(email({ folderId: 'f-spam', tags: '|spam|Spam|', uid: 5 }));
     vi.mocked(h.storage.recalculateFolderCounts).mockRejectedValue(new Error('busy'));
     vi.mocked(h.storage.removeSpammer).mockRejectedValue(new Error('locked'));
-    h.queue.move.mockRejectedValue(new Error('offline'));
+    h.queue.move.mockImplementation(queueAnswers(() => { throw new Error('NO refused'); }));
     const out = await revertUserSpamVerdict(h.deps, { ...before, sender: { address: 'a@b.example', spammer: false, trusted: false } });
     expect(out.success).toBe(true);
     await Promise.resolve();

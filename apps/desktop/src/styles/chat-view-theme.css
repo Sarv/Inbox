@@ -32,7 +32,7 @@
 
   /* States. The app has no warning token, so the amber below is a literal —
      the one value here with nothing to map onto. */
-  --sec-danger: hsl(var(--destructive));
+  --sec-danger: hsl(var(--destructive-text));
   --sec-danger-soft: hsl(var(--destructive) / 0.12);
   --sec-warning-soft: hsl(38 92% 50% / 0.14);
   --sec-warning-ink: hsl(38 92% 40%);

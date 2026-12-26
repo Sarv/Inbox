@@ -1,4 +1,4 @@
-import { getLogLevel, setLogLevel, setLogSink } from '@sarvinbox/core';
+import { folderLogLabel, getLogLevel, setLogLevel, setLogSink } from '@sarvinbox/core';
 import { PGP_FAILURE_MESSAGE, generateKeyPair, openStoredPgp, readAnyKey, readOpenedContent, readUnlockedPrivateKey } from '@sarvinbox/core/pgp';
 import type * as openpgp from 'openpgp';
 import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -30,6 +30,11 @@ vi.mock('../../../../electron/shared', () => ({
 vi.mock('../../../../electron/services/accounts-runtime', () => ({ ensureAccountRuntime: vi.fn() }));
 vi.mock('../../../../electron/services/account-target', () => ({ resolveNamedOrActiveAccountTarget: vi.fn() }));
 vi.mock('../../../../electron/services/attachment-cache', () => ({ seedAttachmentCache: vi.fn() }));
+// Whose key it is follows from the account, as main has it on record.
+vi.mock('../../../../electron/services/accounts-registry', () => ({
+  registryAccountEmail: (id: string) => (id === 'acct-1' ? 'me@x.com' : 'other@x.com'), resolveAccountEmail: () => '',
+  readOwnAddresses: () => new Set(['me@x.com', 'other@x.com']), readRegistryAccounts: () => [],
+}));
 vi.mock('../../../../electron/services/pgp-service', () => ({ getPgpKeyring: () => h.keyring }));
 
 import { captureLogs } from '../../../../../../packages/core/src/test-support/log-capture';
@@ -69,7 +74,7 @@ const storageOver = (db: unknown) => ({
 const target = (db: unknown, appendMessage = vi.fn(async () => 7), connected = true) => {
   vi.mocked(resolveNamedOrActiveAccountTarget).mockResolvedValue({
     storage: storageOver(db),
-    syncEngine: { isConnected: () => connected, getClient: () => ({ appendMessage }) },
+    syncEngine: { isConnected: () => connected, onSpareConnection: (work: any) => work({ appendMessage }) },
   } as any);
   return appendMessage;
 };
@@ -199,6 +204,22 @@ describe('saveDraftToIMAP, encrypted', () => {
     }
   });
 
+  // Breaks: every saved draft writes the user's mail domain to app.log, twice.
+  it('names a saved draft in the log without the domain in its Message-ID', async () => {
+    target(draftsDb());
+    const logs = captureLogs({ setLogSink, setLogLevel, getLogLevel });
+    try {
+      const { messageId } = await saveDraftToIMAP({ ...encryptedDraft, pgp: undefined, accountEmail: 'me@sentinel-domain.example' });
+      expect(messageId).toContain('@sentinel-domain.example');
+      const unique = messageId!.slice(1).split('@')[0];
+      expect(logs.containing(`Local draft row inserted ${unique} `)).toHaveLength(1);
+      expect(logs.containing(`Draft saved to IMAP ${folderLogLabel(DRAFTS)} ${unique} `)).toHaveLength(1);
+      expect(logs.containing('sentinel-domain')).toEqual([]);
+    } finally {
+      logs.stop();
+    }
+  });
+
   // Breaks: every ordinary draft now needs a key, or is marked encrypted.
   it('leaves an unencrypted draft exactly as before', async () => {
     const db = draftsDb();
@@ -217,6 +238,17 @@ describe('saveDraftToIMAP, encrypted', () => {
     const result = await h.handlers.get('drafts:save')!(null, encryptedDraft);
     expect(result.success).toBe(true);
     expect(String((append.mock.calls[0] as unknown[])[1])).not.toContain(SECRET);
+  });
+
+  // Breaks (gaps-10): an encrypted reply from a second account is encrypted with
+  // the active account's key, or never saved when that one has none.
+  it('encrypts with the key of the account that owns the draft, whatever the window names', async () => {
+    target(draftsDb());
+    registerDraftHandlers();
+    const saved = (over: object) => h.handlers.get('drafts:save')!(null, { ...encryptedDraft, ...over });
+    expect(await saved({ accountId: 'acct-1', accountEmail: 'other@x.com' })).toMatchObject({ success: true });
+    expect(await saved({ accountId: 'acct-2', accountEmail: ME })).toEqual({ success: false, error: PGP_FAILURE_MESSAGE });
+    expect((h.keyring as { ownPublicKeyFor: ReturnType<typeof vi.fn> }).ownPublicKeyFor.mock.calls).toEqual([[ME], ['other@x.com']]);
   });
 });
 

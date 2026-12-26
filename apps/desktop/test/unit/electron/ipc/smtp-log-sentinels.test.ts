@@ -12,7 +12,7 @@ const h = vi.hoisted(() => ({
   handlers: new Map<string, (...a: unknown[]) => Promise<unknown>>(),
   smtpClient: null as unknown,
   refresh: vi.fn(),
-  /** What `new SMTPClient().connect` does (smtp:connectFor builds its own client). */
+  /** What `new SMTPClient().connect` does (smtp:connect and smtp:connectFor build their own client). */
   newClientConnect: vi.fn(),
 }));
 
@@ -71,7 +71,7 @@ vi.mock('../../../../electron/ipc/follow-up-handlers', () => ({ recordFollowUpFo
 
 import { captureLogs, type CapturedLogs } from '../../../../../../packages/core/src/test-support/log-capture';
 import { UserFacingError } from '../../../../../../packages/core/src/utils/user-facing-error';
-import { registerSmtpHandlers, sendEmailFromMain } from '../../../../electron/ipc/smtp-handlers';
+import { registerSmtpHandlers, SEND_TIMED_OUT_MESSAGE, sendEmailFromMain } from '../../../../electron/ipc/smtp-handlers';
 import { oauthSignInLogLabel } from '../../../../electron/services/oauth-log-label';
 import { FAILURE_MESSAGES } from '../../../../electron/utils/ipc-failure';
 
@@ -146,7 +146,8 @@ describe('the SMTP send retry after an expired OAuth token', () => {
     ['the token request timing out', () => Object.assign(
       new Error('OAuth token request to https://oauth2.googleapis.com/token timed out after 8000ms'),
       { code: 'TOKEN_REFRESH_TIMEOUT' },
-    ), FAILURE_MESSAGES.NETWORK_TIMEOUT, 'TOKEN_REFRESH_TIMEOUT'],
+    // Changed on purpose (W29): the Outbox says when it tries again, so its row does not tell the user to.
+    ), SEND_TIMED_OUT_MESSAGE, 'TOKEN_REFRESH_TIMEOUT'],
   ])('words the row from a forced refresh that failed transiently (%s), not from the expired token', async (_label, make, sentence, failure) => {
     const sendEmail = vi.fn(async () => ({ success: false, error: smtpRefusal().message, transient: false, failure: 'EAUTH', cause: smtpRefusal() }));
     h.smtpClient = { isConnected: () => true, getConfig: () => GMAIL, connect: vi.fn(), sendEmail };
@@ -207,7 +208,9 @@ describe('a failed SMTP connect', () => {
   // Breaks: "SMTP connect error:" wrote the raw nodemailer error, whose message
   // and `response` are the server's 535 reply quoting the user's address.
   it('smtp:connect logs the failure\'s class and code, not the server\'s reply', async () => {
-    h.smtpClient = { isConnected: () => false, connect: vi.fn(async () => { throw smtpRefusal(); }) };
+    // Changed deliberately: the connect runs on a client of its own now, so a
+    // failed change of the settings leaves the one that works alone.
+    h.newClientConnect.mockRejectedValue(smtpRefusal());
 
     const result = await h.handlers.get('smtp:connect')!({}, GMAIL);
 
@@ -298,6 +301,33 @@ describe('what a failed send leaves on its Outbox row', () => {
 
     failingWith({ error: 'Invalid recipient address(es): not-an-address', transient: false, failure: 'invalid-recipient' });
     expect((await sendEmailFromMain({ to: ['bob@example.org'], subject: 'hi', body: 'b' } as never)).error).toBe('Invalid recipient address(es): not-an-address');
+  });
+
+  // Breaks (W29): a sending server that fell silent reads "This message could
+  // not be sent." with no reason, while the app is about to try again.
+  it('says that the server took too long', async () => {
+    failingWith({ error: 'Greeting never received', transient: true, failure: 'ETIMEDOUT', cause: Object.assign(new Error('Greeting never received'), { code: 'ETIMEDOUT' }) });
+    expect((await sendEmailFromMain({ to: ['bob@example.org'], subject: 'hi', body: 'b' } as never)).error).toBe('The server took too long to answer.');
+  });
+
+  // Breaks (W16): a message over the server's size limit says "reply code 552",
+  // and the user cannot know that smaller files would do; or it quotes the reply.
+  it('says that the message is too large', async () => {
+    const reply = `552 5.3.4 ${SERVER_TEXT} message size exceeds fixed limit`;
+    failingWith({ error: reply, transient: false, failure: 'EMESSAGE', cause: Object.assign(new Error(reply), { code: 'EMESSAGE', responseCode: 552, response: reply }) });
+    const result = await sendEmailFromMain({ to: ['bob@example.org'], subject: 'hi', body: 'b' } as never);
+    expect(result.error).toBe('This message is larger than your mail server accepts. Remove or shrink some files and send it again.');
+  });
+
+  // Breaks (W1): whom the server refused is lost between the mail client and
+  // the outbox; or the copy sent to them later is filed in Sent a second time.
+  it('passes on whom the server refused, and files a late copy for them only once', async () => {
+    const sendEmail = vi.fn(async () => ({ success: true, messageId: '<m@x>', rawMessage: Buffer.from('raw'), refused: ['gone@example.org'] }));
+    h.smtpClient = { isConnected: () => true, getConfig: () => PASSWORD_ACCOUNT, connect: vi.fn(), sendEmail };
+    const message = { to: ['bob@example.org', 'gone@example.org'], subject: 'hi', body: 'b' };
+    expect(await sendEmailFromMain(message as never)).toMatchObject({ success: true, refused: ['gone@example.org'], needsSentAppend: true });
+    const late = { ...message, queued: { messageId: '<m@x>', at: 1, onlyTo: ['gone@example.org'] } };
+    expect(await sendEmailFromMain(late as never)).toMatchObject({ success: true, needsSentAppend: false });
   });
 
   // Breaks: a failure with no reply code and no known kind quotes its message.

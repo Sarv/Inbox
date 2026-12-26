@@ -2,6 +2,8 @@ import { Check, Tags } from 'lucide-react';
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 
+import { useClickAway } from '../hooks/useClickAway';
+import { useEscapeToClose } from '../hooks/useEscapeToClose';
 import { useEmailStore } from '../store/email-store';
 
 import type { CategoryDefinition } from './aibox/types';
@@ -34,6 +36,9 @@ export function CategoryMenu({ emailId, accountId, buttonClassName, label, showI
   const generation = useRef(0);
 
   useEffect(() => { onOpenChange?.(open); }, [open, onOpenChange]);
+  // While it saves, the key does nothing: the menu stays, and so does the email behind it.
+  useEscapeToClose(open, () => { if (!saving) setOpen(false); });
+  useClickAway([ref, menuRef], open, () => setOpen(false));
 
   useEffect(() => {
     generation.current += 1;
@@ -60,11 +65,7 @@ export function CategoryMenu({ emailId, accountId, buttonClassName, label, showI
     }).catch((err: unknown) => {
       if (active) setError(err instanceof Error ? err.message : 'Unable to load categories.');
     }).finally(() => { if (active) setLoading(false); });
-    const close = (event: MouseEvent) => {
-      if (!ref.current?.contains(event.target as Node) && !menuRef.current?.contains(event.target as Node)) setOpen(false);
-    };
-    document.addEventListener('mousedown', close);
-    return () => { active = false; document.removeEventListener('mousedown', close); };
+    return () => { active = false; };
   }, [open, emailId, accountId]);
 
   useLayoutEffect(() => {
@@ -103,14 +104,14 @@ export function CategoryMenu({ emailId, accountId, buttonClassName, label, showI
   const rows = [...definitions.map((d) => ({ slug: d.slug, name: d.name })),
     ...[...applied].filter((slug) => !definitions.some((d) => d.slug === slug)).map((slug) => ({ slug, name: slug }))];
   return (
-    <div ref={ref} onClick={(event) => event.stopPropagation()} className="relative inline-flex items-center" onKeyDown={(event) => { if (event.key === 'Escape' && !saving) setOpen(false); }}>
-      <Tooltip content="Categories" delayMs={40}>
+    <div ref={ref} onClick={(event) => event.stopPropagation()} className="relative inline-flex items-center">
+      <Tooltip content="Categories" delayMs={40} hidden={open}>
         <button aria-label="Categories" aria-expanded={open} onClick={() => setOpen(!open)} disabled={saving}
           className={buttonClassName ?? 'p-2 rounded-md hover:bg-muted/50 text-muted-foreground hover:text-foreground'}>
           {showIcon && <Tags className="h-4 w-4 scale-125" strokeWidth={1.6} />}{label && <span>{label}</span>}
         </button>
       </Tooltip>
-      {open && createPortal(<div ref={menuRef} style={coords} onClick={(event) => event.stopPropagation()} onKeyDown={(event) => { if (event.key === 'Escape' && !saving) setOpen(false); }} className="fixed z-[100] w-64 rounded-md border border-border bg-background shadow-lg p-2" role="dialog" aria-label="Assign categories">
+      {open && createPortal(<div ref={menuRef} style={coords} onClick={(event) => event.stopPropagation()} className="fixed z-[100] w-64 rounded-md border border-border bg-background shadow-lg p-2" role="dialog" aria-label="Assign categories">
         <p className="px-2 py-1 text-xs text-muted-foreground">Select categories. Important is independent.</p>
         {loading ? <p role="status" className="p-2 text-sm">Loading categories…</p> : <div className="max-h-64 overflow-y-auto">
           {rows.map(({ slug, name }) => <button key={slug} type="button" role="checkbox" aria-checked={pending.has(slug)} disabled={saving}

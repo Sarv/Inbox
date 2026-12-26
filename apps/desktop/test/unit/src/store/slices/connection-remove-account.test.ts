@@ -1,5 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import type { EmailStore } from '../../../../../src/store/types';
+
 import { account, installLocalStorage, loadConnectionSlice, teardownStoreEnv } from './connection-slice-harness';
 
 // removeAccountById got three behavioural changes that all need pinning:
@@ -317,6 +319,53 @@ describe('removeAccountById', () => {
 
       expect(JSON.parse(localStorage.getItem(ACCOUNTS_KEY)!)).toEqual([]);
       expect(state.activeAccountId).toBeNull();
+    });
+  });
+
+  // "Show in All Inboxes" is off for some accounts. Breaks: the last one in All Inboxes
+  // is removed, and the list stays in the sidebar, empty, with no reason given.
+  describe('the last account in All Inboxes', () => {
+    const off = (id: string) => account(id, { includeInUnified: false });
+    const listed = async (state: Pick<EmailStore, 'accounts'>) => (await import('../../../../../src/store/inbox-scope')).allInboxesAccountIds(state.accounts);
+
+    it.each([['the open account', 'a'], ['another account', 'b']] as const)('hands its place to the next one (%s was open)', async (_label, open) => {
+      const save = vi.fn(async (_rows: Array<{ id: string; includeInUnified?: boolean }>) => ({ success: true }));
+      const { state } = await loadSlice({ accounts: [account('a'), off('b'), off('c')], activeAccountId: open }, baseElectronAPI({ accounts: { remove: vi.fn().mockResolvedValue({ success: true }), save } }));
+      await state.removeAccountById('a');
+      expect(await listed(state)).toEqual(['b']);
+      // Kept for the next start as well, on disk and in main, and only for that one.
+      expect(JSON.parse(localStorage.getItem('sarvinbox-accounts')!).map((a: { id: string; includeInUnified?: boolean }) => [a.id, a.includeInUnified])).toEqual([['b', true], ['c', false]]);
+      expect(save.mock.lastCall![0].map((a) => [a.id, a.includeInUnified])).toEqual([['b', true], ['c', false]]);
+    });
+
+    // Breaks: a removal shows an account in All Inboxes that the user left out of it.
+    it('is the only case: with another one listed nothing changes', async () => {
+      const { state } = await loadSlice({ accounts: [account('a'), off('b'), account('c')], activeAccountId: 'a' }, baseElectronAPI());
+      await state.removeAccountById('a');
+      expect(await listed(state)).toEqual(['c']);
+    });
+
+    // Breaks: the place goes to an account that is gone a moment later.
+    it('does not hand it to one that is being removed too', async () => {
+      const pending = new Map<string, (value: { success: boolean }) => void>();
+      const api = baseElectronAPI({ accounts: { remove: vi.fn((id: string) => new Promise((resolve) => { pending.set(id, resolve); })) } });
+      const { state } = await loadSlice({ accounts: [account('a'), off('b'), off('c')], activeAccountId: 'c' }, api);
+      const first = state.removeAccountById('a');
+      const second = state.removeAccountById('b');
+      await vi.waitFor(() => expect(pending.size).toBe(2));
+      pending.get('a')!({ success: true });
+      await first;
+      expect(await listed(state)).toEqual(['c']);
+      pending.get('b')!({ success: true });
+      await second;
+      expect(await listed(state)).toEqual(['c']);
+    });
+
+    // Breaks: a removal that failed changes what the user chose for another account.
+    it('keeps its place when the removal fails', async () => {
+      const { state } = await loadSlice({ accounts: [account('a'), off('b')], activeAccountId: 'a' }, baseElectronAPI({ accounts: { remove: vi.fn().mockResolvedValue({ success: false, error: 'disk busy' }) } }));
+      await expect(state.removeAccountById('a')).rejects.toThrow('disk busy');
+      expect(await listed(state)).toEqual(['a']);
     });
   });
 

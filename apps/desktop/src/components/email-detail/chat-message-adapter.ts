@@ -25,12 +25,19 @@ import {
   isDraftRow,
   type ConversationFolders,
 } from '@sarvinbox/core/conversation-membership';
+import { EMPTY_BODY } from '@sarvinbox/core/empty-body';
+import { truncateMiddle } from '@sarvinbox/core/truncate-middle';
 
 import type { PolishEntry } from '../../services/ai-service';
+import { createMessageMemo } from '../../utils/message-memo';
+import { openMessages } from '../../utils/open-messages';
+import { isOptimisticSentId } from '../../utils/optimistic-sent';
+import { recipientEntries, withStoredNames } from '../../utils/recipient-text';
 
 import { inlineDocumentStyles } from './chat-body-styles';
 import { withCanvasMarker, type RecoloredBody } from './chat-frame-canvas';
-import { parseAttachments } from './utils';
+import { plainTextToChatHtml } from './plain-text-quotes';
+import { hasNoText, htmlBodyOf, NO_TEXT_NOTICE, parseAttachments } from './utils';
 
 /**
  * Whether a message was sent BY the current user (→ right-aligned bubble).
@@ -167,6 +174,23 @@ export function polishEntriesOf(turns: readonly ChatMessage[]): PolishEntry[] {
   }));
 }
 
+/** How much of one stored message the transcript is built from: far more than it keeps of it. */
+const POLISH_TEXT_CHARS = 20_000;
+
+/**
+ * The same entries, read off the messages' stored text without splitting them:
+ * for a conversation with a body so large ({@link LARGE_BODY_CHARS}) that the
+ * split holds the window for seconds while its reply opens.
+ */
+export function polishEntriesFromText(emails: readonly EmailRecord[]): PolishEntry[] {
+  return emails.map((email) => ({
+    sender: email.fromName || email.fromAddress || '',
+    address: email.fromAddress || '',
+    date: email.date,
+    body: truncateMiddle(email.cleanBody ?? '', POLISH_TEXT_CHARS),
+  }));
+}
+
 /** The stored attachment columns, as the library's attachment shape. */
 export function attachmentsOf(email: EmailRecord | undefined): Attachment[] {
   if (!email) return [];
@@ -216,9 +240,19 @@ export interface ThreadOptions {
  * library's, so there is exactly one place where sarvinbox's storage shape is
  * described to it.
  */
+/** A text body as the HTML the transform reads, made once per body. */
+const textBodies = createMessageMemo<string, string>({
+  same: (a, b) => a === b,
+  weight: (text, html) => text.length + html.length,
+  pins: openMessages,
+});
+
 /**
- * The stored body the transform reads: the original HTML, or the stripped
- * preview text when that is all there is.
+ * The stored body the transform reads: the original HTML, or the message's text
+ * as HTML when it was sent as text (or when the preview text is all there is).
+ *
+ * The library takes HTML only. A text body handed over as it stands lost every
+ * line break, its links were plain words, and `<name@example.org>` read as a tag.
  *
  * Shared rather than repeated because {@link threadSegmentCache} is keyed on
  * this exact string. A second copy of the expression that drifted would turn
@@ -226,7 +260,27 @@ export interface ThreadOptions {
  * pays for the split again.
  */
 export function bodyOf(email: EmailRecord): string {
-  return email.rawBody || email.cleanBody || '';
+  if (hasNoText(email)) return EMPTY_BODY;
+  const html = htmlBodyOf(email);
+  if (html) return html;
+  const text = email.rawBody || email.cleanBody;
+  return text ? textBodies.get(email.id, text, plainTextToChatHtml) : '';
+}
+
+/**
+ * A stored To or Cc as the library reads one. It cuts the names at every comma, so
+ * "Singh, Neha" became two people and the next one was shown under her first name.
+ * Such names go beside their addresses instead, where it takes them whole; with a
+ * space that does not break after the comma, as the library's short label for a
+ * person ends at the first space and would read "Singh,".
+ */
+export function chatRecipients(addresses: string | null | undefined, names: string | null | undefined): { addresses: string | null; names: string | null } {
+  const people = recipientEntries(addresses ?? '');
+  // A message the user sent keeps its names in the list of addresses itself.
+  const plain = !(addresses ?? '').includes('"') && (!names || (!names.includes('"') && names.split(',').length === people.length));
+  if (plain) return { addresses: addresses ?? null, names: names ?? null };
+  const named = recipientEntries(withStoredNames(addresses, names)).map((person) => person.replace(/, /g, ',\u00a0'));
+  return { addresses: named.join(', '), names: null };
 }
 
 export function mailsFromEmails(
@@ -237,14 +291,16 @@ export function mailsFromEmails(
   const drafts = draftIdsIn(emails, folders);
   return emails.map((email) => {
     const body = bodyOf(email);
+    const to = chatRecipients(email.toAddress, email.toNames);
+    const cc = chatRecipients(email.ccAddress, email.ccNames);
     return {
       id: email.id,
       fromAddress: email.fromAddress || '',
       fromName: email.fromName,
-      toAddress: email.toAddress,
-      toNames: email.toNames,
-      ccAddress: email.ccAddress,
-      ccNames: email.ccNames,
+      toAddress: to.addresses,
+      toNames: to.names,
+      ccAddress: cc.addresses,
+      ccNames: cc.names,
       // SECONDS, as stored. Declared to the transform as `dateUnit: 's'` — it
       // converts once, at the boundary, and nothing downstream sees seconds.
       date: email.date,
@@ -284,11 +340,33 @@ export const threadSegmentCache: SegmentCache = createSegmentCache();
  * ask for different work and miss each other's cache entries.
  */
 export function splitThread(emails: readonly EmailRecord[], options: ThreadOptions): ChatMessage[] {
-  return threadToMessages(mailsFromEmails(emails, options.failedBodies, options.folders), {
+  const messages = threadToMessages(mailsFromEmails(emails, options.failedBodies, options.folders), {
     currentUserAddress: options.currentUserEmail,
     dateUnit: 's',
     cache: threadSegmentCache,
   });
+  // An encrypted answer sent a moment ago has its text in its row, and in it
+  // the message it answers. That one is in the thread as "Encrypted message",
+  // so the quote is not recognised as a copy of it and stood there as one more
+  // message, readable, until the thread was opened again.
+  const sentEncrypted = new Set(emails.filter((email) => email.pgpStatus === 'encrypted' && isOptimisticSentId(email.id)).map((email) => email.id));
+  if (sentEncrypted.size === 0) return messages;
+  return messages
+    .filter((message) => !message.sourceId || message.sourceId === message.id || !sentEncrypted.has(message.sourceId))
+    .map((message) => (sentEncrypted.has(message.id) ? { ...message, body: withoutForwardHeading(message.body ?? '') } : message));
+}
+
+/**
+ * The user's own words without the heading of a forward at their end: the mail
+ * it stood above is not shown with them. A forward without a word keeps it,
+ * as the one thing its bubble has to say.
+ */
+function withoutForwardHeading(html: string): string {
+  const { body } = new DOMParser().parseFromString(html, 'text/html');
+  const heading = body.lastElementChild;
+  if (!/^-{4,}\s*Forwarded Message\s*-{4,}$/i.test(heading?.textContent?.trim() ?? '')) return html;
+  heading!.remove();
+  return body.textContent?.trim() || body.querySelector('img') ? body.innerHTML.trim() : html;
 }
 
 /**
@@ -618,6 +696,9 @@ export function presentTurns(
   // the same way is what keeps the two from disagreeing about one mail.
   const conversational = isConversationalThread(messages);
   return messages.map((message) => {
+    // Said here and not in `bodyOf`: it is the reader's sentence, and must not
+    // reach an AI prompt or a duplicate check as something the sender wrote.
+    if (message.body === EMPTY_BODY) return { ...message, body: `<p><em>${NO_TEXT_NOTICE}</em></p>` };
     const inlined = inlineDocumentStyles(message.body, conversational);
     // AFTER the stylesheet is inlined and BEFORE the refs are resolved: the
     // rewrite only sees `style` attributes, so a mail whose colours live in a

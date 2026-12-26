@@ -5,13 +5,13 @@ const h = vi.hoisted(() => ({
   handlers: new Map<string, (event: unknown, value?: unknown) => Promise<unknown>>(),
   frame: {}, sender: { mainFrame: {} as unknown, send: vi.fn() },
   getWindow: vi.fn(), getService: vi.fn(),
-  invitationService: { lookup: vi.fn(), prepareResponse: vi.fn(), reserveResponseDelivery: vi.fn(), commitResponse: vi.fn() },
+  invitationService: { lookup: vi.fn(), prepareResponse: vi.fn(), reserveResponseDelivery: vi.fn(), saveInvitedEvent: vi.fn(), eventSources: vi.fn() },
   mailProcess: vi.fn(), enqueue: vi.fn(), notifyOutbox: vi.fn(),
   storage: vi.fn(), accountEmail: vi.fn(),
   service: {
     snapshot: vi.fn(), saveCalendar: vi.fn(), deleteCalendar: vi.fn(),
     saveEvent: vi.fn(), deleteEvent: vi.fn(), savePreferences: vi.fn(),
-    availability: vi.fn(), importIcs: vi.fn(), exportIcs: vi.fn(),
+    availability: vi.fn(), importIcs: vi.fn(), exportIcs: vi.fn(), snoozeReminder: vi.fn(),
   },
 }));
 
@@ -57,6 +57,7 @@ const routes: Route[] = [
   { channel: 'calendar:availability', method: 'availability', input: { startMs, endMs: startMs + 86_400_000, durationMinutes: 30, timeZone: 'UTC', limit: 5 }, result: { status: 'ready', slots: [] }, changed: false },
   { channel: 'calendar:importIcs', method: 'importIcs', input: { calendarId: calendar.id, text: 'BEGIN:VCALENDAR\r\nEND:VCALENDAR' }, result: { imported: 2 }, changed: true },
   { channel: 'calendar:importFileIcs', method: 'importIcs', input: { calendarId: calendar.id, text: 'BEGIN:VCALENDAR\r\nEND:VCALENDAR' }, result: { imported: 2 }, changed: true },
+  { channel: 'calendar:snoozeReminder', method: 'snoozeReminder', input: { occurrenceId: 'event:1', startMs: 1, minutes: 5 }, result: { dueAt: 300_001 }, changed: false },
   { channel: 'calendar:exportIcs', method: 'exportIcs', input: { calendarId: calendar.id }, result: { text: 'BEGIN:VCALENDAR\r\nEND:VCALENDAR' }, changed: false },
 ];
 const mutations = routes.filter(route => route.changed);
@@ -98,6 +99,19 @@ describe('trusted local calendar IPC', () => {
     for (const other of routes.filter(other => other.method !== route.method)) expect(h.service[other.method]).not.toHaveBeenCalled();
     if (route.changed) expect(h.sender.send).toHaveBeenCalledExactlyOnceWith('calendar:changed');
     else expect(h.sender.send).not.toHaveBeenCalled();
+  });
+
+  // Changed deliberately (audit CAL-D19): the import itself leaves cancelled meetings out and names them, for every file (see local-calendar-file-import.test.ts).
+  // Breaks: what was left out of an opened file is not passed on, or the window can claim what was left out.
+  it('names what the import of an opened file left out', async () => {
+    const event = (uid: string, ...extra: string[]) => ['BEGIN:VEVENT', `UID:${uid}`, `SUMMARY:${uid}`, 'DTSTART:20260106T100000Z', 'DTEND:20260106T110000Z', ...extra, 'END:VEVENT'];
+    const text = ['BEGIN:VCALENDAR', 'VERSION:2.0', 'METHOD:REQUEST', ...event('Review'), ...event('Planning', 'STATUS:CANCELLED'), 'END:VCALENDAR'].join('\r\n');
+    const run = () => h.handlers.get('calendar:importFileIcs')!(trusted(), { calendarId: calendar.id, text, skipped: [{ title: 'From the window', reason: 'x' }] });
+    const skipped = [{ title: 'Planning', date: '2026-01-06', reason: 'This meeting was cancelled.' }];
+    h.service.importIcs.mockReturnValueOnce({ imported: 1 }).mockReturnValueOnce({ imported: 1, skipped });
+    expect(await run()).toEqual({ success: true, data: { imported: 1 } });
+    expect(await run()).toEqual({ success: true, data: { imported: 1, skipped } });
+    expect(h.service.importIcs.mock.calls[0]).toEqual([{ calendarId: calendar.id, text: expect.stringContaining('METHOD:PUBLISH') }]);
   });
 
   // Regression: a locked/unreadable profile must produce an error, rather than empty data or a change notification.
@@ -172,6 +186,48 @@ describe('trusted local calendar IPC', () => {
   });
 });
 
+describe('events that came from an invitation', () => {
+  const invited = { ...event, id: 'invited' };
+  const source = { accountId: 'a', emailId: 'm', organizer: 'organizer@example.com', response: 'accepted' };
+  const snapshotOf = (...events: Array<Record<string, unknown>>) => ({ calendars: [], preferences, occurrences: events.map(value => ({ occurrenceId: `${String(value.id)}:1`, eventId: value.parentEventId ?? value.id, startMs, endMs: startMs + 1, event: value })) });
+
+  // Breaks: a changed time of somebody else's meeting is saved in this calendar only.
+  it('saves only the user\'s own fields of an invited meeting', async () => {
+    h.invitationService.saveInvitedEvent.mockReturnValue(invited);
+    expect(await h.handlers.get('calendar:saveEvent')!(trusted(), { ...invited, title: 'Changed' })).toEqual({ success: true, data: invited });
+    expect(h.service.saveEvent).not.toHaveBeenCalled();
+    expect(h.sender.send).toHaveBeenCalledWith('calendar:changed');
+  });
+
+  // Breaks: when the invitations cannot be read, an invited meeting is saved as if the user owned it.
+  it('saves nothing when it cannot tell whose meeting it is', async () => {
+    h.invitationService.saveInvitedEvent.mockImplementation(() => { throw new Error(SENTINEL); });
+    expect(await h.handlers.get('calendar:saveEvent')!(trusted(), invited)).toEqual({ success: false, error: CALENDAR_FAILED });
+    expect(h.service.saveEvent).not.toHaveBeenCalled();
+  });
+
+  // Breaks: an invited meeting cannot show its organizer or open its email, a
+  // single meeting of a series least of all.
+  it('sends the invitation behind each shown event, and no others', async () => {
+    const snapshot = snapshotOf(invited, { ...event, id: 'single', parentEventId: 'series' }, event);
+    h.service.snapshot.mockReturnValue(snapshot);
+    h.invitationService.eventSources.mockReturnValue(new Map([['invited', source], ['series', source], ['elsewhere', source]]));
+    expect(await h.handlers.get('calendar:snapshot')!(trusted(), {})).toEqual({ success: true, data: { ...snapshot, sources: { invited: source, series: source } } });
+  });
+
+  // Breaks: one unreadable invitation empties the whole calendar page.
+  it('shows the calendar without them when the invitations cannot be read', async () => {
+    h.service.snapshot.mockReturnValue(snapshotOf(invited));
+    h.invitationService.eventSources.mockImplementation(() => { throw Object.assign(new Error(SENTINEL), { code: 'SQLITE_CORRUPT' }); });
+    const logs = captureLogs({ setLogSink, setLogLevel, getLogLevel });
+    try {
+      expect(await h.handlers.get('calendar:snapshot')!(trusted(), {})).toEqual({ success: true, data: snapshotOf(invited) });
+      expect(logs.containing('SQLITE_CORRUPT')).toHaveLength(1);
+      expect(logs.containing('entinel')).toEqual([]);
+    } finally { logs.stop(); }
+  });
+});
+
 describe('meeting invitation IPC', () => {
   const request = { accountId: 'receiving-account', emailId: 'invite-email' };
   const invitation = { id: 'i1', title: 'Planning', accountEmail: 'recipient@sarv.com', response: 'needs-action' };
@@ -182,7 +238,6 @@ describe('meeting invitation IPC', () => {
     h.invitationService.lookup.mockReturnValue(invitation);
     h.invitationService.prepareResponse.mockReturnValue(prepared);
     h.invitationService.reserveResponseDelivery.mockReturnValue('delivery-1');
-    h.invitationService.commitResponse.mockReturnValue({ ...invitation, response: 'accepted' });
     h.enqueue.mockResolvedValue({ status: 'success' });
   });
 
@@ -202,11 +257,14 @@ describe('meeting invitation IPC', () => {
     expect(h.mailProcess).toHaveBeenCalledExactlyOnceWith(request.accountId, request.emailId, true);
   });
 
+  // Changed deliberately (CAL-D3): the click no longer records the answer itself.
+  // The send does, whenever it succeeds (calendar-response-outbox.test.ts), and
+  // the window gets the invitation as it then is.
   it.each(['success', 'queued'])('sends an explicit RSVP through the receiving account (%s)', async status => {
-    h.enqueue.mockResolvedValue({ status });
-    expect(await invoke('calendar:respondToInvitation', { ...request, response: 'accepted' })).toEqual({ success: true, data: { invitation: { ...invitation, response: 'accepted' }, delivery: status === 'success' ? 'sent' : 'queued' } });
+    h.enqueue.mockImplementation(async () => { if (status === 'success') h.invitationService.lookup.mockReturnValue({ ...invitation, response: 'accepted' }); return { status }; });
+    expect(await invoke('calendar:respondToInvitation', { ...request, response: 'accepted' })).toEqual({ success: true, data: { invitation: { ...invitation, response: status === 'success' ? 'accepted' : 'needs-action' }, delivery: status === 'success' ? 'sent' : 'queued' } });
     expect(h.enqueue).toHaveBeenCalledWith(expect.objectContaining({ accountId: request.accountId, from: invitation.accountEmail, to: [prepared.organizer], attachments: [{ filename: 'reply.ics', content: prepared.replyIcs, contentType: 'text/calendar; charset=utf-8; method=REPLY', encoding: 'utf-8' }] }));
-    expect(h.invitationService.commitResponse).toHaveBeenCalledExactlyOnceWith({ invitationId: 'i1', versionToken: 'v1', response: 'accepted' });
+    expect(h.invitationService.reserveResponseDelivery).toHaveBeenCalledExactlyOnceWith({ invitationId: 'i1', versionToken: 'v1', response: 'accepted' });
     expect(h.sender.send).toHaveBeenCalledWith('calendar:changed');
   });
 
@@ -217,7 +275,6 @@ describe('meeting invitation IPC', () => {
     const answer = await invoke('calendar:respondToInvitation', { ...request, response: 'accepted' });
     expect(answer).toEqual({ success: false, error: RESPONSE_NOT_SENT });
     expect(JSON.stringify(answer)).not.toContain('entinel');
-    expect(h.invitationService.commitResponse).not.toHaveBeenCalled();
   });
 
   // An account that cannot be opened says so with a code the window can act

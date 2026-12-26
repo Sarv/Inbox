@@ -7,7 +7,9 @@
 // kept the library's block-everything default, so a reader who had chosen
 // "always" still saw the banner on half the app.
 //
-// The reader's explicit allowlist always applies. Beyond it, two sources are
+// The reader's explicit allowlist applies whatever is switched on — except to
+// mail in Spam/Junk and mail whose authentication FAILED, where the address it
+// names is the one thing a forger copies. Beyond it, two sources are
 // switched on or off INDEPENDENTLY — either, both, or neither — plus "always":
 //
 //   trusted senders   "Trust this sender", people this account has emailed,
@@ -92,7 +94,7 @@ export const isRemoteImageMode = (value: unknown): value is RemoteImageMode =>
   typeof value === 'string' && (REMOTE_IMAGE_MODES as readonly string[]).includes(value);
 
 /**
- * What a stored mode switches on, beyond the allowlist (which always applies).
+ * What a stored mode switches on, beyond the allowlist (which no switch turns off).
  * `always` loads everything, so it reports both sources as included too.
  */
 export interface RemoteImageSources {
@@ -441,17 +443,18 @@ export function isSuspectSender(message: RemoteImageMessage): boolean {
 }
 
 /**
- * "Load images" on a message: remember its sender in the message's own account
- * so their future mail auto-loads. Not on a suspect message
- * ({@link isSuspectSender}): the allowlist outranks every guard, so
- * remembering a forged From would load every later forgery's pixels in every
- * mode. Its images still load this once — the caller shows them. Returns the
- * entry remembered, or null.
+ * "Always from this sender" on a message: remember its sender in the message's
+ * own account so their future mail auto-loads. Not on a suspect message
+ * ({@link isSuspectSender}): the reader would be trusting an address somebody
+ * else wrote. Its images still load this once — the caller shows them. Returns
+ * the entry remembered, or null.
  */
-export const rememberSenderImagesAllowed = (message: RemoteImageMessage | null | undefined): ImageAllowEntry | null => {
-  if (!message || isSuspectSender(message)) return null;
-  return rememberImagesAllowed(message.fromAddress, message.accountId);
-};
+export const rememberSenderImagesAllowed = (message: RemoteImageMessage | null | undefined): ImageAllowEntry | null =>
+  message && canRememberSenderImages(message) ? rememberImagesAllowed(message.fromAddress, message.accountId) : null;
+
+/** Would {@link rememberSenderImagesAllowed} remember anything here? What decides whether "Always from this sender" is offered. */
+export const canRememberSenderImages = (message: RemoteImageMessage | null | undefined): boolean =>
+  !!message && !!parseImageAllowInput(message.fromAddress) && !isSuspectSender(message);
 
 /** Drop one allowance (the Security page's revoke), from open messages too. */
 export const forgetImagesAllowed = (key?: string | null, accountId?: string | null): void => {
@@ -614,7 +617,8 @@ export function remoteImageFactsOf(
 /**
  * Does this message's remote content load without the reader asking? See the
  * top of this file for the sources. The reader's explicit allowlist applies
- * whatever is switched on; trusted senders and categorized mail each load only
+ * whatever is switched on, though not to a suspect message, which an allowed
+ * address may be forged on; trusted senders and categorized mail each load only
  * when their own switch is on — neither implies the other. Lazy: only the
  * switched-on sources are read, and a cold source answers "no" and starts
  * loading (the caller re-decides when it lands).
@@ -623,7 +627,7 @@ export function shouldAutoLoadRemoteImages(message: RemoteImageMessage | null | 
   const sources = remoteImageSourcesOf(getRemoteImageMode());
   if (sources.always) return true;
   if (!message) return false;
-  if (isSenderImagesAllowed(message.fromAddress, message.accountId)) return true;
+  if (isSenderImagesAllowed(message.fromAddress, message.accountId) && !isSuspectSender(message)) return true;
   if (sources.trusted && isTrustedForImages(message)) return true;
   return sources.categorized && qualifiesForCategorizedAutoLoad(message.tags, message.accountId);
 }

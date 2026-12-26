@@ -12,22 +12,28 @@ import type {
   ContactType,
   ContactTypeSource,
   ClassifiedContact,
+  ConversationFolders,
   AiAction,
   AiActionKind,
+  LearnedHabit,
 } from '@sarvinbox/core';
-import { AI_ACTION_KINDS, appendAiAction, messageIdKey, parseAddresses, parseCategorySelection, removeLatestAiAction, stripHtmlTags } from '@sarvinbox/core';
+import { AI_ACTION_KINDS, appendAiAction, AUTO_MAYBE_SENT_ACTION, AUTO_SENT_ACTION, greetingOf, isLearnableAction, isDraftRow, isSentMailFolder, isLiveDraft, messageIdKey, MIN_LEARNED_EMAILS, parseAddresses, parseCategorySelection, parseTags, removeLatestAiAction, signOffOf, stripHtmlTags } from '@sarvinbox/core';
 
 import { SHARED } from '../shared-contacts';
 
 import {
   agentEligibleClause,
   agentStuckClause,
+  AI_VERDICT_CLAUSE,
+  aiVerdictCount,
+  automaticCategoryClause,
   excludedByTagsClause,
   extractionEligibleClause,
   extractionStuckClause,
   hasBodyClause,
   missingBodyClause,
   notExcludedByTagsClause,
+  notInExcludedFolderClause,
   recentWindowClause,
 } from './agent-eligibility';
 import { BaseRepository } from './base-repository';
@@ -42,9 +48,13 @@ import {
   CONTACT_TYPE_SOURCES,
   emptyRelationshipEvidence,
   isAutomatedContact,
+  SQL_LISTED_CONTACT,
   type ContactClassificationRow,
   type RelationshipEvidence,
 } from './contact-classification';
+import { readMailRoles } from './mail-people';
+import { EMAIL_TAGS_TABLE } from './tag-membership';
+import { conversationFoldersIn, ownFoldersExclusion, threadFolderExclusion } from './thread-sql';
 
 /*
  * Contacts and their notes live in the SHARED directory (see shared-contacts.ts),
@@ -99,14 +109,40 @@ type PendingLabelRow = {
   aiCategories: string | null; manualCategories: string | null; serverCategories: string | null; gmailCategoriesPending: number; gmailImportant: number | null; manualImportant: number | null; date: number;
 };
 
+/** What the user did, themselves or by approving it: not what the background AI did on its own. */
+const NOT_BY_THE_AGENT = "source != 'agent_auto'";
+/** How far the date of an answer the agent sent by itself and its entry in the log are apart at most, in seconds: the time sending takes. */
+const AUTO_SENT_WITHIN_SEC = 600;
+/** What an answer the agent sent by itself is logged with, sure or not: for `action_value IN (…)`. */
+const AUTO_SENT_VALUES = [AUTO_SENT_ACTION, AUTO_MAYBE_SENT_ACTION].map((value) => `'${value}'`).join(', ');
+
 /**
- * A copy of an email that must never be re-labelled: labelling the Spam or
- * Trash copy is what made categories reappear on deleted mail.
+ * `agent_decisions.user_feedback` of a reply Auto-send handed to the mail server and
+ * nothing has confirmed yet ({@link AgentRepository.markReplyHandedOver}). Still there at
+ * the next start, it says that the reply may have been sent.
  */
-const LABEL_EXCLUDED_TAGS = `instr(e.tags, '|Spam|') = 0
-        AND instr(e.tags, '|Trash|') = 0
-        AND instr(e.tags, '|[Gmail]/Spam|') = 0
-        AND instr(e.tags, '|[Gmail]/Trash|') = 0`;
+export const REPLY_HANDED_OVER_FEEDBACK = 'reply-handed-over';
+/** The Activity entry of such a reply; one per decision. */
+const handedOverLogId = (decisionId: string): string => `handed-over-${decisionId}`;
+/** Counted in a category's total, but never reported as what the user DOES with it. */
+const PASSIVE_ACTIONS: ReadonlySet<string> = new Set(['open', 'unread', 'unstar', 'unimportant']);
+
+/** What the user did with the mail in one category: how many different emails, and how many of them each action was taken on (`of`: when fewer emails than all can tell). */
+interface CategoryActions { emails: number; actions: Array<{ action: string; count: number; of?: number }> }
+
+/** One category's emails as their number and each real action's share of them, most frequent first. */
+function actionRates({ emails, actions }: CategoryActions = { emails: 0, actions: [] }): {
+  total: number;
+  rates: Array<{ action: string; count: number; rate: number }>;
+} {
+  const rates = actions
+    .filter((row) => row.count > 0 && !PASSIVE_ACTIONS.has(row.action))
+    .map(({ action, count, of = emails }) => ({ action, count, rate: Math.round((count / of) * 100) / 100 }));
+  return { total: emails, rates };
+}
+
+/** The user's own actions a habit can be read from, besides 'read' (see categoryActionCounts). */
+const HABIT_ACTIONS = ['reply', 'reply_all', 'forward', 'archive', 'delete', 'star', 'important', 'spam', 'label_add', 'move', 'snooze', 'mute'] as const;
 
 const PENDING_LABEL_COLUMNS =
   `e.id, e.uid, e.folder_id AS folderId, e.tags, e.ai_categories AS aiCategories,
@@ -121,13 +157,17 @@ export const SQL_LABEL_RECENT_CUTOFF = `
   SELECT MIN(date) AS cutoff FROM (SELECT date FROM emails ORDER BY date DESC LIMIT ?)
 `;
 
-/** Deferred applies: seeks idx_emails_label_status, which is empty once drained. */
-export const SQL_LABEL_PENDING_EXPLICIT = `
+/**
+ * Deferred applies: seeks idx_emails_label_status, which is empty once drained.
+ * Never the copy in Trash or Spam (`folders`: this account's own too), here and
+ * below: labelling it is what made categories reappear on deleted mail.
+ */
+export const labelPendingExplicitSql = (folders?: ConversationFolders): string => `
   SELECT ${PENDING_LABEL_COLUMNS}
   FROM emails e
   WHERE e.label_status = 'pending'
     AND e.agent_status = 'done'
-    AND ${LABEL_EXCLUDED_TAGS}
+    ${threadFolderExclusion('e', folders)}
   ORDER BY e.date DESC
   LIMIT ?
 `;
@@ -137,13 +177,13 @@ export const SQL_LABEL_PENDING_EXPLICIT = `
  * cutoff, so it visits the newest `recentCount` rows at most — never the whole
  * table. A cutoff of 0 means "no window" (the default-argument path).
  */
-export const SQL_LABEL_PENDING_LEGACY = `
+export const labelPendingLegacySql = (folders?: ConversationFolders): string => `
   SELECT ${PENDING_LABEL_COLUMNS}
   FROM emails e
   WHERE e.date >= ?
     AND e.label_status IS NULL
     AND e.agent_status = 'done'
-    AND ${LABEL_EXCLUDED_TAGS}
+    ${threadFolderExclusion('e', folders)}
     AND EXISTS (
       SELECT 1 FROM folders f
       WHERE f.id = e.folder_id
@@ -160,6 +200,79 @@ export const SQL_LABEL_PENDING_LEGACY = `
  */
 export function mergeNewestFirst<T extends { date: number }>(left: T[], right: T[], limit: number): T[] {
   return [...left, ...right].sort((a, b) => b.date - a.date).slice(0, Math.max(0, limit));
+}
+
+/** Messages, and contacts, handled per step of a classification pass. */
+const EVIDENCE_PAGE = 250;
+const CLASSIFY_PAGE = 250;
+
+/** What a message tells about the people in it. `counts` is 0 for spam, junk, trash and drafts. */
+const evidenceColumns = (folders: ConversationFolders): string => `rowid AS rid, from_address, to_address, subject,
+  (instr(tags, '|spam|') = 0 AND instr(tags, '|Spam|') = 0
+    AND instr(tags, '|Trash|') = 0 AND instr(tags, '|[Gmail]/Spam|') = 0
+    AND instr(tags, '|[Gmail]/Trash|') = 0 AND instr(tags, '|draft|') = 0
+    AND instr(tags, '|Junk|') = 0 AND instr(tags, '|Junk Email|') = 0
+    AND instr(tags, '|Deleted Items|') = 0 AND instr(tags, '|\\Deleted|') = 0
+    AND instr(tags, '|Drafts|') = 0 AND instr(tags, '|[Gmail]/Drafts|') = 0
+    ${ownFoldersExclusion('tags', { ...folders, sentPaths: [] })}
+    AND folder_id NOT IN (SELECT id FROM folders WHERE special_use IN ('\\Drafts', '\\Junk', '\\Trash'))) AS counts`;
+
+interface EvidenceRow {
+  rid: number;
+  from_address: string | null;
+  to_address: string | null;
+  subject: string | null;
+  counts: number | null;
+}
+
+/** Messages handled per step while learning from stored mail. */
+const HISTORY_PAGE = 250;
+/** How many of the user's latest messages to a person tell how they write to them. */
+const STYLE_MAILS = 10;
+const TRASH_TAGS = ['Trash', '[Gmail]/Trash', 'Deleted Items'];
+const SPAM_TAGS = ['Spam', '[Gmail]/Spam', 'Junk', 'Junk Email'];
+const ARCHIVE_TAGS = ['[Gmail]/All Mail', 'Archive'];
+
+interface StoredMail {
+  rid: number;
+  id: string;
+  thread_id: string;
+  folder_id: string | null;
+  tags: string;
+  from_address: string;
+  to_address: string | null;
+  date: number;
+}
+
+interface WrittenMail { id: string; date: number; changedAt: number }
+/** Mail the user wrote, by lowercased recipient. */
+export type WrittenMailByPerson = Map<string, WrittenMail[]>;
+
+export interface WritingStyle { greeting: string | null; closing: string | null; tone: string | null }
+export interface HistoryLearned { totalEmails: number; actionsCreated: number; sendersProcessed: number }
+
+const latestWritten = (mail: readonly WrittenMail[]): WrittenMail[] => [...mail].sort((a, b) => b.date - a.date).slice(0, STYLE_MAILS);
+
+const ownAddressSet = (userEmail: string | readonly string[]): Set<string> => new Set(
+  (typeof userEmail === 'string' ? [userEmail] : userEmail).map(classificationAddress).filter((email): email is string => email !== null),
+);
+
+/** Run a stepwise pass to its end without a pause. */
+function drain<T>(steps: Generator<void, T>): T {
+  for (;;) {
+    const step = steps.next();
+    if (step.done) return step.value;
+  }
+}
+
+/** Rows closed in one go by {@link AgentRepository.healStuckPipelineRowSteps}: about 10 ms of work. */
+const HEAL_PIECE_ROWS = 500;
+
+/** How many rows {@link AgentRepository.healStuckPipelineRows} closed, by reason. */
+export interface HealedPipelineRows {
+  disqualified: number;
+  abandoned: number;
+  extractionAbandoned: number;
 }
 
 /**
@@ -215,7 +328,8 @@ export class AgentRepository extends BaseRepository implements IAgentStorage {
 
   /**
    * How many times the AI did each kind of action, over every email that still
-   * exists here, plus how many emails the AI has categorized. Malformed records
+   * exists here, plus how many emails the AI has categorized (mail closed without a
+   * verdict of the AI is not among them). Malformed records
    * are skipped by SQLite's json_valid, never thrown on.
    */
   getAiActionCounts(): { byKind: Record<AiActionKind, number>; emails: number; categorized: number } {
@@ -227,8 +341,7 @@ export class AgentRepository extends BaseRepository implements IAgentStorage {
       GROUP BY kind`).all() as Array<{ kind: string; count: number }>;
     for (const row of rows) if (row.kind in byKind) byKind[row.kind as AiActionKind] = row.count;
     const emails = (this.db.prepare('SELECT COUNT(*) AS n FROM emails WHERE ai_actions IS NOT NULL').get() as { n: number }).n;
-    const categorized = (this.db.prepare('SELECT COUNT(*) AS n FROM emails WHERE ai_processed_at IS NOT NULL').get() as { n: number }).n;
-    return { byKind, emails, categorized };
+    return { byKind, emails, categorized: aiVerdictCount(this.db as never) };
   }
 
   // ========== User Action Log ==========
@@ -319,7 +432,7 @@ export class AgentRepository extends BaseRepository implements IAgentStorage {
     return rows.map(row => this.rowToActionLog(row));
   }
 
-  async getActionStats(since?: number): Promise<ActionStats> {
+  async getActionStats(since?: number, own: ReadonlySet<string> = new Set()): Promise<ActionStats> {
     const timeFilter = since ? 'WHERE timestamp >= ?' : '';
     const params = since ? [since] : [];
 
@@ -342,14 +455,15 @@ export class AgentRepository extends BaseRepository implements IAgentStorage {
     const senderRows = this.db.prepare(
       `SELECT sender_address as email, COUNT(*) as action_count
        FROM user_action_log
-       ${timeFilter ? timeFilter + ' AND' : 'WHERE'} sender_address IS NOT NULL
+       ${timeFilter ? timeFilter + ' AND' : 'WHERE'} sender_address IS NOT NULL AND ${NOT_BY_THE_AGENT}
+         AND LOWER(sender_address) NOT IN (${[...own].map(() => '?').join(', ')})
        GROUP BY sender_address ORDER BY action_count DESC LIMIT 20`
-    ).all(...params) as { email: string; action_count: number }[];
+    ).all(...params, ...[...own].map((address) => address.toLowerCase())) as { email: string; action_count: number }[];
 
     // Most active hour
     const hourRow = this.db.prepare(
       `SELECT CAST(strftime('%H', timestamp, 'unixepoch', 'localtime') AS INTEGER) as hour, COUNT(*) as count
-       FROM user_action_log ${timeFilter}
+       FROM user_action_log ${timeFilter ? timeFilter + ' AND' : 'WHERE'} ${NOT_BY_THE_AGENT}
        GROUP BY hour ORDER BY count DESC LIMIT 1`
     ).get(...params) as { hour: number; count: number } | undefined;
 
@@ -456,6 +570,63 @@ export class AgentRepository extends BaseRepository implements IAgentStorage {
     return rows.map((row) => row.k);
   }
 
+  /**
+   * Auto-send is about to hand this reply to the mail server. Written down BEFORE it
+   * does, whole or not at all, and in the caller's own tick: whatever happens to the app
+   * from here, the reply is not among those that wait any more, so it is never offered as
+   * a draft or sent a second time, and Activity says that it may have been sent.
+   * {@link settleHandedOverReply} takes that back once it is known. `messageId` is the
+   * one the reply goes out with.
+   *
+   * False when the decision no longer waits (settled meanwhile): do not send it.
+   */
+  markReplyHandedOver(decisionId: string, messageId: string): boolean {
+    return this.db.transaction(() => {
+      const marked = this.db.prepare(`
+        UPDATE agent_decisions
+           SET status = 'auto', actual_action = proposed_action, user_feedback = ?, draft_message_id = ?, resolved_at = ?
+         WHERE id = ? AND status = 'pending'
+      `).run(REPLY_HANDED_OVER_FEEDBACK, messageIdKey(messageId), this.now(), decisionId).changes > 0;
+      if (!marked) return false;
+      this.db.prepare(`
+        INSERT OR REPLACE INTO user_action_log (id, email_id, thread_id, action_type, action_value, source, sender_address, timestamp)
+        SELECT ?, d.email_id, COALESCE(e.thread_id, d.thread_id), d.proposed_action, ?, 'agent_auto', LOWER(COALESCE(e.from_address, d.sender_address)), ?
+          FROM agent_decisions d LEFT JOIN emails e ON e.id = d.email_id WHERE d.id = ?
+      `).run(handedOverLogId(decisionId), AUTO_MAYBE_SENT_ACTION, this.now(), decisionId);
+      return true;
+    })();
+  }
+
+  /**
+   * What became of a reply marked by {@link markReplyHandedOver} is known. Sent: the caller
+   * records that as it always did. Not sent: it waits again, exactly as before.
+   */
+  settleHandedOverReply(decisionId: string, sent: boolean): void {
+    this.db.transaction(() => {
+      this.db.prepare('DELETE FROM user_action_log WHERE id = ?').run(handedOverLogId(decisionId));
+      if (sent) return;
+      this.db.prepare(`
+        UPDATE agent_decisions
+           SET status = 'pending', actual_action = NULL, user_feedback = NULL, draft_message_id = NULL, resolved_at = NULL
+         WHERE id = ? AND user_feedback = ?
+      `).run(decisionId, REPLY_HANDED_OVER_FEEDBACK);
+    })();
+  }
+
+  /**
+   * When Auto-send last answered in this conversation (unix seconds), or may have; null when
+   * it never did, or the user has answered in it from this app since.
+   */
+  lastAutomaticAnswerAt(threadId: string): number | null {
+    const { automatic, own } = this.db.prepare(`
+      SELECT MAX(CASE WHEN source = 'agent_auto' AND action_value IN (${AUTO_SENT_VALUES}) THEN timestamp END) AS automatic,
+             MAX(CASE WHEN source = 'user' AND action_type IN ('reply', 'reply_all') THEN timestamp END) AS own
+        FROM user_action_log
+       WHERE thread_id = @threadId OR email_id IN (SELECT id FROM emails WHERE thread_id = @threadId)
+    `).get({ threadId }) as { automatic: number | null; own: number | null };
+    return automatic !== null && (own ?? 0) > automatic ? null : automatic;
+  }
+
   async updateDecisionStatus(
     id: string,
     status: AgentDecisionStatus,
@@ -483,17 +654,47 @@ export class AgentRepository extends BaseRepository implements IAgentStorage {
     return rows.map(row => this.rowToDecision(row));
   }
 
-  async getDecisionAccuracy(since?: number): Promise<{ total: number; approved: number; rejected: number; accuracy: number }> {
+  /**
+   * The replies the agent wrote that still wait in Drafts, newest first, and how many there
+   * are. The draft is looked up by the Message-ID recorded with the decision: one that was
+   * sent, deleted or rewritten since is not waiting any more.
+   */
+  getWaitingDrafts(limit: number): { total: number; drafts: AgentDecision[] } {
+    const folders = conversationFoldersIn(this.db);
+    // The answered email's own conversation first: a repair re-threads it, not the decision.
+    const rows = this.db.prepare(`
+      SELECT d.*, e.message_id AS copyMessageId, e.tags AS copyTags
+        FROM agent_decisions d
+        LEFT JOIN emails a ON a.id = d.email_id
+        JOIN emails e ON e.thread_id = COALESCE(a.thread_id, d.thread_id)
+       WHERE d.status = 'auto' AND d.draft_message_id IS NOT NULL
+         AND instr(LOWER(e.message_id), d.draft_message_id) > 0
+       ORDER BY COALESCE(d.resolved_at, d.proposed_at) DESC
+    `).all() as Array<{ id: string; draft_message_id: string; copyMessageId: string; copyTags: string }>;
+    const waiting = new Map<string, AgentDecision>();
+    for (const row of rows) {
+      if (messageIdKey(row.copyMessageId) === row.draft_message_id && isLiveDraft(row.copyTags, folders)) waiting.set(row.id, this.rowToDecision(row));
+    }
+    return { total: waiting.size, drafts: [...waiting.values()].slice(0, limit) };
+  }
+
+  /**
+   * How often the user agreed with the agent. Only what the user decided counts: neither a
+   * draft nobody has looked at ('auto'), nor a proposal the app closed itself, which carries
+   * one of `notTheUser` as its feedback.
+   */
+  async getDecisionAccuracy(since?: number, notTheUser: readonly string[] = []): Promise<{ total: number; approved: number; rejected: number; accuracy: number }> {
     const timeFilter = since ? 'AND proposed_at >= ?' : '';
-    const params = since ? [since] : [];
+    const params = [...notTheUser, ...(since ? [since] : [])];
 
     const row = this.db.prepare(`
       SELECT
         COUNT(*) as total,
-        SUM(CASE WHEN status = 'approved' OR status = 'auto' THEN 1 ELSE 0 END) as approved,
+        SUM(CASE WHEN status = 'approved' THEN 1 ELSE 0 END) as approved,
         SUM(CASE WHEN status = 'rejected' OR status = 'overridden' THEN 1 ELSE 0 END) as rejected
       FROM agent_decisions
-      WHERE status != 'pending' AND status != 'expired' ${timeFilter}
+      WHERE status IN ('approved', 'rejected', 'overridden')
+        AND COALESCE(user_feedback, '') NOT IN (${notTheUser.map(() => '?').join(', ')}) ${timeFilter}
     `).get(...params) as { total: number; approved: number; rejected: number };
 
     return {
@@ -671,6 +872,7 @@ export class AgentRepository extends BaseRepository implements IAgentStorage {
       SELECT CAST(strftime('%H', timestamp, 'unixepoch', 'localtime') AS INTEGER) as hour,
              COUNT(*) as count
       FROM user_action_log
+      WHERE ${NOT_BY_THE_AGENT}
       GROUP BY hour
       ORDER BY count DESC
       LIMIT 5
@@ -686,7 +888,7 @@ export class AgentRepository extends BaseRepository implements IAgentStorage {
     const vip = this.db.prepare(`
       SELECT sender_address
       FROM user_action_log
-      WHERE sender_address IS NOT NULL AND action_type IN ('reply', 'reply_all')
+      WHERE sender_address IS NOT NULL AND action_type IN ('reply', 'reply_all') AND ${NOT_BY_THE_AGENT}
       GROUP BY sender_address
       HAVING COUNT(*) >= 3
       ORDER BY COUNT(*) DESC
@@ -697,7 +899,7 @@ export class AgentRepository extends BaseRepository implements IAgentStorage {
     const noise = this.db.prepare(`
       SELECT sender_address
       FROM user_action_log
-      WHERE sender_address IS NOT NULL AND action_type IN ('delete', 'archive', 'spam')
+      WHERE sender_address IS NOT NULL AND action_type IN ('delete', 'archive', 'spam') AND ${NOT_BY_THE_AGENT}
       GROUP BY sender_address
       HAVING COUNT(*) >= 5
         AND sender_address NOT IN (
@@ -809,7 +1011,7 @@ export class AgentRepository extends BaseRepository implements IAgentStorage {
     const params = recentWindow > 0 ? [recentWindow, limit] : [limit];
     return this.db.prepare(`
       SELECT e.id, e.thread_id as threadId, e.from_address as fromAddress, e.date FROM emails e
-      WHERE ${agentEligibleClause('e', { recentWindow: recentWindow > 0, bodyLengthsReady: this.bodyLengthsReady() })}
+      WHERE ${agentEligibleClause('e', { recentWindow: recentWindow > 0, bodyLengthsReady: this.bodyLengthsReady(), folders: conversationFoldersIn(this.db) })}
       ORDER BY e.date DESC LIMIT ?
     `).all(...params) as any[];
   }
@@ -825,7 +1027,7 @@ export class AgentRepository extends BaseRepository implements IAgentStorage {
     const params = recentWindow > 0 ? [recentWindow] : [];
     const row = this.db.prepare(`
       SELECT COUNT(*) AS n FROM emails
-      WHERE ${agentEligibleClause('', { recentWindow: recentWindow > 0, bodyLengthsReady: this.bodyLengthsReady() })}
+      WHERE ${agentEligibleClause('', { recentWindow: recentWindow > 0, bodyLengthsReady: this.bodyLengthsReady(), folders: conversationFoldersIn(this.db) })}
     `).get(...params) as { n: number } | undefined;
     return row?.n ?? 0;
   }
@@ -847,11 +1049,11 @@ export class AgentRepository extends BaseRepository implements IAgentStorage {
     // It stays outside the OR so it still costs exactly one bound parameter.
     const windowClause = recentWindow > 0 ? `${recentWindowClause()} AND ` : '';
     const params = recentWindow > 0 ? [recentWindow, limit] : [limit];
-    const opts = { bodyLengthsReady: this.bodyLengthsReady() };
+    const opts = { bodyLengthsReady: this.bodyLengthsReady(), folders: conversationFoldersIn(this.db) };
     return this.db.prepare(`
       SELECT id, date,
         CASE
-          WHEN ${agentStuckClause('', opts)} AND (${excludedByTagsClause()}) THEN 'disqualified'
+          WHEN ${agentStuckClause('', opts)} AND (${excludedByTagsClause('', opts.folders)}) THEN 'disqualified'
           WHEN ${agentStuckClause('', opts)} THEN 'no-body'
           ELSE 'extraction-no-body'
         END AS reason
@@ -883,33 +1085,54 @@ export class AgentRepository extends BaseRepository implements IAgentStorage {
    * Every path is idempotent: a finalized row no longer matches, so re-running
    * on each tick is a no-op.
    */
-  healStuckPipelineRows(maxAgeSeconds: number, nowSeconds: number = Math.floor(Date.now() / 1000)): {
-    disqualified: number;
-    abandoned: number;
-    extractionAbandoned: number;
-  } {
+  healStuckPipelineRows(maxAgeSeconds: number, nowSeconds?: number): HealedPipelineRows {
+    const steps = this.healStuckPipelineRowSteps(maxAgeSeconds, nowSeconds);
+    for (;;) {
+      const step = steps.next();
+      if (step.done) return step.value;
+    }
+  }
+
+  /**
+   * {@link healStuckPipelineRows} in pieces, for a caller that lets other work run between
+   * them (`runSteps`): on the first sync of a large mailbox it closes tens of thousands of
+   * rows, and in one statement that held the main process for half a second.
+   */
+  * healStuckPipelineRowSteps(maxAgeSeconds: number, nowSeconds: number = Math.floor(Date.now() / 1000)): Generator<void, HealedPipelineRows> {
     const cutoff = nowSeconds - maxAgeSeconds;
     // `ai_processed_at` is stamped alongside `agent_status` for the same reason
     // as {@link markAgentGaveUp}: the dashboard's percentage counts rows with a
     // NULL `ai_processed_at` as outstanding work. Healing `agent_status` alone
     // would silence the poll's backlog count while leaving the user's progress
     // bar stuck at the same 98% — fixing the log and not the symptom.
-    const finalizeAgent = (extraWhere: string, params: unknown[] = []) =>
-      this.db.prepare(`
-        UPDATE emails
-        SET agent_status = 'done', agent_at = ?, ai_processed_at = COALESCE(ai_processed_at, ?)
-        WHERE agent_status = 'pending' AND ${extraWhere}
-      `).run(nowSeconds, nowSeconds, ...params).changes;
+    const agentDone = "agent_status = 'done', agent_at = @now, ai_processed_at = COALESCE(ai_processed_at, @now)";
 
     const bodyLengthsReady = this.bodyLengthsReady();
-    const disqualified = finalizeAgent(`(${excludedByTagsClause()})`);
-    const abandoned = finalizeAgent(`${missingBodyClause('', bodyLengthsReady)} AND date < ?`, [cutoff]);
-    const extractionAbandoned = this.db.prepare(`
-      UPDATE emails SET extraction_status = 'done', extraction_at = ?
-      WHERE ${extractionStuckClause('', { bodyLengthsReady })} AND date < ?
-    `).run(nowSeconds, cutoff).changes;
+    const disqualified = yield* this.updateInPieces(agentDone,
+      `agent_status = 'pending' AND (${excludedByTagsClause('', conversationFoldersIn(this.db))})`, { now: nowSeconds });
+    const abandoned = yield* this.updateInPieces(agentDone,
+      `agent_status = 'pending' AND ${missingBodyClause('', bodyLengthsReady)} AND date < @cutoff`, { now: nowSeconds, cutoff });
+    const extractionAbandoned = yield* this.updateInPieces("extraction_status = 'done', extraction_at = @now",
+      `${extractionStuckClause('', { bodyLengthsReady })} AND date < @cutoff`, { now: nowSeconds, cutoff });
 
     return { disqualified, abandoned, extractionAbandoned };
+  }
+
+  /**
+   * One UPDATE of `emails`, a bounded number of rows at a time, answering how many changed.
+   * The rows are found once, from an index; each piece asks for the condition again, since a
+   * text can arrive or the user can move the mail between two pieces.
+   */
+  private* updateInPieces(assignments: string, where: string, params: Record<string, number>): Generator<void, number> {
+    const rows = this.db.prepare(`SELECT rowid FROM emails WHERE ${where}`).pluck().all(params) as number[];
+    // NOT INDEXED: by row number, or every piece walks the whole index of waiting rows again.
+    const update = this.db.prepare(`UPDATE emails NOT INDEXED SET ${assignments} WHERE rowid IN (SELECT value FROM json_each(@rows)) AND ${where}`);
+    let changed = 0;
+    for (let i = 0; i < rows.length; i += HEAL_PIECE_ROWS) {
+      if (i > 0) yield;
+      changed += update.run({ ...params, rows: JSON.stringify(rows.slice(i, i + HEAL_PIECE_ROWS)) }).changes;
+    }
+    return changed;
   }
 
   /**
@@ -933,18 +1156,59 @@ export class AgentRepository extends BaseRepository implements IAgentStorage {
     // again, not resume at its old strike count and give up immediately.
     const res = this.db.prepare(`
       UPDATE emails
-      SET agent_status = 'pending', ai_parse_failure_count = 0, ai_agent_failure_count = 0
+      SET agent_status = 'pending', ai_parse_failure_count = 0, ai_agent_failure_count = 0,
+          ai_processed_at = CASE WHEN ${AI_VERDICT_CLAUSE} THEN ai_processed_at END
       WHERE id IN (
         SELECT id FROM emails
         WHERE agent_status = 'done'
           AND instr(tags, '|INBOX|') > 0
-          AND ${notExcludedByTagsClause()}
+          AND ${notExcludedByTagsClause('', conversationFoldersIn(this.db))}
           AND ${hasBodyClause('', this.bodyLengthsReady())}
         ORDER BY date DESC
         LIMIT ?
       )
     `).run(limit);
     return res.changes;
+  }
+
+  /**
+   * Queue again the Inbox mail the pipeline closed because the provider call failed or no
+   * provider was set up, now that one works. Only the newest `recent` emails, the window the pipeline
+   * sorts; never mail that has a verdict, nor mail closed because AI was off or a filter
+   * skips it (neither counts a failure). It is open again in both ways, so "Process More"
+   * finds it too. Returns how many were queued.
+   */
+  requeueGivenUpForAgent(recent: number): number {
+    return this.db.prepare(`
+      UPDATE emails SET agent_status = 'pending', ai_agent_failure_count = 0, ai_processed_at = NULL
+      WHERE id IN (SELECT id FROM emails ORDER BY date DESC LIMIT ?)
+        AND agent_status = 'done' AND ai_agent_failure_count > 0 AND ai_categories IS NULL
+        AND instr(tags, '|INBOX|') > 0 AND ${notExcludedByTagsClause('', conversationFoldersIn(this.db))} AND ${hasBodyClause('', this.bodyLengthsReady())}
+    `).run(recent).changes;
+  }
+
+  /**
+   * Inbox mail that was closed without the AI ever being asked: AI Assist was off, or a
+   * filter keeps the mail from the AI (that is for the caller to leave out). Unread mail
+   * among the newest `recent` only, the window the pipeline sorts, and never mail whose
+   * category is settled or whose tries are used up.
+   */
+  listClosedUnasked(recent: number): string[] {
+    const rows = this.db.prepare(`
+      SELECT id FROM emails
+      WHERE ${recentWindowClause()}
+        AND agent_status = 'done' AND ai_processed_at IS NOT NULL AND NOT ${AI_VERDICT_CLAUSE}
+        AND COALESCE(ai_agent_failure_count, 0) = 0 AND COALESCE(ai_parse_failure_count, 0) = 0
+        AND ${automaticCategoryClause()}
+        AND instr(tags, '|INBOX|') > 0 AND ${notExcludedByTagsClause('', conversationFoldersIn(this.db))} AND ${hasBodyClause('', this.bodyLengthsReady())}
+    `).all(recent) as Array<{ id: string }>;
+    return rows.map((row) => row.id);
+  }
+
+  /** Open such mail again, for the pipeline and for "Process More". Returns how many were. */
+  queueClosedUnasked(ids: readonly string[]): number {
+    const open = this.db.prepare(`UPDATE emails SET agent_status = 'pending', ai_processed_at = NULL WHERE id = ? AND agent_status = 'done' AND NOT ${AI_VERDICT_CLAUSE}`);
+    return this.db.transaction(() => ids.reduce((queued, id) => queued + open.run(id).changes, 0)).immediate();
   }
 
   /**
@@ -1091,8 +1355,9 @@ export class AgentRepository extends BaseRepository implements IAgentStorage {
       ? ((this.db.prepare(SQL_LABEL_RECENT_CUTOFF).get(recentCount) as { cutoff: number | null }).cutoff ?? 0)
       : 0;
 
-    const explicit = this.db.prepare(SQL_LABEL_PENDING_EXPLICIT).all(limit) as PendingLabelRow[];
-    const legacy = this.db.prepare(SQL_LABEL_PENDING_LEGACY).all(cutoff, limit) as PendingLabelRow[];
+    const folders = conversationFoldersIn(this.db);
+    const explicit = this.db.prepare(labelPendingExplicitSql(folders)).all(limit) as PendingLabelRow[];
+    const legacy = this.db.prepare(labelPendingLegacySql(folders)).all(cutoff, limit) as PendingLabelRow[];
 
     return mergeNewestFirst(explicit, legacy, limit)
       .map(({ id, uid, folderId, tags, aiCategories, manualCategories, serverCategories, gmailCategoriesPending, gmailImportant, manualImportant }) => ({
@@ -1139,7 +1404,7 @@ export class AgentRepository extends BaseRepository implements IAgentStorage {
         COUNT(*) as total,
         SUM(CASE WHEN ${extractionEligibleClause('', { bodyLengthsReady })} THEN 1 ELSE 0 END) as ext_pending,
         SUM(CASE WHEN extraction_status = 'done' THEN 1 ELSE 0 END) as ext_done,
-        SUM(CASE WHEN ${agentEligibleClause('', { bodyLengthsReady })} THEN 1 ELSE 0 END) as agent_pending,
+        SUM(CASE WHEN ${agentEligibleClause('', { bodyLengthsReady, folders: conversationFoldersIn(this.db) })} THEN 1 ELSE 0 END) as agent_pending,
         SUM(CASE WHEN agent_status = 'done' THEN 1 ELSE 0 END) as agent_done
       FROM emails
       WHERE ${hasBodyClause('', bodyLengthsReady)}
@@ -1211,8 +1476,7 @@ export class AgentRepository extends BaseRepository implements IAgentStorage {
       FROM emails
       WHERE priority_score IS NOT NULL
         AND instr(tags, '|read|') = 0
-        AND instr(tags, '|Trash|') = 0 AND instr(tags, '|Spam|') = 0
-        AND instr(tags, '|[Gmail]/Trash|') = 0 AND instr(tags, '|[Gmail]/Spam|') = 0
+        ${threadFolderExclusion('emails', conversationFoldersIn(this.db))}
         ${scoreFilter}
       ORDER BY priority_score DESC, date DESC
       LIMIT ?
@@ -1377,23 +1641,23 @@ export class AgentRepository extends BaseRepository implements IAgentStorage {
   }
 
   /**
-   * Build compact sender memory from user's sent emails to this person.
-   * Extracts greeting, closing, tone — latest pattern wins.
+   * How the user writes to this person, from their last ten sent emails to them:
+   * greeting, closing, tone — latest pattern wins.
    */
-  buildSenderMemory(senderEmail: string, userEmail: string): {
-    greeting: string | null;
-    closing: string | null;
-    tone: string | null;
-  } {
-    // Get user's last 10 sent emails to this person
-    const sentEmails = this.db.prepare(`
-      SELECT ${cleanBodyExpression()} AS clean_body FROM emails
-      WHERE LOWER(from_address) = ? AND LOWER(to_address) LIKE ?
-        AND (instr(tags, '|Sent|') > 0 OR instr(tags, '|[Gmail]/Sent Mail|') > 0 OR instr(tags, '|Sent Items|') > 0)
-      ORDER BY date DESC LIMIT 10
-    `).all(this.normalizeEmailKey(userEmail), `%${this.normalizeEmailKey(senderEmail)}%`) as { clean_body: string }[];
+  buildSenderMemory(senderEmail: string, userEmail: string): WritingStyle {
+    const mail = this.writtenMail(userEmail).get(this.normalizeEmailKey(senderEmail)) ?? [];
+    return this.writingStyle(this.bodiesOf(latestWritten(mail)));
+  }
 
-    if (sentEmails.length === 0) return { greeting: null, closing: null, tone: null };
+  /** The text of these messages, tags out, lines intact: a greeting and a closing are read line by line. */
+  private bodiesOf(mail: readonly WrittenMail[]): string[] {
+    const read = this.db.prepare(`SELECT ${cleanBodyExpression()} AS clean_body FROM emails WHERE id = ?`).pluck();
+    return mail.map(({ id }) => stripHtmlTags((read.get(id) as string | undefined) || '').trim());
+  }
+
+  /** `bodies` newest first. */
+  private writingStyle(bodies: readonly string[]): WritingStyle {
+    if (bodies.length === 0) return { greeting: null, closing: null, tone: null };
 
     // Extract greeting from first line of most recent email
     let greeting: string | null = null;
@@ -1401,28 +1665,14 @@ export class AgentRepository extends BaseRepository implements IAgentStorage {
     let formalCount = 0;
     let casualCount = 0;
 
-    for (const email of sentEmails) {
-      // Tags out, lines intact: greeting and closing are read line by line.
-      const body = stripHtmlTags(email.clean_body || '').trim();
+    for (const body of bodies) {
       if (!body) continue;
 
       const lines = body.split('\n').filter(l => l.trim());
       if (lines.length === 0) continue;
 
-      // Greeting: first line
-      if (!greeting) {
-        const first = lines[0].trim();
-        const greetMatch = first.match(/^(Hi|Hey|Hello|Dear|Good morning|Good afternoon|Good evening)[,\s!]*.{0,30}/i);
-        if (greetMatch) greeting = first.substring(0, 40);
-      }
-
-      // Closing: last few lines
-      if (!closing) {
-        for (const line of lines.slice(-3)) {
-          const closeMatch = line.trim().match(/^(Best|Thanks|Regards|Cheers|Sincerely|Thank you|Kind regards|Best regards|Warm regards)[,\s!]*/i);
-          if (closeMatch) { closing = line.trim().substring(0, 30); break; }
-        }
-      }
+      greeting ??= greetingOf(lines[0]);
+      for (const line of lines.slice(-3)) closing ??= signOffOf(line);
 
       // Tone detection
       const lower = body.toLowerCase();
@@ -1448,23 +1698,33 @@ export class AgentRepository extends BaseRepository implements IAgentStorage {
   }
 
   /**
-   * Build memories for all contacts with sent email history.
+   * Remember how the user writes to each person in `written`, one person per
+   * step. Somebody the user has not written to since (no message to them is new
+   * or has changed, which is also how a body that arrived late shows) keeps what
+   * is remembered. A message whose text is not downloaded yet teaches nothing.
+   * Returns how many people were remembered anew.
    */
-  buildAllSenderMemories(userEmail: string): number {
-    const senders = this.db.prepare(`
-      SELECT DISTINCT LOWER(s.email) as email FROM sender_stats s
-      WHERE s.sent_to_count > 0 OR s.replied_count > 0
-    `).all() as { email: string }[];
-
+  *senderMemorySteps(written: WrittenMailByPerson): Generator<void, number> {
+    const remembered = this.db.prepare('SELECT memory_updated_at FROM sender_stats WHERE email = ?');
     let built = 0;
-    for (const sender of senders) {
-      const memory = this.buildSenderMemory(sender.email, userEmail);
-      if (memory.greeting || memory.closing || memory.tone) {
-        this.saveSenderMemory(sender.email, memory);
+    for (const [person, all] of written) {
+      const known = remembered.get(person) as { memory_updated_at: number | null } | undefined;
+      if (!known) continue; // nowhere to remember it
+      const mail = latestWritten(all);
+      if (known.memory_updated_at !== null && mail.every(({ changedAt }) => changedAt < known.memory_updated_at!)) continue;
+      const bodies = this.bodiesOf(mail);
+      if (bodies.some(Boolean)) {
+        this.saveSenderMemory(person, this.writingStyle(bodies));
         built++;
       }
+      yield;
     }
     return built;
+  }
+
+  /** All of {@link senderMemorySteps} at once, without a pause. */
+  buildAllSenderMemories(userEmail: string): number {
+    return drain(this.senderMemorySteps(this.writtenMail(userEmail)));
   }
 
   /**
@@ -1714,48 +1974,88 @@ export class AgentRepository extends BaseRepository implements IAgentStorage {
   // ========== Category-Action Correlations ==========
 
   /**
+   * How many different emails in each of these categories the USER acted on, and
+   * how many of those each action was taken on. A second action of the same kind on
+   * one email does not count again, and the agent's own actions never do (it would
+   * learn from itself). That holds after a restart too: backfillFromHistory reads the
+   * state the agent left the email in and logs it as 'history', so a history row
+   * counts only for what the agent did not do to that email.
+   *
+   * `read` means "cleared without opening": archived or deleted, and no sign that the
+   * user looked at it: no action of theirs that says so, and it is not marked read
+   * (they may have read it on another device). A logged 'read' says the user opened the
+   * mail or marked it, which nobody can tell apart afterwards, and learning from it
+   * hid exactly the mail the user reads most: it counts in the total only. Once the
+   * AGENT marked a mail read, nothing tells whether the user opened it as well, so
+   * `read` is measured without that mail, neither for the habit nor against it.
+   *
+   * ONE statement for any number of categories, driven off the `email_tags` index
+   * (its order is the grouping's order), so it reads only the mail in those
+   * categories. It runs on the main thread for every email the AI sorts. It used to
+   * be two statements PER category, each `instr(emails.tags, ...)` over every row of
+   * `emails`: 16 passes over the mailbox per sorted email. Once that table
+   * outgrew the connection's page cache (8 MB) every pass decrypted it again,
+   * and the whole app froze for 0.4-1.0 s each time (1.5.4).
+   */
+  private categoryActionCounts(slugs: readonly string[]): Map<string, CategoryActions> {
+    const bySlug = new Map<string, CategoryActions>();
+    if (slugs.length === 0) return bySlug;
+    // Who did it: 3 the user, 2 the agent (whatever history says), 1 only history knows.
+    // The lowest bit is "this counts as the user's".
+    const by = (action: string) => `MAX(CASE WHEN a.action_type = '${action}' THEN CASE a.source WHEN 'user' THEN 3 WHEN 'history' THEN 1 ELSE 2 END ELSE 0 END) AS "by_${action}"`;
+    const actions = [...HABIT_ACTIONS, 'read'];
+    const rows = this.db.prepare(`
+      SELECT slug, COUNT(*) AS total, SUM(by_read = 2 AND NOT looked_at) AS untold,
+        SUM(CASE WHEN ((by_archive | by_delete) & 1) AND by_read = 0 AND NOT looked_at AND NOT (by_star & 1)
+          THEN NOT EXISTS (SELECT 1 FROM ${EMAIL_TAGS_TABLE} r WHERE r.email_id = id AND r.tag = 'read') ELSE 0 END) AS "read",
+        ${HABIT_ACTIONS.map((action) => `SUM("by_${action}" & 1) AS "${action}"`).join(', ')}
+      FROM (
+        SELECT t.tag AS slug, t.email_id AS id, MAX(a.source = 'user') AS by_user,
+          MAX(a.source = 'user' AND a.action_type IN ('read', 'open', 'unread', 'reply', 'reply_all', 'forward', 'star', 'important')) AS looked_at,
+          ${actions.map(by).join(', ')}
+        FROM ${EMAIL_TAGS_TABLE} t
+        JOIN user_action_log a ON a.email_id = t.email_id
+        WHERE t.tag IN (${slugs.map(() => '?').join(',')})
+        GROUP BY t.tag, t.email_id
+      )
+      WHERE by_user OR ((${actions.map((action) => `"by_${action}"`).join(' | ')}) & 1)
+      GROUP BY slug
+    `).all(...slugs) as Array<Record<string, number> & { slug: string }>;
+    for (const row of rows) {
+      bySlug.set(row.slug, {
+        emails: row.total!,
+        actions: actions.map((action) => ({ action, count: row[action]!, of: action === 'read' ? row.total! - row.untold! : row.total! })).sort((x, y) => y.count - x.count),
+      });
+    }
+    return bySlug;
+  }
+
+  /**
    * Learn which user actions correlate with which AI categories.
    * e.g., "80% of needs_response emails get a reply action"
    */
   getCategoryActionCorrelation(categorySlug: string): Array<{ action: string; count: number; rate: number }> {
-    const total = this.db.prepare(`
-      SELECT COUNT(*) as count FROM user_action_log a
-      JOIN emails e ON a.email_id = e.id
-      WHERE instr(e.tags, '|' || ? || '|') > 0
-    `).get(categorySlug) as { count: number };
-
-    if (!total || total.count === 0) return [];
-
-    const rows = this.db.prepare(`
-      SELECT a.action_type as action, COUNT(*) as count
-      FROM user_action_log a
-      JOIN emails e ON a.email_id = e.id
-      WHERE instr(e.tags, '|' || ? || '|') > 0
-        AND a.action_type NOT IN ('open', 'unread', 'unstar', 'unimportant')
-      GROUP BY a.action_type
-      ORDER BY count DESC
-    `).all(categorySlug) as { action: string; count: number }[];
-
-    return rows.map(r => ({
-      action: r.action,
-      count: r.count,
-      rate: Math.round((r.count / total.count) * 100) / 100,
-    }));
+    return actionRates(this.categoryActionCounts([categorySlug]).get(categorySlug)).rates;
   }
 
   /**
-   * Get all category-action correlations for enabled categories.
-   * Returns a map: categorySlug → dominant action + confidence boost.
+   * Category-action correlations: categorySlug → what the user does with that mail,
+   * most frequent first, for every enabled category or only for those named in
+   * `slugs`. `samples` is the number of different emails each rate comes from; the
+   * caller decides how many it needs (UnifiedPipeline: five).
    */
-  getAllCategoryCorrelations(): Record<string, { action: string; rate: number }> {
-    const allCats = this.db.prepare('SELECT slug FROM ai_category_definitions WHERE is_enabled = 1').all() as { slug: string }[];
-    const result: Record<string, { action: string; rate: number }> = {};
+  getAllCategoryCorrelations(slugs?: readonly string[]): Record<string, LearnedHabit[]> {
+    const enabled = (this.db.prepare('SELECT slug FROM ai_category_definitions WHERE is_enabled = 1').all() as { slug: string }[])
+      .map((cat) => cat.slug)
+      .filter((slug) => !slugs || slugs.includes(slug));
+    const counts = this.categoryActionCounts(enabled);
+    const result: Record<string, LearnedHabit[]> = {};
 
-    for (const cat of allCats) {
-      const corr = this.getCategoryActionCorrelation(cat.slug);
-      if (corr.length > 0 && corr[0].rate >= 0.3) {
-        result[cat.slug] = { action: corr[0].action, rate: corr[0].rate };
-      }
+    for (const slug of enabled) {
+      const habits = actionRates(counts.get(slug)).rates
+        .filter((row) => row.rate >= 0.3)
+        .map(({ action, rate, count }) => ({ action, rate, samples: count }));
+      if (habits.length > 0) result[slug] = habits;
     }
 
     return result;
@@ -1793,24 +2093,17 @@ export class AgentRepository extends BaseRepository implements IAgentStorage {
       ready: boolean;
     }> = [];
 
+    const counts = this.categoryActionCounts(cats.map((cat) => cat.slug));
     for (const cat of cats) {
-      const corr = this.getCategoryActionCorrelation(cat.slug);
-      const total = this.db.prepare(`
-        SELECT COUNT(*) as count FROM user_action_log a
-        JOIN emails e ON a.email_id = e.id
-        WHERE instr(e.tags, '|' || ? || '|') > 0
-      `).get(cat.slug) as { count: number };
-
-      const top = corr[0];
+      const { total, rates } = actionRates(counts.get(cat.slug));
+      const top = rates[0];
       out.push({
         slug: cat.slug,
         name: cat.name || cat.slug,
-        totalActions: total?.count || 0,
+        totalActions: total,
         dominantAction: top?.action ?? null,
         rate: top?.rate ?? 0,
-        // Minimum sample threshold (5) prevents tiny-sample coincidences
-        // from being reported as "ready".
-        ready: !!top && total.count >= 5 && top.rate >= autoActThreshold,
+        ready: !!top && isLearnableAction(top.action) && top.count >= MIN_LEARNED_EMAILS && top.rate >= autoActThreshold,
       });
     }
 
@@ -1820,141 +2113,154 @@ export class AgentRepository extends BaseRepository implements IAgentStorage {
   // ========== Historical Learning (Backfill from existing emails) ==========
 
   /**
-   * Learn from ALL existing emails in the database.
-   * Extracts real user behavior signals from email state:
-   *   - read/unread → user read or ignored
-   *   - starred → user explicitly flagged
-   *   - Trash/Spam folder → user deleted/spammed
-   *   - Sent folder + in_reply_to → user replied
-   *   - Archive/All Mail → user archived
+   * Learn from the mail already stored what the user did with it, a page per
+   * step, so the caller can pause in between:
+   *   - read, starred
+   *   - in Trash or Spam → deleted, reported
+   *   - in a Sent folder and an answer → replied to its first recipient, unless the agent sent it by itself
+   *   - in the archive and out of the Inbox → archived
+   * A draft says nothing, whoever wrote it: it is nobody's mail yet.
    *
-   * This runs ONCE on agent enable to bootstrap the behavior model
-   * from thousands of existing emails instead of waiting for new events.
+   * The same pass collects the mail the user wrote, by person, into `written`
+   * (for {@link senderMemorySteps}), so the mailbox is read once for both.
+   *
+   * Idempotent: the keys are derived from the message, so running again after
+   * more folders have synced adds only what is new. An early exit once ANY row
+   * existed left people whose Inbox synced first with a training set of nothing
+   * but 'read', for ever.
+   *
+   * The 'read' rows stay although nothing should be learned from reading itself:
+   * the shares that decide an automatic archive or delete are taken over them.
+   * Without them, five deleted newsletters out of fifty read ones would be
+   * "always deleted".
    */
-  backfillFromHistory(): {
-    totalEmails: number;
-    actionsCreated: number;
-    sendersProcessed: number;
-  } {
-    // Idempotent by design — uses deterministic primary keys (prefix +
-    // email.id) with INSERT OR IGNORE so re-running this after more
-    // folders (Sent, Trash, Spam, All Mail) have synced backfills only
-    // the new history. An early-exit guard that skipped when ANY history
-    // row existed was previously here — that left users who only synced
-    // INBOX initially with a skewed training set (all |read|, zero
-    // replies/deletes/archives) forever.
-
+  *historySteps(userEmail: string | readonly string[] = [], written?: WrittenMailByPerson): Generator<void, HistoryLearned> {
+    const roles = readMailRoles(this.db);
+    const conversationFolders = conversationFoldersIn(this.db);
+    const isAgents = this.autoSentAnswers();
+    const note = written && this.writtenMailReader(userEmail, written, isAgents);
+    const senders = new Set<string>();
+    let totalEmails = 0;
     let actionsCreated = 0;
-    const sendersSet = new Set<string>();
-
-    const txn = this.db.transaction(() => {
-      const insertStmt = this.db.prepare(`
+    const learnFrom = this.db.transaction((page: StoredMail[]) => {
+      const insert = this.db.prepare(`
         INSERT OR IGNORE INTO user_action_log (id, email_id, thread_id, action_type, action_value, source, sender_address, timestamp)
-        VALUES (?, ?, ?, ?, ?, 'history', ?, ?)
+        VALUES (?, ?, ?, ?, NULL, 'history', ?, ?)
       `);
-
-      const runInsert = (prefix: string, actionType: string, e: { id: string; thread_id: string; date: number }, sender: string) => {
-        const info = insertStmt.run(`${prefix}-${e.id}`, e.id, e.thread_id, actionType, null, sender, e.date);
-        if (info.changes > 0) {
-          sendersSet.add(sender);
+      const answers = this.db.prepare('SELECT in_reply_to IS NOT NULL FROM emails WHERE id = ?').pluck();
+      const forget = this.db.prepare("DELETE FROM user_action_log WHERE id = ? AND source = 'history'");
+      for (const mail of page) {
+        if (isDraftRow(mail.tags, conversationFolders)) {
+          for (const prefix of ['hist-r', 'hist-s', 'hist-d']) forget.run(`${prefix}-${mail.id}`); // learned by an earlier version
+          continue;
+        }
+        const add = (prefix: string, action: UserActionType, person: string): void => {
+          if (insert.run(`${prefix}-${mail.id}`, mail.id, mail.thread_id, action, person, mail.date).changes === 0) return;
+          senders.add(person);
           actionsCreated++;
+        };
+        const tags = new Set(parseTags(mail.tags));
+        const isIn = (folders: readonly string[]): boolean => folders.some((folder) => tags.has(folder));
+        const from = this.normalizeEmailKey(mail.from_address);
+        const isSent = roles.isSent(mail.tags, mail.folder_id);
+        if (tags.has('read')) add('hist-r', 'read', from);
+        if (tags.has('starred')) add('hist-s', 'star', from);
+        if (isIn(TRASH_TAGS)) add('hist-d', 'delete', from);
+        if (isIn(SPAM_TAGS)) add('hist-sp', 'spam', from);
+        if (isSent && mail.to_address && answers.get(mail.id)) {
+          const recipient = parseAddresses(mail.to_address)[0]?.toLowerCase();
+          if (isAgents(mail)) forget.run(`hist-rp-${mail.id}`); // learned as the user's by an earlier version
+          else if (recipient) add('hist-rp', 'reply', recipient);
         }
-      };
-
-      // 1. Read emails → 'read' action
-      const readEmails = this.db.prepare(`
-        SELECT id, thread_id, from_address, date FROM emails
-        WHERE instr(tags, '|read|') > 0
-          AND from_address IS NOT NULL
-      `).all() as { id: string; thread_id: string; from_address: string; date: number }[];
-
-      for (const e of readEmails) {
-        runInsert('hist-r', 'read', e, this.normalizeEmailKey(e.from_address));
-      }
-
-      // 2. Starred emails → 'star' action
-      const starredEmails = this.db.prepare(`
-        SELECT id, thread_id, from_address, date FROM emails
-        WHERE instr(tags, '|starred|') > 0
-          AND from_address IS NOT NULL
-      `).all() as { id: string; thread_id: string; from_address: string; date: number }[];
-
-      for (const e of starredEmails) {
-        runInsert('hist-s', 'star', e, this.normalizeEmailKey(e.from_address));
-      }
-
-      // 3. Emails in Trash → 'delete' action
-      const deletedEmails = this.db.prepare(`
-        SELECT id, thread_id, from_address, date FROM emails
-        WHERE (instr(tags, '|Trash|') > 0
-           OR instr(tags, '|[Gmail]/Trash|') > 0
-           OR instr(tags, '|Deleted Items|') > 0)
-          AND from_address IS NOT NULL
-      `).all() as { id: string; thread_id: string; from_address: string; date: number }[];
-
-      for (const e of deletedEmails) {
-        runInsert('hist-d', 'delete', e, this.normalizeEmailKey(e.from_address));
-      }
-
-      // 4. Emails in Spam → 'spam' action
-      const spamEmails = this.db.prepare(`
-        SELECT id, thread_id, from_address, date FROM emails
-        WHERE (instr(tags, '|Spam|') > 0
-           OR instr(tags, '|[Gmail]/Spam|') > 0
-           OR instr(tags, '|Junk|') > 0
-           OR instr(tags, '|Junk Email|') > 0)
-          AND from_address IS NOT NULL
-      `).all() as { id: string; thread_id: string; from_address: string; date: number }[];
-
-      for (const e of spamEmails) {
-        runInsert('hist-sp', 'spam', e, this.normalizeEmailKey(e.from_address));
-      }
-
-      // 5. Sent emails with in_reply_to → 'reply' action (user replied to someone)
-      const sentReplies = this.db.prepare(`
-        SELECT e.id, e.thread_id, e.to_address, e.date, e.in_reply_to FROM emails e
-        WHERE (instr(e.tags, '|Sent|') > 0
-           OR instr(e.tags, '|[Gmail]/Sent Mail|') > 0
-           OR instr(e.tags, '|Sent Items|') > 0)
-          AND e.in_reply_to IS NOT NULL
-          AND e.to_address IS NOT NULL
-      `).all() as { id: string; thread_id: string; to_address: string; date: number; in_reply_to: string }[];
-
-      for (const e of sentReplies) {
-        // The "sender" from the user's perspective is who they replied TO
-        const recipient = parseAddresses(e.to_address)[0]?.toLowerCase();
-        if (recipient) {
-          runInsert('hist-rp', 'reply', e, recipient);
-        }
-      }
-
-      // 6. Emails in Archive/All Mail (not in INBOX) → 'archive' action
-      const archivedEmails = this.db.prepare(`
-        SELECT id, thread_id, from_address, date FROM emails
-        WHERE (instr(tags, '|[Gmail]/All Mail|') > 0 OR instr(tags, '|Archive|') > 0)
-          AND instr(tags, '|INBOX|') = 0
-          AND instr(tags, '|Trash|') = 0
-          AND instr(tags, '|Spam|') = 0
-          AND instr(tags, '|[Gmail]/Trash|') = 0
-          AND instr(tags, '|[Gmail]/Spam|') = 0
-          AND instr(tags, '|Sent|') = 0
-          AND instr(tags, '|[Gmail]/Sent Mail|') = 0
-          AND from_address IS NOT NULL
-      `).all() as { id: string; thread_id: string; from_address: string; date: number }[];
-
-      for (const e of archivedEmails) {
-        runInsert('hist-a', 'archive', e, this.normalizeEmailKey(e.from_address));
+        if (isIn(ARCHIVE_TAGS) && !tags.has('INBOX') && !isIn(TRASH_TAGS) && !isIn(SPAM_TAGS) && !isSent) add('hist-a', 'archive', from);
       }
     });
+    for (const page of this.storedMailPages()) {
+      if (totalEmails > 0) yield;
+      learnFrom(page);
+      if (note) page.forEach((mail) => note(mail, roles.isSent(mail.tags, mail.folder_id)));
+      totalEmails += page.length;
+    }
+    return { totalEmails, actionsCreated, sendersProcessed: senders.size };
+  }
 
-    const totalEmails = (this.db.prepare('SELECT COUNT(*) as count FROM emails').get() as { count: number }).count;
-    txn();
+  /** All of {@link historySteps} at once, without a pause. */
+  backfillFromHistory(): HistoryLearned {
+    return drain(this.historySteps());
+  }
 
-    return {
-      totalEmails,
-      actionsCreated,
-      sendersProcessed: sendersSet.size,
+  /**
+   * Whether the mail to learn from is here: 'waiting' while nothing is stored,
+   * or while the account has a Sent folder that was never synced.
+   */
+  learningState(): 'waiting' | 'ready' {
+    if (!this.db.prepare('SELECT 1 FROM emails LIMIT 1').get()) return 'waiting';
+    const sent = (this.db.prepare('SELECT path, name, special_use AS specialUse, last_sync_time AS syncedAt FROM folders').all() as Array<{
+      path: string; name: string; specialUse: string | null; syncedAt: number | null;
+    }>).filter((folder) => isSentMailFolder(folder));
+    return sent.length === 0 || sent.some(({ syncedAt }) => syncedAt) ? 'ready' : 'waiting';
+  }
+
+  /** Every stored message, a page at a time, with what the folders and headers say about it. */
+  private *storedMailPages(): Generator<StoredMail[], void> {
+    for (let after = -1; ;) {
+      const page = this.db.prepare(`
+        SELECT rowid AS rid, id, thread_id, folder_id, tags, from_address, to_address, date
+        FROM emails WHERE rowid > ? ORDER BY rowid LIMIT ${HISTORY_PAGE}
+      `).all(after) as StoredMail[];
+      if (page.length > 0) yield page;
+      if (page.length < HISTORY_PAGE) return;
+      after = page[page.length - 1].rid;
+    }
+  }
+
+  /**
+   * Tells the Sent answers the agent sent by itself from the user's own: in the conversation
+   * of a mail it answered, or an answer to that mail, dated when it did.
+   */
+  private autoSentAnswers(): (mail: StoredMail) => boolean {
+    const sentAt = new Map<string, number[]>();
+    const at = (key: string, seconds: number) => sentAt.set(key, [...sentAt.get(key) ?? [], seconds]);
+    for (const { thread, messageId, seconds } of this.db.prepare(`
+      SELECT l.thread_id AS thread, e.message_id AS messageId, l.timestamp AS seconds
+      FROM user_action_log l LEFT JOIN emails e ON e.id = l.email_id
+      WHERE l.source = 'agent_auto' AND l.action_value IN (${AUTO_SENT_VALUES})
+    `).all() as Array<{ thread: string | null; messageId: string | null; seconds: number }>) {
+      if (thread) at(`thread ${thread}`, seconds);
+      if (messageId) at(`answer ${messageIdKey(messageId)}`, seconds);
+    }
+    if (sentAt.size === 0) return () => false;
+    const answered = this.db.prepare('SELECT in_reply_to FROM emails WHERE id = ?').pluck();
+    return (mail) => [`thread ${mail.thread_id}`, `answer ${messageIdKey(String(answered.get(mail.id) ?? ''))}`]
+      .some((key) => sentAt.get(key)?.some((seconds) => Math.abs(seconds - mail.date) <= AUTO_SENT_WITHIN_SEC));
+  }
+
+  /** Files one stored message under each person it went to, when the user wrote it. */
+  private writtenMailReader(
+    userEmail: string | readonly string[], written: WrittenMailByPerson, isAgents = this.autoSentAnswers(),
+  ): (mail: StoredMail, isSent: boolean) => void {
+    const own = new Set((typeof userEmail === 'string' ? [userEmail] : userEmail).map((email) => this.normalizeEmailKey(email)));
+    const changed = this.db.prepare('SELECT updated_at FROM emails WHERE id = ?').pluck();
+    return (mail, isSent) => {
+      // Somebody else's mail in a shared Sent folder is not the user's style.
+      if (!isSent || !mail.to_address || !own.has(this.normalizeEmailKey(mail.from_address)) || isAgents(mail)) return;
+      const people = new Set(parseAddresses(mail.to_address).map((address) => this.normalizeEmailKey(address)));
+      if (people.size === 0) return;
+      const entry: WrittenMail = { id: mail.id, date: mail.date, changedAt: changed.get(mail.id) as number };
+      for (const person of people) {
+        const mails = written.get(person);
+        if (!mails) written.set(person, [entry]);
+        else if (mails.push(entry) >= STYLE_MAILS * 4) written.set(person, latestWritten(mails));
+      }
     };
+  }
+
+  private writtenMail(userEmail: string): WrittenMailByPerson {
+    const written: WrittenMailByPerson = new Map();
+    const roles = readMailRoles(this.db);
+    const note = this.writtenMailReader(userEmail, written);
+    for (const page of this.storedMailPages()) for (const mail of page) note(mail, roles.isSent(mail.tags, mail.folder_id));
+    return written;
   }
 
   /**
@@ -1975,12 +2281,13 @@ export class AgentRepository extends BaseRepository implements IAgentStorage {
     uniqueSenders: number;
     topActions: Array<{ action: string; count: number }>;
   } {
-    const total = this.db.prepare('SELECT COUNT(*) as count FROM user_action_log').get() as { count: number };
+    const total = this.db.prepare(`SELECT COUNT(*) as count FROM user_action_log WHERE ${NOT_BY_THE_AGENT}`).get() as { count: number };
     const history = this.db.prepare("SELECT COUNT(*) as count FROM user_action_log WHERE source = 'history'").get() as { count: number };
-    const senders = this.db.prepare('SELECT COUNT(DISTINCT sender_address) as count FROM user_action_log WHERE sender_address IS NOT NULL').get() as { count: number };
+    const senders = this.db.prepare(`SELECT COUNT(DISTINCT sender_address) as count FROM user_action_log WHERE sender_address IS NOT NULL AND ${NOT_BY_THE_AGENT}`).get() as { count: number };
     const topActions = this.db.prepare(`
       SELECT action_type as action, COUNT(*) as count
       FROM user_action_log
+      WHERE ${NOT_BY_THE_AGENT}
       GROUP BY action_type
       ORDER BY count DESC
       LIMIT 10
@@ -2023,79 +2330,147 @@ export class AgentRepository extends BaseRepository implements IAgentStorage {
   }
 
   /**
-   * Read this account's original-message evidence without changing the shared
-   * directory. Main merges these maps before applying a cross-account pass.
+   * Add what every stored message of this account says about the people in it
+   * to `evidence`, a page per step, so the caller can pause in between. Main
+   * passes one map through all accounts before it applies any of it.
+   *
+   * Reads headers only. The unsubscribe header is stored behind the message's
+   * body, so it is read only while its answer can still change something.
    */
-  getContactClassificationEvidence(userEmail: string | readonly string[]): Map<string, RelationshipEvidence> {
-    const ownAddresses = new Set((typeof userEmail === 'string' ? [userEmail] : userEmail)
-      .map(classificationAddress).filter((email): email is string => email !== null));
-    const contacts = (this.db.prepare(`SELECT email, kind, contact_type, contact_type_source,
-      contact_type_confidence, received_count, sent_count FROM ${CONTACTS}`).all() as ContactClassificationRow[])
-      .filter(canReclassifyContact);
-    const candidates = new Map(contacts.map((contact) => [contact.email.toLowerCase(), emptyRelationshipEvidence()]));
-    if (candidates.size) {
-      // Narrow header projection: never load a mailbox's bodies to classify a
-      // contact. A forwarded subject is ignored by addRelationshipEvidence.
-      const messages = this.db.prepare(`SELECT from_address, to_address, subject, list_unsubscribe
-        FROM emails WHERE instr(tags, '|spam|') = 0 AND instr(tags, '|Spam|') = 0
-          AND instr(tags, '|Trash|') = 0 AND instr(tags, '|[Gmail]/Spam|') = 0
-          AND instr(tags, '|[Gmail]/Trash|') = 0 AND instr(tags, '|draft|') = 0
-          AND instr(tags, '|Junk|') = 0 AND instr(tags, '|Junk Email|') = 0
-          AND instr(tags, '|Deleted Items|') = 0 AND instr(tags, '|\\Deleted|') = 0
-          AND instr(tags, '|Drafts|') = 0 AND instr(tags, '|[Gmail]/Drafts|') = 0
-          AND folder_id NOT IN (SELECT id FROM folders WHERE special_use IN ('\\Drafts', '\\Junk', '\\Trash'))
-      `).all() as Array<{ from_address: string; to_address: string | null; subject: string | null; list_unsubscribe: string | null }>;
-      for (const message of messages) {
-        const sender = classificationAddress(message.from_address);
-        if (!sender) continue;
-        const outgoing = ownAddresses.has(sender);
-        if (outgoing) {
-          for (const recipient of parseAddresses(message.to_address)) {
-            const evidence = candidates.get(recipient.toLowerCase());
-            if (evidence) addRelationshipEvidence(evidence, message, true);
-          }
-        } else {
-          const evidence = candidates.get(sender);
-          if (evidence) addRelationshipEvidence(evidence, message, false);
-        }
-      }
+  *contactEvidenceSteps(
+    userEmail: string | readonly string[], evidence: Map<string, RelationshipEvidence>,
+  ): Generator<void, void> {
+    const add = this.evidenceReader(userEmail, evidence);
+    for (let after = -1; ;) {
+      const page = this.db.prepare(`SELECT ${evidenceColumns(conversationFoldersIn(this.db))} FROM emails WHERE rowid > ? ORDER BY rowid LIMIT ${EVIDENCE_PAGE}`)
+        .all(after) as EvidenceRow[];
+      page.forEach((message) => add(message));
+      if (page.length < EVIDENCE_PAGE) return;
+      after = page[page.length - 1].rid;
+      yield;
     }
-    return candidates;
   }
 
-  /** Classify from complete mailbox evidence, keeping user edits authoritative. */
-  autoClassifyContacts(
+  /** The same for a few messages, by id. Returns the people in them, whose category may now differ. */
+  addContactEvidence(
+    emailIds: readonly string[], userEmail: string | readonly string[], evidence: Map<string, RelationshipEvidence>,
+  ): Set<string> {
+    const people = new Set<string>();
+    const add = this.evidenceReader(userEmail, evidence, people);
+    const find = this.db.prepare(`SELECT ${evidenceColumns(conversationFoldersIn(this.db))} FROM emails WHERE id = ?`);
+    for (const id of emailIds) {
+      const message = find.get(id) as EvidenceRow | undefined;
+      if (message) add(message);
+    }
+    return people;
+  }
+
+  private evidenceReader(
+    userEmail: string | readonly string[], evidence: Map<string, RelationshipEvidence>, people?: Set<string>,
+  ): (message: EvidenceRow) => void {
+    const ownAddresses = ownAddressSet(userEmail);
+    // A mailbox has far fewer senders than messages: read each spelling once.
+    const senders = new Map<string, string | null>();
+    const unsubscribe = this.db.prepare('SELECT list_unsubscribe FROM emails WHERE rowid = ?').pluck();
+    const about = (email: string): RelationshipEvidence => {
+      people?.add(email);
+      let known = evidence.get(email);
+      if (!known) evidence.set(email, known = emptyRelationshipEvidence());
+      return known;
+    };
+    return (message) => {
+      if (!message.counts || !message.from_address) return;
+      let sender = senders.get(message.from_address);
+      if (sender === undefined) senders.set(message.from_address, sender = classificationAddress(message.from_address));
+      if (!sender) return;
+      // A forwarded subject is ignored by addRelationshipEvidence.
+      if (ownAddresses.has(sender)) {
+        for (const recipient of parseAddresses(message.to_address)) {
+          addRelationshipEvidence(about(recipient.trim().toLowerCase()), message, true);
+        }
+        return;
+      }
+      const known = about(sender);
+      addRelationshipEvidence(known, {
+        subject: message.subject,
+        list_unsubscribe: known.newsletter ? null : unsubscribe.get(message.rid) as string | null,
+      }, false);
+    };
+  }
+
+  /** All of {@link contactEvidenceSteps} at once, without a pause. */
+  getContactClassificationEvidence(userEmail: string | readonly string[]): Map<string, RelationshipEvidence> {
+    const evidence = new Map<string, RelationshipEvidence>();
+    drain(this.contactEvidenceSteps(userEmail, evidence));
+    return evidence;
+  }
+
+  /**
+   * Classify contacts from complete mailbox evidence, keeping user edits
+   * authoritative: a group per step, each written whole, so the caller can
+   * pause in between. `only` limits it to these addresses. Returns how many
+   * categories changed.
+   */
+  *classifyContactSteps(
     userEmail: string | readonly string[],
-    combinedEvidence?: ReadonlyMap<string, RelationshipEvidence>,
-  ): number {
-    const ownAddresses = new Set((typeof userEmail === 'string' ? [userEmail] : userEmail)
-      .map(classificationAddress).filter((email): email is string => email !== null));
+    evidence: ReadonlyMap<string, RelationshipEvidence>,
+    only?: Iterable<string>,
+  ): Generator<void, number> {
+    const ownAddresses = ownAddressSet(userEmail);
     const ownDomains = classificationDomains(ownAddresses);
-    const contacts = (this.db.prepare(`SELECT email, kind, contact_type, contact_type_source,
-      contact_type_confidence, received_count, sent_count FROM ${CONTACTS}`).all() as ContactClassificationRow[])
-      .filter((contact) => canReclassifyContact(contact)
-        && (ownAddresses.size > 0 || contact.contact_type !== 'colleague' || isAutomatedContact(contact.email)));
-    const candidates = combinedEvidence ?? this.getContactClassificationEvidence(userEmail);
-    let classified = 0;
-    this.db.transaction(() => {
+    const classifySome = this.db.transaction((contacts: ContactClassificationRow[]): number => {
       const update = this.db.prepare(`UPDATE ${CONTACTS} SET contact_type = ?, contact_type_confidence = ?,
         contact_type_source = ?, updated_at = ? WHERE email = ? AND COALESCE(contact_type_source, '') != 'user'`);
-      for (const contact of contacts) {
-        const next = classifyContactRelationship(contact, ownAddresses, ownDomains,
-          candidates.get(contact.email.toLowerCase()) ?? emptyRelationshipEvidence());
-        if ((contact.contact_type || 'unknown') === next.type && (contact.contact_type_confidence || 0) === next.confidence
-          && (contact.contact_type_source || 'unset') === next.source) continue;
-        classified += update.run(next.type, next.confidence, next.source, this.now(), contact.email).changes;
-      }
       // Sync resets too: stale sender classifications must not survive a move
       // back to Unknown in the shared directory.
-      this.db.prepare(`
-        UPDATE sender_stats SET contact_type = COALESCE((
-          SELECT c.contact_type FROM ${CONTACTS} c WHERE c.email = sender_stats.email
-        ), 'unknown') WHERE EXISTS (SELECT 1 FROM ${CONTACTS} c WHERE c.email = sender_stats.email)
-      `).run();
-    })();
-    return classified;
+      const sync = this.db.prepare('UPDATE sender_stats SET contact_type = @type WHERE email = @email AND contact_type IS NOT @type');
+      let changed = 0;
+      for (const contact of contacts) {
+        let type = contact.contact_type ?? 'unknown';
+        if (canReclassifyContact(contact)
+          && (ownAddresses.size > 0 || contact.contact_type !== 'colleague' || isAutomatedContact(contact.email))) {
+          const next = classifyContactRelationship(contact, ownAddresses, ownDomains,
+            evidence.get(contact.email.toLowerCase()) ?? emptyRelationshipEvidence());
+          if ((contact.contact_type || 'unknown') !== next.type || (contact.contact_type_confidence || 0) !== next.confidence
+            || (contact.contact_type_source || 'unset') !== next.source) {
+            changed += update.run(next.type, next.confidence, next.source, this.now(), contact.email).changes;
+            type = next.type;
+          }
+        }
+        sync.run({ type, email: contact.email });
+      }
+      return changed;
+    });
+
+    const columns = 'email, kind, contact_type, contact_type_source, contact_type_confidence, received_count, sent_count';
+    let classified = 0;
+    if (only) {
+      const addresses = [...only];
+      for (let i = 0; i < addresses.length; i += CLASSIFY_PAGE) {
+        if (i > 0) yield;
+        const some = addresses.slice(i, i + CLASSIFY_PAGE);
+        classified += classifySome(this.db.prepare(
+          `SELECT ${columns} FROM ${CONTACTS} WHERE email IN (${some.map(() => '?').join(', ')})`,
+        ).all(...some) as ContactClassificationRow[]);
+      }
+      return classified;
+    }
+    for (let after = ''; ;) {
+      const page = this.db.prepare(`SELECT ${columns} FROM ${CONTACTS} WHERE email > ? ORDER BY email LIMIT ${CLASSIFY_PAGE}`)
+        .all(after) as ContactClassificationRow[];
+      classified += classifySome(page);
+      if (page.length < CLASSIFY_PAGE) return classified;
+      after = page[page.length - 1].email;
+      yield;
+    }
+  }
+
+  /** All of {@link classifyContactSteps} at once, without a pause. */
+  autoClassifyContacts(
+    userEmail: string | readonly string[],
+    evidence: ReadonlyMap<string, RelationshipEvidence> = this.getContactClassificationEvidence(userEmail),
+  ): number {
+    return drain(this.classifyContactSteps(userEmail, evidence));
   }
 
   /**
@@ -2138,6 +2513,7 @@ export class AgentRepository extends BaseRepository implements IAgentStorage {
     const rows = this.db.prepare(`
       SELECT COALESCE(NULLIF(contact_type, ''), 'unknown') AS contact_type, COUNT(*) as count
       FROM ${CONTACTS}
+      WHERE ${SQL_LISTED_CONTACT}
       GROUP BY COALESCE(NULLIF(contact_type, ''), 'unknown')
     `).all() as { contact_type: string; count: number }[];
 
@@ -2224,13 +2600,7 @@ export class AgentRepository extends BaseRepository implements IAgentStorage {
       LEFT JOIN ${CONTACTS} c ON LOWER(e.from_address) = c.email
       WHERE instr(e.tags, '|read|') = 0
         AND e.date > (? - 604800)
-        AND instr(e.tags, '|Trash|') = 0
-        AND instr(e.tags, '|Spam|') = 0
-        AND instr(e.tags, '|[Gmail]/Trash|') = 0
-        AND instr(e.tags, '|[Gmail]/Spam|') = 0
-        AND instr(e.tags, '|Drafts|') = 0
-        AND instr(e.tags, '|Sent|') = 0
-        AND instr(e.tags, '|[Gmail]/Sent Mail|') = 0
+        AND ${notInExcludedFolderClause('e', conversationFoldersIn(this.db))}
         AND COALESCE(c.contact_type, 'unknown') NOT IN ('automated', 'newsletter')
       ORDER BY
         CASE COALESCE(c.contact_type, 'unknown')

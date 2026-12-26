@@ -1,7 +1,7 @@
 // @vitest-environment happy-dom
 // The library splits bodies with the DOM, so these tests need a real
 // DOMParser. Everything else in this file is a pure function over strings.
-import type { ChatMessage } from '@sarv-in/email-chat-view';
+import { parseAddressList, type ChatMessage } from '@sarv-in/email-chat-view';
 import type { EmailRecord } from '@sarvinbox/core';
 import { describe, expect, it, vi } from 'vitest';
 
@@ -33,6 +33,8 @@ import {
   toEpochSeconds,
   warmThreadSegments,
 } from '../../../../../src/components/email-detail/chat-message-adapter';
+import { plainTextToChatHtml } from '../../../../../src/components/email-detail/plain-text-quotes';
+import { buildForwardQuoteHtml, buildReplyQuoteHtml } from '../../../../../src/utils/forward-quote';
 
 import { ELEVEN_AM, email, ME, TEN_AM } from './email-fixture';
 
@@ -196,6 +198,28 @@ describe('mailsFromEmails', () => {
     });
   });
 
+  // Breaks (LT-064): the chat shows one person of a mail under another's name, because
+  // the library cuts the list of names at the comma of "Singh, Neha".
+  it.each([
+    ['as they are stored now', '"Singh, Neha", Bob', ['Singh,\u00a0Neha', 'Bob']],
+    ['of a row stored before names were quoted', 'Singh, Neha, Bob', [undefined, undefined]],
+    ['without a comma', 'Neha, Bob', ['Neha', 'Bob']],
+  ])('gives everybody their own name: %s', (_names, toNames, shown) => {
+    const [mail] = mailsFromEmails([email({ id: 'e1', toAddress: 'neha@acme.example, bob@acme.example', toNames, ccAddress: 'neha@acme.example', ccNames: '"Singh, Neha"' })]);
+    const people = parseAddressList(mail!.toAddress, mail!.toNames);
+    expect(people.map((person) => person.address)).toEqual(['neha@acme.example', 'bob@acme.example']);
+    expect(people.map((person) => person.name)).toEqual(shown);
+    expect(parseAddressList(mail!.ccAddress, mail!.ccNames)).toEqual([{ address: 'neha@acme.example', name: 'Singh,\u00a0Neha' }]);
+  });
+
+  // Breaks: above a message the user sent, its first recipient is called "Singh,".
+  it('shows the whole name of a recipient of a message the user sent', () => {
+    const [mail] = mailsFromEmails([email({ id: 'e1', toAddress: '"Singh, Neha" <neha@acme.example>, Bob <bob@acme.example>', toNames: '' })]);
+    expect(parseAddressList(mail!.toAddress, mail!.toNames)).toEqual([
+      { address: 'neha@acme.example', name: 'Singh,\u00a0Neha' }, { address: 'bob@acme.example', name: 'Bob' },
+    ]);
+  });
+
   // Regression: cleanBody is stripped Markdown kept for search and list rows;
   // splitting it in place of the real HTML loses every link and image, and the
   // DOM rules have no markup left to recognise a quote by.
@@ -206,9 +230,11 @@ describe('mailsFromEmails', () => {
     expect(mail!.body).toBe('<p>HTML</p>');
   });
 
+  // The stripped copy is text, so it is handed over as text turned into HTML.
   it('falls back to the stripped copy when no HTML was fetched', () => {
     const [mail] = mailsFromEmails([email({ id: 'e1', rawBody: '', cleanBody: 'plain' })]);
-    expect(mail!.body).toBe('plain');
+    expect(mail!.body).toBe(plainTextToChatHtml('plain'));
+    expect(mail!.body).toContain('plain');
   });
 
   // Regression: a draft is a `|draft|` TAG here, not a column — the library
@@ -666,8 +692,48 @@ describe('bodyOf', () => {
     expect(bodyOf(email({ id: 'e1', rawBody: '<p>raw</p>', cleanBody: 'clean' }))).toBe(
       '<p>raw</p>'
     );
-    expect(bodyOf(email({ id: 'e2', rawBody: '', cleanBody: 'clean' }))).toBe('clean');
+    expect(bodyOf(email({ id: 'e2', rawBody: '', cleanBody: 'clean' }))).toBe(plainTextToChatHtml('clean'));
     expect(bodyOf(email({ id: 'e3', rawBody: '', cleanBody: '' }))).toBe('');
+  });
+
+  // Breaks: a plain-text mail in the chat loses its line breaks, its links are
+  // plain words, and "<ann@example.org>" disappears as if it were a tag.
+  it('hands a text message over as HTML with its lines and links, the same string each time', () => {
+    const mail = email({ id: 'e4', contentType: 'text', rawBody: 'Hi <ann@acme.example>\nsee https://acme.example/a', cleanBody: 'x' });
+    const body = bodyOf(mail);
+    expect(body).toContain('&lt;');
+    expect(body).toContain('<br>');
+    expect(body).toContain('href="https://acme.example/a"');
+    expect(bodyOf({ ...mail })).toBe(body);
+    expect(bodyOf({ ...mail, rawBody: 'New text' })).toContain('New text');
+  });
+});
+
+describe('a message with no text', () => {
+  const PENDING = email({ id: 'n0', rawBody: '', cleanBody: '' });
+  const rows = [
+    email({ id: 'n1', rawBody: '\n', cleanBody: '', contentType: 'text', bodyEmpty: true, attachmentNames: '["scan.pdf"]', hasAttachments: true }),
+    email({ id: 'n2', date: ELEVEN_AM, rawBody: '<p>&nbsp;</p>', cleanBody: '', bodyEmpty: true }),
+  ];
+
+  // Breaks: a scan sent without a word spins forever in the chat, or says the
+  // sender "forwarded without comment".
+  it('says so in its bubble, and is neither loading nor failed', () => {
+    const shown = chatMessagesFromThread([...rows, PENDING], { currentUserEmail: ME, failedBodies: new Set(['n1']) });
+    const own = (id: string) => shown.find((message) => message.id === id)!;
+    for (const id of ['n1', 'n2']) {
+      expect(own(id).body).toContain('This message has no text');
+      expect(own(id).bodyPending ?? false).toBe(false);
+      expect(own(id).bodyFailed ?? false).toBe(false);
+    }
+    expect(own('n1').attachments).toEqual([{ filename: 'scan.pdf' }]);
+    expect(own('n0')).toMatchObject({ body: '', bodyPending: true });
+  });
+
+  // Breaks: the app's own sentence reaches an AI prompt as the sender's words.
+  it('keeps the sentence out of the turns other features read', () => {
+    const { turns } = threadTurns(rows, { currentUserEmail: ME });
+    expect(turns.map((turn) => turn.body.trim())).toEqual(['', '']);
   });
 });
 
@@ -1070,6 +1136,42 @@ describe('drafts, by the shared membership predicate', () => {
   it('keeps a sent copy that still carries a stale draft tag', () => {
     const sent = email({ id: 's1', fromAddress: ME, tags: '|[Gmail]/Sent Mail|draft|', rawBody: '<p>Sent it.</p>' });
     expect(chatMessagesFromThread([sent], { currentUserEmail: ME }).map((each) => each.id)).toEqual(['s1']);
+  });
+});
+
+describe('an encrypted answer sent a moment ago', () => {
+  const secret = email({ id: 'a', date: TEN_AM, rawBody: '<p>The secret plan</p>', cleanBody: 'The secret plan' });
+  const stored = email({ id: 'a', date: TEN_AM, rawBody: 'Encrypted message', cleanBody: 'Encrypted message', contentType: 'text', pgpStatus: 'encrypted' });
+  const answer = (over: Partial<EmailRecord>) => email({
+    id: 'sent-1798050558438-abc123xyz', date: ELEVEN_AM, fromAddress: ME, pgpStatus: 'encrypted',
+    rawBody: `<p>Fine with me.</p>${buildReplyQuoteHtml({ ...secret, subject: 'Q3' }, true)}`, ...over,
+  });
+  const turns = (sent: EmailRecord) => threadTurns([stored, sent], { currentUserEmail: ME }).turns;
+
+  // Breaks: the message it answers stands in the chat a second time, readable,
+  // beside its own "Encrypted message", and is gone when the thread is opened again.
+  it('does not bring the message it quotes with it', () => {
+    const shown = turns(answer({}));
+    expect(shown.map((turn) => turn.id)).toEqual(['a', 'sent-1798050558438-abc123xyz']);
+    expect(shown[1]!.body).toContain('Fine with me.');
+    expect(JSON.stringify(shown)).not.toContain('secret plan');
+  });
+
+  // Breaks: a forward ends in "---------- Forwarded Message ----------" with nothing below it.
+  it('does not leave the heading of the mail it forwards behind', () => {
+    const forward = (note: string) => turns(answer({ rawBody: `${note}${buildForwardQuoteHtml({ ...secret, subject: 'Q3' })}` })).at(-1)!.body;
+    expect(forward('<p>Have a look.</p>')).toBe('<p>Have a look.</p>');
+    expect(forward('<p><img src="data:image/png;base64,AA=="></p>')).toMatch(/^<p><img [^>]*><\/p>$/);
+    // Without a word of one's own it is all there is to show: no empty bubble.
+    expect(forward('')).toContain('Forwarded Message');
+    // Somebody writing about the line keeps it.
+    expect(turns(answer({ rawBody: '<p>The line ---- Forwarded Message ---- is odd.</p>' })).at(-1)!.body).toContain('is odd.');
+  });
+
+  // Breaks: older mail that exists only as a quote disappears from ordinary conversations.
+  it('is the only kind of mail whose quotes are left out', () => {
+    expect(turns(answer({ pgpStatus: null })).some((turn) => turn.body?.includes('secret plan'))).toBe(true);
+    expect(turns(answer({ id: 'stored-1' })).some((turn) => turn.body?.includes('secret plan'))).toBe(true);
   });
 });
 

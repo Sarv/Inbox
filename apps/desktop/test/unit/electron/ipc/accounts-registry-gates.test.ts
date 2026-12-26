@@ -205,7 +205,8 @@ describe('gap 1 — accounts:save registers a NEW id only for an account main sa
 
     const saved = await call('accounts:save', [{ ...A, name: 'Renamed A' }, B, stranger]);
 
-    expect(saved).toEqual({ success: false, error: expect.stringMatching(/not signed in/) });
+    // Which one, so that the window can offer to add it again.
+    expect(saved).toEqual({ success: false, error: expect.stringMatching(/not signed in/), refused: [stranger.id] });
     expect(registry.isRegisteredAccountId(stranger.id)).toBe(false);
     // Multi-account: the configured rows beside it are still written.
     expect(registry.listRegistryAccounts().find((a) => a.id === A.id)?.name).toBe('Renamed A');
@@ -248,7 +249,7 @@ describe('gap 1 — accounts:save registers a NEW id only for an account main sa
     const moved = row('a@x.com', 'imap.new-server.com');
 
     await expect(call('accounts:save', [{ ...A, imapConfig: { ...A.imapConfig, host: 'imap.new-server.com' } }, B, moved]))
-      .resolves.toEqual({ success: false, error: expect.stringMatching(/not signed in/) });
+      .resolves.toEqual({ success: false, error: expect.stringMatching(/not signed in/), refused: [moved.id] });
     expect(registry.isRegisteredAccountId(moved.id)).toBe(false);
     expect(registry.listRegistryAccounts().find((a) => a.id === A.id)?.imapConfig?.host).toBe('imap.x.com');
   });
@@ -315,6 +316,38 @@ describe('gap 1 — accounts:save registers a NEW id only for an account main sa
   });
 });
 
+// THE faults of LT-007 and LT-045.
+describe('the list the window goes by, and the copy that brings it back', () => {
+  // Breaks: a list that could not be read is answered as "no accounts", and the
+  // window takes every account off the screen as one the app has lost.
+  it('is a failure when it cannot be read, never an empty list', async () => {
+    dbState.fail.add('select');
+    const unread = await call('accounts:list');
+    expect(unread).toEqual({ success: false, error: 'Could not load your accounts.' });
+    dbState.fail.delete('select');
+    await expect(call('accounts:list')).resolves.toMatchObject({ success: true, data: [{ id: A.id }, { id: B.id }] });
+  });
+
+  // Breaks: the core database is damaged in the session an account was added in, and
+  // comes back from a copy that does not have it, or not how it sends.
+  // (What a restore then brings back: core-db-backup-new-account.test.ts.)
+  it('is copied when an account was added, and when one can send for the first time', async () => {
+    const backup = vi.spyOn(await import('../../../../electron/services/core-db'), 'backupCoreDbSoon').mockClear();
+    const added = row('new@x.com');
+    await call('accounts:save', [{ ...A, name: 'Renamed' }, B, row('stranger@x.com')]);
+    await call('accounts:save', undefined);
+    expect(backup).not.toHaveBeenCalled();
+    proof.noteVerifiedAccount('new@x.com', 'imap.x.com');
+    await call('accounts:save', [A, B, added]);
+    expect(backup).toHaveBeenCalledTimes(1);
+    const sends = { ...added, smtpConfig: { host: 'smtp.x.com', username: 'new@x.com' }, smtpConfigured: true };
+    await call('accounts:save', [A, B, sends]);
+    expect(backup).toHaveBeenCalledTimes(2);
+    await call('accounts:save', [{ ...A, color: '#22aa22' }, B, sends]);
+    expect(backup).toHaveBeenCalledTimes(2);
+  });
+});
+
 describe('gap 2 — accounts:rekey changes an id only to the account\'s own canonical id', () => {
   const LEGACY = accountIdFor('me@x.com'); // host-less: how older builds minted ids
   const CANONICAL = accountIdFor('me@x.com', 'imap.x.com');
@@ -325,7 +358,16 @@ describe('gap 2 — accounts:rekey changes an id only to the account\'s own cano
     writeFileSync(file(LEGACY), 'legacy-mail');
     h.vault.set(LEGACY, 'legacy-password');
     runtime.savePrimaryAccountId(LEGACY);
+    dbState.meta.set(`send_as_aliases:${LEGACY}`, '["sales@x.com"]');
   };
+
+  // Breaks: asked to change an id to itself, which changes nothing, main forgets
+  // the send-as addresses of the live account.
+  it('keeps the send-as addresses when the id does not change', async () => {
+    seedLegacy();
+    await expect(call('accounts:rekey', LEGACY, LEGACY)).resolves.toEqual({ success: true });
+    expect(registry.readAccountAliases(LEGACY)).toEqual(['sales@x.com']);
+  });
 
   // THE gap. Breaks: newId = another configured account. Main dropped the
   // legacy account's password, merged its attachments into B's and pointed B
@@ -461,6 +503,9 @@ describe('gap 2 — accounts:rekey changes an id only to the account\'s own cano
     expect(h.vault.has(CANONICAL)).toBe(false);
     expect(h.vault.get(LEGACY)).toBe('legacy-password');
     expect(runtime.loadPrimaryAccountId()).toBe(LEGACY);
+    // Its send-as addresses too, or main no longer knows them as the user's own.
+    expect(registry.readAccountAliases(LEGACY)).toEqual(['sales@x.com']);
+    expect(registry.readAccountAliases(CANONICAL)).toEqual([]);
     await expect(call('accounts:setActive', LEGACY)).resolves.toEqual({ success: true });
     expect(readFileSync(file(LEGACY), 'utf8')).toBe('legacy-mail');
     expect(existsSync(file(CANONICAL))).toBe(false);
@@ -475,6 +520,9 @@ describe('gap 2 — accounts:rekey changes an id only to the account\'s own cano
     expect(h.vault.has(LEGACY)).toBe(false);
     expect(readFileSync(file(CANONICAL), 'utf8')).toBe('legacy-mail');
     expect(runtime.loadPrimaryAccountId()).toBe(CANONICAL);
+    expect(registry.readAccountAliases(CANONICAL)).toEqual(['sales@x.com']);
+    // Left with the old row, they would outlive the account's removal.
+    expect(registry.readAccountAliases(LEGACY)).toEqual([]);
   };
 
   // Finding 1 (1.5.3 review), partial run. Breaks: the mail database moves
@@ -586,6 +634,33 @@ describe('gap 2 — accounts:rekey changes an id only to the account\'s own cano
 // The removed-account list (tombstones) is read and written loudly (1.5.3
 // review): an unreadable store and an empty one are the same value and
 // opposite facts (CLAUDE.md).
+// What breaks if this block fails: an alias set in Settings is not known to main
+// after a restart, or is still "the user's own" once its account is gone.
+describe('send-as addresses travel with the account list', () => {
+  const answered = async () => {
+    const res = await call('accounts:list') as unknown as { success: boolean; data: Array<{ id: string; identities?: string[] }> };
+    return Object.fromEntries(res.data.map((account) => [account.id, account.identities]));
+  };
+
+  it('saved with the list, answered with it, and gone with the account', async () => {
+    await call('accounts:save', [{ ...A, identities: ['a@x.com', 'sales@x.com'] }, B]);
+    expect(await answered()).toEqual({ [A.id]: ['sales@x.com'], [B.id]: [] });
+    expect(registry.readOwnAddresses().has('sales@x.com')).toBe(true);
+
+    await call('accounts:remove', A.id);
+    expect(await answered()).toEqual({ [B.id]: [] });
+    expect(registry.readOwnAddresses().has('sales@x.com')).toBe(false);
+    expect([...dbState.meta.keys()].filter((key) => key.startsWith('send_as_aliases:'))).toEqual([]);
+  });
+
+  // The window must be able to tell the two apart, or it saves "none" over them.
+  it('are left out, not answered as none, when they cannot be read', async () => {
+    await call('accounts:save', [{ ...A, identities: ['sales@x.com'] }, B]);
+    dbState.fail.add('meta-read');
+    expect(await answered()).toEqual({ [A.id]: undefined, [B.id]: undefined });
+  });
+});
+
 describe('the removed-account list cannot be read or written', () => {
   // Breaks: a removal whose tombstone could not be stored wipes the account's
   // data first (and reports a failure for an account it already emptied), or
@@ -681,6 +756,26 @@ describe('gap 3 — a write that failed answers success: false', () => {
     await expect(call('appSettings:delete', 'sarvinbox-view-mode')).resolves.toEqual({ success: true });
     expect(dbState.settings.has('sarvinbox-view-mode')).toBe(false);
     expect(h.settingNotes).toEqual(['sarvinbox-view-mode']);
+  });
+
+  // Breaks: a switch turned off just before a crash is on again at the next start. The window's own copy
+  // wins there, and without this it reaches the disk only seconds later.
+  it("appSettings: a stored change has the window's own copy written to disk too, a refused one has not", async () => {
+    const flushStorageData = vi.fn();
+    const from = { sender: { session: { flushStorageData } } };
+    const send = (channel: string, ...args: unknown[]) => h.handlers.get(channel)!(from, ...args);
+    flushStorageData.mockImplementation(() => { expect(dbState.settings.get('sarvinbox-view-mode')).toBe('vertical'); });
+    await expect(send('appSettings:set', 'sarvinbox-view-mode', 'vertical')).resolves.toEqual({ success: true });
+    expect(flushStorageData).toHaveBeenCalledTimes(1);
+    dbState.fail.add('settings-write');
+    await send('appSettings:set', 'sarvinbox-view-mode', 'horizontal'); await send('appSettings:delete', 'sarvinbox-view-mode'); await send('appSettings:set', 'evil-key', 'x');
+    expect(flushStorageData).toHaveBeenCalledTimes(1);
+    dbState.fail.delete('settings-write');
+    // Breaks: a setting that WAS stored is reported lost because the disk was not written at once.
+    flushStorageData.mockImplementation(() => { throw new Error('sentinel flush'); });
+    await expect(send('appSettings:delete', 'sarvinbox-view-mode')).resolves.toEqual({ success: true });
+    expect(flushStorageData).toHaveBeenCalledTimes(2);
+    expect(dbState.settings.has('sarvinbox-view-mode')).toBe(false);
   });
 
   // Breaks (CASA 3.1.4): the window writes (or deletes) a setting main keeps

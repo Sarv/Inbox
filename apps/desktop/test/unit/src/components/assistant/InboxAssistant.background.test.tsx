@@ -251,7 +251,7 @@ describe('Inbox Agent independent chat runs', () => {
     if (finishesFirst === 'first') {
       await act(async () => first.resolve(ok(answer(firstRequest, 'The supplier quote is attached.')))); await settle();
       expect(view.byLabel('Stop answering')).not.toBeNull();
-      expect((view.find('#inbox-assistant-question') as HTMLTextAreaElement).readOnly).toBe(true);
+      expect((view.find('#inbox-assistant-question') as HTMLTextAreaElement).readOnly).toBe(false);
       await act(async () => second.resolve(ok(answer(secondRequest, 'The meeting is on Wednesday.')))); await settle();
       typeInto(view.find('#inbox-assistant-question'), 'Keep this follow-up in the second chat.');
     } else {
@@ -307,7 +307,7 @@ describe('Inbox Agent independent chat runs', () => {
     const view = await mount();
     expect(view.byLabel('View current activity')?.textContent).toContain('Reading the original quotation');
     expect(view.byLabel('Stop answering')).not.toBeNull();
-    expect((view.find('#inbox-assistant-question') as HTMLTextAreaElement).readOnly).toBe(true);
+    expect((view.find('#inbox-assistant-question') as HTMLTextAreaElement).readOnly).toBe(false);
     const completed = answer({ requestId: restored.requestId, chatId: restored.chatId, question: restored.question, accountIds: restored.accountIds }, 'Recovered final answer.');
     stored.set('chat-a', { ...chat('chat-a'), exchanges: [completed], runs: [{ ...restored, status: 'completed' }], exchangeCount: 1 });
     await act(async () => { await vi.advanceTimersByTimeAsync(1_500); }); await settle();
@@ -317,6 +317,32 @@ describe('Inbox Agent independent chat runs', () => {
     expect((view.find('#inbox-assistant-question') as HTMLTextAreaElement).readOnly).toBe(false);
     expect(api.ask).not.toHaveBeenCalled();
     expect(api.cancel).not.toHaveBeenCalled();
+  });
+
+  // Breaks: after a reload of the window, the button of the closed panel calls work that failed,
+  // or a draft, an answer; or it claims to know how work in another chat ended.
+  it.each([['question', 'completed', 'Answer ready'], ['question', 'failed', 'Request failed'], ['draft', 'completed', 'Draft ready'], ['action', 'completed', 'Done'], ['question', 'stopped', 'Stopped']] as const)(
+    'says how a restored %s that %s ended', async (kind, status, ended) => {
+      vi.useFakeTimers();
+      const restored = run({ kind });
+      stored.set('chat-a', { ...chat('chat-a'), activeRun: restored, runs: [restored] });
+      const state = vi.fn<NonNullable<InboxAssistantProps['onStateChange']>>();
+      await mount({ onStateChange: state });
+      expect(state.mock.calls.at(-1)![0]).toMatchObject({ running: true, ended: null });
+      stored.set('chat-a', { ...chat('chat-a'), runs: [{ ...restored, status }] });
+      await act(async () => { await vi.advanceTimersByTimeAsync(1_500); }); await settle();
+      expect(state.mock.calls.at(-1)![0]).toMatchObject({ running: false, status: 'Ready', ended });
+    });
+
+  it('does not say how restored work ended that is not in the chat on screen', async () => {
+    vi.useFakeTimers();
+    stored.set('chat-b', { ...chat('chat-b'), activeRun: run({ chatId: 'chat-b' }) });
+    const state = vi.fn<NonNullable<InboxAssistantProps['onStateChange']>>();
+    await mount({ onStateChange: state });
+    expect(state.mock.calls.at(-1)![0]).toMatchObject({ running: true });
+    stored.set('chat-b', chat('chat-b'));
+    await act(async () => { await vi.advanceTimersByTimeAsync(2_000); }); await settle();
+    expect(state.mock.calls.at(-1)![0]).toMatchObject({ running: false, ended: null });
   });
 
   it('stops a restored main-process run using its original request ID without starting another ask', async () => {
@@ -426,16 +452,21 @@ describe('Inbox Agent composer keeps the keyboard', () => {
     fire(composer, 'keydown', { key: 'Enter' }); await settle();
     expect(api.ask).toHaveBeenCalledOnce();
     expect(composer.disabled).toBe(false);
-    expect(composer.readOnly).toBe(true);
     expect(composer.getAttribute('aria-busy')).toBe('true');
     expect(document.activeElement).toBe(composer);
-    // The box is read-only, not gone: Enter must not start a second request.
+    // Breaks: the next question, typed while the agent works, is dropped without a hint,
+    // or Enter starts it as a second request, or the answer that lands wipes it.
+    typeInto(composer, 'And when did they answer?');
+    expect(composer.value).toBe('And when did they answer?');
     fire(composer, 'keydown', { key: 'Enter' }); await settle();
     expect(api.ask).toHaveBeenCalledOnce();
     await act(async () => pending.resolve(ok(answer(api.ask.mock.calls[0]![0], 'The quote was INR 18,50,000.')))); await settle();
-    expect(composer.readOnly).toBe(false);
+    expect(composer.value).toBe('And when did they answer?');
     expect(composer.disabled).toBe(false);
     expect(document.activeElement).toBe(composer);
+    fire(composer, 'keydown', { key: 'Enter' }); await settle();
+    expect(api.ask).toHaveBeenCalledTimes(2);
+    expect(api.ask.mock.calls[1]![0].question).toBe('And when did they answer?');
   });
 
   // The composer no longer goes dead while other work runs, so Enter reaches
@@ -451,11 +482,9 @@ describe('Inbox Agent composer keeps the keyboard', () => {
     mode.value = 'approve_for_me';
     fire(mode, 'change'); await settle();
     expect(confirm).toHaveBeenCalledOnce();
-    expect(composer.readOnly).toBe(true);
     fire(composer, 'keydown', { key: 'Enter' }); await settle();
     expect(api.ask).not.toHaveBeenCalled();
     await act(async () => saving.resolve(ok({ ...chat('chat-a'), actionMode: 'approve_for_me' }))); await settle();
-    expect(composer.readOnly).toBe(false);
     fire(composer, 'keydown', { key: 'Enter' }); await settle();
     expect(api.ask).toHaveBeenCalledOnce();
   });

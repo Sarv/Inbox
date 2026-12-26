@@ -162,6 +162,13 @@ describe('ThreadList — the reply row under a reply', () => {
     expect(replyProps.current!.threadContext).toBe('[Bob Ray] Mar 3, 2026: Looks good.');
   });
 
+  // Breaks: an unsent answer that opens under a reply takes the cursor, and the
+  // next key is typed into it.
+  it.each([true, false])('tells its reply composer whether it opened by itself (%s)', (inlineReplyOpenedItself) => {
+    mounted = render(<ThreadList ctx={context(newHandlers(), { showInlineReply: true, replyingToEmail: REPLY, inlineReplyOpenedItself })} />);
+    expect(replyProps.current!.openedItself).toBe(inlineReplyOpenedItself);
+  });
+
   // No transcript (nothing usable): the composer gets none, and falls back to
   // its own single-email trail.
   it('hands no transcript when there is none', () => {

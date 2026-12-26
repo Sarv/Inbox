@@ -178,6 +178,23 @@ export function newMigratedDb(path = ':memory:', sharedContactsPath = ''): Datab
   return db;
 }
 
+/** The production schema ({@link newMigratedDb}) with these folders (id, path) and no mail. */
+export function newMailboxDb(folders: Array<[id: string, path: string]>): Database.Database {
+  const db = newMigratedDb();
+  const insert = db.prepare('INSERT INTO folders (id, name, path) VALUES (?, ?, ?)');
+  for (const [id, path] of folders) insert.run(id, path, path);
+  return db;
+}
+
+/** A bare mail row in a {@link newMailboxDb}, for tests that only look at its folder, number and tags. */
+export function addMailRow(db: Database.Database, id: string, folderId: string, uid: number | null, tags: string): void {
+  db.prepare(`INSERT OR IGNORE INTO threads (id, subject, first_message_id, last_message_id, last_message_date) VALUES (?, 'S', ?, ?, 1000)`).run(id, id, id);
+  db.prepare(`
+    INSERT INTO emails (id, message_id, thread_id, folder_id, uid, tags, from_address, date, clean_body, raw_body, content_type, content_hash)
+    VALUES (?, ?, ?, ?, ?, ?, 'sender@example.com', 1000, '', '', 'text', 'hash')
+  `).run(id, `<${id}@example.com>`, id, folderId, uid, tags);
+}
+
 /**
  * Add the `email_tags` membership index (migration 91) to a hand-built fixture.
  *

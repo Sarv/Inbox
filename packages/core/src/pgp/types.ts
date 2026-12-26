@@ -38,8 +38,16 @@ export interface PgpKeyInfo {
  */
 export const PGP_ENCRYPTED_PLACEHOLDER = 'Encrypted message';
 
-/** Where a correspondent's public key came from — shown to the user, and the trust order. */
-export type PgpKeySource = 'manual' | 'autocrypt' | 'wkd' | 'keyserver';
+/**
+ * Where a correspondent's public key came from — shown to the user, and the trust order.
+ *
+ * - `manual`: imported, or confirmed, by the user.
+ * - `wkd` / `keyserver`: the address's own domain, or a directory that verifies it.
+ * - `autocrypt-verified`: a mail the sender's domain vouched for (DMARC passed) carried it.
+ * - `autocrypt`: a mail NOBODY vouched for carried it, so anyone may have made
+ *   it. Every key learned before the two were told apart reads so as well.
+ */
+export type PgpKeySource = 'manual' | 'autocrypt' | 'autocrypt-verified' | 'wkd' | 'keyserver';
 
 /**
  * - `valid`: a good signature from a key we hold.

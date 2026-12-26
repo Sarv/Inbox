@@ -104,3 +104,77 @@ describe('ExtensionPermissionPrompt trust notice', () => {
     expect(view.container.textContent).not.toContain('Says it will');
   });
 });
+
+describe('ExtensionPermissionPrompt for an extension that is installed', () => {
+  const replace = (replaces: { version: string; grantedPermissions: string[] }, permissions: string[], installing = false) =>
+    render(
+      <ExtensionPermissionPrompt
+        extension={extension(permissions)}
+        replaces={replaces}
+        installing={installing}
+        onConfirm={() => {}}
+        onCancel={() => {}}
+      />
+    );
+  const buttons = (view: ReturnType<typeof mount>) => view.all('button').map((node) => node.textContent?.trim());
+
+  // Regression: an update asked "Install OTP Finder?" with the whole list and no word about
+  // which part is new, so the reader either agreed blindly or read what they had agreed to.
+  it('names the version it moves to and marks only what is new', () => {
+    const view = replace({ version: '1.1.0', grantedPermissions: ['ui:notify'] }, ['email:read', 'ui:notify']);
+    const text = view.container.textContent ?? '';
+
+    expect(text).toContain('Update OTP Finder to 1.2.0?');
+    expect(text).toContain('v1.1.0 is installed');
+    expect(text).toContain('One of these is new, and is marked.');
+    expect(buttons(view)).toContain('Update');
+    const marked = view.all('span').filter((node) => node.textContent?.trim() === 'New');
+    expect(marked).toHaveLength(1);
+  });
+
+  // Regression: an update that asks for nothing more still reads like a fresh request.
+  it.each([
+    [['email:read', 'ui:notify'], 'Nothing new: it already has all of these.'],
+    [[], '2 of these are new, and are marked.'],
+  ])('says how much of the list is new when it already has %j', (granted, line) => {
+    const view = replace({ version: '1.1.0', grantedPermissions: granted }, ['email:read', 'ui:notify']);
+    expect(view.container.textContent).toContain(line);
+  });
+
+  // Regression: "Update OTP Finder to 1.2.0?" when 1.2.0 is what is installed.
+  it('asks to install the same version again when a file of it is missing', () => {
+    const view = replace({ version: '1.2.0', grantedPermissions: [] }, []);
+    expect(view.container.textContent).toContain('Install OTP Finder again?');
+    expect(view.container.textContent).toContain('Part of the installed copy is missing');
+    expect(buttons(view)).toContain('Install again');
+  });
+
+  // Regression: "Installing..." while an update runs.
+  it('says it is updating while it does', () => {
+    const view = replace({ version: '1.1.0', grantedPermissions: [] }, [], true);
+    expect(buttons(view)).toContain('Updating...');
+  });
+
+  // Regression: a first install says "Update" or marks its whole list as new.
+  it('keeps a first install as it was', () => {
+    const view = mount(['email:read']);
+    expect(view.container.textContent).toContain('Install OTP Finder?');
+    expect(view.all('span').some((node) => node.textContent?.trim() === 'New')).toBe(false);
+  });
+});
+
+describe('ExtensionPermissionPrompt when the install fails', () => {
+  // Regression: the reason was the last thing in the scrolling list, below the fold of a long
+  // one, so pressing Install looked like nothing happened and was pressed again.
+  it('says so outside the scrolling part, right above the buttons', () => {
+    const view = render(
+      <ExtensionPermissionPrompt extension={extension(['email:read'])} error="It could not start." onConfirm={() => {}} onCancel={() => {}} />
+    );
+    const alert = view.find('[role="alert"]')!;
+
+    expect(alert.textContent).toBe('It could not start.');
+    expect(alert.closest('.overflow-y-auto')).toBeNull();
+    const footer = alert.nextElementSibling;
+    expect(Array.from(footer?.querySelectorAll('button') ?? []).map((node) => node.textContent?.trim())).toEqual(['Cancel', 'Install']);
+  });
+});

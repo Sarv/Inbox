@@ -1,50 +1,57 @@
 import type { SendFollowUpRequest } from '@sarvinbox/core';
+import { mailTextPart } from '@sarvinbox/core/html-text';
 import { PGP_FAILURE_MESSAGE } from '@sarvinbox/core/pgp-failure';
 import {
   X,
-  Paperclip,
   Maximize2,
   Minimize2,
   ChevronDown,
   ChevronUp,
 } from 'lucide-react';
-import prettyBytes from 'pretty-bytes';
-import { useState, useEffect, useRef, useMemo } from 'react';
+import { useState, useEffect, useEffectEvent, useMemo } from 'react';
 
-
+import { useAnswersEncrypted } from '../hooks/useAnswersEncrypted';
 import { useCloseComposePrompt } from '../hooks/useCloseComposePrompt';
+import { composerHasCursor, useComposerKeys } from '../hooks/useComposerKeys';
 import { useDraftAutosave } from '../hooks/useDraftAutosave';
 import { useForwardAttachments } from '../hooks/useForwardAttachments';
 import { usePgpCompose } from '../hooks/usePgpCompose';
+import { useQuotedOriginal } from '../hooks/useQuotedOriginal';
 import { getDefaultProvider, PolishContext } from '../services/ai-service';
 import { useEmailStore } from '../store/email-store';
 import { accountDisplayLabel } from '../store/helpers';
 import { normalizeIdentities, sendAsFrom } from '../store/identities';
-import { checkAttachmentBeforeSend } from '../utils/attachment-reminder';
+import { readAppSettings } from '../utils/app-settings';
 import { recheckDraftCalendarAvailability } from '../utils/calendar-draft';
-import { parseAddresses } from '../utils/email-address';
 import { assembleOutgoingHtml, convertToEmailHtml } from '../utils/email-html';
+import { buildForwardQuoteHtml, buildReplyQuoteHtml, composeForwardDraft, forwardSubject, splitForwardDraft } from '../utils/forward-quote';
+import { answerForPopupDrafts } from '../utils/popup-draft';
+import { replyRecipients } from '../utils/reply-recipients';
+import { answeredIdOf, inReplyToOf } from '../utils/reply-source';
+import { replySubject } from '../utils/reply-subject';
+import { textToParagraphsHtml } from '../utils/saved-draft-content';
+import { askBeforeSend } from '../utils/send-check';
 import { reportSendFailure } from '../utils/send-failure';
 
 import { CalendarDraftBanner } from './assistant/CalendarDraftBanner';
+import { ComposerAttachments } from './ComposerAttachments';
 import { ComposeToolbar } from './ComposeToolbar';
-import { EmailInput } from './EmailInput';
+import { useDiscardPrompt } from './DiscardConfirm';
 import { ForwardAttachmentStatus } from './ForwardAttachmentStatus';
+import { PgpSendWait, useMinimizedSendWait } from './PgpSendWait';
 import { PgpSendUnlockPrompt } from './PgpUnlockPrompt';
 import { PolishModal } from './PolishModal';
+import { QuotedOriginalNotice } from './QuotedOriginalNotice';
 import { QuotedOriginalPreview } from './QuotedOriginalPreview';
+import { RecipientRow } from './RecipientRow';
+import { ReplyAddressNotice } from './ReplyAddressNotice';
 import { EMPTY_EDITOR_HTML, RichTextEditor } from './RichTextEditor';
-import { SandboxedEmailBody } from './SandboxedEmailBody';
 import { SelectionPolishMenu } from './SelectionPolishMenu';
+import { SenderNameLine } from './SenderNameLine';
+import { SignaturePreview } from './SignaturePreview';
 import { SmtpNotConfiguredBanner } from './SmtpNotConfiguredBanner';
-import { useCompose, AttachmentFile } from './useCompose';
-
-
-// AttachmentFile comes from useCompose
-
-function formatFileSize(bytes: number): string {
-  return prettyBytes(bytes);
-}
+import { IconButton } from './Tooltip';
+import { useCompose } from './useCompose';
 
 interface ComposeEmailProps {
   mode: 'new' | 'reply' | 'replyAll' | 'forward';
@@ -57,35 +64,68 @@ interface ComposeEmailProps {
     ccAddress: string | null;
     date: number;
     cleanBody: string | null;
-    rawBody: string | null; // Original HTML body for preserving email trail structure
+    /** The body as it came: HTML, or text when `contentType` says so. */
+    rawBody: string | null;
+    contentType?: string | null;
     /** 'encrypted' keeps the reply encrypted by default. */
     pgpStatus?: 'encrypted' | 'signed' | null;
     hasAttachments?: boolean;
     attachmentNames?: string | null;
     attachmentSizes?: string | null;
     accountId?: string;
+    /** The answered message's Message-ID and conversation, handed over by whoever opened the popup. */
+    messageId?: string;
+    threadId?: string;
   };
   draft?: any; // To restore draft on Undo
   /** AI-drafted reply body (plain text) — prefilled when agent suggests reply */
   draftBody?: string;
+  /** Nobody asked for it: the reader went on to its draft. The cursor stays where the user has it. */
+  openedItself?: boolean;
   onClose: () => void;
 }
 
-export function ComposeEmail({ mode, replyToEmail, draft, draftBody, onClose }: ComposeEmailProps) {
+const MINIMIZED_BUTTON = 'hover:bg-primary-foreground/20 rounded';
+
+/**
+ * The popup composer: one instance per compose request (`compose.id`). A new
+ * request while one is open unmounts it, and the unmount save keeps its text as
+ * a draft; the next message starts from its own state, never from this one's.
+ */
+export function ComposeEmail(props: ComposeEmailProps) {
+  const requestId = useEmailStore((s) => s.compose?.id);
+  return <PopupComposer key={requestId} {...props} />;
+}
+
+function PopupComposer({ mode, replyToEmail, draft: givenDraft, draftBody, openedItself = false, onClose }: ComposeEmailProps) {
+  const isReply = mode === 'reply' || mode === 'replyAll';
   const { imapConfig } = useEmailStore();
-  // Saved and assistant-created drafts keep their chosen sending account,
-  // including new messages composed while another mailbox is active.
+  // Read once. The store's draft can change under an open composer (an inline
+  // reply's Undo), and Send and Discard would then clean up another message.
+  const [draft] = useState(givenDraft);
   const accounts = useEmailStore((s) => s.accounts);
   const activeAccountId = useEmailStore((s) => s.activeAccountId);
-  const replyAccountId = mode !== 'new' ? ((replyToEmail as any)?.accountId as string | undefined) : undefined;
-  const composeAccountId = (draft?.accountId as string | undefined) ?? replyAccountId;
-  const fromAccount = (composeAccountId && composeAccountId !== activeAccountId)
-    ? accounts.find((a) => a.id === composeAccountId)
-    : null;
-  // The account this compose actually sends through: the replied mail's owner in a
-  // cross-account reply, otherwise the active account. Its identities feed the
-  // "From" picker (send-as an alias WITHIN that account).
-  const sendingAccount = accounts.find((a) => a.id === (composeAccountId ?? activeAccountId)) ?? null;
+  // The stored row of the message being answered, for what whoever opened the popup
+  // left out. Without its Message-ID and conversation a reply is a loose message,
+  // here and at its recipient, instead of part of the conversation it answers.
+  // Looked up as the composer opens: the list may show another folder later.
+  const answeredNow = useEmailStore((s) =>
+    isReply && replyToEmail ? [...(s.threadEmails ?? []), ...(s.emails ?? [])].find((email) => email.id === replyToEmail.id) : undefined);
+  const [answered] = useState(answeredNow);
+  const answeredMessage = isReply && replyToEmail ? {
+    ...answered, ...replyToEmail,
+    messageId: replyToEmail.messageId ?? answered?.messageId ?? undefined,
+    threadId: replyToEmail.threadId ?? answered?.threadId ?? undefined,
+  } : null;
+  // The account this message goes out from, fixed when the composer opens: the
+  // draft's own, the answered mail's, otherwise the one active at that moment.
+  // Switching account while writing must not re-address the message.
+  const [composeAccountId] = useState<string | undefined>(() =>
+    (draft?.accountId as string | undefined)
+      ?? (mode !== 'new' ? replyToEmail?.accountId : undefined)
+      ?? activeAccountId ?? undefined);
+  // Its identities feed the "From" picker (send-as an alias WITHIN that account).
+  const sendingAccount = accounts.find((a) => a.id === composeAccountId) ?? null;
   const identities = sendingAccount ? normalizeIdentities(sendingAccount.email, sendingAccount.identities) : [];
   const canPickIdentity = identities.length > 1;
   // Chosen From header (undefined = the account's own address / default). Resolved
@@ -95,29 +135,34 @@ export function ComposeEmail({ mode, replyToEmail, draft, draftBody, onClose }: 
   // and encrypt, or not — as another identity.
   const [fromIdentity, setFromIdentity] = useState<string | undefined>(draft?.from);
   const resolvedFrom = sendingAccount ? sendAsFrom(sendingAccount.email, fromIdentity, sendingAccount.identities) : undefined;
-  const FromBar = () =>
-    (fromAccount || canPickIdentity) ? (
-      <div className="flex items-center gap-2 px-4 py-1.5 border-b border-border text-xs text-muted-foreground">
-        <span>From:</span>
-        {fromAccount && (
-          <span className="h-2.5 w-2.5 rounded-full shrink-0" style={{ backgroundColor: fromAccount.color ?? '#2563eb' }} />
-        )}
-        {canPickIdentity ? (
-          <select
-            aria-label="Send as"
-            className="bg-transparent font-medium text-foreground truncate outline-none cursor-pointer max-w-full"
-            value={fromIdentity ?? (sendingAccount?.email ?? '')}
-            onChange={(e) => setFromIdentity(e.target.value)}
-          >
-            {identities.map((identity) => (
-              <option key={identity} value={identity}>{identity}</option>
-            ))}
-          </select>
-        ) : (
-          <span className="font-medium text-foreground truncate">{fromAccount ? accountDisplayLabel(accounts, fromAccount.id) : ''}</span>
-        )}
-      </div>
-    ) : null;
+  const fromBar = sendingAccount ? (
+    <div className="px-4 py-1.5 border-b border-border">
+      {/* The account, as soon as there is anything to tell apart: several accounts, or an alias. */}
+      {(accounts.length > 1 || canPickIdentity) && (
+        <div className="flex items-center gap-2 text-xs text-muted-foreground">
+          <span>From:</span>
+          {accounts.length > 1 && (
+            <span className="h-2.5 w-2.5 rounded-full shrink-0" style={{ backgroundColor: sendingAccount.color ?? '#2563eb' }} />
+          )}
+          {canPickIdentity ? (
+            <select
+              aria-label="Send as"
+              className="bg-transparent font-medium text-foreground truncate outline-none cursor-pointer max-w-full"
+              value={resolvedFrom ?? sendingAccount.email}
+              onChange={(e) => setFromIdentity(e.target.value)}
+            >
+              {identities.map((identity) => (
+                <option key={identity} value={identity}>{identity}</option>
+              ))}
+            </select>
+          ) : (
+            <span className="font-medium text-foreground truncate">{accountDisplayLabel(accounts, sendingAccount.id)}</span>
+          )}
+        </div>
+      )}
+      <SenderNameLine address={resolvedFrom ?? sendingAccount.email} accountName={sendingAccount.name} fullName={readAppSettings().profileName} />
+    </div>
+  ) : null;
 
   const {
     to, setTo, pendingTo, setPendingTo,
@@ -138,44 +183,76 @@ export function ComposeEmail({ mode, replyToEmail, draft, draftBody, onClose }: 
     handleSelectionContextMenu,
     polishSelection,
     handleEditorChange,
-    mergeEmails,
+    recipients,
+    sendProblem,
+    showSendProblem,
+    readyToSend,
     handleAttach,
+    attachPictures,
+    attachNotice,
     removeAttachment,
     getSignature,
-    focusEditor,
     sendEmail
   } = useCompose({
-    initialDraft: draft
+    initialDraft: draft,
+    isForward: mode === 'forward',
   });
+  // The message this one answers or passes on, opened first when it is encrypted.
+  const source = useMemo(
+    () => (mode !== 'new' && replyToEmail ? { ...replyToEmail, accountId: replyToEmail.accountId ?? composeAccountId } : undefined),
+    [mode, replyToEmail, composeAccountId],
+  );
+  const quoted = useQuotedOriginal(source);
+  // From the message itself, not filled in as the composer opens: a reply or a
+  // forward reopened by Undo went out without what it quotes.
+  const quotedHtml = useMemo(() => {
+    if (!quoted.message) return '';
+    return mode === 'forward' ? buildForwardQuoteHtml(quoted.message) : buildReplyQuoteHtml(quoted.message);
+  }, [mode, quoted.message]);
   const forwardAttachments = useForwardAttachments({
-    source: mode === 'forward' ? replyToEmail : undefined,
+    source: mode === 'forward' ? source : undefined,
     restoredDraft: !!draft,
+    opening: quoted.attempt,
     setAttachments,
   });
+  // An answer can go without a message that does not open; a forward would be empty.
+  const blocked = forwardAttachments.blocked || (mode === 'forward' ? quoted.status !== 'ready' : quoted.status === 'opening');
 
+  const answersEncrypted = useAnswersEncrypted(mode === 'new' ? null : replyToEmail);
   // OpenPGP over the same recipient list the send uses, so the lock speaks for who actually gets the mail.
   // A draft saved encrypted reopens encrypted, as a reply to encrypted mail does.
   const pgp = usePgpCompose(
     resolvedFrom ?? sendingAccount?.email,
-    [...mergeEmails(to, pendingTo), ...mergeEmails(cc, pendingCc), ...mergeEmails(bcc, pendingBcc)],
-    (mode !== 'new' && replyToEmail?.pgpStatus === 'encrypted') || draft?.pgpEncrypted === true,
-    draft?.pgpUnlock,
+    [...recipients.to, ...recipients.cc, ...recipients.bcc],
+    answersEncrypted || draft?.pgpEncrypted === true,
+    draft?.pgpChoice ?? draft?.pgpUnlock,
   );
+  // The words of an encrypted message, about to go on in the clear without the user having said so.
+  const exposesEncrypted = quoted.encrypted && quotedHtml !== '' && !pgp.state.encrypt && !pgp.plainChosen;
   // Reopened after main refused the send for a locked signing key: ask for the passphrase.
   const [unlockPrompt, setUnlockPrompt] = useState(() => !!draft?.pgpUnlock);
+
+  const [readReceipt, setReadReceipt] = useState<boolean>(draft?.readReceipt === true);
+  // Armed by the toolbar bell; recorded by the main process once the send succeeds.
+  const [followUp, setFollowUp] = useState<SendFollowUpRequest | null>(draft?.followUp ?? null);
 
   // Auto-save draft to IMAP. When EDITING an existing standalone draft (opened
   // from the Drafts list), thread the draft's own thread/message-id/account so it
   // replaces + deletes the right row instead of spawning a new one.
-  const { markDiscarded, closeAction } = useDraftAutosave({
+  const { composeId, markDiscarded, markSent, closeAction, saveChosen, holdsDraft } = useDraftAutosave({
+    composeId: draft?.composeId,
     to,
     cc,
     bcc,
     subject,
     body: plainBody,
     htmlBody,
-    inReplyTo: mode !== 'new' ? replyToEmail?.id : undefined,
-    threadId: (draft as any)?.threadId,
+    // A forward is a message of its own (as in InlineForward): kept in the
+    // conversation, it would reopen as a reply. Its draft carries the original.
+    inReplyTo: answeredMessage ? answeredIdOf(answeredMessage) : undefined,
+    threadId: (draft as any)?.threadId ?? answeredMessage?.threadId,
+    subjectPrefilled: mode === 'forward',
+    composeForSave: mode === 'forward' && source ? async (note) => composeForwardDraft(await quoted.whole(), note) : undefined,
     initialDraftMessageId: (draft as any)?.draftMessageId,
     initialDraftUnsaved: (draft as any)?.unsaved,
     accountId: composeAccountId,
@@ -183,22 +260,29 @@ export function ComposeEmail({ mode, replyToEmail, draft, draftBody, onClose }: 
     attachmentsPrefilled: mode === 'forward' && !draft,
     prepareAttachments: forwardAttachments.prepareAttachments,
     encrypt: pgp.state.encrypt,
+    // The draft of a forward holds the forwarded text: no readable copy of an encrypted one.
+    meantEncrypted: pgp.state.meantEncrypted || (mode === 'forward' && exposesEncrypted),
     initialDraftEncrypted: draft?.pgpEncrypted,
     calendarAvailability: draft?.calendarAvailability,
+    unsent: {
+      mode, from: resolvedFrom, sourceEmailId: mode === 'new' ? undefined : replyToEmail?.id,
+      pgpChoice: pgp.choice, readReceipt, followUp: followUp ?? undefined, pendingTo, pendingCc, pendingBcc,
+    },
   });
 
-  const [quotedHtml, setQuotedHtml] = useState('');
   // Signature is kept OUT of the TipTap editor (its schema flattens tables/flex)
   // — appended verbatim on send + shown in the preview, so it renders as designed.
   // Use the draft/replied message's chosen account for its signature too.
   const signatureHtml = useMemo(() => getSignature(mode === 'new' ? 'new' : 'reply', composeAccountId), [mode, composeAccountId]); // eslint-disable-line react-hooks/exhaustive-deps
+  // A forward reopened from Drafts has the forwarded message in its text: the signature
+  // belongs above that, under the user's own words, as in every other forward.
+  const written = useMemo(
+    () => (mode === 'new' && draft ? splitForwardDraft(htmlBody) : { note: htmlBody, quote: '' }),
+    [mode, draft, htmlBody],
+  );
   const [isMinimized, setIsMinimized] = useState(false);
-  const [readReceipt, setReadReceipt] = useState(false);
-  // Armed by the toolbar bell; recorded by the main process once the send succeeds.
-  const [followUp, setFollowUp] = useState<SendFollowUpRequest | null>(null);
+  const minimizedSendWait = useMinimizedSendWait(pgp.waiting, () => setIsMinimized(false));
   const [isFullScreen, setIsFullScreen] = useState(false);
-  const [showDiscardConfirm, setShowDiscardConfirm] = useState(false);
-  const [dontAskDiscard, setDontAskDiscard] = useState(false);
 
   // Check if AI provider is configured
   const hasAIProvider = !!getDefaultProvider();
@@ -218,6 +302,7 @@ export function ComposeEmail({ mode, replyToEmail, draft, draftBody, onClose }: 
     subject: subject || undefined,
     recipient: to || undefined,
     fullBody: plainBody || undefined,
+    draftHtml: htmlBody,
     selectedText: polishType === 'selection' ? selectedText : undefined,
     emailTrail: getEmailTrail(),
   });
@@ -245,7 +330,8 @@ export function ComposeEmail({ mode, replyToEmail, draft, draftBody, onClose }: 
   // Right-click in the editor: the polish menu over a selection (useCompose).
   const handleContextMenu = (e: React.MouseEvent) => handleSelectionContextMenu(e, hasAIProvider);
 
-  // Pre-fill fields based on mode
+  // Pre-fill fields based on mode. Once, when the composer opens: run again (it
+  // used to follow the active account's settings) it writes over what was typed.
   useEffect(() => {
     if (draft) return; // Do not overwrite restored drafts
 
@@ -258,75 +344,30 @@ export function ComposeEmail({ mode, replyToEmail, draft, draftBody, onClose }: 
 
     if (!replyToEmail) return;
 
-    const originalDate = new Date(replyToEmail.date * 1000).toLocaleString();
-
-    // Use original HTML body to preserve email trail structure
-    // Fall back to plain text conversion only if HTML is not available
-    const originalHtmlBody = replyToEmail.rawBody;
-    const plainTextBody = replyToEmail.cleanBody || '';
-
-    // Create the quoted content header
-    const createQuotedHeader = (prefix: string, extraInfo = '') => {
-      return `<p><strong>---------- ${prefix} ----------</strong><br>
-<strong>From:</strong> ${replyToEmail.fromName || replyToEmail.fromAddress}<br>
-<strong>Date:</strong> ${originalDate}<br>
-<strong>Subject:</strong> ${replyToEmail.subject}${extraInfo}</p>`;
-    };
-
-    // Build quoted HTML - stored separately to preserve original formatting
-    // TipTap would corrupt complex HTML, so we keep it outside the editor
-    const buildQuotedHtml = (prefix: string, extraInfo = '') => {
-      const quotedBodyHtml = originalHtmlBody
-        ? originalHtmlBody
-        : plainTextBody.split('\n').map(line => `<p>${line || '&nbsp;'}</p>`).join('');
-
-      return `
-<blockquote style="margin: 0 0 0 0.8ex; border-left: 1px solid #ccc; padding-left: 1ex;">
-${createQuotedHeader(prefix, extraInfo)}
-<div>${quotedBodyHtml}</div>
-</blockquote>`;
-    };
-
-    // Set up editor content (user's compose area only) with signature
-    // If AI draft body is provided, convert to HTML paragraphs and prepend
-    const draftHtml = draftBody
-      ? draftBody.split('\n').map(line => `<p>${line || '&nbsp;'}</p>`).join('')
-      : '';
-    const editorContent = draftHtml || EMPTY_EDITOR_HTML;
+    // The user's own text only; what the message quotes stays outside the editor.
+    const editorContent = draftBody ? textToParagraphsHtml(draftBody) : EMPTY_EDITOR_HTML;
 
     switch (mode) {
       case 'reply':
-        setTo(replyToEmail.fromAddress);
-        setSubject(replyToEmail.subject.startsWith('Re:') ? replyToEmail.subject : `Re: ${replyToEmail.subject}`);
-        setHtmlBody(editorContent);
-        setQuotedHtml(buildQuotedHtml('Original Message'));
-        break;
-
       case 'replyAll': {
-        setTo(replyToEmail.fromAddress);
-        // Add other recipients to CC (excluding self)
-        const myEmail = imapConfig?.username || '';
-        const allRecipients = [
-          ...parseAddresses(replyToEmail.toAddress),
-          ...parseAddresses(replyToEmail.ccAddress),
-        ].filter(e => e && e.toLowerCase() !== myEmail.toLowerCase() && e.toLowerCase() !== replyToEmail.fromAddress.toLowerCase());
-        if (allRecipients.length > 0) {
-          setCc(allRecipients.join(', '));
-          setShowCc(true);
-        }
-        setSubject(replyToEmail.subject.startsWith('Re:') ? replyToEmail.subject : `Re: ${replyToEmail.subject}`);
-        setHtmlBody(editorContent);
-        setQuotedHtml(buildQuotedHtml('Original Message'));
+        // Not ours: the sending account's address and aliases, whichever account
+        // is active. The login name stands in only while no account is known.
+        const ownEmail = sendingAccount?.email ?? (composeAccountId ? '' : imapConfig?.username ?? '');
+        const recipients = replyRecipients(answeredMessage!, mode, ownEmail, sendingAccount?.identities);
+        setTo(recipients.to);
+        setCc(recipients.cc);
+        if (recipients.cc) setShowCc(true);
+        setSubject(replySubject(replyToEmail.subject));
+        setBody(editorContent);
         break;
       }
 
       case 'forward':
-        setSubject(replyToEmail.subject.startsWith('Fwd:') ? replyToEmail.subject : `Fwd: ${replyToEmail.subject}`);
-        setHtmlBody(editorContent);
-        setQuotedHtml(buildQuotedHtml('Forwarded Message', `<br><strong>To:</strong> ${replyToEmail.toAddress}`));
+        setSubject(forwardSubject(replyToEmail.subject));
+        setBody(editorContent);
         break;
     }
-  }, [mode, replyToEmail, draftBody, imapConfig]);
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Discard the composer's draft. Routes through the store's discardDraft so the
   // Drafts LIST updates optimistically (deleteDraft alone only hits the DB/IMAP,
@@ -335,89 +376,60 @@ ${createQuotedHeader(prefix, extraInfo)}
   const discardAndClose = () => {
     const mid = markDiscarded() || (draft as any)?.draftMessageId;
     if (mid) {
-      useEmailStore.getState().discardDraft(
-        mid,
-        (draft as any)?.threadId,
-        (draft as any)?.accountId ?? replyAccountId,
-      );
+      useEmailStore.getState().discardDraft(mid, (draft as any)?.threadId, composeAccountId);
     }
     onClose();
   };
 
-  const handleDiscard = () => {
-    if (!(to || subject || plainBody)) {
-      // Nothing typed — nothing persisted worth confirming; just clean up + close.
-      discardAndClose();
-      return;
-    }
-    // User previously opted out of confirmation → discard immediately.
-    if (localStorage.getItem('sarvinbox-skip-discard-confirm') === 'true') {
-      discardAndClose();
-      return;
-    }
-    setDontAskDiscard(false);
-    setShowDiscardConfirm(true);
-  };
+  const { requestDiscard, closeDiscardPrompt, discardPrompt } = useDiscardPrompt({
+    hasWork: () => closeAction() !== 'discard',
+    onDiscard: discardAndClose,
+  });
 
   // X / Escape: ask whether to keep the mail in Drafts or throw it away (the
   // trash button is the explicit discard and keeps its own confirm). Saving is
   // just closing — the autosave's unmount save writes the draft.
   const { requestClose, isAsking, closePromptDialog } = useCloseComposePrompt({
     closeAction,
+    saveChosen,
     onSave: () => { if (!forwardAttachments.blocked) onClose(); },
     onDiscard: discardAndClose,
   });
 
-  const confirmDiscard = () => {
-    if (dontAskDiscard) {
-      localStorage.setItem('sarvinbox-skip-discard-confirm', 'true');
-    }
-    setShowDiscardConfirm(false);
-    discardAndClose();
-  };
-
   /** @param sendAt UTC epoch SECONDS to deliver at; omitted = send now. */
   const handleSend = async (sendAt?: number) => {
-    if (sending || forwardAttachments.blocked) return;
+    if (sending || blocked || !readyToSend(focusField)) return;
     // Encryption was asked for but nothing can carry it now (an address with
     // no key, defaults not loaded): never let it go out in the clear.
     if (pgp.state.downgrade) {
-      reportSendFailure(new Error(PGP_FAILURE_MESSAGE));
+      reportSendFailure(new Error(PGP_FAILURE_MESSAGE), composeId);
       return;
     }
     if (composeAccountId && !sendingAccount) {
-      reportSendFailure(new Error('The sending account is no longer connected. Reopen this draft after connecting its account.'));
+      reportSendFailure(new Error('The sending account is no longer connected. Reopen this draft after connecting its account.'), composeId);
       return;
     }
-    const finalTo = mergeEmails(to, pendingTo);
-    const finalCc = mergeEmails(cc, pendingCc);
-    const finalBcc = mergeEmails(bcc, pendingBcc);
+    const { to: finalTo, cc: finalCc, bcc: finalBcc } = recipients;
 
-    if (finalTo.length === 0) {
-      alert('Please enter a recipient');
-      return;
-    }
-
-    const goAhead = await checkAttachmentBeforeSend({
+    const goAhead = await askBeforeSend({
       subject,
       body: plainBody,
-      attachmentCount: attachments.length,
+      attachments,
       subjectIsOwn: mode === 'new',
+      exposesEncrypted,
     });
     if (!goAhead) return;
 
     setSending(true);
     try {
       await recheckDraftCalendarAvailability(draft?.calendarAvailability, plainBody);
-      const emailFriendlyBody = convertToEmailHtml(htmlBody);
-      const fullHtmlBody = assembleOutgoingHtml(emailFriendlyBody, signatureHtml, quotedHtml);
-      // Do NOT delete the draft here. markDiscarded stops the autosave churn (and
+      const fullHtmlBody = assembleOutgoingHtml(convertToEmailHtml(written.note), signatureHtml, `${convertToEmailHtml(written.quote)}${quotedHtml}`);
+      // Do NOT delete the draft here. markSent stops the autosave churn (and
       // blocks the unmount re-save), but the draft row stays in the DB until the
       // send is durably persisted — the store deletes it via draftCleanup once the
       // send commits. This is the fix for "quit within the undo window loses the
       // whole email": the mail is never memory-only, and the draft is the backstop.
-      const ownedDraftId = markDiscarded();
-      const cleanupAccountId = (draft as any)?.accountId ?? replyAccountId;
+      const ownedDraftId = markSent();
       onClose();
 
       await sendEmail({
@@ -425,11 +437,12 @@ ${createQuotedHeader(prefix, extraInfo)}
         cc: finalCc.length > 0 ? finalCc : undefined,
         bcc: finalBcc.length > 0 ? finalBcc : undefined,
         subject,
-        body: plainBody, // Plain text fallback
+        body: mailTextPart(fullHtmlBody), // The whole message, for whoever reads mail as text
         htmlBody: fullHtmlBody, // Email-friendly HTML with inline styles
         sendAt,
-        inReplyTo: mode !== 'new' ? replyToEmail?.id : undefined,
-        // Preserve the chosen account through new, restored and reply drafts.
+        inReplyTo: answeredMessage ? inReplyToOf(answeredMessage) : mode === 'forward' ? replyToEmail?.id : undefined,
+        kind: mode === 'new' ? undefined : mode === 'forward' ? 'forward' : 'reply',
+        // The account fixed when the composer opened, for new, restored and reply drafts alike.
         accountId: composeAccountId,
         // Send-as identity/alias header From within that account (undefined = default).
         from: resolvedFrom,
@@ -438,11 +451,11 @@ ${createQuotedHeader(prefix, extraInfo)}
         pgp: pgp.state.request,
         attachments: attachments.map(a => ({ ...a, filename: a.filename || a.name || 'attachment' })) as any,
         draftCleanup: {
-          threadId: (draft as any)?.threadId,
+          // A forward clears its own draft only, never the conversation's.
+          threadId: mode === 'forward' ? undefined : (draft as any)?.threadId,
           messageId: ownedDraftId ?? (draft as any)?.draftMessageId,
-          subject,
-          to: finalTo.join(', '),
-          accountId: cleanupAccountId,
+          composeId,
+          accountId: composeAccountId,
         },
         draft: {
           to: finalTo.join(', '),
@@ -455,84 +468,47 @@ ${createQuotedHeader(prefix, extraInfo)}
           mode,
           isInline: false,
           draftMessageId: ownedDraftId ?? (draft as any)?.draftMessageId,
+          composeId,
           threadId: (draft as any)?.threadId,
-          accountId: cleanupAccountId,
+          accountId: composeAccountId,
           unsaved: true,
           calendarAvailability: draft?.calendarAvailability,
           from: resolvedFrom,
+          pgpChoice: pgp.choice,
+          readReceipt,
+          followUp: followUp ?? undefined,
         },
       });
     } catch (error) {
-      reportSendFailure(error);
+      reportSendFailure(error, composeId);
     } finally {
       setSending(false);
     }
   };
 
-  // Compose keyboard shortcuts: Cmd+Enter to send, Cmd+Shift+C for CC, Cmd+Shift+B for BCC, Escape to close
-  const handleSendRef = useRef(handleSend);
-  handleSendRef.current = handleSend;
-  const requestCloseRef = useRef(requestClose);
-  requestCloseRef.current = requestClose;
-  const isAskingRef = useRef(isAsking);
-  isAskingRef.current = isAsking;
-
-  useEffect(() => {
-    const handleComposeKeyDown = (e: KeyboardEvent) => {
-      // The close question owns the keyboard while it is up.
-      if (isAskingRef.current()) return;
-      const isMod = e.metaKey || e.ctrlKey;
-
-      // Cmd/Ctrl+Enter → Send
-      if (isMod && e.key === 'Enter') {
-        e.preventDefault();
-        handleSendRef.current();
-        return;
-      }
-
-      // Cmd/Ctrl+Shift+C → Show/focus CC
-      if (isMod && e.shiftKey && e.key.toLowerCase() === 'c') {
-        e.preventDefault();
-        setShowCc(true);
-        requestAnimationFrame(() => {
-          const ccRow = document.querySelector('[data-cc-input]');
-          const input = ccRow?.querySelector('input');
-          input?.focus();
-        });
-        return;
-      }
-
-      // Cmd/Ctrl+Shift+B → Show/focus BCC
-      if (isMod && e.shiftKey && e.key.toLowerCase() === 'b') {
-        e.preventDefault();
-        setShowBcc(true);
-        requestAnimationFrame(() => {
-          const bccRow = document.querySelector('[data-bcc-input]');
-          const input = bccRow?.querySelector('input');
-          input?.focus();
-        });
-        return;
-      }
-
-      // Escape → close compose (asks Save / Discard when there is work)
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        e.stopPropagation();
-        void requestCloseRef.current();
-        return;
-      }
-    };
-
-    document.addEventListener('keydown', handleComposeKeyDown, true);
-    return () => document.removeEventListener('keydown', handleComposeKeyDown, true);
-  }, []);
+  // The keyboard of THIS composer: Cmd/Ctrl+Enter, Cc, Bcc, Escape. Only while
+  // the cursor is inside it — see useComposerKeys.
+  const { rootRef, send, focusWithin, focusField, focusEditor, revealCc, revealBcc } = useComposerKeys({
+    minimized: isMinimized,
+    sending,
+    isAsking,
+    closeOverlay: showPolishModal
+      ? () => setShowPolishModal(false)
+      : closeDiscardPrompt,
+    beforeSend: () => !blocked && readyToSend(focusField) && pgp.settled(),
+    onSend: handleSend,
+    onClose: () => void requestClose(),
+    onShowCc: () => setShowCc(true),
+    onShowBcc: () => setShowBcc(true),
+  });
+  const focusSubject = () => focusWithin('[data-compose-subject]');
 
   // Auto-focus body editor for reply/replyAll (To is already pre-filled)
   useEffect(() => {
     if (mode !== 'reply' && mode !== 'replyAll') return;
-    const timer = setTimeout(() => focusEditor('.bg-card'), 150);
+    const timer = setTimeout(() => { if (!composerHasCursor(rootRef.current)) focusEditor(); }, 150);
     return () => clearTimeout(timer);
-  }, [mode]);
+  }, [mode, rootRef, focusEditor]);
 
   const getTitle = () => {
     switch (mode) {
@@ -547,469 +523,162 @@ ${createQuotedHeader(prefix, extraInfo)}
     }
   };
 
-  // Minimized state - just a small bar at bottom right
-  if (isMinimized) {
-    return (
-      <>
-      {closePromptDialog}
-      {showDiscardConfirm && (
-        <DiscardConfirm
-          dontAsk={dontAskDiscard}
-          onDontAskChange={setDontAskDiscard}
-          onCancel={() => setShowDiscardConfirm(false)}
-          onConfirm={confirmDiscard}
-        />
-      )}
-      <div className="fixed bottom-0 right-4 w-72 bg-card border border-border rounded-t-lg shadow-2xl z-50">
-        <div
-          className="flex items-center justify-between px-4 py-2 bg-primary text-primary-foreground rounded-t-lg cursor-pointer"
-          onClick={() => setIsMinimized(false)}
-        >
-          <span className="font-medium text-sm truncate">{subject || getTitle()}</span>
-          <div className="flex items-center gap-1">
-            <button
-              onClick={(e) => { e.stopPropagation(); setIsMinimized(false); }}
-              className="p-1 hover:bg-primary-foreground/20 rounded"
-              title="Expand"
-            >
-              <ChevronUp className="h-4 w-4" />
-            </button>
-            <button
-              onClick={(e) => { e.stopPropagation(); void requestClose(); }}
-              className="p-1 hover:bg-primary-foreground/20 rounded"
-              title="Close"
-            >
-              <X className="h-4 w-4" />
-            </button>
-          </div>
-        </div>
-      </div>
-      </>
-    );
-  }
+  // The cursor goes in once the window is drawn: the text of a minimized one is
+  // hidden, and takes none.
+  const [timesExpanded, setTimesExpanded] = useState(0);
+  useEffect(() => { if (timesExpanded > 0) focusEditor(); }, [timesExpanded, focusEditor]);
+  const expand = () => {
+    setIsMinimized(false);
+    setTimesExpanded((times) => times + 1);
+  };
+  // Its own row in Drafts was clicked: this window has the newer text, and comes forward.
+  const expandForDraft = useEffectEvent((messageId: string, takesCursor: boolean) => {
+    const isThisMessage = holdsDraft(messageId);
+    if (isThisMessage && takesCursor) expand();
+    else if (isThisMessage) setIsMinimized(false);
+    return isThisMessage;
+  });
+  useEffect(() => answerForPopupDrafts((messageId, takesCursor) => expandForDraft(messageId, takesCursor)), []);
 
-  // Full screen mode - centered modal with backdrop (5% top/bottom, 10% left/right)
-  if (isFullScreen) {
-    return (
-      <>
-      {closePromptDialog}
-      {showDiscardConfirm && (
-        <DiscardConfirm
-          dontAsk={dontAskDiscard}
-          onDontAskChange={setDontAskDiscard}
-          onCancel={() => setShowDiscardConfirm(false)}
-          onConfirm={confirmDiscard}
-        />
-      )}
-      <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50 p-[5%_10%]">
-        <div className="bg-card border border-border rounded-lg shadow-xl w-full h-full flex flex-col">
-          {/* Header */}
-          <div className="flex items-center justify-between px-4 py-3 border-b border-border bg-muted/50 rounded-t-lg">
-            <h2 className="font-semibold">{getTitle()}</h2>
-            <div className="flex items-center gap-1">
-              <button
-                onClick={() => setIsMinimized(true)}
-                className="p-1.5 hover:bg-accent rounded-md transition-colors"
-                title="Minimize"
-              >
-                <ChevronDown className="h-4 w-4" />
-              </button>
-              <button
-                onClick={() => setIsFullScreen(false)}
-                className="p-1.5 hover:bg-accent rounded-md transition-colors"
-                title="Exit full screen"
-              >
-                <Minimize2 className="h-4 w-4" />
-              </button>
-              <button
-                onClick={() => void requestClose()}
-                className="p-1.5 hover:bg-accent rounded-md transition-colors"
-                title="Close"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-          </div>
-
-          {/* Sending not set up — message will queue in the Outbox */}
-          <FromBar />
-          <SmtpNotConfiguredBanner />
-          {unlockPrompt && <PgpSendUnlockPrompt fromEmail={resolvedFrom ?? sendingAccount?.email} onUnlocked={() => setUnlockPrompt(false)} />}
-
-          {/* Form - flex column layout */}
-          <div className="flex-1 flex flex-col overflow-hidden">
-            {/* Form fields - fixed at top */}
-            <div className="flex-shrink-0">
-              {/* To */}
-              <div className="flex items-center border-b border-border">
-                <label className="pl-3 pr-[10px] py-2 text-sm text-muted-foreground w-auto min-h-[44px] flex items-center">To</label>
-                <EmailInput
-                  value={to}
-                  onChange={setTo}
-                  onPendingChange={setPendingTo}
-                  placeholder="Recipients"
-                  autoFocus={mode === 'new' || mode === 'forward'}
-                  onTabOut={() => {
-                    const subjectInput = document.querySelector('[data-compose-subject]') as HTMLInputElement;
-                    subjectInput?.focus();
-                  }}
-                />
-                <div className="flex items-center gap-2 px-2 min-h-[44px]">
-                  {!showCc && (
-                    <button
-                      onClick={() => setShowCc(true)}
-                      className="text-xs text-muted-foreground hover:text-foreground"
-                    >
-                      Cc
-                    </button>
-                  )}
-                  {!showBcc && (
-                    <button
-                      onClick={() => setShowBcc(true)}
-                      className="text-xs text-muted-foreground hover:text-foreground"
-                    >
-                      Bcc
-                    </button>
-                  )}
-                </div>
-              </div>
-
-              {/* Cc */}
-              {showCc && (
-                <div className="flex items-center border-b border-border" data-cc-input>
-                  <label className="pl-3 pr-[10px] py-2 text-sm text-muted-foreground w-auto min-h-[44px] flex items-center">Cc</label>
-                  <EmailInput
-                    value={cc}
-                    onChange={setCc}
-                    onPendingChange={setPendingCc}
-                    placeholder="Cc recipients"
-                    onTabOut={() => {
-                      const subjectInput = document.querySelector('[data-compose-subject]') as HTMLInputElement;
-                      subjectInput?.focus();
-                    }}
-                  />
-                </div>
-              )}
-
-              {/* Bcc */}
-              {showBcc && (
-                <div className="flex items-center border-b border-border" data-bcc-input>
-                  <label className="pl-3 pr-[10px] py-2 text-sm text-muted-foreground w-auto min-h-[44px] flex items-center">Bcc</label>
-                  <EmailInput
-                    value={bcc}
-                    onChange={setBcc}
-                    onPendingChange={setPendingBcc}
-                    placeholder="Bcc recipients"
-                    onTabOut={() => {
-                      const subjectInput = document.querySelector('[data-compose-subject]') as HTMLInputElement;
-                      subjectInput?.focus();
-                    }}
-                  />
-                </div>
-              )}
-
-              {/* Subject */}
-              <div className="flex items-center border-b border-border">
-                <label className="pl-3 pr-[10px] py-2 text-sm text-muted-foreground w-auto min-h-[44px] flex items-center">Subject</label>
-                <input
-                  type="text"
-                  value={subject}
-                  onChange={(e) => setSubject(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Tab' && !e.shiftKey) {
-                      e.preventDefault();
-                      const editor = document.querySelector('.ProseMirror') as HTMLElement;
-                      editor?.focus();
-                    }
-                  }}
-                  placeholder="Subject"
-                  className="flex-1 px-0 py-2 bg-transparent outline-none text-sm"
-                  data-compose-subject
-                />
-              </div>
-            </div>
-
-            <CalendarDraftBanner proposal={draft?.calendarAvailability} body={plainBody} />
-            {/* Body - Rich Text Editor - takes remaining space */}
-            <div className="flex-1 min-h-0 overflow-y-auto" onContextMenu={handleContextMenu}>
-              <RichTextEditor
-                content={htmlBody}
-                onChange={handleEditorChange}
-                placeholder="Compose your message..."
-                className="border-0 rounded-none"
-              />
-            </div>
-
-            {/* Signature preview (not editable) — faithful render, grows to the
-                full signature height (small buffer so the last row isn't clipped). */}
-            {signatureHtml && (
-              <div className="flex-shrink-0 border-t border-border bg-muted/10">
-                <SandboxedEmailBody html={signatureHtml} className="px-4 py-2 text-sm" heightPadding={12} blockRemoteImages={false} />
-              </div>
-            )}
-
-            {/* Quoted Content Preview (not editable, shows original email) */}
-            {quotedHtml && <QuotedOriginalPreview html={quotedHtml} original={replyToEmail} />}
-          </div>
-
-          {/* Footer UI replaced by ComposeToolbar */}
-          <ForwardAttachmentStatus {...forwardAttachments} onRetry={forwardAttachments.retry} />
-          <ComposeToolbar
-            sending={sending}
-            sendBlocked={forwardAttachments.blocked}
-            hasAIProvider={hasAIProvider}
-            plainBody={plainBody}
-            hasRecipients={!!to.trim()}
-            isForward={mode === 'forward'}
-            readReceipt={readReceipt}
-            onToggleReadReceipt={() => setReadReceipt((v) => !v)}
-            followUp={followUp}
-            onFollowUpChange={setFollowUp}
-            pgp={pgp}
-            // One send path, not two: the toolbar calls the same handler the
-            // Cmd+Enter shortcut does, so a change to either can't skip one.
-            onSend={() => { void handleSend(); }}
-            onSendLater={(sendAt) => { void handleSend(sendAt); }}
-            onAttach={handleAttach}
-            onPolish={() => {
-              setPolishMode('full');
-              setShowPolishModal(true);
-            }}
-            onDiscard={handleDiscard}
-          />
-
-          {/* Attachment list */}
-          {attachments.length > 0 && (
-            <div className="flex flex-wrap gap-2 px-4 py-2 border-t border-border">
-              {attachments.map((file: AttachmentFile, i: number) => (
-                <div key={i} className="flex items-center gap-1 px-2 py-1 bg-muted rounded text-xs">
-                  <span className="max-w-[200px] truncate">{file.name || file.filename}</span>
-                  <span className="text-muted-foreground">({formatFileSize(file.size)})</span>
-                  <button onClick={() => removeAttachment(i)} className="ml-1 hover:text-destructive">
-                    <X className="h-3 w-3" />
-                  </button>
-                </div>
-              ))}
-            </div>
-          )}
-        </div>
-
-        {/* Polish Modal */}
-        {showPolishModal && (
-          <PolishModal
-            originalText={polishMode === 'selection' ? selectedText : plainBody}
-            originalSubject={subject}
-            context={getPolishContext(polishMode)}
-            onAccept={handlePolishAccept}
-            onClose={() => setShowPolishModal(false)}
-          />
-        )}
-
-        {/* The right-click menu over a selection */}
-        {contextMenuPlacement && (
-          <SelectionPolishMenu
-            menuRef={contextMenuRef}
-            placement={contextMenuPlacement}
-            onPolish={polishSelection}
-          />
-        )}
-      </div>
-      </>
-    );
-  }
-
-  // Default: Floating panel in bottom-right (Gmail style) - 50% width, 60% height
+  // One tree for all three sizes, only its classes change: a layout of its own
+  // for each built a new editor every time, without the undo history and
+  // without the address half typed in To.
+  const size = isMinimized ? 'minimized' : isFullScreen ? 'full' : 'floating';
   return (
-    <div className="fixed bottom-0 right-4 w-[50%] min-w-[500px] max-w-[900px] h-[60vh] bg-card border border-border rounded-t-lg shadow-2xl z-50 flex flex-col">
-      {/* Header */}
-      <div className="flex items-center justify-between px-4 py-2 bg-muted/30 border-b border-border rounded-t-lg">
-        <h2 className="font-medium text-sm">{getTitle()}</h2>
-        <div className="flex items-center gap-1">
-          <button
-            onClick={() => setIsMinimized(true)}
-            className="p-1 hover:bg-accent rounded text-muted-foreground hover:text-foreground"
-            title="Minimize"
-          >
-            <ChevronDown className="h-4 w-4" />
+    <div
+      ref={rootRef}
+      tabIndex={-1}
+      data-composer
+      className={`fixed z-50 outline-none ${{
+        full: 'inset-0 bg-black/50 flex items-center justify-center p-[5%_10%]',
+        // At least room for all fields, the buttons, the line that says why it was not sent and a few
+        // lines of text, or the whole window when that is less.
+        floating: 'bottom-0 right-4 w-[50%] min-w-[500px] max-w-[900px] h-[60vh] min-h-[min(560px,calc(100vh-24px))]',
+        minimized: 'bottom-0 right-4 w-72',
+      }[size]}`}
+    >
+      {isMinimized && (
+        <div className="flex items-center justify-between pr-2 bg-primary text-primary-foreground border border-border rounded-t-lg shadow-2xl">
+          <button type="button" onClick={expand} className="min-w-0 flex-1 px-4 py-2 text-left font-medium text-sm truncate">
+            {minimizedSendWait ?? (subject || getTitle())}
           </button>
-          <button
-            onClick={() => setIsFullScreen(true)}
-            className="p-1 hover:bg-accent rounded text-muted-foreground hover:text-foreground"
-            title="Full screen"
-          >
-            <Maximize2 className="h-4 w-4" />
-          </button>
-          <button
-            onClick={() => void requestClose()}
-            className="p-1 hover:bg-accent rounded text-muted-foreground hover:text-foreground"
-            title="Close"
-          >
-            <X className="h-4 w-4" />
-          </button>
-        </div>
-      </div>
-
-      {/* Sending not set up — message will queue in the Outbox */}
-      <FromBar />
-      <SmtpNotConfiguredBanner />
-      {unlockPrompt && <PgpSendUnlockPrompt fromEmail={resolvedFrom ?? sendingAccount?.email} onUnlocked={() => setUnlockPrompt(false)} />}
-
-      {/* Form - flex column layout */}
-      <div className="flex-1 flex flex-col overflow-hidden">
-        {/* Form fields - fixed at top */}
-        <div className="flex-shrink-0">
-          {/* To */}
-          <div className="flex items-center border-b border-border">
-            <label className="pl-3 pr-[10px] py-2 text-xs text-muted-foreground w-auto min-h-[44px] flex items-center">To</label>
-            <EmailInput
-              value={to}
-              onChange={setTo}
-              onPendingChange={setPendingTo}
-              placeholder="Recipients"
-              autoFocus
-              onTabOut={() => {
-                const subjectInput = document.querySelector('[data-compose-subject]') as HTMLInputElement;
-                subjectInput?.focus();
-              }}
-            />
-            <div className="flex items-center gap-2 px-2 min-h-[44px]">
-              {!showCc && (
-                <button
-                  onClick={() => setShowCc(true)}
-                  className="text-xs text-muted-foreground hover:text-foreground"
-                >
-                  Cc
-                </button>
-              )}
-              {!showBcc && (
-                <button
-                  onClick={() => setShowBcc(true)}
-                  className="text-xs text-muted-foreground hover:text-foreground"
-                >
-                  Bcc
-                </button>
-              )}
-            </div>
-          </div>
-
-          {/* Cc */}
-          {showCc && (
-            <div className="flex items-center border-b border-border" data-cc-input>
-              <label className="pl-3 pr-[10px] py-2 text-xs text-muted-foreground w-auto min-h-[44px] flex items-center">Cc</label>
-              <EmailInput
-                value={cc}
-                onChange={setCc}
-                onPendingChange={setPendingCc}
-                placeholder="Cc recipients"
-                onTabOut={() => {
-                  const subjectInput = document.querySelector('[data-compose-subject]') as HTMLInputElement;
-                  subjectInput?.focus();
-                }}
-              />
-            </div>
-          )}
-
-          {/* Bcc */}
-          {showBcc && (
-            <div className="flex items-center border-b border-border" data-bcc-input>
-              <label className="pl-3 pr-[10px] py-2 text-xs text-muted-foreground w-auto min-h-[44px] flex items-center">Bcc</label>
-              <EmailInput
-                value={bcc}
-                onChange={setBcc}
-                onPendingChange={setPendingBcc}
-                placeholder="Bcc recipients"
-                onTabOut={() => {
-                  const subjectInput = document.querySelector('[data-compose-subject]') as HTMLInputElement;
-                  subjectInput?.focus();
-                }}
-              />
-            </div>
-          )}
-
-          {/* Subject */}
-          <div className="flex items-center border-b border-border">
-            <label className="pl-3 pr-[10px] py-2 text-xs text-muted-foreground w-auto min-h-[44px] flex items-center">Subject</label>
-            <input
-              type="text"
-              value={subject}
-              onChange={(e) => setSubject(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Tab' && !e.shiftKey) {
-                  e.preventDefault();
-                  const editor = document.querySelector('.ProseMirror') as HTMLElement;
-                  editor?.focus();
-                }
-              }}
-              placeholder="Subject"
-              className="flex-1 px-0 py-2 bg-transparent outline-none text-sm"
-              data-compose-subject
-            />
-          </div>
-        </div>
-
-        <CalendarDraftBanner proposal={draft?.calendarAvailability} body={plainBody} />
-        {/* Body - Rich Text Editor - takes remaining space */}
-        <div className="flex-1 min-h-0 overflow-y-auto" onContextMenu={handleContextMenu}>
-          <RichTextEditor
-            content={htmlBody}
-            onChange={handleEditorChange}
-            placeholder="Compose your message..."
-            className="border-0 rounded-none"
-          />
-        </div>
-
-        {/* Signature preview (not editable) — faithful render, full height. */}
-        {signatureHtml && (
-          <div className="flex-shrink-0 border-t border-border bg-muted/10">
-            <SandboxedEmailBody html={signatureHtml} className="px-3 py-2 text-xs" heightPadding={12} blockRemoteImages={false} />
-          </div>
-        )}
-
-        {/* Quoted Content Preview (not editable, shows original email) */}
-        {quotedHtml && <QuotedOriginalPreview html={quotedHtml} original={replyToEmail} compact />}
-      </div>
-
-      {/* Footer — the SAME toolbar the fullscreen composer uses, so an action
-          added to one is never missing from the other (this panel used to carry
-          a hand-copied footer, which is how it ended up without Send later). */}
-      <ForwardAttachmentStatus {...forwardAttachments} onRetry={forwardAttachments.retry} />
-      <ComposeToolbar
-        sending={sending}
-        sendBlocked={forwardAttachments.blocked}
-        hasAIProvider={hasAIProvider}
-        plainBody={plainBody}
-        hasRecipients={!!to.trim()}
-        isForward={mode === 'forward'}
-        readReceipt={readReceipt}
-        onToggleReadReceipt={() => setReadReceipt((v) => !v)}
-        followUp={followUp}
-        onFollowUpChange={setFollowUp}
-            pgp={pgp}
-        onSend={() => { void handleSend(); }}
-        onSendLater={(sendAt) => { void handleSend(sendAt); }}
-        onAttach={handleAttach}
-        onPolish={() => {
-          setPolishMode('full');
-          setShowPolishModal(true);
-        }}
-        onDiscard={handleDiscard}
-      />
-
-      {/* Attachment list */}
-      {attachments.length > 0 && (
-        <div className="flex-shrink-0 flex flex-wrap gap-2 px-3 py-2 border-t border-border">
-          {attachments.map((file, i) => (
-            <div key={i} className="flex items-center gap-1 px-2 py-1 bg-muted rounded text-xs">
-              <Paperclip className="h-3 w-3" />
-              <span className="max-w-[150px] truncate">{file.filename}</span>
-              <span className="text-muted-foreground">({formatFileSize(file.size)})</span>
-              <button onClick={() => setAttachments(prev => prev.filter((_, j) => j !== i))} className="ml-1 hover:text-destructive">
-                <X className="h-3 w-3" />
-              </button>
-            </div>
-          ))}
+          <IconButton tooltip="Expand" icon={<ChevronUp className="h-4 w-4" />} size="xs" variant="bare" className={MINIMIZED_BUTTON} onClick={expand} />
+          <IconButton tooltip="Close" icon={<X className="h-4 w-4" />} size="xs" variant="bare" className={MINIMIZED_BUTTON} onClick={() => void requestClose()} />
         </div>
       )}
+
+      <div className={isMinimized ? 'hidden' : `w-full h-full bg-card border border-border flex flex-col ${isFullScreen ? 'rounded-lg shadow-xl' : 'rounded-t-lg shadow-2xl'}`}>
+        {/* Header */}
+        <div className={`flex-shrink-0 flex items-center justify-between px-4 border-b border-border rounded-t-lg ${isFullScreen ? 'py-3 bg-muted/50' : 'py-1.5 bg-muted/30'}`}>
+          <h2 className={isFullScreen ? 'font-semibold' : 'font-medium text-sm'}>{getTitle()}</h2>
+          <div className="flex items-center gap-1 text-muted-foreground">
+            <IconButton tooltip="Minimize" icon={<ChevronDown className="h-4 w-4" />} size="sm" onClick={() => setIsMinimized(true)} />
+            <IconButton
+              tooltip={isFullScreen ? 'Exit full screen' : 'Full screen'}
+              icon={isFullScreen ? <Minimize2 className="h-4 w-4" /> : <Maximize2 className="h-4 w-4" />}
+              size="sm"
+              onClick={() => { setIsFullScreen(!isFullScreen); requestAnimationFrame(focusEditor); }}
+            />
+            <IconButton tooltip="Close" icon={<X className="h-4 w-4" />} size="sm" onClick={() => void requestClose()} />
+          </div>
+        </div>
+
+        {/* Everything between the title and the buttons. It scrolls as a whole only
+            when the window is too low; otherwise just the message does. */}
+        <div className="flex-1 min-h-0 overflow-y-auto flex flex-col">
+          <div className="flex-shrink-0">
+            {fromBar}
+            {answeredMessage && <ReplyAddressNotice message={answeredMessage} to={to} />}
+            {/* Sending not set up — message will queue in the Outbox */}
+            <SmtpNotConfiguredBanner />
+            {unlockPrompt && <PgpSendUnlockPrompt fromEmail={resolvedFrom ?? sendingAccount?.email} onUnlocked={() => setUnlockPrompt(false)} />}
+            <PgpSendWait pgp={pgp} onKeepWaiting={focusEditor} />
+            <QuotedOriginalNotice quoted={quoted} forward={mode === 'forward'} />
+
+            {/* A reply has its people already: the cursor belongs in the text. */}
+            <RecipientRow field="to" value={to} onChange={setTo} onPendingChange={setPendingTo} autoFocus={!isReply && !openedItself} onTabOut={focusSubject}>
+              <div className="flex items-center gap-2 px-2 min-h-[44px] text-xs text-muted-foreground">
+                {!showCc && <button type="button" onClick={revealCc} className="hover:text-foreground">Cc</button>}
+                {!showBcc && <button type="button" onClick={revealBcc} className="hover:text-foreground">Bcc</button>}
+              </div>
+            </RecipientRow>
+            {showCc && <RecipientRow field="cc" value={cc} onChange={setCc} onPendingChange={setPendingCc} onTabOut={focusSubject} />}
+            {showBcc && <RecipientRow field="bcc" value={bcc} onChange={setBcc} onPendingChange={setPendingBcc} onTabOut={focusSubject} />}
+
+            <label className="flex items-center border-b border-border text-xs text-muted-foreground">
+              <span className="pl-3 pr-[10px] py-2 min-h-[44px] flex items-center">Subject</span>
+              <input
+                type="text"
+                value={subject}
+                onChange={(e) => setSubject(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Tab' && !e.shiftKey) {
+                    e.preventDefault();
+                    focusEditor();
+                  }
+                }}
+                placeholder="Subject"
+                className="flex-1 px-0 py-2 bg-transparent outline-none text-sm text-foreground"
+                data-compose-subject
+              />
+            </label>
+            <CalendarDraftBanner proposal={draft?.calendarAvailability} body={plainBody} />
+          </div>
+
+          {/* The message as it will read: text, signature and quote in ONE scrolling
+              area that always keeps room to write. The signature and the quote used
+              to take their full height, and the text got what was left: nothing. */}
+          <div className="flex-1 min-h-[180px] overflow-y-auto" data-compose-message>
+            <div className="min-h-full flex flex-col">
+              <div className="flex-1 flex flex-col" onContextMenu={handleContextMenu}>
+                <RichTextEditor
+                  content={htmlBody}
+                  onChange={handleEditorChange}
+                  onPictures={(files) => { void attachPictures(files); }}
+                  cursorAtEnd={!!draft && isReply}
+                  placeholder="Compose your message..."
+                  className="flex-1 border-0 rounded-none"
+                />
+              </div>
+              {signatureHtml && written.quote && (
+                <p className="px-4 pt-2 text-xs text-muted-foreground">Your signature goes above the forwarded message.</p>
+              )}
+              <SignaturePreview html={signatureHtml} />
+              {quotedHtml && quoted.message && <QuotedOriginalPreview html={quotedHtml} original={quoted.message} />}
+            </div>
+          </div>
+        </div>
+
+        {!quoted.encrypted && <ForwardAttachmentStatus {...forwardAttachments} onRetry={forwardAttachments.retry} />}
+        <ComposeToolbar
+          sending={sending}
+          sendBlocked={blocked || !!pgp.waiting}
+          hasAIProvider={hasAIProvider}
+          plainBody={plainBody}
+          sendProblem={sendProblem}
+          showSendProblem={showSendProblem}
+          readReceipt={readReceipt}
+          onToggleReadReceipt={() => setReadReceipt((v) => !v)}
+          followUp={followUp}
+          onFollowUpChange={(value) => { setFollowUp(value); focusEditor(); }}
+          pgp={pgp}
+          // One send path, not two: the toolbar calls the same handler the
+          // Cmd+Enter shortcut does, so a change to either can't skip one.
+          onSend={() => { void send(); }}
+          onSendLater={(sendAt) => { void send(sendAt); }}
+          onAttach={handleAttach}
+          onPolish={() => {
+            setPolishMode('full');
+            setShowPolishModal(true);
+          }}
+          onDiscard={requestDiscard}
+        />
+        <ComposerAttachments files={attachments} notice={attachNotice} onRemove={removeAttachment} />
+      </div>
+
+      {/* Inside the root: a key pressed in either question belongs to this composer. */}
+      {closePromptDialog}
+      {discardPrompt}
 
       {/* Polish Modal */}
       {showPolishModal && (
@@ -1030,69 +699,6 @@ ${createQuotedHeader(prefix, extraInfo)}
           onPolish={polishSelection}
         />
       )}
-
-      {/* Discard confirmation */}
-      {closePromptDialog}
-      {showDiscardConfirm && (
-        <DiscardConfirm
-          dontAsk={dontAskDiscard}
-          onDontAskChange={setDontAskDiscard}
-          onCancel={() => setShowDiscardConfirm(false)}
-          onConfirm={confirmDiscard}
-        />
-      )}
-    </div>
-  );
-}
-
-function DiscardConfirm({
-  dontAsk,
-  onDontAskChange,
-  onCancel,
-  onConfirm,
-}: {
-  dontAsk: boolean;
-  onDontAskChange: (v: boolean) => void;
-  onCancel: () => void;
-  onConfirm: () => void;
-}) {
-  return (
-    <div
-      className="fixed inset-0 bg-black/50 flex items-center justify-center z-[300]"
-      onClick={onCancel}
-    >
-      <div
-        className="bg-card border border-border rounded-lg shadow-xl w-full max-w-sm p-5"
-        onClick={(e) => e.stopPropagation()}
-      >
-        <h3 className="text-base font-semibold mb-2">Discard this draft?</h3>
-        <p className="text-sm text-muted-foreground mb-4">
-          Your draft will be permanently deleted.
-        </p>
-        <label className="flex items-center gap-2 text-sm mb-4 cursor-pointer">
-          <input
-            type="checkbox"
-            checked={dontAsk}
-            onChange={(e) => onDontAskChange(e.target.checked)}
-            className="h-4 w-4 accent-primary"
-          />
-          <span>Don't ask me again</span>
-        </label>
-        <div className="flex justify-end gap-2">
-          <button
-            onClick={onCancel}
-            className="px-3 py-1.5 text-sm border border-input rounded-lg hover:bg-accent"
-          >
-            Cancel
-          </button>
-          <button
-            onClick={onConfirm}
-            className="px-3 py-1.5 text-sm bg-red-500 text-white rounded-lg hover:bg-red-600"
-          >
-            Discard
-          </button>
-        </div>
-      </div>
     </div>
   );
 }

@@ -1,6 +1,6 @@
 {
   "name": "sarvinbox",
-  "version": "1.5.4",
+  "version": "1.6.0",
   "private": true,
   "workspaces": [
     "packages/*",
@@ -111,13 +111,14 @@
       "@babel/core@7": "^7.29.7",
       "@xmldom/xmldom": "^0.8.15",
       "ajv@6": "^6.14.0",
-      "axios": "^1.16.0",
+      "axios": "^1.21.0",
       "brace-expansion@1": "^1.1.18",
       "brace-expansion@2": "^2.1.4",
       "brace-expansion@5": "^5.0.9",
       "browserslist": "^4.29.0",
       "cross-spawn@7": "^7.1.2",
       "deepmerge-ts": "^8.0.1",
+      "domutils@4": "^4.1.0",
       "dompurify": "^3.5.0",
       "fast-uri@3": "^3.1.9",
       "fast-xml-parser": "^5.12.0",

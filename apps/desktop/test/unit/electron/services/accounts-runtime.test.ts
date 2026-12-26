@@ -35,6 +35,10 @@ const h = vi.hoisted(() => ({
   claimed: [] as string[],
   rekeyedRuntimes: [] as Array<[string, string]>,
   unregistered: [] as string[],
+  /** Opening the next mailbox fails with this. */
+  openFails: null as Error | null,
+  /** Opening a mailbox takes until this resolves (an upgrade waits for its notice). */
+  openWaits: null as Promise<void> | null,
   secretsDeleted: [] as string[],
   secretsCopied: [] as Array<[string, string]>,
   secretsDeleteThrows: false,
@@ -60,6 +64,7 @@ const h = vi.hoisted(() => ({
 
 vi.mock('../../../../electron/services/accounts-registry', () => ({
   listRegistryAccounts: () => h.registry,
+  readOwnAddresses: () => new Set(h.registry.map((account) => account.id)),
   // The throwing membership check ensureAccountRuntime gates on.
   isRegisteredAccountId: (id: string) => {
     h.registryAsked.push(id);
@@ -99,6 +104,8 @@ vi.mock('@sarvinbox/core', async () => ({
   // The real reader of the blocklist settings: pure, and what decides whether
   // the stage below is built at all.
   readBlocklistPrefs: (await import('../../../../../../packages/core/src/utils/blocklist-prefs')).readBlocklistPrefs,
+  // The real rule for which folder is the INBOX: the badge counts that one.
+  findInboxFolder: (await import('../../../../../../packages/core/src/config/folder-mapping')).findInboxFolder,
   createLogger: () => {
     const record = (...args: unknown[]) => { logLines.push(args.map(String).join(' ')); };
     return { info: record, warn: record, error: record, debug: record, trace: record };
@@ -153,7 +160,11 @@ vi.mock('@sarvinbox/storage-node', async () => ({
       this.entry = { opts, initialized: false, closed: false, closeThrows: false, folderCountsListener: null };
       h.storages.push(this.entry);
     }
-    async initialize(): Promise<void> { this.entry.initialized = true; }
+    async initialize(): Promise<void> {
+      if (h.openWaits) await h.openWaits;
+      if (h.openFails) throw h.openFails;
+      this.entry.initialized = true;
+    }
     setFolderCountsListener(listener: ((folderPaths: string[]) => void) | null): void {
       this.entry.folderCountsListener = listener;
     }
@@ -166,6 +177,7 @@ vi.mock('@sarvinbox/storage-node', async () => ({
 
 vi.mock('../../../../electron/services/db-key-store', () => ({ getDbEncryptionKey: () => h.dbKey }));
 
+vi.mock('../../../../electron/services/compose-journal', () => ({ forgetUnsentMessagesOf: vi.fn() }));
 vi.mock('../../../../electron/services/core-db', async () => await import('../../../../electron/services/__testing__/fake-core-db'));
 
 vi.mock('../../../../electron/services/secure-credential-store', () => ({
@@ -220,14 +232,20 @@ import {
   deleteAccountData,
   ensureAccountRuntime,
   isAccountUnderMaintenance,
+  keptAttachmentFolders,
+  keptMailboxFiles,
   legacyDbExists,
   loadPrimaryAccountId,
+  mailboxHooks,
+  openMailbox,
   quiesceAccountRuntime,
   rekeyAccount,
   releaseAccountMaintenance,
   renameAccountDbFiles,
   savePrimaryAccountId,
+  watchMailboxes,
 } from '../../../../electron/services/accounts-runtime';
+import { forgetUnsentMessagesOf } from '../../../../electron/services/compose-journal';
 
 const SQLITE_MAGIC = Buffer.concat([Buffer.from('SQLite format 3\0', 'latin1'), Buffer.alloc(16)]);
 
@@ -272,6 +290,9 @@ beforeEach(() => {
   h.secretsCopyThrows = false;
   h.secretsCopyCreates = true;
   h.registerThrows = false;
+  h.openFails = null;
+  h.openWaits = null;
+  watchMailboxes(null);
   h.rekeyTarget = null;
   h.rekeyRefusal = null;
   h.rekeySteps.length = 0;
@@ -342,6 +363,18 @@ describe('createAccountRuntime', () => {
     expect(h.storages[1].opts.providerHost).toBeUndefined();
   });
 
+  // Regression: a mailbox opened without the user's own addresses lets any
+  // message name them again ("American Express" on the user's own address). They
+  // are asked for each time, so an account added later counts at once.
+  it('tells every mailbox which addresses are the user\'s own, as the registry stands when asked', async () => {
+    h.registry = [];
+    await createAccountRuntime('own.db', 'own');
+    const ownAddresses = h.storages[0].opts.ownAddresses as () => ReadonlySet<string>;
+    expect([...ownAddresses()]).toEqual([]);
+    h.registry = [{ id: 'added-later', imapConfig: null }];
+    expect([...ownAddresses()]).toEqual(['added-later']);
+  });
+
   it('opens the DB under userData with the shared encryption key', async () => {
     const rt = await createAccountRuntime('sarvinbox-abc.db');
     expect(h.storages[0].opts).toMatchObject({
@@ -366,14 +399,16 @@ describe('createAccountRuntime', () => {
     expect(h.storages[0].folderCountsListener).toBeTypeOf('function');
     h.storages[0].folderCountsListener!(['INBOX']);
 
-    expect(h.sent).toEqual([['folders:updated', { accountId: 'acct-owner' }]]);
+    expect(h.sent).toEqual([['folders:updated', { accountId: 'acct-owner', countedFolders: ['INBOX'] }]]);
   });
 
-  it('gives the legacy primary DB the big page cache and everyone else the modest one', async () => {
+  // Breaks: ten accounts take ten large caches. Only the ACTIVE account gets the
+  // large one, when it becomes active (shared.test.ts); being the legacy primary
+  // no longer decides it, because new installs have none.
+  it('opens every account, the legacy primary too, with the modest page cache', async () => {
     await createAccountRuntime(PRIMARY_DB_FILE);
     await createAccountRuntime('sarvinbox-other.db');
-    expect(h.storages[0].opts.cacheSizeKb).toBe(32768);
-    expect(h.storages[1].opts.cacheSizeKb).toBe(8192);
+    for (const { opts } of h.storages) expect(opts.cacheSizeKb).toBeUndefined();
   });
 });
 
@@ -606,6 +641,110 @@ describe('ensureAccountRuntime — only configured accounts', () => {
  * of main.ts so it can be tested). It used to move the active pointer FIRST and
  * open second, with no registry check at all.
  */
+describe('an account that is still being opened', () => {
+  /** From here on opening a mailbox waits; the answer lets it go on. */
+  const openingTakesTime = (): (() => void) => {
+    let goOn = (): void => {};
+    h.openWaits = new Promise((resolve) => { goOn = resolve; });
+    return goOn;
+  };
+  const settled = async (promise: Promise<unknown>): Promise<boolean> => {
+    let done = false;
+    const mark = (): void => { done = true; };
+    promise.then(mark, mark);
+    for (let i = 0; i < 20; i += 1) await Promise.resolve();
+    return done;
+  };
+  beforeEach(() => configure('acct-a', 'acct-b', 'old'));
+
+  // The named regression: after an update the window asked twice for an account whose
+  // mailbox waited for the notice. Two databases and two engines stayed open on one
+  // file until the app quit, and nobody could close the first.
+  it('is opened once, whoever asks for it meanwhile', async () => {
+    const goOn = openingTakesTime();
+    const first = ensureAccountRuntime('acct-a');
+    const second = ensureAccountRuntime('acct-a');
+    const other = ensureAccountRuntime('acct-b');
+    goOn();
+    const third = ensureAccountRuntime('acct-a');
+    const runtime = await first;
+    expect(runtime).not.toBeNull();
+    expect(await second).toBe(runtime);
+    expect(await third).toBe(runtime);
+    expect(await ensureAccountRuntime('acct-a')).toBe(runtime);
+    expect(await other).not.toBe(runtime);
+    expect(h.storages).toHaveLength(2);
+    expect(h.engines).toHaveLength(2);
+  });
+
+  // Breaks: one failed opening is the answer for the rest of the run.
+  it('tells everyone who waited when it fails, and is tried again after that', async () => {
+    h.openFails = Object.assign(new Error('locked'), { code: 'SQLITE_BUSY' });
+    const answers = await Promise.allSettled([ensureAccountRuntime('acct-a'), ensureAccountRuntime('acct-a')]);
+    expect(answers).toEqual([{ status: 'rejected', reason: h.openFails }, { status: 'rejected', reason: h.openFails }]);
+    expect(h.storages).toHaveLength(1);
+    h.openFails = null;
+    await expect(ensureAccountRuntime('acct-a')).resolves.not.toBeNull();
+  });
+
+  // Breaks: an id that is not configured gets the mailbox of an account being added.
+  it('is still refused to a caller that may not have it', async () => {
+    const goOn = openingTakesTime();
+    const adding = ensureAccountRuntime('acct-new', { registryChecked: true });
+    await expect(ensureAccountRuntime('acct-new')).resolves.toBeNull();
+    goOn();
+    await expect(adding).resolves.not.toBeNull();
+  });
+
+  // Breaks: the account is removed, or its file rewritten, while a second connection to
+  // it comes up: a removed mailbox is back, or the file is damaged by the compaction.
+  it('is waited for and closed again when its file is needed by one operation alone', async () => {
+    const file = touch(dbFileForAccount('acct-a'));
+    const goOn = openingTakesTime();
+    const asked = ensureAccountRuntime('acct-a');
+    const removal = deleteAccountData('acct-a');
+    expect(await settled(removal)).toBe(false);
+    expect(existsSync(file)).toBe(true); // not taken away under an open connection
+    goOn();
+    await expect(asked).resolves.toBeNull();
+    await removal;
+    expect(h.storages).toMatchObject([{ initialized: true, closed: true }]);
+    expect(h.runtimes.has('acct-a')).toBe(false);
+    expect(existsSync(file)).toBe(false);
+  });
+
+  it('is closed as well when it is only to be closed, and a failed opening is no obstacle', async () => {
+    let goOn = openingTakesTime();
+    const asked = ensureAccountRuntime('acct-a');
+    const closing = quiesceAccountRuntime('acct-a', 'switch');
+    goOn();
+    await expect(asked).resolves.not.toBeNull();
+    await closing;
+    expect(h.storages[0].closed).toBe(true);
+    expect(h.runtimes.has('acct-a')).toBe(false);
+
+    goOn = openingTakesTime();
+    h.openFails = new Error('disk');
+    const failing = ensureAccountRuntime('acct-a');
+    const next = quiesceAccountRuntime('acct-a', 'switch');
+    goOn();
+    await expect(failing).rejects.toBe(h.openFails);
+    await expect(next).resolves.toBeUndefined();
+  });
+
+  // Breaks: the file is renamed while a connection is being made to it (unsafe on Windows).
+  it('keeps its id until the next start', async () => {
+    touch(dbFileForAccount('old'), 'db');
+    const goOn = openingTakesTime();
+    const asked = ensureAccountRuntime('old');
+    await expect(rekeyAccount('old', 'new')).rejects.toThrow(/open/);
+    goOn();
+    await expect(asked).resolves.not.toBeNull();
+    expect(existsSync(join(h.userData, dbFileForAccount('old')))).toBe(true);
+    expect(existsSync(join(h.userData, dbFileForAccount('new')))).toBe(false);
+  });
+});
+
 describe('activatePersistedAccount', () => {
   // Breaks: a normal launch no longer opens the last-used account before the
   // window asks for it (first paint waits on the renderer's own activation).
@@ -1039,6 +1178,35 @@ describe('rekeyAccount', () => {
     expect(h.rekeyedRuntimes).toEqual([['old', 'new']]);
   });
 
+  // The named regression: the note of a damaged mailbox that was set aside stayed with
+  // the old id, and the file with its mail outlived the account.
+  it('takes the note of set-aside mailboxes along, and the removal then finds them', async () => {
+    const before = `${dbFileForAccount('old')}.damaged-2026-12-23-09-30-00`;
+    const legacy = 'sarvinbox.db.damaged-2026-12-22-09-30-00';
+    for (const name of [before, legacy]) touch(name);
+    dbState.meta.set('mailbox_set_aside:old', JSON.stringify([before]));
+    dbState.meta.set('mailbox_set_aside:new', JSON.stringify([legacy, before]));
+    await rekeyAccount('old', 'new');
+    expect(dbState.meta.has('mailbox_set_aside:old')).toBe(false);
+    expect(JSON.parse(dbState.meta.get('mailbox_set_aside:new')!)).toEqual([legacy, before]);
+    expect(existsSync(join(h.userData, before))).toBe(true);
+    await deleteAccountData('new');
+    expect([before, legacy].filter((name) => existsSync(join(h.userData, name)))).toEqual([]);
+  });
+
+  // Breaks: a note that is not there, or cannot be moved, stops an id change half way.
+  it('writes no note when there is none, and finishes when it cannot be written', async () => {
+    touch(dbFileForAccount('old'), 'db');
+    await rekeyAccount('old', 'new');
+    expect(dbState.meta.has('mailbox_set_aside:new')).toBe(false);
+    dbState.meta.set('mailbox_set_aside:new', JSON.stringify(['sarvinbox.db.damaged-2026-12-22-09-30-00']));
+    dbState.fail.add('meta-write');
+    await expect(rekeyAccount('new', 'newer')).resolves.toBeUndefined();
+    dbState.fail.clear();
+    expect(dbState.meta.has('mailbox_set_aside:new')).toBe(true);
+    expect(h.rekeyedRuntimes.at(-1)).toEqual(['new', 'newer']);
+  });
+
   // Breaks: once the mail moved, a failure to forget the old secrets fails the
   // change — the window keeps the old id and opens an empty database for it.
   it('finishes once the mail moved, even when the old secrets cannot be forgotten', async () => {
@@ -1050,7 +1218,163 @@ describe('rekeyAccount', () => {
   });
 });
 
+// Breaks: a mailbox is upgraded with nothing on screen and no mark for a second launch.
+// (What the two calls do: upgrade-window.test.ts.)
+it('every mailbox says when it is being upgraded', async () => {
+  configure('acct-a');
+  await ensureAccountRuntime('acct-a');
+  expect(h.storages[0].opts).toMatchObject({ beforeUpgrade: expect.any(Function), afterUpgrade: expect.any(Function) });
+  expect(mailboxHooks('sarvinbox.db', () => null)).toMatchObject({ beforeUpgrade: expect.any(Function), afterUpgrade: expect.any(Function) });
+});
+
+describe('a mailbox that cannot be read', () => {
+  const watcher = (unreadable: boolean) => ({
+    opened: vi.fn(),
+    failed: vi.fn((_file: string, _account: string | null, _error: unknown) => unreadable),
+  });
+
+  // Breaks: a damaged mailbox is only a line in the log, and each background tick
+  // opens the same broken file once more.
+  it('is reported with its account, and not tried again until the account is removed', async () => {
+    configure('acct-a', 'acct-b');
+    const watching = watcher(true);
+    watchMailboxes(watching);
+    h.openFails = Object.assign(new Error('malformed'), { code: 'SQLITE_CORRUPT' });
+    await expect(ensureAccountRuntime('acct-a')).rejects.toBe(h.openFails);
+    expect(watching.failed).toHaveBeenCalledExactlyOnceWith(dbFileForAccount('acct-a'), 'acct-a', h.openFails);
+    h.openFails = null;
+    await expect(ensureAccountRuntime('acct-a')).resolves.toBeNull();
+    expect(h.storages).toHaveLength(1);
+    // The other account is not held back by it.
+    await expect(ensureAccountRuntime('acct-b')).resolves.not.toBeNull();
+    expect(watching.opened).toHaveBeenCalledExactlyOnceWith(dbFileForAccount('acct-b'), 'acct-b', [dbFileForAccount('acct-b'), 'sarvinbox-contacts.db']);
+    // Removed and added again, it has a new mailbox.
+    await deleteAccountData('acct-a');
+    await expect(ensureAccountRuntime('acct-a')).resolves.not.toBeNull();
+  });
+
+  // Breaks: one busy moment keeps an account closed until the app is started again.
+  it('is tried again when the failure was not about the file', async () => {
+    configure('acct-a');
+    watchMailboxes(watcher(false));
+    h.openFails = Object.assign(new Error('locked'), { code: 'SQLITE_BUSY' });
+    await expect(ensureAccountRuntime('acct-a')).rejects.toBe(h.openFails);
+    h.openFails = null;
+    await expect(ensureAccountRuntime('acct-a')).resolves.not.toBeNull();
+  });
+
+  // Breaks: a mailbox file that was deleted or emptied is made anew without a word, and
+  // the labels, filters, snoozes and scheduled mail that were only in it are gone.
+  it('is told apart from one that is not there, before SQLite makes it', async () => {
+    configure('acct-a', 'acct-b', 'acct-c');
+    const watching = watcher(false);
+    watchMailboxes(watching);
+    writeFileSync(join(h.userData, 'sarvinbox-contacts.db'), 'bytes');
+    writeFileSync(join(h.userData, dbFileForAccount('acct-a')), 'bytes');
+    writeFileSync(join(h.userData, dbFileForAccount('acct-b')), '');
+    for (const id of ['acct-a', 'acct-b', 'acct-c']) await ensureAccountRuntime(id);
+    expect(watching.opened.mock.calls).toEqual([
+      [dbFileForAccount('acct-a'), 'acct-a', []],
+      [dbFileForAccount('acct-b'), 'acct-b', [dbFileForAccount('acct-b')]],
+      [dbFileForAccount('acct-c'), 'acct-c', [dbFileForAccount('acct-c')]],
+    ]);
+  });
+
+  // Breaks: a mailbox file that could not be looked at counts as missing, and the user
+  // is told that the mail and labels of a whole mailbox are gone.
+  it('is not called missing when nothing could be found out about its file', async () => {
+    const watching = watcher(false);
+    watchMailboxes(watching);
+    writeFileSync(join(h.userData, 'sarvinbox-contacts.db'), 'bytes');
+    const unaskable = 'no\0such.db'; // every platform refuses to look at a name with a NUL
+    await openMailbox({ initialize: async () => {} } as never, unaskable, 'acct-a');
+    expect(watching.opened).toHaveBeenCalledExactlyOnceWith(unaskable, 'acct-a', []);
+  });
+
+  it('is reported when the damage shows only later, while it is open', async () => {
+    configure('acct-a');
+    const watching = watcher(true);
+    watchMailboxes(watching);
+    await ensureAccountRuntime('acct-a');
+    const damage = Object.assign(new Error('malformed'), { code: 'SQLITE_CORRUPT' });
+    (h.storages[0].opts.onDamage as (error: unknown) => void)(damage);
+    expect(watching.failed).toHaveBeenCalledExactlyOnceWith(dbFileForAccount('acct-a'), 'acct-a', damage);
+    // It is open and partly readable: the account goes on until the user decides.
+    expect(h.runtimes.has('acct-a')).toBe(true);
+  });
+});
+
 describe('deleteAccountData', () => {
+  // Breaks: the damaged copy of a removed account's mail stays on the disk for good.
+  it('deletes the damaged mailboxes that were set aside for it, and only those', async () => {
+    const mine = `${dbFileForAccount('acct-a')}.damaged-2026-12-24-09-30-00`;
+    const legacy = 'sarvinbox.db.damaged-2026-12-23-09-30-00';
+    const other = `${dbFileForAccount('acct-b')}.damaged-2026-12-24-09-30-00`;
+    for (const file of [mine, `${mine}-wal`, legacy, other, 'letters.txt']) touch(file);
+    dbState.meta.set('mailbox_set_aside:acct-a', JSON.stringify([mine, legacy, 'letters.txt', `../${other}`]));
+    dbState.meta.set('mailbox_set_aside:acct-b', JSON.stringify([other]));
+    await deleteAccountData('acct-a');
+    expect([mine, `${mine}-wal`, legacy, other, 'letters.txt'].filter((file) => existsSync(join(h.userData, file)))).toEqual([other, 'letters.txt']);
+    expect(dbState.meta.has('mailbox_set_aside:acct-a')).toBe(false);
+  });
+
+  // Breaks: an account that was removed and is added again is told that its mailbox "was missing".
+  it('forgets that its mailbox was ever opened, and goes on when it cannot', async () => {
+    savePrimaryAccountId('acct-a');
+    const notes = ['sarvinbox.db', dbFileForAccount('acct-a'), dbFileForAccount('acct-b')].map((file) => `mailbox_opened:${file}`);
+    for (const note of notes) dbState.meta.set(note, 'salt');
+    await deleteAccountData('acct-a');
+    expect(notes.filter((note) => dbState.meta.has(note))).toEqual([notes[2]]);
+    dbState.fail.add('meta-write');
+    await expect(deleteAccountData('acct-b')).resolves.toBeUndefined();
+    dbState.fail.clear();
+    expect(h.secretsDeleted).toContain('acct-b');
+  });
+
+  it('goes on when it cannot be read which were set aside', async () => {
+    const legacy = 'sarvinbox.db.damaged-2026-12-23-09-30-00';
+    touch(legacy);
+    dbState.meta.set('mailbox_set_aside:acct-a', JSON.stringify([legacy]));
+    dbState.fail.add('meta-read');
+    await expect(deleteAccountData('acct-a')).resolves.toBeUndefined();
+    dbState.fail.clear();
+    expect(existsSync(join(h.userData, legacy))).toBe(true); // nothing says whose it is
+    expect(h.secretsDeleted).toEqual(['acct-a']);
+  });
+
+  // The named regression: the note is in the core DB, and is gone when that one was
+  // restored from an older backup or started anew. The files still carry the name.
+  it('finds its set-aside mailboxes by their names when no note is left', async () => {
+    const own = dbFileForAccount('acct-a');
+    const mine = [`${own}.damaged-2026-12-24-09-30-00`, `${own}.damaged-2026-12-24-09-30-00-2`, `${own}.damaged-2026-12-24-09-30-00-2-wal`];
+    const others = ['sarvinbox.db.damaged-2026-12-23-09-30-00', `${dbFileForAccount('acct-b')}.damaged-2026-12-24-09-30-00`, `${own}.damaged-by-hand`, 'letters.txt'];
+    for (const file of [...mine, ...others]) touch(file);
+    await deleteAccountData('acct-a');
+    expect([...mine, ...others].filter((file) => existsSync(join(h.userData, file)))).toEqual(others);
+  });
+
+  // Breaks: the mail downloaded again after a damaged sarvinbox.db outlives its account,
+  // when a restored core DB still says that the account is the one on sarvinbox.db.
+  it('deletes both files of a primary account that has one of its own as well', async () => {
+    savePrimaryAccountId('acct-a');
+    const files = [dbFileForAccount('acct-a'), 'sarvinbox.db.damaged-2026-12-23-09-30-00', dbFileForAccount('acct-b')];
+    for (const file of files) touch(file);
+    await deleteAccountData('acct-a');
+    expect(files.filter((file) => existsSync(join(h.userData, file)))).toEqual([dbFileForAccount('acct-b')]);
+    expect(loadPrimaryAccountId()).toBeNull();
+  });
+
+  // Breaks: what was being written from a removed account stays on this
+  // computer and is offered again; or a journal that cannot be written stops
+  // the removal half-way. (Whose messages go: compose-journal.test.ts.)
+  it('removes the unsent messages of that account, and goes on when it cannot', async () => {
+    const file = touch(dbFileForAccount('acct-a'));
+    vi.mocked(forgetUnsentMessagesOf).mockImplementationOnce(() => { throw new Error('disk full'); });
+    await expect(deleteAccountData('acct-a')).resolves.toBeUndefined();
+    expect(forgetUnsentMessagesOf).toHaveBeenCalledExactlyOnceWith('acct-a');
+    expect(existsSync(file)).toBe(false);
+  });
+
   const runtimeWith = (over: Record<string, unknown> = {}) => {
     const calls: { shuttingDown: number; disconnected: number; closeCalled?: boolean } = {
       shuttingDown: 0,
@@ -1094,6 +1418,20 @@ describe('deleteAccountData', () => {
     await deleteAccountData('acct-primary');
     expect(existsSync(join(h.userData, PRIMARY_DB_FILE))).toBe(false);
     expect(loadPrimaryAccountId()).toBeNull();
+  });
+
+  // Breaks: an account that is removed and added again is taken as counted and
+  // learned from, so people have its mail twice in their numbers; or a core DB
+  // that cannot be written stops the removal half way.
+  it('forgets what ran for the account, and only for it', async () => {
+    const marks = ['contact-recount:v1:', 'contact-service-names:v1:', 'contact-damaged-names:v1:', 'agent-learning:v1:'];
+    for (const mark of marks) for (const id of ['acct-a', 'acct-b']) dbState.meta.set(mark + id, '2026-12-01T00:00:00.000Z');
+    dbState.fail.add('meta-write');
+    await deleteAccountData('acct-a');
+    expect(h.secretsDeleted).toEqual(['acct-a']);
+    dbState.fail.clear();
+    await deleteAccountData('acct-a');
+    expect([...dbState.meta.keys()].filter((key) => key.includes(':v1:'))).toEqual(marks.map((mark) => `${mark}acct-b`));
   });
 
   it('no-ops on an empty id', async () => {
@@ -1205,6 +1543,31 @@ describe('cleanupOrphanedAccountDbs', () => {
     touch(busy);
     expect(cleanupOrphanedAccountDbs({ keepAccountIds: ['acct-other'] })).toEqual([]);
     expect(existsSync(join(h.userData, busy))).toBe(true);
+  });
+
+  // Breaks (data loss): the account list was restored from a backup that is older
+  // than an account, and the sweep takes that account's mailbox for a leftover.
+  it('never removes a mailbox that is kept for an account the list may have lost', () => {
+    const lost = dbFileForAccount('acct-lost');
+    const orphan = dbFileForAccount('acct-orphan');
+    const legacy = 'sarvinbox-acct-lost-example-test.db';
+    for (const file of [lost, orphan, legacy]) { touch(file); age(file, 24 * 60 * 60 * 1000); }
+    dbState.meta.set('kept_mailbox_files', JSON.stringify([lost, legacy, 'sarvinbox-gone.db']));
+    expect(keptMailboxFiles()).toEqual([lost, legacy]); // a file that is gone needs no keeping
+    expect(keptAttachmentFolders()).toEqual([lost.slice('sarvinbox-'.length, -'.db'.length)]);
+    expect(cleanupOrphanedAccountDbs({ keepAccountIds: ['acct-other'], staleAfterMs: 0 })).toEqual([orphan]);
+    expect(existsSync(join(h.userData, lost)) && existsSync(join(h.userData, legacy))).toBe(true);
+  });
+
+  // The rule of this file: what could not be read never licenses a delete.
+  it('removes nothing when it cannot be read which mailboxes are kept', () => {
+    const orphan = dbFileForAccount('acct-orphan');
+    touch(orphan);
+    age(orphan, 24 * 60 * 60 * 1000);
+    dbState.fail.add('meta-read');
+    expect(() => cleanupOrphanedAccountDbs({ keepAccountIds: ['acct-other'] })).toThrow();
+    dbState.fail.clear();
+    expect(existsSync(join(h.userData, orphan))).toBe(true);
   });
 
   it('honors a custom staleAfterMs', () => {

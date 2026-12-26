@@ -7,16 +7,17 @@
 import * as fs from 'fs';
 import * as path from 'path';
 
-import { failureCause, folderLogLabel, oauthFailureForLog, SMTPClient, emailContentHash, resolveStandardFolder, providerAutoSavesSentCopy, isAuthTokenError, withFolderSelected, messageIdKey, parseAddresses, resolveConnectionSecurity, outgoingPartProblem, errorDiagnostic, SEND_NOT_SENT_MESSAGE, UNSENDABLE_PART_MESSAGE, UserFacingError, type SMTPConfig, type SendEmailOptions, type SendQueue, createLogger, accountLogLabel, effectiveSmtpConfig } from '@sarvinbox/core';
+import { extractEmailAddress, failureCause, folderLogLabel, generateMessageId, isTooLargeError, leastMessageBytes, tooLargeMessage, oauthFailureForLog, SMTPClient, emailContentHash, resolveStandardFolder, providerAutoSavesSentCopy, isAuthTokenError, withFolderSelected, messageIdForLog, messageIdKey, parseAddresses, resolveConnectionSecurity, sameConnectionSettings, outgoingPartProblem, errorDiagnostic, FAILURE_CODES, refreshCountsForFolders, SEND_NOT_SENT_MESSAGE, UNSENDABLE_PART_MESSAGE, UserFacingError, type SMTPConfig, type SendEmailOptions, type SendHooks, type SendQueue, createLogger, accountLogLabel, effectiveSmtpConfig, getEventBus, createEvent } from '@sarvinbox/core';
 import { PGP_ENCRYPTED_PLACEHOLDER, PGP_FAILURE_MESSAGE } from '@sarvinbox/core/pgp';
 import { UPSERT_BODY_SQL, bodyLengthFromParam, relocateBodyForInsert, writeImageLinks, writeThreadKey } from '@sarvinbox/storage-node';
 import { ipcMain, dialog } from 'electron';
 
-import { readRegistryAccounts, registryAccountEmail } from '../services/accounts-registry';
+import { readRegistryAccounts, readSenderName, registryAccountEmail } from '../services/accounts-registry';
 import { ensureAccountRuntime } from '../services/accounts-runtime';
 import { seedAttachmentCache } from '../services/attachment-cache';
+import { recordResponseDelivered } from '../services/calendar-response-delivery';
 import { applyCertificatePin, requestingWindow, withCertificateApproval, type CertificateTrustRequest } from '../services/certificate-trust';
-import { activeConnectOwnerId, resolveConnectOwner } from '../services/connect-owner';
+import { activeConnectOwnerId, connectOwner, resolveConnectOwner } from '../services/connect-owner';
 import { CalendarInvitationValidationError, getLocalCalendarInvitationService } from '../services/local-calendar-invitations';
 import { oauthSignInLogLabel } from '../services/oauth-log-label';
 import { getAccessTokenForMailHost } from '../services/oauth-service';
@@ -26,15 +27,15 @@ import { confirmOutgoingFilesWithDialog, OutgoingAttachmentGuard } from '../serv
 import { lockedSigningKeyFor } from '../services/pgp-failure';
 import { getPgpKeyring, sendTransformFor } from '../services/pgp-service';
 import { pokeReadModel } from '../services/read-model-poke';
-import { getPipelineUserName } from '../services/unified-pipeline-service';
 import { narrowSavedTransport, ownerVaultIds, resolveVaultPassword, vaultIdCandidates, vaultRefusalMessage, withSavedPassword, type VaultPasswordFound } from '../services/vault-credentials';
 import { getSmtpClient, setSmtpClient, getMainWindow, getStorage, getSyncEngine, getStorageFor, getSmtpClientFor, setSmtpClientFor, getSyncEngineFor, getCurrentAccountId, getAccountIdForStorage } from '../shared';
-import { ipcFailure, ipcFailureAnswer, publicErrorMessage, publicFailure } from '../utils/ipc-failure';
+import { accountFormFailureAnswer, ipcFailure, ipcFailureAnswer, logIpcFailure, publicErrorMessage, publicFailure } from '../utils/ipc-failure';
+import { looksOffline } from '../utils/looks-offline';
 
 // Static import (not require()): the bundled main.js has no on-disk services
 // file, so a runtime require() throws "Cannot find module".
 import { draftAttachmentColumns } from './draft-attachments';
-import { deleteDraftsForThread } from './draft-handlers';
+import { deleteDraft, deleteDraftsForThread, settleUnsentMessage } from './draft-handlers';
 import { recordFollowUpForSend } from './follow-up-handlers';
 
 const logger = createLogger('smtp-handlers');
@@ -175,19 +176,22 @@ async function connectSendingSlot(accountId: string, config: SMTPConfig): Promis
   }
   const client = new SMTPClient();
   await client.connect(cfg);
+  // Connected meanwhile by the user, with settings just changed: theirs stay.
+  if (getSmtpClientFor(accountId)?.isConnected()) { await client.disconnect(); return; }
   if (vaulted.saved) await narrowSavedTransport('smtp', vaulted.saved, cfg);
   setSmtpClientFor(accountId, client);
 }
 
 /**
  * Connect a configured account's sending from MAIN's own records, for the
- * outbox: a send scheduled (or held, or retrying) in an account that is not
- * the active one must leave on time, and after a restart nothing else connects
- * that account's sending. The settings are the ones the account sends with
- * (`effectiveSmtpConfig` over its registry row — the same rule the window
- * uses); the secret is that account's own saved password or sign-in, exactly
- * as `smtp:connectFor` would use it. Never asks about a certificate: a refused
- * one fails here, and the user's own connect from the window can approve it.
+ * outbox: a send scheduled (or held, or retrying) must leave on time. Nothing
+ * else connects the sending of an account that is not the active one after a
+ * restart, or tries again for the active one after a refused sign-in. The
+ * settings are the ones the account sends with (`effectiveSmtpConfig` over its
+ * registry row — the same rule the window uses); the secret is that account's
+ * own saved password or sign-in, exactly as `smtp:connectFor` would use it.
+ * Never asks about a certificate: a refused one fails here, and the user's own
+ * connect from the window can approve it.
  *
  * True once connected (or already connected); false when the account is not
  * configured, has no sending set up, or its runtime cannot be opened. Throws
@@ -205,8 +209,11 @@ export async function connectSavedSendingAccount(accountId: string): Promise<boo
 /** What `smtp:commitSend` answers for an id that is no longer in the outbox. */
 export const SEND_NOT_IN_OUTBOX_MESSAGE = 'This message is no longer in the Outbox.';
 
-/** What `smtp:commitSend` answers for a send that failed (it waits in the Outbox). */
-export const SEND_FAILED_MESSAGE = 'The message could not be sent. It is waiting in the Outbox.';
+/** What `smtp:commitSend` answers for a send that was refused for good: nothing tries it again by itself. */
+export const SEND_FAILED_MESSAGE = 'The message was not sent. It is in the Outbox, where you can see why and choose Retry.';
+
+/** What `smtp:commitSend` answers for a message the mail server got and never confirmed (core `mayHaveBeenSent`). */
+export const SEND_NOT_CONFIRMED_MESSAGE = 'This message may already have been sent: the mail server got it but did not confirm it. It is in the Outbox, where you can send it again or remove it.';
 
 /** What a meeting response (RSVP) refused before sending is stored with: the invitation changed or is not valid. */
 export const CALENDAR_RESPONSE_REFUSED_MESSAGE = 'This meeting response was not sent: the invitation changed or is no longer valid. Review its latest details and respond again.';
@@ -230,8 +237,27 @@ export function outboxSendFailure(result: { error?: string; cause?: unknown }): 
   const fallback = typeof reply === 'number' && Number.isInteger(reply) && reply >= 400 && reply < 600
     ? `The server did not accept this message (reply code ${reply}).`
     : SEND_NOT_SENT_MESSAGE;
-  return publicFailure(result.cause, fallback).message;
+  if (isTooLargeError(result.cause)) return tooLargeMessage();
+  const { message, code } = publicFailure(result.cause, fallback);
+  // The Outbox tries again by itself: nothing for the user to do.
+  return code === FAILURE_CODES.NETWORK_TIMEOUT ? SEND_TIMED_OUT_MESSAGE : message;
 }
+
+/** What an Outbox row says of a server that fell silent. */
+export const SEND_TIMED_OUT_MESSAGE = 'The server took too long to answer.';
+
+/** The sending connection of the account a message goes out from; null or absent while it has none. */
+const sendingClientOf = ({ accountId }: SendEmailOptions) =>
+  (accountId && accountId !== getCurrentAccountId() ? getSmtpClientFor(accountId) : getSmtpClient());
+
+/** The From a message will be sent with, its account's sending connected or not. */
+function fromHeaderOf(options: SendEmailOptions): string {
+  const config = sendingClientOf(options)?.getConfig();
+  return options.from || config?.from || config?.username || registryAccountEmail(options.accountId ?? getCurrentAccountId()) || '';
+}
+
+/** The Message-ID a message gets as it is put in the Outbox, for every attempt at it (SendQueue `newMessageId`). */
+export const newOutboxMessageId = (options: SendEmailOptions): string => generateMessageId(fromHeaderOf(options));
 
 /** What `smtp:connect` / `smtp:connectFor` answer for a failure none of the classifiers recognises. */
 export const SMTP_CONNECT_FAILED_MESSAGE = 'Could not connect to the outgoing mail server.';
@@ -253,6 +279,22 @@ function smtpCertificateRequest(event: unknown, config: SMTPConfig, accountId: s
   };
 }
 
+/**
+ * Whether these are settings the user is setting up now: a password they typed,
+ * or something else than the account sends with. Only then can a wrong name,
+ * port or security be the reason a connect fails.
+ */
+function newSendingSettings(config: SMTPConfig | undefined, accountId: string | undefined): boolean {
+  if (!config || config.authMethod === 'oauth2') return false;
+  if (config.password) return true;
+  try {
+    const account = connectOwner(activeConnectOwnerId(accountId))?.account;
+    return !sameConnectionSettings(account ? effectiveSmtpConfig(account) : null, config);
+  } catch {
+    return false; // the account list cannot be read: nothing to say about the settings
+  }
+}
+
 export function registerSmtpHandlers(): void {
   // What the user attaches and sends is checked here, in main (CASA 5.2.1):
   // a program, or a file that is not the type its name says, needs the user's
@@ -260,6 +302,10 @@ export function registerSmtpHandlers(): void {
   // attached also covers sending it.
   const outgoing = new OutgoingAttachmentGuard({ confirm: confirmOutgoingFilesWithDialog(getMainWindow) });
   const refuseAttachments = async (options: SendEmailOptions) => {
+    // Larger than the server takes: said now, while the composer can come back
+    // with the message, not after it was built and uploaded.
+    const limit = sendingClientOf(options)?.maxMessageBytes() ?? null;
+    if (limit && leastMessageBytes(options) > limit) return { success: false as const, error: tooLargeMessage(limit), code: 'attachment' as const };
     const refusal = await outgoing.vetSend(options?.attachments);
     return refusal ? { success: false as const, error: refusal, code: 'attachment' as const } : null;
   };
@@ -271,20 +317,28 @@ export function registerSmtpHandlers(): void {
   // from a form (armed) asks, in main's dialog, and on approval connects once
   // more with the new pin — on the client of the account still on screen, or
   // not at all. Startup and lazy-send connects get the refusal at once.
+  //
+  // Settings the user changed (or another password) are tried on a client
+  // of their own: mail goes on leaving with the ones that work until the new
+  // ones are known to. A failure then leaves everything as it was and says so
+  // (`settingsKept`). A failed try with the SAME settings speaks for the client
+  // in the slot too, which is then set aside as before: its mail waits in the
+  // Outbox instead of failing one message after another.
   ipcMain.handle('smtp:connect', (event, original: SMTPConfig, accountId?: string) => withCertificateApproval(async () => {
     let config = original;
+    let settingsKept = false;
     try {
+      const slot = getCurrentAccountId();
+      const previous = getSmtpClient();
+      const previousWorks = !!previous?.isConnected();
+      // The window sends the password with the settings as they are, too: only
+      // another one than the client works with is a new try.
+      const inUse = previousWorks ? previous?.getConfig() : null;
+      settingsKept = previousWorks && ((!!original?.password && original.password !== inUse?.password) || !sameConnectionSettings(inUse, original));
       // This fills the ACTIVE account's sending slot, so only the active
       // account's own saved password or sign-in is used (CASA 3.1.4).
       const vaulted = await withVaultSmtpPassword(config, activeConnectOwnerId(accountId), accountId);
       config = vaulted.config;
-      let smtpClient = getSmtpClient();
-
-      // Create new client if needed
-      if (!smtpClient) {
-        smtpClient = new SMTPClient();
-        setSmtpClient(smtpClient);
-      }
 
       // OAuth2: fetch a valid access token (refreshing if needed).
       if (config.authMethod === 'oauth2') {
@@ -300,11 +354,22 @@ export function registerSmtpHandlers(): void {
       // Certificate checks are decided in core (resolveTlsOptions): always on,
       // and a pinned password account accepts exactly its approved certificate
       // (withVaultSmtpPassword).
-      await smtpClient.connect(config);
+      const smtpClient = new SMTPClient();
+      try {
+        await smtpClient.connect(config);
+      } catch (error) {
+        if (previousWorks && !settingsKept) await previous?.disconnect();
+        throw error;
+      }
+      // Into the slot of the account it was made for: the user may have moved
+      // to another one meanwhile, whose mail must not leave with this sign-in.
+      if (slot) setSmtpClientFor(slot, smtpClient);
+      else setSmtpClient(smtpClient);
       logger.info('[SMTP] Connected successfully');
       if (vaulted.saved) await narrowSavedTransport('smtp', vaulted.saved, config);
       // Now that SMTP is (re)connected, flush any sends waiting in the outbox.
-      drainOutbox().catch((e) => logger.warn('[SMTP] Outbox drain after connect failed:', errorDiagnostic(e)));
+      const drained = slot && slot !== getCurrentAccountId() ? drainOutboxForAccount(slot) : drainOutbox();
+      drained.catch((e) => logger.warn('[SMTP] Outbox drain after connect failed:', errorDiagnostic(e)));
       return { success: true };
     } catch (error) {
       // What went wrong, said with a fixed sentence and a stable code, never
@@ -317,7 +382,11 @@ export function registerSmtpHandlers(): void {
       // AUTH_REFUSED, a dead network as NETWORK_UNREACHABLE, and so on.
       // A login the server refused reads AUTH_REFUSED (ipc-failure's classifier
       // knows nodemailer's EAUTH / 535), never the server's reply (CASA 6.2.1).
-      return ipcFailure('smtp:connect', error, SMTP_CONNECT_FAILED_MESSAGE);
+      // Settings typed in a form also hear which of them to check.
+      const extra = settingsKept ? { settingsKept } : undefined;
+      if (!newSendingSettings(original, accountId)) return ipcFailure('smtp:connect', error, SMTP_CONNECT_FAILED_MESSAGE, extra);
+      logIpcFailure('smtp:connect', error);
+      return accountFormFailureAnswer(error, SMTP_CONNECT_FAILED_MESSAGE, looksOffline(), extra);
     }
   }, () => smtpCertificateRequest(event, original, accountId), { sameTarget: () => getCurrentAccountId() }));
 
@@ -371,10 +440,7 @@ export function registerSmtpHandlers(): void {
   // the sending account's SMTP identity — and, before that client is
   // connected (no config yet, or a failed verify), the account's address.
   const refuseLockedSend = async (options: SendEmailOptions) => {
-    const client = options.accountId && options.accountId !== getCurrentAccountId() ? getSmtpClientFor(options.accountId) : getSmtpClient();
-    const config = client?.getConfig();
-    const fromHeader = options.from || config?.from || config?.username || registryAccountEmail(options.accountId ?? getCurrentAccountId());
-    return (await lockedSigningKeyFor(options.pgp, fromHeader, getPgpKeyring))
+    return (await lockedSigningKeyFor(options.pgp, fromHeaderOf(options), getPgpKeyring))
       ? { success: false as const, error: PGP_FAILURE_MESSAGE, code: 'locked' as const }
       : null;
   };
@@ -393,11 +459,14 @@ export function registerSmtpHandlers(): void {
       const locked = await refuseLockedSend(options);
       if (locked) return locked;
       const { queue, accountId } = await sendingOutbox(options);
-      const { id } = await queue.enqueueHeld(options, undoDelayMs);
+      const { id, messageId } = await queue.enqueueHeld(options, undoDelayMs);
+      // Durable in the outbox: no longer a message being written.
+      if (options.composer?.id) settleUnsentMessage(options.composer.id);
       notifyOutboxChanged();
       // The row id is a number in THIS account's outbox: the window names the
-      // account again to commit or cancel it, whatever is active by then.
-      return { success: true, id, accountId };
+      // account again to commit or cancel it, whatever is active by then. Its
+      // Message-ID lets the window answer the message before it has gone.
+      return { success: true, id, accountId, messageId };
     } catch (error) {
       return ipcFailure('smtp:sendWithUndo', error, 'Could not send the message.');
     }
@@ -409,7 +478,8 @@ export function registerSmtpHandlers(): void {
   //   * sent / queued (offline, or retrying) → success;
   //   * deferred → success: the row is in the outbox, the release failed, and
   //     its hold runs out on its own, so the next drain sends it;
-  //   * failed → the send was refused for good and waits in the Outbox;
+  //   * failed → the send was refused for good, or handed over and never
+  //     confirmed (it may have been sent), and waits in the Outbox;
   //   * not in the outbox, or the account's outbox is not open → a refusal.
   ipcMain.handle('smtp:commitSend', async (_event, id: number, accountId?: string) => {
     let queue: SendQueue;
@@ -433,9 +503,12 @@ export function registerSmtpHandlers(): void {
           // A fixed sentence, never `result.error`: that is the server's
           // reply to the send, which can quote the rejected recipient
           // (CASA 6.2.1). The row waits in the Outbox.
-          return { success: false, outcome: result.outcome, failed: 1, error: SEND_FAILED_MESSAGE };
+          return { success: false, outcome: result.outcome, failed: 1, error: result.maybeSent ? SEND_NOT_CONFIRMED_MESSAGE : SEND_FAILED_MESSAGE };
         case 'deferred':
           return { success: true, outcome: result.outcome, deferred: true };
+        case 'sent':
+          // The addresses the user wrote, never the server's words about them.
+          return { success: true, outcome: result.outcome, ...(result.refused?.length ? { refused: result.refused } : {}) };
         default:
           return { success: true, outcome: result.outcome };
       }
@@ -462,6 +535,7 @@ export function registerSmtpHandlers(): void {
       if (locked) return locked;
       const { queue, accountId } = await sendingOutbox(options);
       const { id } = await queue.scheduleSend(options, sendAt);
+      if (options.composer?.id) settleUnsentMessage(options.composer.id);
       notifyOutboxChanged();
       return { success: true, id, accountId };
     } catch (error) {
@@ -592,11 +666,25 @@ async function markThreadRepliesAnswered(storage: any, inReplyToMessageId?: stri
         // 'answered-by-send' marks this as a SYSTEM resolution (not an explicit
         // user approval) so analytics/dismiss-gates can tell them apart.
         await agentRepo.updateDecisionStatus(d.id, 'approved', 'reply', 'answered-by-send');
-        logger.info(`[SMTP] Resolved pending reply-proposal ${d.id} for answered thread ${threadId}`);
+        logger.info(`[SMTP] Resolved pending reply-proposal ${d.id} for answered thread ${messageIdForLog(threadId)}`);
       }
     }
   }
   return threadId;
+}
+
+/**
+ * Mark the message a sent reply or forward is about on its server, as other
+ * mail apps do: the webmail and the phone went on showing it as not answered.
+ * Every copy this account has under a server number; durable, so it is sent at
+ * the next connect when there is none now.
+ */
+async function markOriginalOnServer(storage: any, syncEngine: any, inReplyTo: string | undefined, how: 'replied' | 'forwarded'): Promise<void> {
+  if (!storage || !inReplyTo || !syncEngine?.markAnswered) return;
+  for (const email of await storage.getEmailsByMessageIds([inReplyTo])) {
+    const folder = email.uid > 0 ? await storage.getFolder(email.folderId) : null;
+    if (folder) await syncEngine.markAnswered(folder.path, email.uid, how);
+  }
 }
 
 /**
@@ -610,15 +698,18 @@ export function sentMirrorBody(options: Pick<SendEmailOptions, 'body' | 'htmlBod
 }
 
 /** Main-owned provenance, never accepted from the renderer's mail payload. */
-export interface SendExecutionContext { source: 'user' | 'agent_auto' }
+export interface SendExecutionContext extends SendHooks {
+  /** Who is sending; the user when nothing is said (the Outbox sends only what they wrote). */
+  source?: 'user' | 'agent_auto';
+}
 
 const replyLearningTails = new WeakMap<object, Map<string, Promise<void>>>();
 
 /** A successful human reply is engagement; a draft, retry failure or auto-send is not. */
 async function recordSuccessfulUserReply(
-  storage: ReturnType<typeof getStorage>, options: SendEmailOptions, sentMessageId: string, context: SendExecutionContext,
+  storage: ReturnType<typeof getStorage>, options: SendEmailOptions, sentMessageId: string, source: SendExecutionContext['source'],
 ): Promise<void> {
-  if (context.source !== 'user' || !storage || !options.inReplyTo || options.inReplyTo.length > 998 || sentMessageId.length > 998) return;
+  if (source !== 'user' || !storage || !options.inReplyTo || options.inReplyTo.length > 998 || sentMessageId.length > 998) return;
   const parentKey = messageIdKey(options.inReplyTo);
   const sentKey = messageIdKey(sentMessageId);
   if (!parentKey || !sentKey) return;
@@ -652,10 +743,47 @@ async function recordSuccessfulUserReply(
   finally { if (tails.get(sentKey) === job) tails.delete(sentKey); }
 }
 
+/**
+ * Who a message is from: the chosen alias, else the account's own address, and
+ * the name recipients see beside it, read from the account's settings. The Sent
+ * copy shown here carries the same. A name that cannot be read is left out;
+ * it never holds a message back.
+ */
+function senderOf(options: SendEmailOptions, client: SMTPClient, accountId: string | null): { address: string; name: string | null } {
+  const config = client.getConfig();
+  const address = extractEmailAddress(options.from || config?.from || config?.username || '');
+  try {
+    return { address, name: address ? readSenderName(accountId, address) : null };
+  } catch (error) {
+    logger.warn('[SMTP] Sending without a name in From: it could not be read:', errorDiagnostic(error));
+    return { address, name: null };
+  }
+}
+
+/** Drafts of sent messages that are still being removed. */
+const draftsBeingRemoved = new Set<Promise<unknown>>();
+
+/**
+ * Not waited for by the send: the outbox row is marked sent only once
+ * sendEmailFromMain returns, and an app that ends before that sends the
+ * message again. Quitting waits a moment for it instead (sentDraftsRemoved).
+ */
+function removeInBackground(removal: Promise<unknown>): void {
+  const run = removal
+    .catch((err) => logger.warn('[SMTP] Removing the draft of a sent message failed (non-fatal):', errorDiagnostic(err)))
+    .finally(() => draftsBeingRemoved.delete(run));
+  draftsBeingRemoved.add(run);
+}
+
+/** Resolves once the drafts of the messages sent so far are gone, or could not be removed. */
+export async function sentDraftsRemoved(): Promise<void> {
+  await Promise.all(draftsBeingRemoved);
+}
+
 export async function sendEmailFromMain(
   options: SendEmailOptions,
-  context: SendExecutionContext = { source: 'user' },
-): Promise<{ success: boolean; messageId?: string; error?: string; transient?: boolean; failure?: string; rawMessage?: string; needsSentAppend?: boolean }> {
+  { source = 'user', onHandedOver }: SendExecutionContext = {},
+): Promise<{ success: boolean; messageId?: string; error?: string; transient?: boolean; maybeSent?: true; failure?: string; rawMessage?: string; needsSentAppend?: boolean; refused?: string[] }> {
   // Resolve the sending account: a non-active accountId (reply from another
   // mailbox) uses that account's SMTP client + DB + sync engine; otherwise the
   // active account (unchanged behavior).
@@ -693,7 +821,8 @@ export async function sendEmailFromMain(
   // OpenPGP: Autocrypt header always, encrypt/sign when the send asked. Built
   // once so the OAuth retry below wraps the message the same way.
   const transformMime = sendTransformFor(options.pgp);
-  let result = await smtpClient.sendEmail(options, transformMime);
+  const from = senderOf(options, smtpClient, sendingAccountId);
+  let result = await smtpClient.sendEmail(options, transformMime, from.name, { onHandedOver });
 
   // OAuth access tokens expire (~hourly) while the SMTP transporter keeps caching
   // the one it connected with — a later send then fails "invalid or expired token"
@@ -702,7 +831,8 @@ export async function sendEmailFromMain(
   // drains all pass here), so recover uniformly: on an auth/token failure for an
   // OAuth account, force a fresh token, reconnect, and retry once.
   const cfg = smtpClient.getConfig();
-  if (!result.success && cfg?.authMethod === 'oauth2' && cfg.oauthProvider && isAuthTokenError(result.error)) {
+  // Never for a message the server has got: its failure is not about the token.
+  if (!result.success && !result.maybeSent && cfg?.authMethod === 'oauth2' && cfg.oauthProvider && isAuthTokenError(result.error)) {
     logger.warn(`[SMTP] Send failed with an auth/token error for ${oauthSignInLogLabel(cfg.oauthProvider, cfg.username)} — refreshing token and retrying`);
     try {
       const accessToken = await getAccessTokenForMailHost(cfg.oauthProvider, cfg.username, 'smtp', cfg.host, true /* forceRefresh */);
@@ -710,7 +840,7 @@ export async function sendEmailFromMain(
       if (options.calendarInvitationResponse) {
         getLocalCalendarInvitationService().assertResponseDelivery({ ...options.calendarInvitationResponse, accountId: acctId!, organizer: options.to[0]!, accountEmail: registryAccountEmail(acctId) });
       }
-      result = await smtpClient.sendEmail(options, transformMime);
+      result = await smtpClient.sendEmail(options, transformMime, from.name, { onHandedOver });
     } catch (refreshErr) {
       if (refreshErr instanceof CalendarInvitationValidationError) return { success: false, transient: false, failure: 'calendar-response-refused', error: publicErrorMessage(refreshErr, CALENDAR_RESPONSE_REFUSED_MESSAGE) };
       logger.error(`[SMTP] Token refresh/reconnect failed for ${oauthSignInLogLabel(cfg.oauthProvider, cfg.username)}: ${oauthFailureForLog(refreshErr)}`);
@@ -726,22 +856,22 @@ export async function sendEmailFromMain(
     // OAuth auth error is recoverable once the token refreshes or the user
     // re-authenticates. (The outbox retry cap still bounds this.) Without this a
     // 5xx "invalid or expired token" classified permanent, dropping the mail.
-    if (!result.success) result = { ...result, transient: true };
+    if (!result.success && !result.maybeSent) result = { ...result, transient: true };
   }
+
+  // A late copy for the recipients the server refused before. All that follows
+  // a send was done when the others got it, and a draft or a request for a
+  // reply in that conversation has come since: it is not this message's.
+  const lateCopy = !!options.queued?.onlyTo;
+
+  // The organizer's mail server has the user's answer: only now does it count.
+  if (result.success && acctId && options.calendarInvitationResponse) recordResponseDelivered(acctId, options.calendarInvitationResponse);
 
   // Write a local Sent-folder mirror row so the UI sees the sent message
   // immediately (in thread view, lists, etc.) without waiting for the next
   // IMAP sync to pull it down from the server's Sent folder. Dedupe by
   // message_id when the real IMAP row arrives via sync.
-  if (result.success && result.messageId) {
-    const fromAddress =
-      (smtpClient as any).config?.from ||
-      (smtpClient as any).config?.username ||
-      '';
-    let fromName = '';
-    try {
-      fromName = getPipelineUserName() || '';
-    } catch {}
+  if (result.success && result.messageId && !lateCopy) {
     try {
       await writeLocalSentRow({
         messageId: result.messageId,
@@ -749,8 +879,8 @@ export async function sendEmailFromMain(
         to: options.to.join(', '),
         cc: options.cc?.join(', ') || '',
         bcc: options.bcc?.join(', ') || '',
-        fromAddress,
-        fromName,
+        fromAddress: from.address,
+        fromName: from.name ?? '',
         ...sentMirrorBody(options),
         inReplyTo: options.inReplyTo || '',
         references: options.references?.join(' ') || options.inReplyTo || '',
@@ -758,30 +888,45 @@ export async function sendEmailFromMain(
         // as they do for encrypted drafts; plaintext sends are usable locally
         // before the server's Sent copy has acquired a UID.
         attachments: options.pgp?.encrypt ? [] : options.attachments,
+        encryptedSource: options.pgp?.encrypt ? result.rawMessage ?? PGP_ENCRYPTED_PLACEHOLDER : undefined,
       }, scopedStorage);
     } catch (err) {
       logger.error('[SMTP] Local sent mirror write failed (non-fatal):', errorDiagnostic(err));
     }
 
-    await recordSuccessfulUserReply(scopedStorage, options, result.messageId, context);
+    // A forward answers nobody, though it names the message it passes on: it
+    // is not a reply to record, and an unsent reply waiting in that
+    // conversation is the user's own text, not a leftover of this send.
+    const isForward = options.kind === 'forward';
+    if (!isForward) await recordSuccessfulUserReply(scopedStorage, options, result.messageId, source);
 
     // "Remind me if nobody replies" — recorded only now that the send
     // succeeded, keyed by Message-ID so an outbox retry can't add a second.
-    await recordFollowUpForSend(scopedStorage, options, result.messageId, fromAddress);
+    await recordFollowUpForSend(scopedStorage, options, result.messageId, from.address);
 
     // Belt-and-suspenders: resolve this thread's pending reply-proposals so the
-    // pipeline never re-drafts a reply the user just sent, AND remove any
-    // lingering draft (the AI auto-draft or a manual one) now that a real reply
-    // has gone out. This is the ONE choke point every send passes through
+    // pipeline never re-drafts a reply the user just sent, AND remove the
+    // draft the AI wrote for it, now that a real reply has gone out. A draft
+    // the user wrote themselves stays (deleteDraftsForThread takes the AI's
+    // own ones only). This is the ONE choke point every send passes through
     // (interactive compose, inline reply, agent auto-send, outbox retries), so it
     // uniformly kills the stale draft the composer paths miss. Non-fatal.
     try {
-      const answeredThreadId = await markThreadRepliesAnswered(scopedStorage, options.inReplyTo);
-      if (answeredThreadId) {
-        await deleteDraftsForThread(sendingAccountId, answeredThreadId);
-      }
+      const answeredThreadId = isForward ? null : await markThreadRepliesAnswered(scopedStorage, options.inReplyTo);
+      if (answeredThreadId) removeInBackground(deleteDraftsForThread(sendingAccountId, answeredThreadId));
     } catch (err) {
       logger.warn('[SMTP] Post-send thread cleanup (proposals/drafts) failed (non-fatal):', errorDiagnostic(err));
+    }
+
+    // Not awaited: the send is done, and this waits for a connection of its own.
+    void markOriginalOnServer(scopedStorage, scopedSyncEngine, options.inReplyTo, isForward ? 'forwarded' : 'replied')
+      .catch((err) => logger.warn('[SMTP] The original was not marked as answered (non-fatal):', errorDiagnostic(err)));
+
+    // The draft this very message was saved as. Main removes it itself: an
+    // undo-held or scheduled send can go out with no window open.
+    const { id: composeId, draftMessageId } = options.composer ?? {};
+    if (composeId || draftMessageId) {
+      removeInBackground(deleteDraft({ composeId, messageId: draftMessageId, accountId: sendingAccountId ?? undefined }));
     }
 
     // Kick off a background Sent-folder sync so the real server row is
@@ -815,17 +960,20 @@ export async function sendEmailFromMain(
   // MIME is uploaded to Sent (unless the provider auto-files SMTP submissions,
   // e.g. Gmail). Provider is detected from the sending client's own host.
   const host = (smtpClient as any).config?.host || '';
-  const needsSentAppend = result.success && !!result.rawMessage && !providerAutoSavesSentCopy(host);
+  const needsSentAppend = result.success && !!result.rawMessage && !lateCopy && !providerAutoSavesSentCopy(host);
   return {
     success: result.success,
     messageId: result.messageId,
     // Stored on the Outbox row and shown there: never a server's reply (CASA 6.2.1).
     error: result.success ? result.error : outboxSendFailure(result),
     transient: result.transient,
+    // Handed over and never confirmed: nothing may send it again by itself.
+    maybeSent: result.maybeSent,
     // The kind of failure, for log lines that must not quote `error`.
     failure: result.failure,
     rawMessage: result.rawMessage,
     needsSentAppend,
+    refused: result.refused,
   };
 }
 
@@ -936,9 +1084,9 @@ export async function appendSentCopy(
   if (pool?.withConnection) {
     await pool.withConnection(run);
   } else {
-    await run((syncEngine as any).getClient());
+    await syncEngine.onSpareConnection(run); // and the watch goes back to the Inbox
   }
-  logger.info('[SMTP] Sent copy appended (UID stamped by the next Sent sync)', folderLogLabel(sentPath), messageId);
+  logger.info('[SMTP] Sent copy appended (UID stamped by the next Sent sync)', folderLogLabel(sentPath), messageIdForLog(messageId));
 }
 
 /**
@@ -969,6 +1117,13 @@ export async function writeLocalSentRow(row: {
   inReplyTo: string;
   references: string;
   attachments?: SendEmailOptions['attachments'];
+  /**
+   * The message as it went out encrypted; `bodyText` is then the placeholder.
+   * Kept as the row's raw body, like an encrypted draft's: the reader opens it
+   * from there until the server's Sent copy has a UID, and the row's OpenPGP
+   * mark is what keeps the next answer in the conversation encrypted.
+   */
+  encryptedSource?: string;
 }, targetStorage?: ReturnType<typeof getStorage>): Promise<void> {
   // Mirror into the SENDING account's DB (targetStorage), not just the active one.
   const storage = targetStorage ?? getStorage();
@@ -1026,7 +1181,10 @@ export async function writeLocalSentRow(row: {
       await cacheAttachments(existing.id);
       pokeReadModel(storage);
     }
-    logger.info('[SMTP] Sent mirror already exists for message-id', row.messageId);
+    // A header row says nothing about its body: without the mark the next
+    // reply in this conversation would start with encryption off.
+    if (row.encryptedSource !== undefined) db.prepare("UPDATE emails SET pgp_status = 'encrypted' WHERE id = ? AND pgp_status IS NULL").run(existing.id);
+    logger.info('[SMTP] Sent mirror already exists for message-id', messageIdForLog(row.messageId));
     return;
   }
 
@@ -1068,7 +1226,7 @@ export async function writeLocalSentRow(row: {
       in_reply_to, "references",
       priority,
       has_attachments, attachment_count, attachment_names, attachment_sizes,
-      importance_score, importance_source,
+      importance_score, importance_source, pgp_status,
       extraction_status, agent_status
     ) VALUES (
       @id, @messageId, @threadId, @folderId, @uid, @tags,
@@ -1087,10 +1245,11 @@ export async function writeLocalSentRow(row: {
       @inReplyTo, @refs,
       @priority,
       @hasAttachments, @attachmentCount, @attachmentNames, @attachmentSizes,
-      @importanceScore, @importanceSource,
+      @importanceScore, @importanceSource, @pgpStatus,
       'done', 'done'
     )
   `);
+  const sentRawBody = row.encryptedSource || row.bodyHtml || row.bodyText;
   const insertParams = {
     id,
     messageId: row.messageId,
@@ -1111,14 +1270,14 @@ export async function writeLocalSentRow(row: {
     date: now,
     receivedDate: now,
     cleanBody: row.bodyText,
-    rawBody: row.bodyHtml || row.bodyText,
+    rawBody: sentRawBody,
     contentType: row.bodyHtml ? 'html' : 'text',
     // Through the shared rule, like every other writer of a body. This used to
     // be '', which is the one value that makes EVERY sent copy look like the
     // same content to anything comparing hashes.
     contentHash: emailContentHash({
       cleanBody: row.bodyText,
-      rawBody: row.bodyHtml || row.bodyText,
+      rawBody: sentRawBody,
       messageId: row.messageId,
     }),
     inReplyTo: row.inReplyTo,
@@ -1130,6 +1289,7 @@ export async function writeLocalSentRow(row: {
     attachmentSizes: attachmentColumns.attachmentSizes ?? '[]',
     importanceScore: 0,
     importanceSource: 'none',
+    pgpStatus: row.encryptedSource !== undefined ? 'encrypted' : null,
   };
 
   // Header row, body row and thread key in ONE transaction: the sent mirror is
@@ -1157,6 +1317,20 @@ export async function writeLocalSentRow(row: {
     writeThreadKey(db, { id, subject: row.subject, date: now });
   })();
 
+  // Written past insertEmailBatch, which counts mail for the people in it.
+  (storage as Partial<typeof storage>).countSentCopy?.(id);
+  // Nor does the Sent sync count it: that finds the message already here.
+  await refreshCountsForFolders(storage, [sentFolder.path], 'a sent message');
+
+  // The Sent sync finds this row and sends no event, so the extensions that learn
+  // whom the user writes to hear of the message here.
+  try {
+    const sent = await storage.getEmail(id);
+    if (sent) getEventBus().emit(createEvent.emailSentCopy(sent, sentFolder.path));
+  } catch (err) {
+    logger.warn('[SMTP] Could not tell the extensions of a sent message:', errorDiagnostic(err));
+  }
+
   // Like an offline draft, this local-first Sent row has UID 0. Its own bytes
   // must be available now so both message views can open/download the files.
   await cacheAttachments(id);
@@ -1164,5 +1338,5 @@ export async function writeLocalSentRow(row: {
   // Written on the raw handle, so the projection the Sent list and its badge
   // are read from only learns about it on the drain.
   pokeReadModel(storage);
-  logger.info('[SMTP] Wrote local sent mirror row', id, 'thread', threadId);
+  logger.info('[SMTP] Wrote local sent mirror row', messageIdForLog(id), 'thread', messageIdForLog(threadId));
 }

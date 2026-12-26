@@ -3,7 +3,7 @@ import type Database from 'better-sqlite3';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import { FolderRepository } from '../../../src/repositories/folder-repository';
-import { createEmailTagsIndex, newMigratedDb, openTestDb } from '../../../src/test-support/test-db';
+import { addMailRow, createEmailTagsIndex, newMailboxDb, newMigratedDb, openTestDb } from '../../../src/test-support/test-db';
 
 
 // Covers the folder repository's persistence and counting contracts. The three
@@ -64,7 +64,8 @@ function newMinimalDb(folders: Array<[string, string]>): Database.Database {
       total_count INTEGER NOT NULL DEFAULT 0, unread_count INTEGER NOT NULL DEFAULT 0
     );
     CREATE TABLE emails (
-      id TEXT PRIMARY KEY, folder_id TEXT, thread_id TEXT, uid INTEGER, tags TEXT
+      id TEXT PRIMARY KEY, folder_id TEXT, thread_id TEXT, uid INTEGER, tags TEXT,
+      snooze_until INTEGER, snooze_original_tags TEXT
     );
   `);
   createEmailTagsIndex(db);
@@ -426,7 +427,7 @@ describe('unlinkOrDeleteFromFolder input guards', () => {
   let db: Database.Database;
   let repo: FolderRepository;
   beforeEach(() => {
-    db = newMinimalDb([['f-inbox', 'INBOX'], ['f-trash', 'Trash']]);
+    db = newMailboxDb([['f-inbox', 'INBOX'], ['f-trash', 'Trash']]);
     repo = new FolderRepository(() => db);
   });
   afterEach(() => { db.close(); });
@@ -438,7 +439,7 @@ describe('unlinkOrDeleteFromFolder input guards', () => {
     expect(await repo.unlinkOrDeleteFromFolder([], 'f-trash')).toEqual({ unlinked: 0, deleted: 0 });
     expect(await repo.unlinkOrDeleteFromFolder(['e1'], 'f-ghost')).toEqual({ unlinked: 0, deleted: 0 });
 
-    addEmail(db, 'e1', 'f-trash', 't1', '|Trash|', 5);
+    addMailRow(db, 'e1', 'f-trash', 5, '|Trash|');
     const res = await repo.unlinkOrDeleteFromFolder(['e-ghost', 'e1'], 'f-trash');
     expect(res).toEqual({ unlinked: 0, deleted: 1 });
     expect(emailRow(db, 'e1')).toBeUndefined();
@@ -448,7 +449,7 @@ describe('unlinkOrDeleteFromFolder input guards', () => {
   // are `read`/`important` has nowhere left to live and must be deleted, not
   // stranded as an invisible orphan.
   it('treats flag and category tags as non-memberships (row is deleted)', async () => {
-    addEmail(db, 'e1', 'f-trash', 't1', '|Trash|read|important|needs_response|', 5);
+    addMailRow(db, 'e1', 'f-trash', 5, '|Trash|read|important|needs_response|');
     expect(await repo.unlinkOrDeleteFromFolder(['e1'], 'f-trash')).toEqual({ unlinked: 0, deleted: 1 });
     expect(emailRow(db, 'e1')).toBeUndefined();
   });

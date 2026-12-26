@@ -1,16 +1,18 @@
 import { createHmac, randomBytes } from 'node:crypto';
 
-import { effectiveAIBaseUrl, hasTag, parseAttachmentNames, UserFacingError } from '@sarvinbox/core';
+import { effectiveAIBaseUrl, hasTag, parseAttachmentNames, UserFacingError, type UserActionType } from '@sarvinbox/core';
 import { ipcMain, type IpcMainInvokeEvent } from 'electron';
 
 import type { InboxAssistantActivity, InboxAssistantAIUsage } from '../../src/types/inbox-assistant';
 import { requireAccountStorage, resolveNamedOrActiveAccountTarget } from '../services/account-target';
-import { readRegistryAccounts, resolveAccountIdentity } from '../services/accounts-registry';
+import { readOwnAddresses, readRegistryAccounts, resolveAccountIdentity, savedImapServer } from '../services/accounts-registry';
 import { forgetAiActions, recordAiActions } from '../services/ai-action-record';
 import { readAssistantAttachment } from '../services/assistant-attachment-reader';
-import { changeAssistantReadFlags, changeAssistantStarFlags } from '../services/assistant-mail-actions';
+import { assistantCalendarEvents } from '../services/assistant-calendar-events';
+import { changeAssistantReadFlags, changeAssistantStarFlags, type AssistantReadReceipt } from '../services/assistant-mail-actions';
 import { changeAssistantMailLocation } from '../services/assistant-mail-moves';
 import { fetchAssistantMessageBody } from '../services/assistant-mailbox-download';
+import { searchAssistantServer } from '../services/assistant-server-search';
 import { changeEmailCategory } from '../services/classification-actions';
 import { readBlob, setBlob } from '../services/core-db';
 import { agentSpamVerdicts, createAgentLabel, dropAgentLabel, labelAgentEmails, revertAgentSpamVerdicts, snoozeAgentEmails } from '../services/inbox-agent-mail-actions';
@@ -21,12 +23,13 @@ import { inboxAgentFailureMessage } from '../services/inbox-assistant-failure';
 import { inboxAssistantHistory } from '../services/inbox-assistant-history';
 import { InboxAssistantService } from '../services/inbox-assistant-service';
 import { callInboxAssistantAI, callInboxAssistantChat, INBOX_ASSISTANT_SYSTEM_PROMPT } from '../services/inbox-assistant-usage';
+import { getLocalCalendarInvitationService } from '../services/local-calendar-invitations';
 import { getLocalCalendarService } from '../services/local-calendar-service';
 import { getPipelineAIConfig } from '../services/unified-pipeline-service';
-import { getMainWindow } from '../shared';
+import { getMainWindow, sendToWindow } from '../shared';
 import { logIpcFailure } from '../utils/ipc-failure';
 
-import { logUserAction } from './agent-handlers';
+import { logActionUndone, logUserAction } from './agent-handlers';
 import { restoreEmailsFromTrash } from './email-handlers';
 import { verdictDepsOf } from './spam-handlers';
 
@@ -64,24 +67,24 @@ async function namedAccountTarget(accountId: string) {
 
 type AccountStorage = Awaited<ReturnType<typeof requireAccountStorage>>;
 
-/** Record a flag change the user approved on an agent card in the learning history, as the mail view does. */
-function flagLogger(storage: AccountStorage, [onAction, offAction]: ['read', 'unread'] | ['star', 'unstar']) {
-  return async (emailId: string, on: boolean) => {
-    const email = await storage.getEmail(emailId);
-    await logUserAction(emailId, on ? onAction : offAction, {
-      source: 'agent_approved', threadId: email?.threadId, senderAddress: email?.fromAddress,
-    }, storage);
+/** Records what one change did in the learning history, and keeps each email's entry for an Undo to name. */
+function approvedLog(storage: AccountStorage) {
+  const logged: Record<string, string> = {};
+  const note = async (emailId: string, action: UserActionType, email: { threadId?: string; fromAddress?: string } | null, actionValue?: string) => {
+    const id = await logUserAction(emailId, action, { source: 'agent_approved', threadId: email?.threadId, senderAddress: email?.fromAddress, actionValue }, storage);
+    if (id) logged[emailId] = id;
   };
+  return { note, receipt: (receipt: AssistantReadReceipt): AssistantReadReceipt => (Object.keys(logged).length > 0 ? { ...receipt, logged } : receipt) };
 }
 
-function moveLogger(storage: AccountStorage) {
-  return async (emailId: string, action: 'archive' | 'trash' | 'move', destination: string) => {
-    const email = await storage.getEmail(emailId);
-    await logUserAction(emailId, action === 'trash' ? 'delete' : action, {
-      source: 'agent_approved', threadId: email?.threadId, senderAddress: email?.fromAddress,
-      actionValue: JSON.stringify({ destination }),
-    }, storage);
-  };
+/** Record a flag change the user approved on an agent card in the learning history, as the mail view does. */
+function flagLogger(storage: AccountStorage, { note }: ReturnType<typeof approvedLog>, [onAction, offAction]: ['read', 'unread'] | ['star', 'unstar']) {
+  return async (emailId: string, on: boolean) => note(emailId, on ? onAction : offAction, await storage.getEmail(emailId));
+}
+
+function moveLogger(storage: AccountStorage, { note }: ReturnType<typeof approvedLog>) {
+  return async (emailId: string, action: 'archive' | 'trash' | 'move', destination: string) =>
+    note(emailId, action === 'trash' ? 'delete' : action, await storage.getEmail(emailId), JSON.stringify({ destination }));
 }
 
 const service = new InboxAssistantService({
@@ -132,6 +135,11 @@ const service = new InboxAssistantService({
       },
     };
   },
+  searchServer: searchAssistantServer,
+  calendarEvents: range => assistantCalendarEvents({
+    snapshot: value => getLocalCalendarService().snapshot(value),
+    eventSources: () => getLocalCalendarInvitationService().eventSources(),
+  }, range),
   readAttachment: readAssistantAttachment,
   // Open cards survive a restart: one blob in the encrypted core database. A
   // read that fails throws (readBlob), so the journal is then left alone.
@@ -141,21 +149,31 @@ const service = new InboxAssistantService({
   }),
   // The agent's approved setting changes (inbox-assistant-setting-changes.ts):
   // the Filters page's records and the spam filter's own sender lists.
-  settingActions: createAgentSettingActions(namedAccountTarget),
+  settingActions: createAgentSettingActions(namedAccountTarget, readOwnAddresses),
   // The agent's approved change sets (inbox-assistant-change-sets.ts), through
   // the durable, receipt-returning mail-action paths.
   mailActions: {
-    setRead: async (accountId, emailIds, read) => {
+    setRead: async (accountId, emailIds, read, undoing) => {
       const target = await namedAccountTarget(accountId);
-      return changeAssistantReadFlags({ ...target, onChanged: flagLogger(target.storage, ['read', 'unread']) }, emailIds, read);
+      const log = approvedLog(target.storage);
+      const receipt = await changeAssistantReadFlags({ ...target, ...(undoing ? {} : { onChanged: flagLogger(target.storage, log, ['read', 'unread']) }) }, emailIds, read);
+      return log.receipt(receipt);
     },
-    setStarred: async (accountId, emailIds, starred) => {
+    setStarred: async (accountId, emailIds, starred, undoing) => {
       const target = await namedAccountTarget(accountId);
-      return changeAssistantStarFlags({ ...target, onChanged: flagLogger(target.storage, ['star', 'unstar']) }, emailIds, starred);
+      const log = approvedLog(target.storage);
+      const receipt = await changeAssistantStarFlags({ ...target, ...(undoing ? {} : { onChanged: flagLogger(target.storage, log, ['star', 'unstar']) }) }, emailIds, starred);
+      return log.receipt(receipt);
     },
-    move: async (accountId, emailIds, to) => {
+    move: async (accountId, emailIds, to, undoing) => {
       const target = await namedAccountTarget(accountId);
-      return changeAssistantMailLocation({ ...target, onChanged: moveLogger(target.storage) }, emailIds, to);
+      const log = approvedLog(target.storage);
+      const receipt = await changeAssistantMailLocation({ ...target, ...(undoing ? {} : { onChanged: moveLogger(target.storage, log) }) }, emailIds, to);
+      return log.receipt(receipt);
+    },
+    noteUndone: async (accountId, undone) => {
+      const { storage } = await namedAccountTarget(accountId);
+      for (const { emailId, actionId } of undone) await logActionUndone(emailId, actionId, storage);
     },
     restore: async (accountId, emailIds) => {
       const target = await namedAccountTarget(accountId);
@@ -163,8 +181,9 @@ const service = new InboxAssistantService({
       const { restoredIds, failedIds } = await restoreEmailsFromTrash(target.storage, target.engine, emailIds);
       return { appliedIds: restoredIds, queuedIds: [], failedIds };
     },
-    setCategory: async (accountId, emailIds, slug, on) => {
+    setCategory: async (accountId, emailIds, slug, on, undoing) => {
       const target = await namedAccountTarget(accountId);
+      const log = approvedLog(target.storage);
       const receipt = { appliedIds: [] as string[], queuedIds: [] as string[], failedIds: [] as string[] };
       for (const emailId of emailIds) {
         try {
@@ -173,16 +192,16 @@ const service = new InboxAssistantService({
           if (!before) { receipt.failedIds.push(emailId); continue; }
           // Already as asked: in no list, as the other receipts report it.
           if (hasTag(before.tags || '||', slug) === on) continue;
-          const result = await changeEmailCategory(target.storage, target.engine, emailId, slug, on);
+          const result = await changeEmailCategory(target.storage, target.engine, emailId, slug, on, savedImapServer(accountId));
           (result.syncStatus === 'queued' ? receipt.queuedIds : receipt.appliedIds).push(emailId);
-          if (slug === 'important') {
-            try { await logUserAction(emailId, on ? 'important' : 'unimportant', { source: 'agent_approved', threadId: before.threadId, senderAddress: before.fromAddress }, target.storage); } catch { /* Learning only. */ }
+          if (slug === 'important' && !undoing) {
+            try { await log.note(emailId, on ? 'important' : 'unimportant', before); } catch { /* Learning only. */ }
           }
           const after = await target.storage.getEmail(emailId);
           if (after) getMainWindow()?.webContents.send('emails:tags-updated', { emailId, tags: after.tags, accountId });
         } catch { receipt.failedIds.push(emailId); }
       }
-      return receipt;
+      return log.receipt(receipt);
     },
     setLabel: async (accountId, emailIds, name, on) => labelAgentEmails(await agentTarget(accountId), emailIds, name, on),
     createLabel: async (accountId, name) => createAgentLabel(await agentTarget(accountId), name),
@@ -190,9 +209,11 @@ const service = new InboxAssistantService({
     setSnooze: async (accountId, emailIds, until) => snoozeAgentEmails(await agentTarget(accountId), emailIds, until),
     spamVerdict: async (accountId, emailIds, verdict) => {
       const target = await agentTarget(accountId);
-      return agentSpamVerdicts(target, verdictDepsOf(target.storage, target.engine), emailIds, verdict, async email => {
-        if (verdict === 'spam') await logUserAction(email.id, 'spam', { source: 'agent_approved', threadId: email.threadId, senderAddress: email.fromAddress }, target.storage);
+      const log = approvedLog(target.storage);
+      const receipt = await agentSpamVerdicts(target, verdictDepsOf(target.storage, target.engine), emailIds, verdict, async email => {
+        if (verdict === 'spam') await log.note(email.id, 'spam', email);
       });
+      return log.receipt(receipt);
     },
     revertSpamVerdict: async (accountId, rows) => {
       const target = await agentTarget(accountId);
@@ -211,7 +232,9 @@ const service = new InboxAssistantService({
 /** The named account as an agent mail target: checked before every write, and the mail list told of each change. */
 async function agentTarget(accountId: string) {
   const target = await namedAccountTarget(accountId);
-  return { ...target, onWritten: (emailId: string, tags: string) => getMainWindow()?.webContents.send('emails:tags-updated', { emailId, tags, accountId }) };
+  return { ...target,
+    onWritten: (emailId: string, tags: string) => { sendToWindow('emails:tags-updated', { emailId, tags, accountId }); },
+    onLabelsChanged: () => { sendToWindow('labels:changed', { accountId }); } };
 }
 
 export function registerInboxAssistantHandlers(): void {

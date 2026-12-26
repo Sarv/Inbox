@@ -358,3 +358,54 @@ describe('sendToWindow', () => {
     expect(win.sent).toEqual([]);
   });
 });
+
+describe('page caches', () => {
+  const sized = (tag: string, refuse = false) => {
+    const storage = { tag, kb: null as number | null, adoptAccountId: () => {}, setCacheSize: (kb: number) => {
+      if (refuse) throw new Error('closed');
+      storage.kb = kb;
+    } };
+    return { storage, syncEngine: null, smtpClient: null } as any;
+  };
+
+  // Breaks: a new install reads the mailbox on screen through a quarter of the
+  // cache it was meant to have, or every account visited keeps a large one.
+  it('give the active account the large one and take it from the account it replaces', () => {
+    const [a, b, c] = [sized('a'), sized('b'), sized('c')];
+    shared.registerAccountRuntime('acct-a', a);
+    shared.registerAccountRuntime('acct-b', b);
+    expect([a.storage.kb, b.storage.kb]).toEqual([8_192, 8_192]);
+    shared.setCurrentAccount('acct-a');
+    expect([a.storage.kb, b.storage.kb]).toEqual([32_768, 8_192]);
+    shared.setCurrentAccount('acct-b');
+    expect([a.storage.kb, b.storage.kb]).toEqual([8_192, 32_768]);
+    // The switch failed and main puts the previous account back.
+    shared.setCurrentAccount('acct-a');
+    expect([a.storage.kb, b.storage.kb]).toEqual([32_768, 8_192]);
+    // The active mailbox was closed and opened again (compaction).
+    shared.registerAccountRuntime('acct-a', c);
+    expect(c.storage.kb).toBe(32_768);
+  });
+
+  // Breaks: the legacy mailbox opened at start keeps the large cache although
+  // another account is on screen.
+  it('follow the account, not the mailbox that was opened first', () => {
+    const legacy = sized('legacy');
+    shared.setStorage(legacy.storage);
+    shared.claimDefaultRuntime('acct-primary');
+    expect(legacy.storage.kb).toBe(8_192);
+    shared.setCurrentAccount('acct-primary');
+    expect(legacy.storage.kb).toBe(32_768);
+    shared.setCurrentAccount(null);
+    expect(legacy.storage.kb).toBe(8_192);
+  });
+
+  // Breaks: a database that cannot be resized makes switching accounts fail.
+  it('never stop a switch', () => {
+    const [a, b] = [sized('a', true), sized('b')];
+    shared.registerAccountRuntime('acct-a', a);
+    shared.registerAccountRuntime('acct-b', b);
+    expect(shared.setCurrentAccount('acct-b').storage).toBe(b.storage);
+    expect(b.storage.kb).toBe(32_768);
+  });
+});

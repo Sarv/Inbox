@@ -2,7 +2,6 @@ import { BLOCKLISTS } from '@sarv-in/mailguard/reputation';
 import type { SMTPConfig } from '@sarvinbox/core';
 import { readBlocklistPrefs, type BlocklistPrefs } from '@sarvinbox/core/blocklist-prefs';
 import { transportOptInsOf, type TransportOptIns } from '@sarvinbox/core/connection-security';
-import { conversationFoldersOf, isDraftRow } from '@sarvinbox/core/conversation-membership';
 import { errorDiagnostic } from '@sarvinbox/core/error-diagnostic';
 import { accountLogLabel } from '@sarvinbox/core/log-labels';
 import { createLogger } from '@sarvinbox/core/logger';
@@ -18,10 +17,12 @@ import { isAIAssistEnabled } from '../services/agent-settings';
 import { reportAIHealthy, reportAIUnhealthy, getDefaultProvider, syncAIProviderToMain } from '../services/ai-service';
 import { warnIfNotStored } from '../utils/durable-mirror';
 
-import { normalizeIdentities } from './identities';
+import { aliasesOf, normalizeIdentities } from './identities';
+import { LABEL_VIEW_PREFIX } from './list-rows';
 import type { SecurityRefusalCode, StoredAccount , ViewMode } from './types';
 
 const accountsLogger = createLogger('accounts-store');
+const viewSettingsLogger = createLogger('view-settings');
 
 // Static import — `require()` is undefined in the Vite/ESM renderer, so the
 // previous lazy require threw (and was swallowed) on every categorization
@@ -112,6 +113,15 @@ type SectionRowLike = {
   flags?: string[];
   subject?: string | null;
   cleanBody?: string | null;
+  hasAttachments?: boolean;
+  snoozeUntil?: number | null;
+  aiActions?: unknown[];
+  threadMessageCount?: number;
+  threadFirstSender?: string;
+  threadLastSender?: string;
+  threadIsStarred?: boolean;
+  threadIsImportant?: boolean;
+  threadHasDraft?: boolean;
 };
 type SectionSnapshot = {
   emails?: SectionRowLike[];
@@ -123,8 +133,9 @@ type SectionSnapshot = {
 /**
  * A row's visual signature. Includes EVERY field a change to which alters how the
  * row renders: read state (`flags`), star/category/importance/folder (`tags`),
- * the downloaded-body preview (`cleanBody` snippet), plus id/date/subject and the
- * `updatedAt` version bump. Deliberately conservative — extra fields only make
+ * the downloaded-body preview (`cleanBody` snippet), what the row says about its
+ * whole conversation (a reply in another folder changes "(3)" without touching
+ * the row), plus id/date/subject and the `updatedAt` version bump. Deliberately conservative — extra fields only make
  * two snapshots LESS likely to compare equal, so the no-op skip can only ever
  * FAIL to skip, never skip a render the user needed to see.
  */
@@ -136,6 +147,15 @@ const sectionRowSignature = (row: SectionRowLike): unknown[] => [
   (row.flags || []).join(','),
   row.subject ?? '',
   row.cleanBody ?? '',
+  row.hasAttachments ?? false,
+  row.snoozeUntil ?? 0,
+  row.aiActions?.length ?? 0,
+  row.threadMessageCount ?? 0,
+  row.threadFirstSender ?? '',
+  row.threadLastSender ?? '',
+  row.threadIsStarred ?? null,
+  row.threadIsImportant ?? null,
+  row.threadHasDraft ?? null,
 ];
 
 /** A stable signature over all sections' visible rows + header counts.
@@ -167,10 +187,9 @@ export const sectionDataUnchanged = (
   next: Record<string, SectionSnapshot>,
 ): boolean => sectionDataSignature(prev) === sectionDataSignature(next);
 
-// "All Email" (virtual-all) and "All Inboxes" (virtual-unified) are deliberate
-// exceptions to the user's emailsPerPage setting: they're the firehose views, so
-// they always page 100 at a time (fixed full-page pagination). Every other flat
-// view honors the user's setting.
+// "All Email" (virtual-all) is a deliberate exception to the user's emailsPerPage
+// setting: it's the firehose view, so it always pages 100 at a time (fixed
+// full-page pagination). Every other flat view honors the user's setting.
 /**
  * Is `folderPath` the folder the user is currently looking at?
  *
@@ -307,15 +326,16 @@ export const shouldAdoptSyncFolders = (
 // disagree with the rows on screen (the reported "1–100 of 1,718" on a 25-row
 // page, where a background merge had fetched 100).
 
-/** Cross-folder / cross-account firehose views ("All Email", "All Inboxes"). */
+/** The cross-folder firehose view ("All Email"). "All Inboxes" is an inbox: it pages like one. */
 export const ALL_MAIL_PAGE_SIZE = 100;
-const FIXED_PAGE_VIEWS = new Set(['virtual-all', 'virtual-unified']);
+const FIXED_PAGE_VIEWS = new Set(['virtual-all']);
 
 /** Account-specific mailboxes you scan in bulk rather than read. */
 export const STANDARD_FOLDER_PAGE_SIZE = 50;
 const BULK_SCAN_FOLDER_TYPES = new Set<StandardFolderType>([
   'sent', 'drafts', 'trash', 'spam', 'archive',
 ]);
+
 /**
  * Snoozed has no `selectedVirtualFolder` of its own — the store flags it with
  * `viewingSnoozed` — but it is the same kind of list as Starred, and the count
@@ -344,8 +364,8 @@ const STANDARD_PAGE_VIRTUAL_VIEWS = new Set([
  *
  * Deliberately NOT the same set as either page-size tier, because the two
  * questions are independent: "All Email" pages by conversation but at 100,
- * while "All Inboxes" (virtual-unified) shares that 100 and merges pages of
- * account-scoped conversations.
+ * while "All Inboxes" (virtual-unified) merges pages of account-scoped
+ * conversations at the size of an inbox.
  */
 export const THREAD_PAGED_VIRTUAL_VIEWS = new Set([
   'virtual-starred', 'virtual-important', 'virtual-all', 'virtual-unified', SNOOZED_VIRTUAL_FOLDER,
@@ -360,9 +380,12 @@ export const THREAD_PAGED_VIRTUAL_VIEWS = new Set([
  * labels a fixed thread window, and a background merge caps the page at N
  * threads. Mixing units is what made Starred read "1–50 of 52" over 15 rows.
  */
-export const isThreadPagedView = (view: Pick<PagedView, 'section' | 'virtualFolder' | 'snoozed' | 'aiCategory'> = {}): boolean => {
+export const isThreadPagedView = (view: PagedView = {}): boolean => {
   const virtualFolder = pagedVirtualFolder(view);
-  return !!view.section || !!view.aiCategory || (!!virtualFolder && THREAD_PAGED_VIRTUAL_VIEWS.has(virtualFolder));
+  if (view.section || view.aiCategory) return true;
+  return virtualFolder
+    ? THREAD_PAGED_VIRTUAL_VIEWS.has(virtualFolder) || virtualFolder.startsWith(LABEL_VIEW_PREFIX)
+    : !!view.folder;
 };
 
 /** The view a page size is being resolved for. Every field optional so a caller
@@ -382,11 +405,11 @@ export interface PagedView {
 
 /**
  * The page size for a view, in tiers:
- *   100 — "All Email" / "All Inboxes": one page spans every folder or account.
+ *   100 — "All Email": one page spans every folder.
  *    50 — a section's full-page view, and the account's own bulk-scan mailboxes:
  *         Sent, Drafts, Trash, Spam, Archive, Starred, Important and Snoozed.
- *    25 — everything else, from the user's `emailsPerPage` setting: INBOX, the
- *         folders they made, AI categories and search.
+ *    25 — everything else, from the user's `emailsPerPage` setting: INBOX, All
+ *         Inboxes, the folders they made, AI categories and search.
  * Single source of truth: a mismatch between any two readers of this is exactly
  * what makes the count jump between the first render and the next page.
  */
@@ -452,57 +475,15 @@ export const resolveFolderTotal = async (
  *  in the category, from the SAME query the chip uses but in `'total'` mode, so it
  *  equals the number of rows getEmailsByDynamicCategory pages over. (The CHIP badge
  *  uses the default `'unread'` mode — a DIFFERENT number, by design: chip = unread,
- *  pager = total.) Shared by loadAICategoryEmails and the goToEmailPage AI branch.
+ *  pager = total.) All Inboxes counts with every page it reads (readCategoryPage).
  *  Returns 0 on any failure. */
-export const fetchAICategoryTotal = async (params: {
+export const fetchAICategoryTotal = async ({ category, selectedFolderId }: {
   category: string;
   selectedFolderId: string | null;
-  selectedVirtualFolder: string | null;
-  unifiedAccountIds: string[];
 }): Promise<number> => {
-  const { category, selectedFolderId, selectedVirtualFolder, unifiedAccountIds } = params;
   try {
-    let counts: Record<string, number> | undefined;
-    if (selectedVirtualFolder === 'virtual-unified') {
-      const r = await window.electronAPI.accounts.unifiedCategoryCounts(unifiedAccountIds, 'total');
-      if (r?.success && r.data) counts = r.data as Record<string, number>;
-    } else {
-      const r = await window.electronAPI.ai.getCategoryCounts(selectedFolderId ?? undefined, 'total');
-      if (r?.success && r.data) counts = r.data as Record<string, number>;
-    }
-    return counts?.[category] ?? 0;
-  } catch {
-    return 0;
-  }
-};
-
-/** Which count from `emails:getVirtualFolderCounts` heads which virtual list. */
-const VIRTUAL_FOLDER_COUNT_KEYS: Record<string, 'all' | 'starred' | 'important' | 'snoozed'> = {
-  'virtual-all': 'all',
-  'virtual-starred': 'starred',
-  'virtual-important': 'important',
-  'virtual-snoozed': 'snoozed',
-};
-
-/**
- * The "of N" denominator for a static virtual folder (All Email / Starred /
- * Important / Snoozed).
- *
- * One COUNT(*) round trip per view, invariant while paging — callers fetch it on
- * page 0 and reuse it, the same way the section and AI-category views do. Every
- * listing shows "X-Y of N"; a view with no countable source would otherwise page
- * with a bare "1-100" and no idea how much mail is behind it.
- *
- * Returns 0 on any failure, which the Paginator reads as "total unknown" and
- * falls back to hasMore-gated paging rather than showing a wrong number.
- */
-export const fetchVirtualFolderTotal = async (virtualFolder: string): Promise<number> => {
-  const key = VIRTUAL_FOLDER_COUNT_KEYS[virtualFolder];
-  if (!key) return 0;
-  try {
-    // Ask for THIS view's count only — each one is a full tag scan.
-    const res = await window.electronAPI.emails.getVirtualFolderCounts([key]);
-    return res?.success && res.data ? (res.data[key] ?? 0) : 0;
+    const r = await window.electronAPI.ai.getCategoryCounts(selectedFolderId ?? undefined, 'total');
+    return (r?.success && r.data ? r.data as Record<string, number> : {})[category] ?? 0;
   } catch {
     return 0;
   }
@@ -1047,6 +1028,7 @@ const withoutSecrets = (a: StoredAccount): StoredAccount => ({
   ...a,
   imapConfig: stripSecrets(a.imapConfig),
   smtpConfig: stripSecrets(a.smtpConfig as any),
+  ...(a.smtpDraft ? { smtpDraft: stripSecrets(a.smtpDraft) } : {}),
 });
 
 /**
@@ -1084,7 +1066,17 @@ const keepingUnvaultedSecrets = (rows: StoredAccount[]): StoredAccount[] => {
   });
 };
 
-export const saveAccounts = (accounts: StoredAccount[]) => {
+/** Told the ids main left out of the list it was sent: it has never seen them sign in (see accounts-to-add.ts). */
+let onRefusedAccounts: ((accountIds: string[]) => void) | null = null;
+export const listenForRefusedAccounts = (listener: ((accountIds: string[]) => void) | null): void => { onRefusedAccounts = listener; };
+
+/**
+ * Persist the account list, and mirror it to main. `aliasesEditedFor` is the
+ * account whose send-as addresses the user just edited: only for that one does
+ * "no aliases" mean "none any more". Any other row without them is sent without
+ * a list, because the window may only have lost its copy, and main keeps its own.
+ */
+export const saveAccounts = (accounts: StoredAccount[], aliasesEditedFor?: string) => {
   try {
     // Persist only non-secret metadata — each account's IMAP/SMTP secrets are
     // kept in the encrypted vault (keyed by account id), never in localStorage.
@@ -1097,8 +1089,14 @@ export const saveAccounts = (accounts: StoredAccount[]) => {
     // Never an account being removed (see notMirrored).
     // Main answers `success: false` for a write that failed, or for an account
     // it never saw sign in (see warnIfNotStored): logged, and sent again next time.
-    const mirror = notMirrored.size ? safe.filter((a) => !notMirrored.has(a.id)) : safe;
-    try { warnIfNotStored('The account list', (window as any)?.electronAPI?.accounts?.save?.(mirror)); } catch { /* ignore */ }
+    const mirror = safe
+      .filter((a) => !notMirrored.has(a.id))
+      .map((a) => (a.id === aliasesEditedFor || aliasesOf(a.email, a.identities).length ? a : { ...a, identities: undefined }));
+    try {
+      const answer = (window as any)?.electronAPI?.accounts?.save?.(mirror);
+      warnIfNotStored('The account list', answer);
+      void Promise.resolve(answer).then((saved) => { if (saved?.refused?.length) onRefusedAccounts?.(saved.refused); }, () => { /* logged above */ });
+    } catch { /* ignore */ }
   } catch { /* ignore */ }
 };
 
@@ -1507,7 +1505,7 @@ export const loadSavedViewMode = (): ViewMode => {
       return saved as ViewMode;
     }
   } catch (error) {
-    console.error('[Store] Failed to load saved view mode:', error);
+    viewSettingsLogger.error('Failed to load saved view mode:', errorDiagnostic(error));
   }
   return 'no-split'; // Default view mode
 };
@@ -1517,7 +1515,7 @@ export const saveViewMode = (mode: ViewMode) => {
   try {
     localStorage.setItem('sarvinbox-view-mode', mode);
   } catch (error) {
-    console.error('[Store] Failed to save view mode:', error);
+    viewSettingsLogger.error('Failed to save view mode:', errorDiagnostic(error));
   }
 };
 
@@ -1541,7 +1539,7 @@ export const loadInboxSettings = (): { inboxType: InboxType; showImportanceMarke
       return { inboxType, showImportanceMarkers, inboxSections };
     }
   } catch (e) {
-    console.error('[Store] Failed to load inbox settings:', e);
+    viewSettingsLogger.error('Failed to load inbox settings:', errorDiagnostic(e));
   }
   return defaults;
 };
@@ -1632,8 +1630,9 @@ export function setupAICategorizationListeners(useEmailStore: { setState: (state
     useEmailStore.setState({
       aiProcessing: false,
       aiProcessingProgress: null,
-      // A run that ended leaves no earlier start's sentence on the dashboard.
-      aiProcessingError: null,
+      // Why mail the run took stayed unsorted (main's fixed sentence), else nothing:
+      // no earlier start's sentence stays on the dashboard.
+      aiProcessingError: data?.problem ?? null,
       aiCategoryCountsLastUpdate: Date.now(),
     });
     // A run that categorized emails without a terminal failure proves the
@@ -1647,8 +1646,9 @@ export function setupAICategorizationListeners(useEmailStore: { setState: (state
     useEmailStore.setState({
       aiProcessing: false,
       aiProcessingProgress: null,
-      // The run's failure goes to the AI banner (terminal) or is retried by
-      // main (transient); an earlier start's sentence must not stay behind.
+      // The run's failure goes to the AI banner (terminal) or, retried by main
+      // (transient), comes with the complete event that follows; an earlier
+      // start's sentence must not stay behind.
       aiProcessingError: null,
     });
     // Terminal failure (bad key / no credits / 4xx): surface the "AI inactive"
@@ -1668,6 +1668,8 @@ export function setupAICategorizationListeners(useEmailStore: { setState: (state
   let liveCountTimer: ReturnType<typeof setTimeout> | null = null;
   window.electronAPI.agent?.onEmailProcessed?.((data) => {
     if (!data?.emailId) return;
+    // The provider answered in main, so a banner from this window's own failed request is out of date.
+    if (data.aiAnswered) reportAIHealthy();
     // 1. Update the specific row's badge in place (no remount/refetch).
     applyEmailCategories(data.emailId, data.categories || []);
     // 2. Debounced: bump category counts, and if a category tab is the active
@@ -1722,22 +1724,20 @@ export function setupAICategorizationListeners(useEmailStore: { setState: (state
   // waiting on the IMAP append or the next sync.
   window.electronAPI.drafts?.onSaved?.(() => refreshDraftsViews(useEmailStore.getState()));
 
-  // Main removed the thread's draft(s) after a reply was sent (the AI auto-draft
-  // or a manual one) — drop them from every open view so the stale draft doesn't
-  // linger in the Drafts list / thread until a refresh.
-  window.electronAPI.drafts?.onRemoved?.(({ threadId, messageIds }) => {
+  // Main deleted these drafts (an older version that was saved again, the AI's own
+  // draft after a reply was sent) — drop them from every open view so the stale
+  // draft doesn't linger in the Drafts list / thread until a refresh. Exactly
+  // these: any other draft of the conversation is still there.
+  window.electronAPI.drafts?.onRemoved?.(({ messageIds }) => {
     const s = useEmailStore.getState();
     const ids = new Set(messageIds || []);
-    // The ONE draft predicate (core `isDraftRow`) — a sent copy with a stale
-    // `|draft|` tag is the reader's reply and stays in the thread.
-    const folders = conversationFoldersOf(s.folders);
     const rowIds = new Set<string>();
     for (const e of [...s.emails, ...s.threadEmails, ...s.searchResults] as any[]) {
       if (e?.messageId && ids.has(e.messageId)) rowIds.add(e.id);
-      else if (threadId && e?.threadId === threadId && isDraftRow(e?.tags, folders)) rowIds.add(e.id);
     }
     rowIds.forEach((id) => s.removeDraftFromViews?.(id));
-    s.loadFolders?.();
+    // Read the list again too: a row counted the older version as one more message.
+    refreshDraftsViews(s);
   });
 
   // Mirror main-process categorization logs into the renderer console, in a
@@ -1759,111 +1759,4 @@ export function setupAICategorizationListeners(useEmailStore: { setState: (state
       else console.log(prefix, message);
     });
   }
-}
-
-// ── Page-window merge ──────────────────────────────────────────────────────
-// A background refresh (sync completion, IDLE flush) re-reads the list the user
-// is looking at and folds it into the rows already on screen, so new mail
-// appears without the list flashing empty. It must re-read THE SAME WINDOW the
-// view is paged to and leave the window the same size: fetching a fixed 100 at
-// offset 0 both grew a 25-row page to 100 (the reported "1-100 of 1,718" label
-// on a 25-row page) and refreshed page 1's rows while the user was on page 4.
-
-/** The fields a background refresh can legitimately change on a row on screen. */
-const REFRESHABLE_FIELDS = ['tags', 'date', 'subject', 'threadIsStarred', 'threadIsImportant'] as const;
-
-/** Minimal row shape the merge needs; every list row has these. */
-export interface PageWindowRow {
-  id: string;
-  date?: number | string | null;
-}
-
-export interface PageWindowMerge<T> {
-  /** The page's rows after the merge — always at most one page. */
-  emails: T[];
-  added: number;
-  updated: number;
-  removed: number;
-  /** False when the refresh found nothing to do, so the caller can skip `set`
-   *  (a new array identity re-renders every row and rebuilds every thread). */
-  changed: boolean;
-}
-
-const rowWasRefreshed = <T extends PageWindowRow>(existing: T, incoming: T): boolean =>
-  REFRESHABLE_FIELDS.some(
-    (field) => (existing as Record<string, unknown>)[field] !== (incoming as Record<string, unknown>)[field],
-  );
-
-const newestFirst = <T extends PageWindowRow>(a: T, b: T): number =>
-  (Number(b.date) || 0) - (Number(a.date) || 0);
-
-/**
- * Cap a sorted window to `pageSize` ROWS, where a row is either one message
- * (no `rowKeyOf`) or one conversation. In conversation mode every message of an
- * accepted thread is kept wherever it sorts, so a thread is never half-shown.
- */
-const capToPageWindow = <T,>(rows: T[], pageSize: number, rowKeyOf?: (row: T) => string): T[] => {
-  const limit = Math.max(pageSize, 0);
-  if (!rowKeyOf) return rows.slice(0, limit);
-  const accepted = new Set<string>();
-  return rows.filter((row) => {
-    const key = rowKeyOf(row);
-    if (accepted.has(key)) return true;
-    if (accepted.size >= limit) return false;
-    accepted.add(key);
-    return true;
-  });
-};
-
-/**
- * Fold a freshly-fetched page window into the rows currently on screen.
- *
- * `fresh` must come from the SAME query the view is paged to (same limit, same
- * offset), because it is authoritative for that window: a row on screen that
- * `fresh` no longer carries was deleted server-side (the realtime 'deleted'
- * event can miss deletes that happened while disconnected), and the result is
- * capped back to `pageSize` so new arrivals push the oldest row onto the next
- * page instead of stretching the one being read.
- *
- * `skipIds` holds rows inside the delete-undo window: still in the DB, so they
- * would otherwise come back as "new" and reappear as ghosts until a folder switch.
- *
- * `rowKeyOf` makes the cap count CONVERSATIONS instead of messages — pass it for
- * any view {@link isThreadPagedView} is true of, or the merge silently truncates
- * a thread-grained page mid-conversation.
- */
-export function mergePageWindow<T extends PageWindowRow>(
-  current: T[],
-  fresh: T[],
-  pageSize: number,
-  skipIds: ReadonlySet<string> = new Set(),
-  rowKeyOf?: (row: T) => string,
-): PageWindowMerge<T> {
-  const freshById = new Map(fresh.map((row) => [row.id, row]));
-  const onScreenIds = new Set(current.map((row) => row.id));
-
-  let updated = 0;
-  const kept = current.reduce<T[]>((rows, row) => {
-    const incoming = freshById.get(row.id);
-    if (!incoming) return rows; // gone from the window — dropped, counted below
-    if (rowWasRefreshed(row, incoming)) {
-      updated++;
-      return [...rows, incoming];
-    }
-    return [...rows, row];
-  }, []);
-  const removed = current.length - kept.length;
-
-  const added = fresh.filter((row) => !onScreenIds.has(row.id) && !skipIds.has(row.id));
-  const pageRows = capToPageWindow([...added, ...kept].sort(newestFirst), pageSize, rowKeyOf);
-
-  return {
-    emails: pageRows,
-    added: added.length,
-    updated,
-    removed,
-    // An over-long page shrinking back to its window is a change worth applying
-    // even when nothing arrived, changed or vanished.
-    changed: added.length > 0 || updated > 0 || removed > 0 || pageRows.length !== current.length,
-  };
 }

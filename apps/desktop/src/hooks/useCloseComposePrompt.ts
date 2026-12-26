@@ -28,6 +28,8 @@ export function closeOutcomeOf(choice: ConfirmChoice): CloseOutcome {
 interface CloseComposePromptOptions {
   /** From useDraftAutosave — what closing this editor should do. */
   closeAction: () => CloseAction;
+  /** From useDraftAutosave — the user answered "Save draft". */
+  saveChosen: () => void;
   /** Close and keep the work: the autosave's unmount save writes the draft. */
   onSave: () => void;
   /** Close and throw the work away (markDiscarded + discardDraft + close). */
@@ -43,11 +45,11 @@ interface CloseComposePromptOptions {
  * `isAsking()` lets the composer's own keyboard shortcuts stand down while the
  * question is on screen (the dialog owns Escape / Enter then).
  */
-export function useCloseComposePrompt({ closeAction, onSave, onDiscard }: CloseComposePromptOptions) {
+export function useCloseComposePrompt({ closeAction, saveChosen, onSave, onDiscard }: CloseComposePromptOptions) {
   const { choose, confirmDialog } = useConfirm();
   const askingRef = useRef(false);
-  const latest = useRef({ closeAction, onSave, onDiscard });
-  latest.current = { closeAction, onSave, onDiscard };
+  const latest = useRef({ closeAction, saveChosen, onSave, onDiscard });
+  latest.current = { closeAction, saveChosen, onSave, onDiscard };
 
   const requestClose = useCallback(async () => {
     if (askingRef.current) return;
@@ -58,7 +60,10 @@ export function useCloseComposePrompt({ closeAction, onSave, onDiscard }: CloseC
     askingRef.current = true;
     try {
       const outcome = closeOutcomeOf(await choose(CLOSE_COMPOSE_PROMPT));
-      if (outcome === 'save') latest.current.onSave();
+      if (outcome === 'save') {
+        latest.current.saveChosen();
+        latest.current.onSave();
+      }
       else if (outcome === 'discard') latest.current.onDiscard();
     } finally {
       askingRef.current = false;

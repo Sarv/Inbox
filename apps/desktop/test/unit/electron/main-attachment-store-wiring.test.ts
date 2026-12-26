@@ -25,6 +25,8 @@ describe('main.ts attachment-store startup wiring', () => {
   // read that swallows errors, or runs outside the try that aborts on an
   // unreadable registry — the failure that once deleted both live mailbox DBs.
   // Also breaks if it turns the one-hour stale guard off at startup.
+  // `keepFolders`: the accounts a restored list may have lost keep theirs, read
+  // inside the same guard, so a failed read deletes nothing.
   it('sweeps orphaned attachment folders with the DB sweep\'s keep-set, inside its guard', () => {
     const start = code.indexOf('const keepAccountIds = readRegistryAccounts().map((a) => a.id);');
     const end = code.indexOf('Orphaned DB cleanup SKIPPED');
@@ -32,7 +34,7 @@ describe('main.ts attachment-store startup wiring', () => {
     expect(end).toBeGreaterThan(start);
     const guarded = code.slice(start, end);
 
-    expect(guarded).toContain('cleanupOrphanedAttachmentStores(keepAccountIds)');
+    expect(guarded).toContain('cleanupOrphanedAttachmentStores(keepAccountIds, { keepFolders: keptAttachmentFolders() })');
     expect(code.match(/cleanupOrphanedAttachmentStores\(/g)).toHaveLength(1);
   });
 

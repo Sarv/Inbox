@@ -3,6 +3,8 @@
 import { EventEmitter } from 'events';
 
 import type { IIMAPClient, IMAPConfig } from '../types/imap';
+import { sameConnectionSettings } from '../utils/connection-security';
+import { errorDiagnostic, failureCause } from '../utils/error-diagnostic';
 import { logger } from '../utils/logger';
 import { detectProvider, type EmailProvider } from '../utils/provider';
 import { withTimeout } from '../utils/timeout';
@@ -35,6 +37,9 @@ export interface ConnectionEvents {
   // from 'error' so a listener can react without the EventEmitter
   // default-throw behavior on 'error' with no listener.
   'max-attempts-reached': () => void;
+  // The ladder waits out the shared back-off (connectGate) before its next
+  // attempt: not connected, and it is not giving up.
+  'reconnect-paused': () => void;
   // Fired when Gmail / server rejects with "too many simultaneous
   // connections". Upstream (sync-engine) tears down the pool.
   'quota-exceeded': () => void;
@@ -111,6 +116,9 @@ export class ConnectionManager extends EventEmitter {
   private _client: IIMAPClient;
   private _config: ConnectionManagerConfig;
   private _imapConfig: IMAPConfig | null = null;
+  // The settings of the last connection that stood. A connect with changed
+  // settings that fails goes back to them (see goBackToWorkingConfig).
+  private _workingConfig: IMAPConfig | null = null;
   private _state: ManagerConnectionState = 'disconnected';
   private _provider: EmailProvider = 'generic';
   private _reconnectAttempts = 0;
@@ -160,6 +168,14 @@ export class ConnectionManager extends EventEmitter {
   // minutes, so the generic 60s cooldown just re-saturates the cap.
   private readonly _quotaCooldownPeriod = 5 * 60 * 1000; // 5 minutes
   private _quotaCooldownActive = false;
+  // Starts the ladder again after it gave up (see scheduleLadderRestart), and how
+  // often it has: each further pause doubles, up to _maxRestartDelay.
+  private _restartTimer: NodeJS.Timeout | null = null;
+  private _restarts = 0;
+  private readonly _maxRestartDelay = 15 * 60 * 1000; // 15 minutes
+  // When that pause ends (epoch ms). Kept while a connect somebody asked for
+  // takes the ladder's place, so a failed one can go on with the pause.
+  private _restUntil = 0;
   // Set when the server rejected the credentials. While true, the manager
   // refuses to auto-reconnect (no point hammering an invalid password) —
   // cleared only by an explicit connect() with (presumably new) credentials.
@@ -353,7 +369,7 @@ export class ConnectionManager extends EventEmitter {
 
     clientAsEmitter.on('error', (err: Error) => {
       if (!this._isShuttingDown) {
-        logger.error('Connection error:', err);
+        logger.error('Connection error:', errorDiagnostic(err));
         this.emit('error', err);
         // Trigger reconnection for connection-related errors
         // ('end' may not always fire after socket errors like EHOSTUNREACH)
@@ -389,6 +405,15 @@ export class ConnectionManager extends EventEmitter {
     // A pending reconnect ladder would later spin up a second client
     // that clobbers this fresh connection — cancel it first.
     this.stopReconnect();
+
+    // What a failure with changed settings goes back to: a refusal below is a
+    // refusal of the NEW settings, and says nothing about the ones that worked.
+    const heldRefusal = {
+      authFailed: this._authFailed,
+      authFailedAt: this._authFailedAt,
+      securityFailed: this._securityFailed,
+      securityFailedAt: this._securityFailedAt,
+    };
 
     this._imapConfig = config;
     this._provider = detectProvider(config.host);
@@ -438,6 +463,13 @@ export class ConnectionManager extends EventEmitter {
         this.closeRefusedClient();
         throw this._securityError!;
       }
+      // The server let it in, so it has a free slot: an earlier "too many
+      // connections" no longer holds anything back.
+      this._maxAttemptsReachedAt = null;
+      this._quotaCooldownActive = false;
+      this._workingConfig = config;
+      this._restarts = 0;
+      this._restUntil = 0;
       this.transition('connected');
       this.emit('connected');
       this.startHealthCheck();
@@ -453,9 +485,43 @@ export class ConnectionManager extends EventEmitter {
       } else if (this.isSecurityRefusalError(error)) {
         this.latchSecurityFailure(error as Error);
       }
+      this.goBackToWorkingConfig(config, heldRefusal);
       this.emit('error', error as Error);
       throw error;
     }
+  }
+
+  /**
+   * Whether `config` signs in the way the last connection that stood did:
+   * settings and password. Null while none has stood. Told before a change the
+   * user makes replaces a connection that works (main tries it out first).
+   */
+  hasWorkedWith(config: IMAPConfig): boolean | null {
+    const working = this._workingConfig;
+    if (!working) return null;
+    return sameConnectionSettings(working, config) && (working.password ?? '') === (config.password ?? '');
+  }
+
+  /**
+   * A connect with changed settings failed: hold the ones that worked again,
+   * with whatever refusal they had earned. The rejected ones used to stay, so
+   * every later reconnect dialled a port or a security setting the user had
+   * already been told is wrong, while the account's own settings still worked.
+   * Nothing to do for settings that did not change, or that nothing preceded.
+   */
+  private goBackToWorkingConfig(
+    failed: IMAPConfig,
+    held: { authFailed: boolean; authFailedAt: number | null; securityFailed: boolean; securityFailedAt: number | null },
+  ): void {
+    const working = this._workingConfig;
+    if (!working || this.hasWorkedWith(failed)) return;
+    this._imapConfig = working;
+    this._provider = detectProvider(working.host);
+    this._authFailed = held.authFailed;
+    this._authFailedAt = held.authFailedAt;
+    this._securityFailed = held.securityFailed;
+    this._securityFailedAt = held.securityFailedAt;
+    logger.info('Connect with changed settings failed — keeping the settings that worked');
   }
 
   /** True when the server rejected the saved credentials (needs re-auth). */
@@ -518,6 +584,8 @@ export class ConnectionManager extends EventEmitter {
     this._isShuttingDown = true;
     this.stopHealthCheck();
     this.stopReconnect();
+    this._restarts = 0;
+    this._restUntil = 0;
 
     if (this._state === 'disconnected') {
       return;
@@ -531,7 +599,7 @@ export class ConnectionManager extends EventEmitter {
       await this._client.disconnect();
     } catch (error) {
       // Ignore disconnect errors during shutdown
-      logger.debug('Disconnect error (ignored):', error);
+      logger.debug('Disconnect error (ignored):', errorDiagnostic(error));
     }
 
     this._imapConfig = null;
@@ -633,6 +701,10 @@ export class ConnectionManager extends EventEmitter {
           if (!this._waitingOutConnectPark) {
             this._waitingOutConnectPark = true;
             logger.info(`Reconnect paused — server connection-cap back-off active; waiting ${Math.round(parkedMs / 1000)}s before the next attempt`);
+            // Said, once per pause: a server that stopped answering is found by a
+            // reconnect that closes the connection without a word, and the window
+            // went on showing "Live" for the two minutes this can take.
+            this.emit('reconnect-paused');
           }
           const proceed = await Promise.race([
             new Promise<boolean>((resolve) => {
@@ -676,12 +748,15 @@ export class ConnectionManager extends EventEmitter {
             if (this.listenerCount('error') > 0) {
               this.emit('error', new Error('Max reconnect attempts reached'));
             }
+            this.scheduleLadderRestart(cooldownMs);
             this.emit('max-attempts-reached');
             settle(false);
             return;
           }
         }
 
+        // Trying again, whoever asked for it: the timer for later is spent.
+        this.clearLadderRestart();
         this._reconnectAttempts++;
         let backoff = Math.min(
           this._config.reconnectDelay * Math.pow(this._config.reconnectBackoffMultiplier, this._reconnectAttempts - 1),
@@ -752,6 +827,9 @@ export class ConnectionManager extends EventEmitter {
           this._reconnectAttempts = 0;
           this._maxAttemptsReachedAt = null;
           this._quotaCooldownActive = false;
+          this._workingConfig = this._imapConfig;
+          this._restarts = 0;
+          this._restUntil = 0;
           this.transition('connected');
           this.emit('reconnected');
           this.startHealthCheck();
@@ -797,7 +875,7 @@ export class ConnectionManager extends EventEmitter {
             return;
           }
 
-          logger.error('Reconnect failed:', error);
+          logger.error('Reconnect failed:', errorDiagnostic(error));
 
           // Feed the shared back-off: a failed reconnect (connect-timeout = cap
           // saturation, or an explicit quota error) parks THIS account's window,
@@ -818,7 +896,14 @@ export class ConnectionManager extends EventEmitter {
             this._reconnectAttempts = this._config.maxReconnectAttempts;
             this._maxAttemptsReachedAt = Date.now();
             this._quotaCooldownActive = true;
+            // Given up for now, and it must be SAID: staying in 'reconnecting'
+            // left the window on "Reconnecting…" for the whole pause, with no
+            // button and nothing going on.
+            this.stopHealthCheck();
+            this.transition('error');
+            this.scheduleLadderRestart(this._quotaCooldownPeriod);
             this.emit('quota-exceeded');
+            this.emit('max-attempts-reached');
             settle(false);
             return;
           }
@@ -836,9 +921,90 @@ export class ConnectionManager extends EventEmitter {
   }
 
   /**
-   * Stop reconnection attempts
+   * The ladder gave up: start it again by itself after the cooldown.
+   *
+   * Nothing else does. The periodic sync and the folder sweeps skip an account
+   * that is not connected, so after a server outage longer than one ladder the
+   * account on screen stayed down until the user focused the window.
+   *
+   * One timer at a time. The pause doubles with every ladder that failed, up to
+   * about a quarter of an hour, and is never shorter than the cooldown; the
+   * jitter keeps several accounts from returning in the same second. A refused
+   * sign-in or a security refusal never gets here and never restarts.
+   */
+  private scheduleLadderRestart(cooldownMs: number): void {
+    if (this._restartTimer) return;
+    const pause = Math.max(cooldownMs, Math.min(cooldownMs * 2 ** this._restarts, this._maxRestartDelay));
+    const delay = Math.round(pause * (1 + Math.random() * 0.25));
+    this._restarts++;
+    this._restUntil = Date.now() + delay;
+    this.armLadderRestart(delay);
+  }
+
+  /** The one timer that starts a ladder that gave up again, `delay` ms from now. */
+  private armLadderRestart(delay: number): void {
+    logger.info(`Reconnect paused — trying again in ${Math.round(delay / 1000)}s`);
+    this._restartTimer = setTimeout(() => {
+      this._restartTimer = null;
+      if (this._isShuttingDown || !this._imapConfig || this._authFailed || this._securityFailed) return;
+      // Something else brought it back, or is doing so.
+      if (this._state === 'connected' || this._state === 'connecting' || this._reconnectPromise) return;
+      this._reconnectAttempts = 0;
+      this._maxAttemptsReachedAt = null;
+      this._quotaCooldownActive = false;
+      void this.attemptReconnect();
+    }, delay);
+    this._restartTimer.unref?.();
+  }
+
+  private clearLadderRestart(): void {
+    if (this._restartTimer) {
+      clearTimeout(this._restartTimer);
+      this._restartTimer = null;
+    }
+  }
+
+  /**
+   * Go on trying by itself after a connect that failed for a reason that passes.
+   *
+   * Every connect somebody asks for (Cmd/Ctrl+R, an account switch, a start,
+   * the background cycle) takes the ladder's place: it stops the ladder and
+   * dials once. When that one dial failed, nobody started the ladder again, so
+   * the account stayed down until the next two-minute check although the server
+   * was back within seconds.
+   *
+   * The caller decides whether the account may still be connected at all (one
+   * whose adding was rolled back may not); a refused sign-in, a security
+   * refusal and the server's connection limit are refused here, as they stop
+   * the ladder itself.
+   *
+   * `fresh`: from the short waits on, for a try the user asked for. Otherwise a
+   * pause the ladder had earned goes on until its own end, so the app's regular
+   * checks do not turn a long outage into tries without a pause.
+   *
+   * Returns whether it goes on trying.
+   */
+  keepReconnecting({ fresh = false }: { fresh?: boolean } = {}): boolean {
+    if (this._isShuttingDown || !this._imapConfig) return false;
+    if (this._state === 'connected' || this._state === 'connecting') return false;
+    if (this._authFailed || this._securityFailed || this.isInQuotaCooldown()) return false;
+    if (this._reconnectPromise || this._restartTimer) return true;
+    if (fresh) {
+      this._restarts = 0;
+      this._restUntil = 0;
+    }
+    const restMs = this._restUntil - Date.now();
+    if (restMs > 0) this.armLadderRestart(restMs);
+    else void this.attemptReconnect();
+    return true;
+  }
+
+  /**
+   * Stop reconnection attempts. How long the pauses have grown is kept: only a
+   * connection that stands, or a disconnect(), starts them over.
    */
   private stopReconnect(): void {
+    this.clearLadderRestart();
     if (this._reconnectTimer) {
       clearTimeout(this._reconnectTimer);
       this._reconnectTimer = null;
@@ -956,7 +1122,7 @@ export class ConnectionManager extends EventEmitter {
         // A single timeout on the shared IDLE socket is NOT proof of death —
         // count it, and only reconnect after several in a row (a truly dropped
         // socket also emits 'end'/'close' → handleDisconnect immediately).
-        fail((error as Error)?.message ?? String(error));
+        fail(failureCause(error));
       } finally {
         this._healthCheckInFlight = false;
       }
@@ -1225,7 +1391,7 @@ export class ConnectionManager extends EventEmitter {
         new Promise(resolve => setTimeout(resolve, 3000)), // 3s cap on disconnect
       ]);
     } catch (err) {
-      logger.debug('forceReconnect: disconnect error (expected for zombie):', err);
+      logger.debug('forceReconnect: disconnect error (expected for zombie):', errorDiagnostic(err));
     }
 
     // Reset internal state so connect() below isn't blocked by the

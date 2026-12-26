@@ -28,6 +28,10 @@
  * filed locally and its server-side move queued, exactly as the header stage
  * would have at insert. Every failure is fail-open: an unknown adds no points
  * and a row is judged once, whatever came back.
+ *
+ * The pass also files what the BODY stage took over the line, which only tags
+ * (late-spam-filing.ts): with every lookup off too, and once more shortly after
+ * the body stage says so.
  */
 import {
   assessDomainAge,
@@ -39,14 +43,15 @@ import {
   type RdapBootstrap,
 } from '@sarv-in/mailguard';
 import {
-  failureCause,
-  folderLogLabel,
+  accountLogLabel,
   SPAM_THRESHOLD,
-  addTag,
-  computeFilterActionResult,
+  conversationFoldersOf,
   createLogger,
   createLoopYielder,
-  hasTag,
+  errorDiagnostic,
+  failureCause,
+  filtersActOn,
+  getEventBus,
   isSpamScore,
   linkDomains,
   linkReputationReasons,
@@ -55,6 +60,7 @@ import {
   registrableDomain,
   stageOfReason,
   yieldToEventLoop,
+  type EmailRecord,
   type FolderRecord,
   type ReputationQuery,
   type ReputationResult,
@@ -62,16 +68,19 @@ import {
 } from '@sarvinbox/core';
 import type Database from 'better-sqlite3';
 
-import { getAllAccountRuntimes, getMainWindow } from '../shared';
+import { findStorageForEmail, getAllAccountRuntimes, getMainWindow, sendToWindow } from '../shared';
 
 import { getCoreDb } from './core-db';
+import { awaitFiling, fileAsSpam, fileLateSpam, isSettled, settle, type LateFilingStorage } from './late-spam-filing';
 import { chromiumFetch } from './net-fetch';
 import {
   blocklistProviderName,
+  blocklistStatus,
   getReputationCache,
   getReputationSettings,
   linkReputationStage,
   onReputationSettingsChanged,
+  type BlocklistStatus,
   type ReputationSettings,
 } from './reputation-service';
 
@@ -171,7 +180,7 @@ function blocklistPointsOn(reasons: SpamReason[]): number {
 // ------------------------------------------------------------------- the pass
 
 /** The storage surface one pass needs — structural, so tests can fake it. */
-export interface ReputationStorage {
+export interface ReputationStorage extends LateFilingStorage {
   getEmailsPendingReputation(limit: number): Array<{
     id: string; uid: number; folderId: string; folderPath: string; tags: string;
     fromAddress: string; replyTo: string | null; originIp: string | null;
@@ -186,14 +195,13 @@ export interface ReputationStorage {
   }>;
   countEmailsPendingLinkReputation(): number;
   applyLinkReputationBatch(rows: Array<{ id: string; spamScore: number; spamReasons: string }>, checkedAtSec: number): number;
-  getFolders(): Promise<FolderRecord[]>;
-  updateEmail(id: string, updates: { tags?: string; folderId?: string }): Promise<void>;
 }
 
 export interface ReputationTarget {
   storage: ReputationStorage;
-  /** The account's sync engine when connected — for the server-side move. */
+  /** The account's sync engine, for the server-side move: its queue keeps the move until there is a connection. */
   engine: { moveToSpam(folderPath: string, uid: number, emailId?: string): Promise<unknown> } | null;
+  /** The account's id. */
   label: string;
 }
 
@@ -273,6 +281,13 @@ export interface ReputationPassSummary {
   notes: string[];
 }
 
+/**
+ * The library's reasons for a failed age lookup that are its own words. Any
+ * other can quote a caught error or the registry's reply, and a reason is
+ * stored, shown on the Security page and logged (CASA 6.2.1).
+ */
+const AGE_FAILURE = /^The RDAP (?:bootstrap registry could not be read|server answered \d{3}|record is too large to be one|record is not JSON|lookup failed: net::ERR_[A-Z0-9_]+)$/;
+
 /** One pass over every account's unjudged rows. */
 export async function runReputationPass(deps: ReputationPassDeps): Promise<ReputationPassSummary> {
   const links = deps.links();
@@ -281,7 +296,6 @@ export async function runReputationPass(deps: ReputationPassDeps): Promise<Reput
     judged: 0, scored: 0, filed: 0, pending: 0, linkJudged: 0, linkPending: 0,
     linkProvider: links?.providerName ?? null, domainAge: age !== null, ageLookups: 0, notes: [],
   };
-  if (!links && !age) return summary;
   const batch = deps.batch ?? 200;
   const bodyBatch = deps.bodyBatch ?? BODY_BATCH_SIZE;
   const nowMs = deps.nowMs ?? Date.now;
@@ -291,6 +305,9 @@ export async function runReputationPass(deps: ReputationPassDeps): Promise<Reput
   // while its own small budget holds, so the common cost is one clock read,
   // and hands the thread back to libuv the moment the budget is spent.
   const breathe = createLoopYielder({ now: nowMs, yieldFn });
+  // Asks nobody anything, so it does not depend on what may be looked up.
+  for (const target of deps.targets()) summary.filed += await fileFor(target, deps.now(), breathe);
+  if (!links && !age) return summary;
   const notes = new Set<string>();
 
   // ---- Domain age, shared by both stages -----------------------------------
@@ -314,8 +331,9 @@ export async function runReputationPass(deps: ReputationPassDeps): Promise<Reput
       let lookup: DomainAgeLookup;
       try {
         lookup = await age.lookup(domain);
+        if (lookup.status === 'error' && !AGE_FAILURE.test(lookup.detail ?? '')) lookup = { ...lookup, detail: 'The RDAP lookup gave no usable answer' };
       } catch (e) {
-        lookup = { domain, status: 'error', registered: null, ageDays: null, registrar: null, server: null, detail: (e as Error).message };
+        lookup = { domain, status: 'error', registered: null, ageDays: null, registrar: null, server: null, detail: `The RDAP lookup failed: ${failureCause(e)}` };
       }
       summary.ageLookups += 1;
       age.cache.set(domain, lookup, now);
@@ -350,7 +368,7 @@ export async function runReputationPass(deps: ReputationPassDeps): Promise<Reput
     try {
       rows = target.storage.getEmailsPendingReputation(batch);
     } catch (e) {
-      logger.warn(`[Reputation] ${target.label}: could not list pending rows: ${(e as Error).message}`);
+      logger.warn(`[Reputation] ${accountLogLabel(target.label)}: could not list pending rows:`, errorDiagnostic(e));
       continue;
     }
     if (rows.length === 0) continue;
@@ -367,7 +385,7 @@ export async function runReputationPass(deps: ReputationPassDeps): Promise<Reput
     try {
       summary.judged += target.storage.applyReputationBatch(judged, deps.now());
     } catch (e) {
-      logger.warn(`[Reputation] ${target.label}: stamping failed: ${(e as Error).message}`);
+      logger.warn(`[Reputation] ${accountLogLabel(target.label)}: stamping failed:`, errorDiagnostic(e));
     }
   }
 
@@ -385,7 +403,7 @@ export async function runReputationPass(deps: ReputationPassDeps): Promise<Reput
       try {
         rows = target.storage.getEmailsPendingLinkReputation(bodyBatch);
       } catch (e) {
-        logger.warn(`[Reputation] ${target.label}: could not list rows awaiting the body stage: ${(e as Error).message}`);
+        logger.warn(`[Reputation] ${accountLogLabel(target.label)}: could not list rows awaiting the body stage:`, errorDiagnostic(e));
         break;
       }
       if (rows.length === 0) break;
@@ -401,7 +419,7 @@ export async function runReputationPass(deps: ReputationPassDeps): Promise<Reput
           result = await links.lookup({ ips: [], domains: asked });
         } catch (e) {
           // The stage never throws; a lookup that does is still fail-open.
-          notes.add(`Lookup failed: ${(e as Error).message}`);
+          notes.add(`Lookup failed: ${failureCause(e)}`);
         }
         for (const rep of result.domains.values()) if (rep.status === 'unknown' && rep.note) notes.add(rep.note);
       }
@@ -423,7 +441,7 @@ export async function runReputationPass(deps: ReputationPassDeps): Promise<Reput
       try {
         stamped = target.storage.applyLinkReputationBatch(judged, deps.now());
       } catch (e) {
-        logger.warn(`[Reputation] ${target.label}: stamping the body stage failed: ${(e as Error).message}`);
+        logger.warn(`[Reputation] ${accountLogLabel(target.label)}: stamping the body stage failed:`, errorDiagnostic(e));
         break; // unstamped rows are still pending: another chunk would re-read the same ones
       }
       summary.linkJudged += stamped;
@@ -470,6 +488,7 @@ async function judgeRows<R extends JudgeableRow>(
 ): Promise<Array<{ id: string; spamScore: number; spamReasons: string }>> {
   let folders: FolderRecord[] | null = null;
   const updates: Array<{ id: string; spamScore: number; spamReasons: string }> = [];
+  const filed: EmailRecord[] = [];
   for (const row of rows) {
     // Filing a row is a synchronous storage write; better-sqlite3 resolves its
     // awaits as microtasks, so without this the whole batch runs as one
@@ -483,20 +502,36 @@ async function judgeRows<R extends JudgeableRow>(
     if (score < SPAM_THRESHOLD || isSpamScore(row.spamScore) || row.spamUserVerdict === 'ham') continue;
     try {
       folders ??= await target.storage.getFolders();
-      const tagged = hasTag(row.tags, 'spam') ? row.tags : addTag(row.tags, 'spam');
-      const moved = computeFilterActionResult({ tags: tagged, folderId: row.folderId }, [{ type: 'moveToSpam' }], folders);
-      await target.storage.updateEmail(row.id, { tags: moved.tags, folderId: moved.folderId });
-      if (moved.changed && target.engine) {
-        target.engine.moveToSpam(row.folderPath, row.uid, row.id).catch((err: unknown) => {
-          logger.warn(`[Reputation] server-side move failed for uid ${row.uid} in ${folderLogLabel(row.folderPath)}: ${failureCause(err)}`);
-        });
-      }
-      summary.filed += 1;
+      // Read again: the lookups took their time. And what was moved, cleared or put back
+      // into the Inbox by the user stays where it is.
+      const email = await target.storage.getEmail(row.id);
+      if (!email || email.folderId !== row.folderId || email.spamUserVerdict === 'ham' || isSettled(target.label, email)) continue;
+      // Received mail only, as when it arrives: what the user deleted stays in Trash.
+      if (!filtersActOn(email, folders.find((folder) => folder.id === email.folderId), conversationFoldersOf(folders))) continue;
+      await fileAsSpam(target.storage, target.engine, email, folders);
+      filed.push(email);
     } catch (e) {
-      logger.warn(`[Reputation] ${target.label}: ${stage}-stage re-file failed for ${row.id}: ${(e as Error).message}`);
+      logger.warn(`[Reputation] ${accountLogLabel(target.label)}: ${stage}-stage re-file failed for ${row.id}:`, errorDiagnostic(e));
     }
   }
+  if (filed.length > 0) {
+    summary.filed += filed.length;
+    try { settle(target.label, filed); } catch (e) { logger.warn('[Reputation] could not note what was filed:', errorDiagnostic(e)); }
+    noteFiled(target.label);
+  }
   return updates;
+}
+
+/** The window's lists and badges still show what was just filed. */
+function noteFiled(accountId: string): void {
+  sendToWindow('folders:updated', { accountId, folderPath: 'INBOX' });
+}
+
+/** File what the body stage only marked, in one account. */
+async function fileFor(target: ReputationTarget, nowSec: number, breathe?: () => Promise<boolean>): Promise<number> {
+  const filed = await fileLateSpam(target, nowSec, breathe);
+  if (filed > 0) noteFiled(target.label);
+  return filed;
 }
 
 // --------------------------------------------------------------- real wiring
@@ -547,8 +582,7 @@ function liveTargets(): ReputationTarget[] {
   for (const [accountId, rt] of getAllAccountRuntimes()) {
     const storage = rt.storage as unknown as ReputationStorage | null;
     if (!storage?.getEmailsPendingReputation) continue;
-    const engine = rt.syncEngine as unknown as { isConnected?: () => boolean; moveToSpam(folderPath: string, uid: number, emailId?: string): Promise<unknown> } | null;
-    out.push({ storage, engine: engine?.isConnected?.() ? engine : null, label: accountId });
+    out.push({ storage, engine: rt.syncEngine as unknown as ReputationTarget['engine'], label: accountId });
   }
   return out;
 }
@@ -558,6 +592,8 @@ function liveTargets(): ReputationTarget[] {
 export const REPUTATION_FIRST_TICK_MS = 90_000;
 export const REPUTATION_ACTIVE_INTERVAL_MS = 60_000;
 export const REPUTATION_IDLE_INTERVAL_MS = 10 * 60_000;
+/** How soon after its body made a message spam it is filed. One pass serves every body of that time. */
+export const FILE_AFTER_BODY_MS = 20_000;
 
 export interface SpamReputationState {
   pending: number;
@@ -568,6 +604,8 @@ export interface SpamReputationState {
   linkJudged: number;
   /** Who the blocklists are asked through as mail arrives, or null when nobody is. */
   blocklists: string | null;
+  /** Whether they are asked at all, and if not, why. */
+  blocklistStatus: BlocklistStatus;
   /** Who link domains were last looked up through, or null when link lookups are off. */
   linkProvider: string | null;
   /** Whether registration dates were looked up on the last pass. */
@@ -578,19 +616,27 @@ export interface SpamReputationState {
   running: boolean;
   /** Unix seconds of the last completed pass, null before the first. */
   lastRun: number | null;
+  /** Passes that have ended this session, so that "Run now" can tell its own from the one before. */
+  passes: number;
+  /** The last of them did not get to its end. */
+  failed: boolean;
 }
 
 let timer: NodeJS.Timeout | null = null;
+let filingTimer: NodeJS.Timeout | null = null;
 let inFlight = false;
+/** The short pass after a body. Apart from `inFlight`, so that "Run now" is not lost to it. */
+let filing = false;
 let stopped = false;
 let unsubscribe: (() => void) | null = null;
+let offSpamByBody: (() => void) | null = null;
 const state: SpamReputationState = {
-  pending: 0, judged: 0, filed: 0, linkPending: 0, linkJudged: 0, blocklists: null, linkProvider: null,
-  domainAge: false, ageChecked: 0, notes: [], running: false, lastRun: null,
+  pending: 0, judged: 0, filed: 0, linkPending: 0, linkJudged: 0, blocklists: null, blocklistStatus: 'off', linkProvider: null,
+  domainAge: false, ageChecked: 0, notes: [], running: false, lastRun: null, passes: 0, failed: false,
 };
 
 export function getSpamReputationState(): SpamReputationState {
-  return { ...state, blocklists: blocklistProviderName(), running: inFlight };
+  return { ...state, blocklists: blocklistProviderName(), blocklistStatus: blocklistStatus(), running: inFlight };
 }
 
 function emitProgress(): void {
@@ -601,7 +647,9 @@ function emitProgress(): void {
 async function tick(): Promise<void> {
   if (stopped) return;
   if (inFlight) { timer = setTimeout(tick, REPUTATION_ACTIVE_INTERVAL_MS); return; }
+  if (filing) { timer = setTimeout(tick, 1_000); return; }
   inFlight = true;
+  state.failed = false;
   let more = false;
   try {
     const nowSec = Math.floor(Date.now() / 1000);
@@ -631,12 +679,54 @@ async function tick(): Promise<void> {
         + (summary.notes.length ? ` — ${summary.notes.join('; ')}` : ''));
     }
   } catch (e) {
-    logger.error('[Reputation] pass failed:', e);
+    state.failed = true;
+    logger.error('[Reputation] pass failed:', errorDiagnostic(e));
   } finally {
     inFlight = false;
+    state.passes += 1;
     emitProgress();
     if (!stopped) timer = setTimeout(tick, more ? REPUTATION_ACTIVE_INTERVAL_MS : REPUTATION_IDLE_INTERVAL_MS);
   }
+}
+
+/** The body stage took a message over the line: have it filed shortly, not at the next pass. */
+function noteSpamByBody(emailId: string): void {
+  try {
+    const storage = findStorageForEmail(emailId) as unknown;
+    const target = liveTargets().find((candidate) => candidate.storage === storage);
+    if (!target) return;
+    // The open list too: mail the user has in hand stays where it is, with the mark on its row.
+    void target.storage.getEmail(emailId)
+      .then((email) => { if (email) sendToWindow('emails:tags-updated', { emailId, tags: email.tags, accountId: target.label }); })
+      .catch((e: unknown) => logger.warn('[Reputation] the list was not told of a spam mark:', errorDiagnostic(e)));
+    awaitFiling(target.label, emailId);
+    fileSoon();
+  } catch (e) {
+    // It stays in the Inbox, marked; the Security page offers to move it.
+    logger.warn('[Reputation] mail its text gave away as spam could not be noted:', errorDiagnostic(e));
+  }
+}
+
+/** One short filing pass, FILE_AFTER_BODY_MS from now, for every body of that time. */
+function fileSoon(): void {
+  if (stopped || filingTimer) return;
+  filingTimer = setTimeout(async () => {
+    filingTimer = null;
+    if (stopped) return;
+    // A pass is running: it files too, but may have looked before this message was noted.
+    if (inFlight) { fileSoon(); return; }
+    filing = true;
+    let filed = 0;
+    try {
+      for (const target of liveTargets()) filed += await fileFor(target, Math.floor(Date.now() / 1000));
+    } catch (e) {
+      logger.error('[Reputation] filing after a body failed:', errorDiagnostic(e));
+    } finally {
+      filing = false;
+      state.filed += filed;
+      if (filed > 0) emitProgress();
+    }
+  }, FILE_AFTER_BODY_MS);
 }
 
 export function startSpamReputationScheduler(): void {
@@ -645,14 +735,18 @@ export function startSpamReputationScheduler(): void {
   timer = setTimeout(tick, REPUTATION_FIRST_TICK_MS);
   // A newly enabled lookup should not wait out the idle cadence.
   unsubscribe ??= onReputationSettingsChanged(kickSpamReputation);
+  offSpamByBody ??= getEventBus().on('email:spam-by-body', (event) => { if (event.type === 'email:spam-by-body') noteSpamByBody(event.emailId); });
   logger.info(`[Reputation] scheduled: first pass in ${REPUTATION_FIRST_TICK_MS / 1000}s`);
 }
 
 export function stopSpamReputationScheduler(): void {
   stopped = true;
   if (timer) { clearTimeout(timer); timer = null; }
+  if (filingTimer) { clearTimeout(filingTimer); filingTimer = null; }
   unsubscribe?.();
   unsubscribe = null;
+  offSpamByBody?.();
+  offSpamByBody = null;
 }
 
 /** Pull the next pass forward — the Security page's "Run now", or a settings change. No-op mid-pass. */

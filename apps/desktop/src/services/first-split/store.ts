@@ -40,6 +40,7 @@ import {
   type FirstSplitSaveResult,
 } from '@sarvinbox/core/first-split';
 import { accountLogLabel } from '@sarvinbox/core/log-labels';
+import { messageIdForLog } from '@sarvinbox/core/log-text';
 import { createLogger } from '@sarvinbox/core/logger';
 import { createSingleFlight } from '@sarvinbox/core/single-flight';
 
@@ -94,7 +95,7 @@ export type FirstSplitRunResult =
   | { state: 'unknown' }
   /** The cached split is usable for the current key — no AI call. */
   | { state: 'usable'; current: FirstSplitCurrent; row: FirstSplitRow }
-  /** The session guard stopped an automatic run: this key's automatic runs keep persisting nothing. */
+  /** An automatic run was not started: a filter keeps the AI away from the email, or this key's automatic runs keep persisting nothing. */
   | { state: 'guarded'; current: FirstSplitCurrent }
   /** A provider-wide failure (auth, credit, no provider) — nothing written. */
   | { state: 'provider'; current: FirstSplitCurrent; outcome: SplitOutcome }
@@ -214,7 +215,7 @@ async function run(
     const answer = await bridge.get(ref.accountId, ref.threadId, { withSource: true });
     if (!answer.success || !answer.data) {
       // Whether main said why, not what it said: its error text can quote the stored record.
-      log.warn(`split acct=${accountLogLabel(ref.accountId)} thread=${ref.threadId} get failed: ${answer.error ? 'error' : 'no data'}`);
+      log.warn(`split acct=${accountLogLabel(ref.accountId)} thread=${messageIdForLog(ref.threadId)} get failed: ${answer.error ? 'error' : 'no data'}`);
       return { state: 'error', error: answer.error ?? 'no data' };
     }
     got = answer.data;
@@ -223,11 +224,13 @@ async function run(
   if (!current || !source || !(source.rawBody ?? '').trim()) return { state: 'unknown' };
   // Main hands back its own first member; a record that is not it cannot be split under this key.
   if (firstMemberKeyOf(source) !== current.firstKey) {
-    log.warn(`split acct=${accountLogLabel(ref.accountId)} thread=${ref.threadId} source is not the first member — not run`);
+    log.warn(`split acct=${accountLogLabel(ref.accountId)} thread=${messageIdForLog(ref.threadId)} source is not the first member — not run`);
     return { state: 'unknown' };
   }
   if (!force && isUsableSplit(row, current)) return { state: 'usable', current, row: row! };
 
+  // The reader's click asks for the AI; opening the mail does not.
+  if (options.trigger !== 'manual' && got.keptFromAI) return { state: 'guarded', current };
   if (!force && !automaticRunAllowed(ref.accountId, current)) return { state: 'guarded', current };
 
   let persisted = false;
@@ -316,7 +319,7 @@ export function runFirstSplit(
       const message = error instanceof Error ? error.message : String(error);
       // By class, code and status: the message of a split that threw can quote
       // the email it was splitting, or a provider's response body.
-      log.warn(`split acct=${accountLogLabel(ref.accountId)} thread=${ref.threadId} threw`, errorDiagnostic(error));
+      log.warn(`split acct=${accountLogLabel(ref.accountId)} thread=${messageIdForLog(ref.threadId)} threw`, errorDiagnostic(error));
       return { state: 'error', error: message };
     }
   });

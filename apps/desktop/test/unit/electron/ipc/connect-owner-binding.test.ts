@@ -26,6 +26,8 @@ const h = vi.hoisted(() => ({
   registry: [] as Array<Record<string, unknown>>,
   registryUnreadable: false,
   getToken: vi.fn(async (_provider: string, email: string, _protocol: string, _host: string) => `token-for-${email}`),
+  /** The try-out connection of settings the user changed: the server takes them. */
+  probeConnect: vi.fn(async (_cfg: Record<string, unknown>) => {}),
   smtpConnect: vi.fn(async (_cfg: Record<string, unknown>) => {}),
   smtpClient: null as unknown,
   smtpClients: new Map<string, unknown>(),
@@ -62,6 +64,13 @@ vi.mock('electron', () => ({
 }));
 vi.mock('@sarvinbox/core', async (orig) => ({
   ...(await orig<typeof import('@sarvinbox/core')>()),
+  // The try-out connection changed settings get first (and the credential probe): the server takes them.
+  ImapFlowClient: class {
+    setShuttingDown() { /* no-op */ }
+    on() { /* no-op */ }
+    connect = h.probeConnect;
+    disconnect = async () => {};
+  },
   SMTPClient: class {
     connect = h.smtpConnect;
     isConnected = () => false;
@@ -76,7 +85,7 @@ vi.mock('../../../../electron/services/accounts-registry', () => ({
   registryAccountEmail: () => '',
 }));
 vi.mock('../../../../electron/services/quota-backoff', () => ({
-  createQuotaBackoff: () => ({ remainingMs: () => 0, park: vi.fn(), clear: vi.fn(), parkOnError: () => ({ reason: null }) }),
+  createQuotaBackoff: () => ({ remainingMs: () => 0, forgetTimeout: vi.fn(), networkChanged: vi.fn(), park: vi.fn(), clear: vi.fn(), parkOnError: () => ({ reason: null }) }),
 }));
 vi.mock('../../../../electron/shared', () => ({
   getStorage: () => null,
@@ -105,7 +114,7 @@ vi.mock('../../../../electron/services/accounts-runtime', () => ({
 }));
 vi.mock('../../../../electron/services/oauth-service', () => ({ getAccessTokenForMailHost: h.getToken, attachImapBearer: (c: unknown) => c }));
 vi.mock('../../../../electron/services/body-prefetch-scheduler', () => ({ kickBodyPrefetchScheduler: vi.fn() }));
-vi.mock('../../../../electron/services/backfill-scheduler', () => ({ kickBackfillScheduler: vi.fn() }));
+vi.mock('../../../../electron/services/backfill-scheduler', () => ({ kickBackfillScheduler: vi.fn(), wakeBackfillIfBehind: vi.fn(async () => {}) }));
 vi.mock('../../../../electron/services/connection-health', () => ({ markConnectionUnstable: vi.fn() }));
 vi.mock('../../../../electron/services/imap-account-store', () => ({
   saveImapAccount: vi.fn(async () => {}), loadImapAccount: vi.fn(), clearImapAccount: vi.fn(), forgetImapAccountFor: vi.fn(),
@@ -116,6 +125,7 @@ vi.mock('../../../../electron/services/unified-pipeline-service', () => ({
   retryPipelineInitOnConnect: vi.fn(), getPipelineUserName: vi.fn(() => 'Me'),
 }));
 vi.mock('../../../../electron/services/outbox-service', () => ({
+  wakeOutboxOf: vi.fn(async () => {}),
   getOutboxQueue: vi.fn(), drainOutbox: vi.fn(async () => {}), getOutboxQueueForAccount: vi.fn(),
   drainOutboxForAccount: vi.fn(async () => {}), notifyOutboxChanged: vi.fn(),
 }));

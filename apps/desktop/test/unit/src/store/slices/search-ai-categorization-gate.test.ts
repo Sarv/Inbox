@@ -1,5 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { heavyTestTimeout } from '../../../../../../../packages/core/src/test-support/heavy-test-timeout';
+
+// Room for a slow CI runner, never a bound on the work: see heavy-test-timeout.ts.
+vi.setConfig({ testTimeout: heavyTestTimeout(1_000) });
+
 // CategoryBadges owns a renderer-only cache that helpers.ts touches; stub it so
 // the module graph under test stays free of IPC/DOM side effects.
 vi.mock('../../../../../src/components/email-list/CategoryBadges', () => ({

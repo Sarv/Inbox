@@ -19,6 +19,10 @@
  */
 import { closeSync, constants, fstatSync, openSync, readSync } from 'fs';
 
+// Is a file that will not open damaged, or is the key wrong? The same question
+// from the other side, for the same callers (the core DB cannot load the barrel).
+export { isDatabaseDamage, isDbHeaderBroken, isFileRefused, provesKey, readDbHeader } from './db-health';
+
 /** Every SQLite database begins with this NUL-terminated string. */
 const SQLITE_HEADER = 'SQLite format 3';
 

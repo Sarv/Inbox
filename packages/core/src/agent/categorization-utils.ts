@@ -17,6 +17,7 @@ import pRetry, { AbortError } from 'p-retry';
 
 import { AI_REQUEST_TIMEOUT_CODE } from '../utils/ai-error';
 import { aiApiKeyHeaders, buildAIAuthHeaders, buildAIChatRequestOptions, effectiveAIBaseUrl } from '../utils/ai-provider-auth';
+import { isGeneratedCategorySlug } from '../utils/category-slug';
 import { MAX_MESSAGE_BYTES } from '../utils/json-size';
 import { logger } from '../utils/logger';
 import { SarvApiError, parseSarvApiError, type SarvErrorCode } from '../utils/sarv-api-error';
@@ -159,6 +160,8 @@ export interface CategorizationResult {
   emailId: string;
   categories: string[];
   isSpam: boolean;
+  /** Set by applySecurityGate: spam by the filter's verdict, not only in the model's opinion. */
+  spamByFilter?: boolean;
   confidence: number;
   reasoning: string;
   /**
@@ -386,6 +389,8 @@ export interface GateableResult {
   emailId: string;
   categories: string[];
   isSpam: boolean;
+  /** The security filter's verdict, not the model's opinion: only this one tags mail as spam. */
+  spamByFilter?: boolean;
   reasoning: string;
   shouldAutoDraft?: boolean;
   autoDraftReason?: string;
@@ -422,6 +427,7 @@ export function applySecurityGate<T extends GateableResult>(
       : security.deceptiveLinks.map((link) => `text says ${link.shown}, goes to ${link.actual}`).join('; ');
     if (security.verdict === 'spam') {
       result.isSpam = true;
+      result.spamByFilter = true;
       result.categories = [];
       result.shouldAutoDraft = false;
       result.autoDraftReason = 'Filed as spam by the security filter';
@@ -517,12 +523,16 @@ export function buildCategorizationPrompt(
   categories: CategoryDef[],
   userEmail: string,
   override?: string,
+  /** The user's name in this account; without one, the part of the address before the @. */
+  name?: string,
 ): string {
-  const userName = userEmail.split('@')[0] || '';
+  const userName = name?.trim() || userEmail.split('@')[0] || '';
   const userDomain = userEmail.split('@')[1] || '';
 
+  // A category whose name gives no readable slug (Hindi, Arabic) is named beside its id:
+  // the id alone tells the model nothing.
   const categorySection = categories.map((cat, i) =>
-    `${i + 1}. ${cat.slug}:\n${cat.prompt}`
+    `${i + 1}. ${cat.slug}:\n${cat.name && isGeneratedCategorySlug(cat.slug) ? `Name: ${cat.name}\n` : ''}${cat.prompt}`
   ).join('\n\n');
 
   const template = override?.trim() || DEFAULT_CATEGORIZATION_TEMPLATE;

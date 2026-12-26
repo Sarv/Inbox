@@ -7,6 +7,9 @@
 import { createLogger, describeDuplicateRoles, withFiledCounts } from '@sarvinbox/core';
 import { ipcMain } from 'electron';
 
+import { INBOX_ALWAYS_SYNCS_MESSAGE, isAccountInbox } from '../../src/config/account-inbox';
+import { resolveNamedOrActiveAccountTarget } from '../services/account-target';
+import { hasNoMailbox } from '../services/no-mailbox';
 import { requireStorage, getSyncEngine } from '../shared';
 import { ipcFailure } from '../utils/ipc-failure';
 
@@ -36,9 +39,12 @@ export function registerFolderHandlers(): void {
   /**
    * List all folders
    */
-  ipcMain.handle('folders:list', async () => {
+  // With an account id: that account's folders (the Move picker in "All
+  // Inboxes"), or a refusal — never the active account's in their place.
+  ipcMain.handle('folders:list', async (_event, accountId?: string) => {
     try {
-      const storage = requireStorage();
+      if (!accountId && hasNoMailbox()) return { success: true, data: [] };
+      const storage = accountId ? (await resolveNamedOrActiveAccountTarget(accountId)).storage : requireStorage();
       // Attach the FILED count (primary folder_id) for any role the server
       // published under two names, so the renderer resolves the role to the
       // folder the mail is really in — the same input, from the same helper,
@@ -46,7 +52,7 @@ export function registerFolderHandlers(): void {
       // message in two folders is one row carrying both tags, so an aliased
       // Sent reads as full under both names. Measured only for contested roles.
       const folders = await withFiledCounts(storage, await storage.getFolders());
-      reportDuplicateRoles(folders);
+      if (!accountId) reportDuplicateRoles(folders);
       return { success: true, data: folders };
     } catch (error) {
       return ipcFailure('folders:list', error, 'Could not load your folders.');
@@ -58,12 +64,17 @@ export function registerFolderHandlers(): void {
    * and its body-download mode (`syncMode`: 'full' | 'headers' | null=global).
    * Turning sync OFF also unsubscribes the mailbox on the server (and re-subscribes
    * when turned back on) so the LSUB view stays consistent — best-effort.
+   *
+   * Never for the Inbox: new mail is watched there whatever this says, so the
+   * choice only took the Inbox off the server's list for other mail apps. One
+   * an older version switched off can still be switched on again.
    */
   ipcMain.handle('folders:setSyncPolicy', async (_event, folderId: string, policy: { syncEnabled?: boolean; syncMode?: 'full' | 'headers' | null }) => {
     try {
       const storage = requireStorage();
       const folder = await storage.getFolder(folderId);
       if (!folder) return { success: false, error: 'Folder not found' };
+      if (policy.syncEnabled === false && isAccountInbox(folder)) return { success: false, error: INBOX_ALWAYS_SYNCS_MESSAGE };
 
       const patch: any = {};
       if (typeof policy.syncEnabled === 'boolean') patch.syncEnabled = policy.syncEnabled;

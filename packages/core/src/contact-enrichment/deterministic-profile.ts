@@ -12,8 +12,10 @@
  * downstream code treats these as authoritative.
  */
 
+import { COMPANY_WORD } from '../utils/company-word';
+
 import { contactLinkKind, normalizeContactUrl } from './contact-links';
-import { PUBLIC_DOMAINS } from './phone-classifier';
+import { isPublicMailDomain } from './public-domains';
 import type { ExtractedSignals } from './signal-extractor';
 import { looksLikeTitleLine } from './titles';
 
@@ -80,10 +82,8 @@ function looksLikeName(line: string): boolean {
  * Only accepted when the token also appears in the sender's domain, so we never
  * invent an employer from an arbitrary line.
  */
-const COMPANY_WORD = /\b(?:ltd|limited|llp|inc|llc|gmbh|pvt|corporation|corp|technologies|solutions|university|foundation|company)\b/i;
-
 function organizationFrom(lines: string[], domain: string): string | null {
-  const root = PUBLIC_DOMAINS.has(domain) ? '' : (domain.replace(/^(?:mail|smtp|mx)\./, '').split('.')[0] || '').toLowerCase();
+  const root = isPublicMailDomain(domain) ? '' : (domain.replace(/^(?:mail|smtp|mx)\./, '').split('.')[0] || '').toLowerCase();
   for (const line of lines) {
     const t = line.trim();
     if (!t || t.length > 100 || /@|https?:|www\.|\d{4,}|\b(?:address|road|street)\b/i.test(t)) continue;
@@ -98,6 +98,17 @@ function organizationFrom(lines: string[], domain: string): string | null {
     if (root.length >= 3 && t.toLowerCase().replace(/[^a-z0-9]/g, '').includes(root)) return t;
   }
   return null;
+}
+
+/**
+ * "Plot 12, Ring Road": a number and, somewhere after it, a word that names a place.
+ * Not one regex: `\d.*` starts over at every digit, and a sender's line has any length.
+ */
+function hasPlaceAfterNumber(line: string): boolean {
+  const number = line.search(/\d/);
+  if (number < 0) return false;
+  const places = [...line.matchAll(/\b(?:road|street|avenue|lane|industrial area|building|floor|suite|sector)\b/gi)];
+  return (places.at(-1)?.index ?? -1) > number;
 }
 
 /**
@@ -116,22 +127,27 @@ export function extractDeterministicProfile(
     return { ...EMPTY, otherSocials: [] };
   }
 
-  const lines = block.split(/\r?\n|\s+\|\s+/).map((l) => l.trim()).filter(Boolean);
-  const organization = organizationFrom(lines, domain);
+  // At most 50 spaces before a bar: without a limit the search starts over at every
+  // space of a long run. The rest of a longer one is trimmed off.
+  const lines = block.split(/\r?\n|\s{1,50}\|\s+/).map((l) => l.trim()).filter(Boolean);
+  const named = organizationFrom(lines, domain);
+  // Still found above, so that a company's name is never taken for the person's.
+  const mayEmploy = !signals.companyUnproven;
+  const organization = mayEmploy ? named : null;
 
   // Name: the FIRST name-shaped line. Signatures lead with the person, then
   // title, then contact details — so first-match beats scanning the whole block
   // (which would happily match a city or a product name further down).
-  const fullName = lines.slice(0, 5).find(line => line !== organization && looksLikeName(line)) ?? null;
+  const fullName = lines.slice(0, 5).find(line => line !== named && looksLikeName(line)) ?? null;
 
   // Title: prefer a candidate the extractor already recognised; otherwise, the
   // line immediately after the name, when it is short and not contact details.
   let title = lines.find(line => looksLikeTitleLine(line) && !/@|https?:|www\.|\d{5,}/i.test(line)) ?? null;
   if (title) title = title.replace(/^(?:designation|position|title)\s*[:–—-]\s*/i, '');
   if (title?.includes(',') && COMPANY_WORD.test(title.split(',').slice(1).join(','))) title = title.split(',')[0].trim();
-  const department = lines.map(line => line.match(/^(?:department|dept\.?|division|team)\s*[:–—-]\s*(.+)$/i)?.[1]?.trim()
+  const department = lines.map(line => line.match(/^(?:department|dept\.?|division|team)\s*[:–—-]\s*(\S.*)$/i)?.[1]?.trim()
     || (/^(?:sales|marketing|engineering|finance|human resources|talent acquisition|procurement|customer success|IT procurement)$/i.test(line) ? line : null)).find(Boolean) ?? null;
-  const addressIndex = lines.findIndex(line => /^(?:office\s+|company\s+)?address\s*:/i.test(line) || /\d.*\b(?:road|street|avenue|lane|industrial area|building|floor|suite|sector)\b/i.test(line));
+  const addressIndex = lines.findIndex(line => /^(?:office\s+|company\s+)?address\s*:/i.test(line) || hasPlaceAfterNumber(line));
   const addressLines = addressIndex < 0 ? [] : [lines[addressIndex].replace(/^(?:office\s+|company\s+)?address\s*:\s*/i, '')];
   if (addressIndex >= 0) {
     for (const line of lines.slice(addressIndex + 1, addressIndex + 4)) {
@@ -139,17 +155,17 @@ export function extractDeterministicProfile(
       addressLines.push(line);
     }
   }
-  const personalEmail = signals.emails.find(email => email !== fromAddress.toLowerCase() && PUBLIC_DOMAINS.has(email.split('@')[1])) ?? null;
+  const personalEmail = signals.emails.find(email => email !== fromAddress.toLowerCase() && isPublicMailDomain(email.split('@')[1])) ?? null;
 
   return {
     fullName,
     title,
     department,
     organization,
-    companyAddress: addressLines.length ? addressLines.join('\n') : null,
-    website: signals.websites.map(normalizeContactUrl).find(url => !!url && contactLinkKind(url) === 'website' && !PUBLIC_DOMAINS.has(new URL(url).hostname)) ?? null,
+    companyAddress: mayEmploy && addressLines.length ? addressLines.join('\n') : null,
+    website: signals.websites.map(normalizeContactUrl).find(url => !!url && contactLinkKind(url) === 'website' && !isPublicMailDomain(new URL(url).hostname)) ?? null,
     linkedinUrl: signals.linkedinUrls.find(url => contactLinkKind(url) === 'linkedinPersonal') ?? null,
-    companyLinkedinUrl: signals.linkedinUrls.find(url => contactLinkKind(url) === 'linkedinCompany') ?? null,
+    companyLinkedinUrl: mayEmploy ? signals.linkedinUrls.find(url => contactLinkKind(url) === 'linkedinCompany') ?? null : null,
     twitterUrl: signals.twitterUrls[0] ?? null,
     githubUrl: signals.githubUrls[0] ?? null,
     pronouns: block.match(/\b(?:she\/her|he\/him|they\/them|she\/they|he\/they)\b/i)?.[0] ?? null,

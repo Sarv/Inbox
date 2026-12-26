@@ -23,6 +23,7 @@ const h = vi.hoisted(() => {
     closed: 0,
     verifyError: null as Error | null,
     sendError: null as Error | null,
+    rejected: undefined as unknown[] | undefined,
   };
   const createTransport = vi.fn((options: any) => {
     state.createdOptions.push(options);
@@ -34,7 +35,7 @@ const h = vi.hoisted(() => {
       sendMail: vi.fn(async (mail: any) => {
         if (state.sendError) throw state.sendError;
         state.sent.push(mail);
-        return { messageId: '<assigned-by-server@smtp>' };
+        return { messageId: '<assigned-by-server@smtp>', rejected: state.rejected };
       }),
       close: vi.fn(() => { state.closed++; }),
     };
@@ -70,6 +71,9 @@ const lastSentMail = () => h.state.sent[h.state.sent.length - 1];
 /** Parse the raw MIME the client submitted, i.e. what the recipient receives. */
 const parseLastSent = () => simpleParser((lastSentMail().raw as Buffer).toString('utf-8'));
 
+/** The same with the HTML as it was sent: the parser puts pictures back into it otherwise. */
+const parseLastSentAsWritten = () => simpleParser((lastSentMail().raw as Buffer).toString('utf-8'), { skipImageLinks: true });
+
 /** Flatten a parsed address header (single object or array) to its text form. */
 const addressText = (field?: AddressObject | AddressObject[]): string =>
   (Array.isArray(field) ? field.map((a) => a.text).join(', ') : field?.text) ?? '';
@@ -87,6 +91,7 @@ beforeEach(() => {
   h.state.closed = 0;
   h.state.verifyError = null;
   h.state.sendError = null;
+  h.state.rejected = undefined;
   h.createTransport.mockClear();
 });
 
@@ -356,6 +361,58 @@ describe('SMTPClient.sendEmail — recipient validation', () => {
     }));
     expect(result.success).toBe(true);
   });
+
+  // A contact called "Dr. Raj Rao" or "Acme Pvt. Ltd." could not be written to:
+  // the whole message was refused as "Invalid recipient address(es)". Drafts and
+  // waiting messages saved by older versions still hold such names unquoted.
+  it.each([
+    ['J. Doe <j@example.com>', 'J. Doe'],
+    ['"J. Doe" <j@example.com>', 'J. Doe'],
+    ['Acme Pvt. Ltd. <j@example.com>', 'Acme Pvt. Ltd.'],
+    ['Jane [Acme] <j@example.com>', 'Jane [Acme]'],
+    ['"Acme: Sales" <j@example.com>', 'Acme: Sales'],
+    ['Jane @ Acme <j@example.com>', 'Jane @ Acme'],
+    ['"Zoë B." <j@example.com>', 'Zoë B.'],
+    ['डॉ. राव <j@example.com>', 'डॉ. राव'],
+  ])('sends to %j, with the name in the header and the bare address for the server', async (entry, name) => {
+    const result = await client.sendEmail(send({ to: [entry], cc: [entry], bcc: [entry] }));
+    expect(result.success).toBe(true);
+    const mime = await parseLastSent();
+    expect((mime.to as AddressObject).value).toEqual([{ address: 'j@example.com', name }]);
+    expect((mime.cc as AddressObject).value).toEqual([{ address: 'j@example.com', name }]);
+    expect(lastSentMail().envelope.to).toEqual(['j@example.com', 'j@example.com', 'j@example.com']);
+  });
+
+  // An unquoted colon opens a group: the name is cut there, never the person.
+  it('still reaches the person when an unquoted name reads as a group', async () => {
+    expect((await client.sendEmail(send({ to: ['Acme: Sales <j@example.com>'] }))).success).toBe(true);
+    expect(lastSentMail().envelope.to).toEqual(['j@example.com']);
+  });
+
+  // Encryption asks for the keys of exactly these people. One dropped here would
+  // get a message they cannot open, or leave the others without the warning.
+  it('names everybody to the encryption, as bare addresses', async () => {
+    const transform = vi.fn(async (raw: Buffer) => raw);
+    await client.sendEmail(send({ to: ['bob@example.com', 'Dr. A <a@example.com>'], cc: ['Jane @ Acme <jane@example.com>'], bcc: ['X. Y <x@example.com>'] }), transform);
+    const everybody = ['bob@example.com', 'a@example.com', 'jane@example.com', 'x@example.com'];
+    expect(transform).toHaveBeenCalledWith(expect.any(Buffer), expect.objectContaining({ recipients: everybody }));
+    expect(lastSentMail().envelope.to).toEqual(everybody);
+  });
+
+  // One entry holding two people was sent to the first and dropped the second's typo in silence.
+  it('takes every address of one entry, and refuses the entry when one of them is not an address', async () => {
+    await client.sendEmail(send({ to: ['a@example.com, B. C <b@example.com>'] }));
+    expect(lastSentMail().envelope.to).toEqual(['a@example.com', 'b@example.com']);
+    expect(await client.sendEmail(send({ to: ['a@example.com, b@example'] }))).toMatchObject({ success: false, failure: 'invalid-recipient' });
+    expect(await client.sendEmail(send({ to: [''] }))).toMatchObject({ success: false, failure: 'invalid-recipient' });
+  });
+
+  // A message with Bcc alone must not show an empty "To:" line.
+  it('writes no To header when there is only a Bcc', async () => {
+    expect((await client.sendEmail(send({ to: [], bcc: ['hidden@example.com'] }))).success).toBe(true);
+    expect((lastSentMail().raw as Buffer).toString('utf-8')).not.toMatch(/^(to|bcc):/im);
+    expect(lastSentMail().envelope.to).toEqual(['hidden@example.com']);
+  });
 });
 
 describe('SMTPClient.sendEmail — the message that reaches the wire', () => {
@@ -419,6 +476,7 @@ describe('SMTPClient.sendEmail — the message that reaches the wire', () => {
     expect(lastSentMail().envelope).toEqual({
       from: 'me@sarv.com',                                   // bare address for MAIL FROM
       to: ['a@example.com', 'c@example.com', 'hidden@example.com'],
+      size: (lastSentMail().raw as Buffer).length,           // a server refuses a too large one before the upload
     });
     const raw = (lastSentMail().raw as Buffer).toString('utf-8');
     expect(raw).not.toMatch(/^Bcc:/mi);
@@ -500,6 +558,19 @@ describe('SMTPClient.sendEmail — the message that reaches the wire', () => {
     expect(raw).toContain('References: <parent@example.com>');
   });
 
+  // Breaks: an answer to a mail that shares its Message-ID with another one carries an id this app made up,
+  // and the recipient's mail program shows it alone.
+  it('names the mail it answers by the Message-ID that mail came with, never by one of ours', async () => {
+    const own = `<missing-shared-${'0'.repeat(32)}-same@broken.example>`;
+    await client.sendEmail(send({ inReplyTo: own, references: ['<root@example.com>', own] }));
+    await client.sendEmail(send({ inReplyTo: '<missing-0a1b@sarvinbox.local>', references: ['<missing-0a1b@sarvinbox.local>'] }));
+    const [answer, toNameless] = h.state.sent.slice(-2).map((mail) => (mail.raw as Buffer).toString('utf-8'));
+    expect(answer).toContain('In-Reply-To: <same@broken.example>');
+    expect(answer).toMatch(/References: <root@example\.com>\s*<same@broken\.example>/);
+    expect(answer).not.toContain('<missing-');
+    expect(toNameless).not.toMatch(/^(In-Reply-To|References):/mi);
+  });
+
   it('omits threading headers entirely for a fresh (non-reply) message', async () => {
     await client.sendEmail(send());
     const raw = (lastSentMail().raw as Buffer).toString('utf-8');
@@ -545,6 +616,8 @@ describe('SMTPClient.sendEmail — parts that name a file or a URL (CASA 3.1.4)'
   // Breaks: the guard refuses ordinary mail — an html body with an inline
   // image (cid reference and a pasted data: URI), a base64 file from the
   // composer (with its extra size/type fields), and a main-process Buffer.
+  // Changed deliberately (W10): the pasted picture goes out as a part of the
+  // message; as a data: URI Gmail and Outlook showed nothing for it.
   it('still sends html with inline images and files', async () => {
     const png = Buffer.from('89504e470d0a1a0a', 'hex');
     const result = await client.sendEmail(send({
@@ -556,10 +629,11 @@ describe('SMTPClient.sendEmail — parts that name a file or a URL (CASA 3.1.4)'
     }));
 
     expect(result.success).toBe(true);
-    const mime = await parseLastSent();
+    const mime = await parseLastSentAsWritten();
     expect(mime.html).toContain('cid:logo@x');
-    expect(mime.html).toContain('data:image/png;base64,');
-    expect(mime.attachments.map((a) => a.filename).sort()).toEqual(['logo.png', 'notes.txt']);
+    expect(mime.html).not.toContain('data:image');
+    expect(mime.html).toMatch(/<img src="cid:picture1\.[a-z0-9]+@sarv\.com">/);
+    expect(mime.attachments.map((a) => a.filename).sort()).toEqual(['logo.png', 'notes.txt', 'picture1.png']);
     expect(mime.attachments.find((a) => a.filename === 'logo.png')!.content.equals(png)).toBe(true);
     expect(lastSentMail().raw.toString()).not.toContain(SECRET);
   });
@@ -717,6 +791,48 @@ describe('SMTPClient.sendEmail — read receipt + identity', () => {
   });
 });
 
+// What breaks if this block fails: every message shows a bare address (the
+// recipient's mail app then invents a name from it), or the name leaks into the
+// envelope and servers refuse the message.
+describe('SMTPClient.sendEmail — the name in From', () => {
+  const sendAs = async (name: string | null | undefined, over: Partial<SendEmailOptions> = {}, config: Partial<SMTPConfig> = { from: 'me@sarv.com' }) => {
+    const client = new SMTPClient();
+    await client.connect(baseConfig(config));
+    await client.sendEmail(send(over), undefined, name);
+    return (await parseLastSent()).from!.value;
+  };
+
+  it.each(['Ramesh Choudhary', 'Choudhary, Ramesh', 'Ramesh "RC" Choudhary', 'रमेश चौधरी', 'Zoë 🚀'])('sends %j as the name, and a bare envelope', async (name) => {
+    expect(await sendAs(name)).toEqual([{ address: 'me@sarv.com', name }]);
+    expect(lastSentMail().envelope.from).toBe('me@sarv.com');
+  });
+
+  it('puts it on a chosen alias too, with the account in the envelope', async () => {
+    expect(await sendAs('Sales Team', { from: 'sales@sarv.com' })).toEqual([{ address: 'sales@sarv.com', name: 'Sales Team' }]);
+    expect(lastSentMail().envelope.from).toBe('me@sarv.com');
+  });
+
+  it('replaces a name saved with the sending settings, and leaves that one when there is none', async () => {
+    const saved = { from: 'Old Name <me@sarv.com>' };
+    expect(await sendAs('New Name', {}, saved)).toEqual([{ address: 'me@sarv.com', name: 'New Name' }]);
+    expect(await sendAs(null, {}, saved)).toEqual([{ address: 'me@sarv.com', name: 'Old Name' }]);
+    expect(await sendAs(undefined)).toEqual([{ address: 'me@sarv.com', name: '' }]);
+  });
+
+  // Breaks: a line break in a name adds a header of its own to every message.
+  it('cannot add a header or a second sender', async () => {
+    const from = await sendAs('Me\r\nBcc: hidden@example.com\r\nX: <other@example.com>,');
+    expect(from.map((sender) => sender.address)).toEqual(['me@sarv.com']);
+    const head = (lastSentMail().raw as Buffer).toString('utf-8').split('\r\n\r\n')[0]!;
+    expect(head).not.toMatch(/^bcc:/im);
+  });
+
+  it('is not part of the read-receipt address', async () => {
+    await sendAs('Ramesh', { requestReadReceipt: true });
+    expect((lastSentMail().raw as Buffer).toString('utf-8')).toMatch(/^Disposition-Notification-To: me@sarv\.com\r$/m);
+  });
+});
+
 describe('SMTPClient.sendEmail — outgoing MIME transform', () => {
   const OUTGOING = Buffer.from('From: me@sarv.com\r\nSubject: rewritten\r\n\r\nopaque\r\n');
 
@@ -741,6 +857,8 @@ describe('SMTPClient.sendEmail — outgoing MIME transform', () => {
     expect(seen[0].context).toEqual({
       fromHeader: 'Sales <sales@sarv.com>',
       recipients: ['to@example.com', 'cc@example.com', 'hidden@example.com'],
+      // Named apart, so an encryption can keep them from the others.
+      hiddenRecipients: ['hidden@example.com'],
     });
     expect(lastSentMail().envelope.to).toEqual(['to@example.com', 'cc@example.com', 'hidden@example.com']);
   });
@@ -800,6 +918,31 @@ describe('SMTPClient.sendEmail — what reaches the log', () => {
     expect(result.success).toBe(true);
     expect(logs.containing(NAME)).toEqual([]);
     expect(logs.containing('Sending email: to=2 cc=1 bcc=1 recipient(s)')).toHaveLength(1);
+  });
+
+  // Breaks: the line for every mail sent names the user's mail domain, which is
+  // in both Message-IDs (ours and the transport's).
+  it('names a sent message without the domain', async () => {
+    const result = await client.sendEmail({ ...recipients(), from: 'me@sentinel-domain.example' });
+    expect(result.messageId).toContain('@');
+    const sent = logs.containing('Email sent, messageId:');
+    expect(sent).toHaveLength(1);
+    expect(sent[0]).toContain(result.messageId!.slice(1).split('@')[0]);
+    expect(sent[0]).not.toMatch(/@|sentinel/);
+  });
+
+  // Breaks: a refused sign-in writes the server's reply, which quotes the
+  // address, and a stack trace.
+  it('logs a failed connect by class and code, not the reply', async () => {
+    h.state.verifyError = Object.assign(new Error('Invalid login: 535 5.7.8 sentinel-me@example.org not accepted'), {
+      code: 'EAUTH', responseCode: 535, response: '535 5.7.8 sentinel-me@example.org',
+    });
+    await expect(new SMTPClient().connect(baseConfig())).rejects.toThrow(/Invalid login/); // the caller still gets the reason
+    const failed = logs.containing('Connection failed:');
+    expect(failed).toHaveLength(1);
+    expect(failed[0]).toContain('EAUTH');
+    expect(logs.containing('sentinel-me')).toEqual([]);
+    expect(logs.containing('    at ')).toEqual([]);
   });
 
   // Breaks: a failed (transient) send writes the names on its way to the outbox
@@ -869,5 +1012,79 @@ describe('SMTPClient.sendEmail — what reaches the log', () => {
     expect(await client.sendEmail({ ...recipients(), htmlBody: { path: `/home/${NAME}/secret` } as any })).toMatchObject({ failure: 'unsendable-part', transient: false });
     expect(logs.containing('Refused a send: its htmlBody is not text')).toHaveLength(1);
     expect(logs.containing(NAME)).toEqual([]);
+  });
+});
+
+describe('SMTPClient.sendEmail — recipients the server refuses while it takes the message', () => {
+  const connected = async () => {
+    const client = new SMTPClient();
+    await client.connect(baseConfig());
+    return client;
+  };
+
+  // Breaks (W1): THE regression. The message is shown as sent, one of the three
+  // people never got it, and nothing anywhere says so.
+  it('names them with the success', async () => {
+    h.state.rejected = ['gone@example.com', { address: 'also-gone@example.com' }, 'someone-else@example.com'];
+    const result = await (await connected()).sendEmail(send({ cc: ['gone@example.com'], bcc: ['also-gone@example.com'] }));
+    expect(result).toMatchObject({ success: true, refused: ['gone@example.com', 'also-gone@example.com'] });
+  });
+
+  // Breaks: a refused address typed as "Bounce@Example.ORG" is dropped without
+  // a word, because nodemailer names it back with its domain in lower case; or
+  // one that stands in To and Cc is named twice, and gets the Retry twice.
+  it('names them as they were written, once each, whatever the case of the domain', async () => {
+    h.state.rejected = ['Bounce@example.org'];
+    const result = await (await connected()).sendEmail(send({ to: ['good@example.org', 'Bounce@Example.ORG'], cc: ['Bounce@example.org'] }));
+    expect(result).toMatchObject({ success: true, refused: ['Bounce@Example.ORG'] });
+  });
+
+  // Breaks: every ordinary message looks refused by somebody.
+  it.each([[undefined], [[]]])('names nobody when the server answered %j', async (rejected) => {
+    h.state.rejected = rejected;
+    expect(await (await connected()).sendEmail(send())).not.toHaveProperty('refused');
+  });
+
+  // Breaks: Retry of the copy for these people is refused again, and the Outbox
+  // no longer says that everyone else has the message.
+  it('names them as well when the server takes nobody', async () => {
+    h.state.sendError = Object.assign(new Error('all recipients were rejected'), { code: 'EENVELOPE', responseCode: 550, rejected: ['gone@example.com'] });
+    expect(await (await connected()).sendEmail(send({ to: ['gone@example.com'] }))).toMatchObject({ success: false, transient: false, refused: ['gone@example.com'] });
+    // The sender was refused, or the line is gone: that says nothing about a recipient.
+    for (const rejected of [undefined, []]) {
+      h.state.sendError = Object.assign(new Error('Mail command failed'), { code: 'EENVELOPE', responseCode: 550, ...(rejected ? { rejected } : {}) });
+      expect(await (await connected()).sendEmail(send())).not.toHaveProperty('refused');
+    }
+    h.state.sendError = null;
+  });
+
+  // Breaks: Retry sends the message a second time to the people who have it; or
+  // the late copy is another message to them, or shows them who was in Bcc.
+  it('sends the kept copy to them only, as the same message', async () => {
+    const dateMs = Date.parse('2026-12-24T08:00:00Z');
+    const result = await (await connected()).sendEmail(send({
+      cc: ['gone@example.com'], bcc: ['also-gone@example.com'],
+      queued: { messageId: '<first@sarv.com>', at: 1, dateMs, onlyTo: ['gone@example.com', 'also-gone@example.com', 'not-on-it@example.com'] },
+    }));
+    expect(lastSentMail().envelope.to).toEqual(['gone@example.com', 'also-gone@example.com']);
+    const mime = await parseLastSent();
+    expect(mime).toMatchObject({ messageId: '<first@sarv.com>', date: new Date(dateMs) });
+    expect(addressText(mime.to)).toBe('to@example.com');
+    expect(lastSentMail().raw.toString()).not.toContain('also-gone');
+    expect(result.messageId).toBe('<first@sarv.com>');
+  });
+});
+
+describe('SMTPClient.sendEmail — the name of a message', () => {
+  // Breaks (W8): a message that went out just before a crash arrives a second
+  // time as another message, and no mail app can tell they are one.
+  it('is the one the Outbox gave it, for every attempt', async () => {
+    const client = new SMTPClient();
+    await client.connect(baseConfig());
+    const queued = { messageId: '<named@sarv.com>', at: 1 };
+    await client.sendEmail(send({ queued }));
+    await client.sendEmail(send({ queued }));
+    const ids = await Promise.all(h.state.sent.map(async (mail) => (await simpleParser(mail.raw)).messageId));
+    expect(ids).toEqual(['<named@sarv.com>', '<named@sarv.com>']);
   });
 });

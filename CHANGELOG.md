@@ -7,6 +7,558 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.6.0] - 2026-12-25
+
+> **1.6.0 is for macOS and Linux only.** The service that signs the Windows
+> installer is still moving, so this release has no Windows installer either.
+> Windows stays on 1.5.2 until a later release, and its update check may say it
+> couldn't check for updates: that is expected and nothing needs doing.
+
+This is a large release: it changes and corrects nearly every part of the app,
+from the mail list and the writing box to search, the calendar, contacts and AI.
+On the first start after the update, Sarv Inbox brings your stored mail to a new
+format that older versions do not know, so do not go back to one afterwards. If
+that takes a while for a large mailbox, a small window says "Updating your
+mailbox".
+
+### Good to know before you update
+- **Newest mail comes first, for everybody.** Older versions used priority order
+  from the start and could put yesterday's mail above today's. Priority order is
+  now off, even if you had chosen it. To have it back, choose Settings → Inbox →
+  Sort by → Priority. It needs AI Assist.
+- **A reply can go to other people than before.** The `r` key, and Shift+R for a
+  reply in its own window, answered everyone. They now follow Settings → General
+  → "Default reply behavior": with Reply, the default, they answer only the
+  sender; with Reply all, everyone. `a` and Shift+A always answer everyone and
+  `1` only the sender. A meaning you gave `r` or Shift+R yourself stays. And
+  when a message names another address for replies, as mailing lists, ticket
+  systems and web forms do, Reply and the AI's drafts now use that address, and
+  the writing box says so.
+- **Archive and Report spam take only mail you received.** Your own replies stay
+  in Sent. Delete still takes your sent copies along, but leaves an unsent
+  answer in Drafts, where it used to go to Trash too.
+- **Snoozed mail is out of the way until its time.** It is left out of the
+  inboxes, categories, Starred, folders and every count; Search and Snoozed
+  still show it. It returns unread, on the server too, at the top of the list
+  and with a notification. If someone replies before then, the conversation
+  comes back at once.
+- **Filters act only on mail you received.** They used to move sent mail out of
+  Sent and could bring deleted mail or spam back. New mail arrives without its
+  text. A filter with a Body condition therefore does nothing to new mail if all
+  conditions must match; if any may match, the other conditions decide. "Skip AI
+  checks" still looks at the text, and so does applying a filter to existing
+  mail whose text is on this computer.
+- **The AI does less by itself.** It no longer marks mail as read: this is now
+  off for everybody, once, and you can switch it on again under AI → Email
+  Agent. It then learns only from mail you archive or delete without opening it.
+  It no longer deletes mail or files it as spam on its own. An automatic action
+  now needs at least five different emails you handled that way, and never
+  touches mail that is starred, has an attachment or comes from a VIP, a
+  colleague or a conversation you just answered.
+- **Auto-send answers less mail.** It answers only the sender, only people you
+  have written to before (forwarding mail to somebody does not count), and only
+  mail that arrives after you switch it on. A reply to everybody or to another
+  address, a reply that uses earlier mail the AI looked up, and an answer to
+  mail more than a day old when it arrives stay drafts. Automatic replies and
+  bounces get no draft and no answer; mail from a mailing list or bulk sender,
+  and mail that asks for no automatic answer, gets a draft at most. A
+  conversation gets one automatic answer; the next waits as a draft until you
+  have written in it yourself. Every reply Auto-send sends has a hidden mark
+  that tells other mail systems not to answer it; the person who reads it sees
+  no note. A reply for an account that is not open is drafted when you open that
+  account, for mail of the last seven days that is still in the Inbox, and is
+  never sent by itself. Mail that failed sender authentication normally gets no
+  AI draft.
+- **AI drafts can now use your other mail.** While "Draft replies automatically"
+  is on, the AI can look up earlier mail of the same account that a reply needs.
+  The sender, subject and first lines of what it finds then go to your AI
+  provider. Before, this search never found anything. Trash, Spam and mail that
+  a filter keeps from the AI are left out.
+- **Recipients see your name, not only your address.** Set it under Settings →
+  Accounts, "Name shown to recipients". Left empty, a personal address uses your
+  Full Name and a shared one such as support@ shows none.
+- **The calendar reminds you by default.** New events, meetings you accept, and
+  meetings from colleagues or people you have written to remind you 10 minutes
+  before; all-day events do not. Meetings still to come that you accepted before
+  the update get this reminder too if they have none, even where you had chosen
+  None. Choose None again and it stays. A stranger's invitation does not until
+  you accept it. Change it in Calendar → Working hours & preferences.
+- **Stored data is corrected after the update**, in the background. Subjects and
+  names that some mail servers, Sarv's among them, had damaged are read again,
+  which can take days for a large mailbox. The email counts of your contacts are
+  counted again, so many will be lower. Details a contact got from somebody
+  else's signature are corrected, without an AI provider; what you typed stays.
+
+### Added
+- **What you are writing survives quitting, updating and a crash.** Open
+  messages are kept on this computer, and the next start offers **Restore** or
+  **Discard**. A message that will be encrypted is kept locked with your system
+  keychain, or not at all, and you are told. If a file or a large picture could
+  not be kept, the app says so.
+- **Send waits for encryption keys.** With "Encrypt automatically" on, a message
+  sent right after you typed the address could go out readable. Send now waits;
+  without an answer in ten seconds, or when the lookup fails, it asks whether to
+  send without encryption. Without asking, it sends unencrypted only when a
+  recipient is found to have no key.
+- **A reply can have Bcc people**: press Cmd/Ctrl+Shift+B.
+- **A pasted picture becomes an attachment.** It used to vanish.
+- **A reply or forward shows the signature and the quoted message** as they will
+  be sent, below your own text.
+- **Mail you answer or forward is marked so on the server**, and webmail and
+  your phone show it.
+- **A question before a message above 25 MB goes.** If it is over the limit your
+  own server names, it is not sent and the writing box opens again.
+- **"Check sending"** on an account's page asks the outgoing server at once. The
+  Outbox says when an account has no sending settings and offers **Set up
+  sending**.
+- **Search says where it looks, and you choose:** the open folder, all your
+  inboxes or all mail. With All mail chosen in one account, "Search server" goes
+  through your folders, up to 20 each time you press it, but not Drafts, Spam or
+  Trash. It is not offered in All Inboxes.
+- **`in:`, `label:` and `from:me` find what they name**, whatever your provider
+  calls the folder. `larger:` and `smaller:` count attachments.
+- **Folders such as "Archive" and "Important" are in the sidebar.** They were
+  left out on servers other than Gmail.
+- **More keys.** Ctrl+A (⌘A) ticks every conversation on the page and Escape
+  unticks them. Cmd+, (Ctrl+,) opens Settings and Cmd+N (Ctrl+N) a new message.
+- **Pictures: once, or always from this sender.** "Load images" now asks which
+  you mean. Security keeps the list of senders you allowed.
+- **Clicking a calendar event shows it**, with a **Join** button for online
+  meetings and private notes that are never sent to the organizer. "Edit" opens
+  the form. A reminder can come again in 5 or 15 minutes.
+- **You can change a contact's name**, and no email can replace it.
+- **"AI thinks this may be spam."** The open mail in your Inbox says so and
+  offers **Move to Spam** and **Not spam**.
+- **Mail marked as spam that is still in your Inbox can be moved.** Security →
+  Spam has a **Move to Spam** button for each, which also blocks the sender.
+- **Antivirus has its own place, Security → Antivirus**, with a Sarv sign-in in
+  the browser. The extension comes switched on, but sends and blocks nothing
+  until you sign in. If you had switched it off, it stays off. The form for
+  typing a scanner's address and key is gone; a scanner you set up that way
+  keeps working.
+- **You can confirm somebody's OpenPGP key** by its fingerprint, and the writing
+  box says when a key is not confirmed.
+- **The AI dashboard shows which mail the AI marked as read** since version
+  1.5.0, for the account on screen.
+- **A change of Inbox Agent that waits for your approval is shown** at the foot
+  of the window in every view. An answer that names no source in your mail says
+  so.
+- **AI categories can have a name in any script**, such as Hindi or Chinese, and
+  a built-in one you changed can be restored.
+- **Each account can have a color, be left out of All Inboxes and be kept from
+  notifying you.** All Inboxes always keeps at least one account.
+- **Removing an account says what is lost with it**, such as unsent messages,
+  filters, labels, and drafts that exist only on this computer.
+- **Damaged data no longer looks like a new installation.** If the file with
+  your accounts is damaged or gone, the app says so and offers the last usable
+  backup, if there is one. What you changed after that backup is lost, and you
+  may have to sign in again. Accounts the backup does not have can be added
+  again, with their mail on this computer.
+- **A damaged mailbox can be built again** from the server. The app first names
+  what exists only on this computer and does not come back, such as filters,
+  snoozes, unsent messages and labels you set here. It does nothing until you
+  agree, and keeps the damaged file. If a mailbox file is missing, it says what
+  kinds of things were only in it.
+- **Damaged or failing extensions are marked**, with "Install again" when files
+  are missing. The question before an update says which permissions are new.
+- **Extensions hear of the mail you send**, older sent mail included, so that
+  VIP Senders, for example, learns whom you write to.
+- **Smaller additions:** "Later today" in the snooze menu, the full date when
+  you point at it, pictures at their real size in the attachment viewer, a time
+  zone list for events, and "Hide signatures in messages" as a setting for List
+  view.
+
+### Changed
+- **All Inboxes works like Inbox**, with the same sections, order, counters and
+  quick filters. Each row carries its account's color. Without sections, both
+  show as many conversations on a page as you set in Settings.
+- **Mail keys work only in Mail.** `d`, `e`, `r` and the others no longer act on
+  an email hidden behind the calendar, a dialog, a menu or a message you are
+  writing. `g` can no longer be chosen as a shortcut. A key or button that has
+  nothing to do now says why.
+- **Archived or moved mail stays in All Email, Starred, labels and searches of
+  all mail**, because it still belongs there. Archive and Report spam there take
+  what is in the Inbox or, if nothing is there, what you filed in another
+  folder.
+- **Move and Copy take every message of an open conversation that is in the open
+  folder**, not only the oldest. From All Inboxes they take what is in the
+  Inbox. Removing a label takes it off every message.
+- **"Delete forever" is offered only for mail in Trash**, now also in the open
+  mail, and asks first. Everywhere else Delete moves mail to Trash.
+- **Restore from Trash puts mail back where it belongs**: drafts in Drafts, sent
+  mail in Sent, received mail in the Inbox.
+- **"Mark mail as read when I open it" is one switch.** The old choice of
+  seconds never had an effect. If you had chosen "Never", the switch is off, and
+  mail you open now stays unread. "Mark as unread" marks only the newest message
+  you received.
+- **You keep your place in the list.** After you archive or delete, the
+  highlight goes to the next conversation; after you close a mail, it is on that
+  mail. "26 of 266" counts the whole list, and Older and Newer go on to the next
+  page.
+- **An email that answers two conversations with the same subject joins them**,
+  up to 100 emails.
+- **"Download message" saves the original email with its attachments**, as your
+  mail server has it, so the account must be connected. With attachment scanning
+  on, the files inside are scanned first, and a message that is encrypted or
+  cannot be scanned is not saved. "Show original" shows the real original too.
+- **"Report phishing" is gone.** It never did anything; use "Report spam".
+- **An action the server could not do no longer ends without a word.** You are
+  told and the email goes back to how it was, or the action is listed in the
+  Outbox under "Failed actions", for all accounts. If you discard it there, the
+  email goes back to how it is on the server.
+- **Drafts are also saved every 30 seconds while you type**, with attached files
+  at most every two minutes. The number beside Drafts is the number of your
+  drafts, and a draft no longer counts as unread mail.
+- **A message keeps the account it was started in**, also when you switch
+  accounts while you write.
+- **A forward no longer counts as a reply.** It used to remove the unsent reply
+  draft of the conversation and mark the mail as answered.
+- **Discarding asks first in every writing box** once you have written or
+  attached something.
+- **"No signature" as the default now means none.** Deleting a signature asks
+  first, and accounts that used it go back to your default one.
+- **A message that cannot reach the mail server waits instead of failing.**
+  While the app runs it is tried again at least every 15 minutes, for up to 3
+  days. A message whose connection broke while it was being sent keeps the old,
+  lower number of tries. A notification tells you when a scheduled or waiting
+  message is given up on.
+- **Quitting sends what you already sent.** A message still in its Undo time
+  goes out before the app closes. If you are offline, or sending takes longer
+  than about two seconds, it goes out at the next start.
+- **Send later says when it works:** Sarv Inbox must be running and the computer
+  awake. Otherwise the message goes when you next open the app.
+- **Send says why it cannot send**: no recipient, nothing to send, or a wrong
+  address. Only Cc or Bcc people, or only a file, is enough.
+- **Search never asks the AI.** Words with a colon that are no filter, such as
+  "Re: invoice", used to go to your AI provider. A quick filter no longer
+  narrows a search.
+- **AI categories appear on your mail server only if you ask for it.** "Mirror
+  AI categories to my mailbox" is off for new installations; if you use it, it
+  stays as you set it. No empty "Sarv Inbox" folders are made any more, and
+  nothing is mirrored while AI Assist is off. A category you choose by hand is
+  still set on the server for Gmail and Sarv accounts; on others it makes no
+  folder.
+- **You can choose a category by hand on ordinary IMAP accounts too.** The
+  choice stays on this computer. Gmail with an app password still cannot.
+- **Deleting a label is complete.** It comes off your emails and out of your
+  filters; a filter that does nothing else is switched off. No email is deleted.
+  Deleting a category takes its mark off your mail.
+- **Some names can no longer be given to a label**, such as those of Trash, Spam
+  or a category, because such a label could hide your mail. Labels that already
+  have one stay.
+- **The Inbox can no longer be set to "Don't sync".** If yours is, it stays off
+  until you switch it on again under Settings → Folders. That page now also says
+  that "Don't sync" can hide a folder in other mail apps too.
+- **Calendar times are in your own time zone.** The organizer's time is shown
+  too when it differs. For a meeting from an invitation you change only what is
+  yours: reminder, calendar, "Show as busy" and notes.
+- **Mail in Spam makes nobody a contact.** Somebody you know only from spam is
+  no longer in Contacts or among the suggestions; "Not spam" brings them back. A
+  contact you named, starred or wrote a note about stays.
+- **Some mail is no longer sent to your AI provider.** The check of recent mail
+  for signatures after every sync is gone, and with it the Signatures tab in the
+  AI settings; nothing used its answer. What you wrote yourself is no longer
+  sent when signatures are reviewed to fill in contacts.
+- **The question before AI is switched on names everything that is sent**, also
+  recent unread mail, the earlier mail a reply needs and senders' signatures.
+  Saying yes when you connect a provider in Settings now switches AI Assist on.
+- **"Approve for me" changes mail only when you ask for a change.** After a mere
+  question, or when in doubt, the change waits for you.
+- **The small Inbox Agent panel stays open until you close it.** It used to
+  vanish when the answer arrived, and what you were typing could then archive or
+  delete the open mail.
+- **Meeting times that Inbox Agent offers never overlap.** A draft with a time
+  of day that is neither from your calendar, nor in the conversation, nor in
+  your instructions is not used.
+- **"Important only" notifications work without AI.** New unread mail in your
+  Inbox then notifies you.
+- **AI Assist learns from your stored mail once a day at most**, in small
+  pieces. It used to stop the app for a second or more after every sync. Replies
+  the AI sent by itself no longer count as yours.
+- **The security shield confirms a sender only when DMARC does.** Passed SPF and
+  DKIM checks alone now read "Unverified".
+- **Mail of a sender you reported goes to Spam only when it arrives**, not from
+  a folder you filed it in.
+- **A new OpenPGP key or backup needs a passphrase of at least 12 characters**,
+  typed twice. Existing ones keep working.
+- **The app asks only your own mail server whether it is connected.** It used to
+  contact `www.google.com` first.
+- **Closing the window on a Mac** keeps the message you are writing, and new
+  mail goes on arriving until the computer sleeps.
+- **A choice in Settings counts at once.** Only text you type waits for **Save
+  Changes**.
+- **Times are written one way in the whole app**, by your Mac's clock; on
+  Windows and Linux by the usual way of your region.
+- **Mailbox files are cleaned up in the background.** Pictures inside emails you
+  deleted and an unused log are removed; the files do not get smaller at once.
+- **Smaller changes:** the window opens where you left it, setup errors name
+  what to check, messages about sending appear inside the app, the filter
+  "Unlabelled" is now "Not sorted by AI", new events start at the next free half
+  hour, how much mail is fetched first is now under Settings → Advanced, pages
+  and totals of folders and labels count conversations, and the app stays usable
+  during the first sync of a large mailbox, except for a moment with a very
+  large message.
+
+### Fixed
+- **Older and Newer no longer skip mail.** Some unread mail in a section was
+  never shown. Reading on now goes through every conversation once, also on the
+  next pages and sections.
+- **Two different emails with the same message ID are both shown.** One was
+  hidden, a forged email could take the place of a real one, and deleting or
+  archiving could reach the wrong one on the server. An email hidden this way
+  appears after the update.
+- **Delete on a mail in Trash never touches the rest of its conversation.** It
+  could move the other mails to Trash without asking. Trash and Spam show only
+  what is in them, and actions there take only that.
+- **A deleted email stays deleted**, even if you quit or go offline within the
+  Undo time. An email you take back out of Trash stays out. A reply you sent
+  from another device just before you deleted its conversation goes to Trash
+  too.
+- **Moving many emails survives quitting.** If you closed the app a moment
+  later, only some were moved. The app now goes on at the next start.
+- **What you do offline now reaches the server**, and so does what you do while
+  the server is busy or to an email another device has moved.
+- **Actions reach the account the email belongs to.** In All Inboxes, a delete
+  or move could go to another account. Move and Copy work for one account at a
+  time.
+- **Keys act on the conversations you ticked**, not on the highlighted one.
+  Ticks end when you change the mailbox, folder, search, filter or page.
+- **A key does one thing, once.** Held down, only `j`, `k` and the up and down
+  arrows repeat. Escape closes one thing at a time. Shortcuts you change work,
+  and `u` takes back a send or a delete also in Calendar, Contacts and Settings.
+- **A snooze covers the whole conversation**, also from a search or a category.
+  Mail you move to Trash or Spam is no longer snoozed.
+- **All Inboxes names an account it could not load.** A list or search that
+  fails says so.
+- **Labels, stars, categories and the Important mark stay.** They could come off
+  by themselves, when a server refused another change, when you moved the mail
+  on another device, or when you marked it as Important. An email that lies in
+  the folder of a label with "Show in webmail" keeps that label until you move
+  the email.
+- **Files placed inside a message are listed as attachments**, also without a
+  name. A message without text says so instead of showing code. Mail you already
+  have is checked in the background.
+- **Messages are shown whole.** Text between quoted lines and in some Outlook
+  replies was hidden, the last lines of some messages were cut off, and some
+  lost their layout in dark mode. Plain-text mail keeps its lines and has links.
+- **Read and unread are right.** Mail you mark as unread on another device stays
+  unread while it is open here, and the numbers in the sidebar change once, not
+  twice.
+- **Many small corrections in the list and reader:** a list opens at its first
+  mail and a conversation where you begin to read, vertical split works in a
+  small window, Chat view shows encrypted mail, a very large mail no longer
+  freezes the window, and the paperclip is right once the text is there.
+- **Your saved drafts stay.** Sending or discarding one reply, or an automatic
+  reply, deleted every other draft you had saved in that conversation, here and
+  on the server. Now only that message goes, and what the AI had drafted by
+  itself.
+- **Deleting a draft deletes only that draft.** Delete could also move the email
+  it answers to Trash. A draft you deleted no longer comes back.
+- **Drafts written offline reach the mail server.** The older version there was
+  deleted while the new one stayed on this computer. It is now removed only
+  after the new one is uploaded.
+- **A draft reopens as you left it**, with its formatting, pictures, subject and
+  people, and from its own account or send-as address. Bcc people are in the
+  saved draft only, never in the mail that is sent. Pictures from the internet
+  in a reopened forward are not loaded while you write, unless you always show
+  them.
+- **What you type is not overwritten.** Text typed while a draft is being saved
+  is saved too, and starting another message saves the open one as a draft
+  first. A message that could not be put in the Outbox comes back.
+- **The address you type is the address you get.** Enter or Tab after a complete
+  address could add somebody else from the suggestions. Names with a comma or a
+  dot stay whole, also in a pasted list.
+- **Only the message you are in is sent.** Cmd/Ctrl+Enter sent every message on
+  screen, even an AI draft nobody had read. With the cursor outside a message,
+  nothing is sent. Pressed twice, it also said "Send anyway" to a question; now
+  only Enter and the buttons answer.
+- **Undo send brings everything back**: Encrypt, Sign, the read receipt and the
+  reminder. Before, an encrypted message could go out readable the second time.
+  A reply also comes back after you have moved on to another folder or account.
+- **A new message no longer appears in the conversation you have open.** A Reply
+  there went to the wrong person. A reply to your own sent mail keeps the people
+  you wrote to.
+- **A forward from the list has the whole message and its files**, and an answer
+  from All Inboxes goes out from the right mailbox.
+- **Answers in an encrypted conversation stay encrypted.** A forward passes on
+  what you read, and you are asked before its text leaves without encryption. A
+  key you import while writing is used at once.
+- **An unsent answer no longer takes your keys.** When the next conversation
+  opens with one, press `r` or click it to write on.
+- **Many small corrections in writing:** "Add link" works, a space in the To
+  field no longer ends a name, a clicked draft opens, tables and empty lines
+  survive in the mail you send, a reply begun on your phone quotes the message
+  once, and a new message leaves the cursor where you clicked.
+- **A message goes out once, even if the connection breaks at the last moment.**
+  If the mail server had the message but did not confirm it, the app sent it
+  again. It now waits in the Outbox as "May have been sent", and only you can
+  retry or discard it; "Retry all" leaves it alone.
+- **You learn which recipients were refused.** The app names them and keeps a
+  message for them in the Outbox; before, it said "Sent".
+- **Mail scheduled in the first session after installing is sent on time**, and
+  a message being sent can no longer be "discarded" and delivered all the same.
+- **Search finds words in every script**, and names with and without their
+  accents. Dates are whole days on your computer's clock: `after:` and `before:`
+  include the day you type.
+- **Search results are newest first, with one total**, and can be deleted and
+  moved whatever folder is open behind them. Enter in the search box goes to the
+  results.
+- **Searching the mail server uses your whole search**, lists what it finds at
+  once and tells you when it failed.
+- **Removing the "Sarv Inbox" labels no longer loses mail.** A folder with the
+  only copy of an email could be deleted. "Remove labels and stop mirroring" now
+  puts such mail back in your Inbox and keeps a folder it cannot empty safely.
+- **Renaming a label keeps its mail, the labels under it and its filters.** A
+  folder of that name on the mail server keeps the old name, and the app tells
+  you.
+- **Folders renamed or deleted elsewhere follow here.** A renamed folder keeps
+  its labels, snoozed mail, settings and filters; one with no mail in it counts
+  as new. A deleted folder goes with its mail, except mail that is also in
+  another folder, and only when the server left it out twice in a row and says
+  that it does not exist.
+- **Trash, Spam, Sent and Drafts are recognized whatever your provider calls
+  them.** With other names, deleted mail and spam could stay in the Inbox and go
+  to the AI to be sorted.
+- **Mail that another device or a server rule files into a folder is found.**
+  The app looks for it every five minutes, without a notification.
+- **Filters are made for the right account**, and "Apply to existing emails"
+  reaches all received mail, not only the newest 5,000, and the server too. The
+  Filters page tells you when something did not work.
+- **Invitations from Outlook and Teams no longer go missing or show a wrong
+  time.** When a time is not certain, the email says so. Repeating meetings from
+  people whose week starts on Sunday are added too. Invitations refused for
+  these reasons are added after the update, except meetings you deleted. Series
+  on a day such as "the second Tuesday of the month" and yearly ones are still
+  not added.
+- **Changes the organizer makes to a series arrive.** A moved meeting moves, as
+  tentative if you had accepted the old time, and a change the app cannot read
+  is marked. Your reminder and the single meetings you deleted stay as they
+  were.
+- **A meeting says "Accepted" only when your answer was sent.** It said so also
+  while the answer waited in the Outbox or had failed. A meeting you deleted
+  from the calendar can be answered again, and an Accept that was still waiting
+  when you deleted it is not sent.
+- **Many small corrections in the calendar:** a file with an unsupported or
+  cancelled event is imported without it, a missed reminder is shown once if the
+  event has not started, a repeating event with a changed meeting can be edited
+  as a whole, and an invitation shows how the meeting repeats and why the
+  calendar cannot take it.
+- **A contact gets only its own details.** Your own address no longer takes a
+  name from an email, mail that fails the sender check no longer names a
+  contact, and your company or phone number is not taken from a quoted
+  signature.
+- **Phone numbers are no longer missed, lost or given to the wrong person**, and
+  signatures in plain-text mail are read. Numbers are now looked for whenever
+  signatures are reviewed, without a click on Scan. The first Scan after the
+  update reads all email once more, so it takes longer.
+- **Contacts lists people.** Company entries with an invented address are gone.
+  The search looks for every word in name, address, company, title and phone
+  number.
+- **Switching AI Assist off now lasts, and stops the work in progress.** It
+  could be back on after a restart, and a reply being written was finished and,
+  with Auto-send on, even sent. Off means that nothing is sent to the AI by
+  itself; Inbox Agent, Polish and summaries still work when you start them.
+- **"Skip AI checks" keeps the AI away everywhere in the background.** Such mail
+  was still sent to your provider, for example to read the sender's signature.
+  What you start yourself still works.
+- **Auto-send stays out of your way.** It sends nothing while you are writing an
+  answer or yours waits in the Outbox, nor to mail you just deleted or reported
+  as spam. If the app ends while it sends, Activity says "Drafted reply, may
+  have been sent".
+- **Mail that waited for the AI is sorted.** A problem with the provider no
+  longer leaves mail unsorted, and you are told why. Recent mail that was given
+  up on, or that arrived while AI Assist was off, goes to the AI when the
+  provider works and AI Assist is on.
+- **"Polish" loads no pictures the AI wrote.** A note hidden in an email could
+  make the AI add an invisible picture that carried text of your conversation.
+  Only pictures from your own draft are kept.
+- **Mail is sorted by the address and name of its own account**, so a second
+  account gets "Needs response" too. Strangers at Gmail no longer count as
+  colleagues if you use Gmail yourself. Automatic actions, and their Undo,
+  happen in the right mailbox and on the server.
+- **Inbox Agent finds more and claims less.** It searches the mail server for
+  mail that is not on this computer yet, and reads the meetings in your calendar
+  that came from invitations. It gives email times in your time zone, and in
+  English, German and Hindi it no longer says it did what it did not do.
+- **An AI server on your own computer can be connected**, such as Ollama or LM
+  Studio. Plain http works for this computer only.
+- **The app no longer freezes while the AI sorts your mail.**
+- **Reporting spam blocks the spammer, and nobody else.** Only the outside
+  sender who started the conversation is blocked, not the people who answered.
+  If you report the mail of somebody you know or trust, they are blocked too and
+  no longer trusted. They are not blocked for a mail forged in their name, or
+  when you report only another person's answer to them. "Report spam" in the
+  menu of one message is about its own sender. Your own addresses cannot be
+  blocked, and one that an older version had blocked is freed. "Not spam" takes
+  the block back and clears the spam filter's warning. Warnings about a forged
+  sender or a misleading link stay.
+- **Phishing that only its text gives away is moved to Spam** shortly after the
+  text arrives. It was marked, but stayed in the Inbox. Mail you have opened,
+  read, starred or snoozed by then, mail from someone you trust and mail you put
+  into the Inbox yourself stays. So does mail marked before this update.
+- **A forged email can no longer look signed.** Green "Signed" needs a key that
+  you imported or confirmed, that a key directory knows, or that came with an
+  email the sender's own domain vouched for. Otherwise the mark is grey:
+  "Signed, unverified". Keys learned earlier turn green again when you open an
+  email that passes the check.
+- **Mail that failed its sender check is trusted less.** The app no longer
+  learns encryption keys from it or from spam, and allowing a sender no longer
+  loads pictures there.
+- **Bcc people stay hidden in encrypted mail.** Their keys were listed in it.
+- **Your web search key (Tavily) is kept in the protected store**, no longer in
+  plain text. A key you had saved is moved there. Where the computer cannot
+  protect it, the app says so.
+- **The log file and error messages say less about you.** Folders you made stand
+  in the log as short codes, and errors as their kind, not in the words of a
+  server or an extension.
+- **Smaller security corrections:** invisible characters can no longer change
+  how a subject or name reads, forwarded mail is not marked "Be careful" when
+  DMARC confirmed the sender, the block list takes only email addresses, and a
+  very long sender name or signature can no longer freeze the app.
+- **The connection comes back by itself after sleep, a network change or an
+  outage**, and mail that arrived meanwhile is fetched. On a Mac this needs the
+  window: if you closed it, open it again after sleep.
+- **New mail no longer waits unseen while the app says "Live".** The status bar
+  tells the truth about a lost connection, a refused password and mail that is
+  still missing ("Sync issue").
+- **A rejected password says so, for every account.** The app no longer repeats
+  it every two minutes, which could lock the mailbox.
+- **A wrong server setting no longer stops your mail.** New settings are tried
+  first. If they fail, the account goes on with the old ones, and the form keeps
+  what you typed.
+- **The first sync of a large mailbox is faster and complete.** An added account
+  no longer waits half an hour for its older mail, and older mail is not skipped
+  when a server cannot list a folder.
+- **Clicking a notification opens the email in its own account.** On a Mac this
+  works while the window is open.
+- **Text you typed is not lost.** Selecting text and letting go of the mouse
+  beside a window no longer closes it. Settings, AI, Security, the calendar and
+  Contacts ask before a form with unsaved text goes away.
+- **Damaged settings are repaired** from a second copy. If there is no good one,
+  Settings offers **Start with fresh settings**.
+- **Extension panels are shown.** In the released app every panel was empty. An
+  extension that the catalog installed without its panel is offered as "Install
+  again"; your settings for it are kept.
+- **An extension you removed stays removed.** One you removed before this update
+  can come back once more. After an update or logging off from Windows,
+  extensions are no longer switched off as if the app had crashed.
+- **The backup of your accounts is made only from a file that was checked.** A
+  damaged file could replace the good one. If a data or key file cannot be used,
+  the app names the file and what is wrong.
+- **Lighter on your computer.** Folders in large mailboxes open faster, the app
+  does less while idle, and a full disk no longer freezes it or keeps it from
+  quitting. Screen readers name the buttons of the mail list and the writing
+  box.
+
+### Security
+- **A sender's website can no longer freeze the app through its icon.** To
+  show a sender's logo, the app downloads the icon from their domain's
+  website. A specially made icon of a few hundred bytes could keep the app
+  busy for seconds, or for minutes, while it checked whether the file was an
+  SVG, and the whole app stopped responding in that time. The check now takes
+  the same tiny moment for any icon (`@sarv-in/mailguard` 0.4.5,
+  GHSA-rwhm-jh34-2g2x).
+
 ## [1.5.4] - 2026-12-22
 
 ### Security
@@ -2284,7 +2836,8 @@ built. Its changes ship in 1.3.7.
   `allowInsecureTLS`.
 - `openExternal` restricted to an allowlist of URL schemes.
 
-[Unreleased]: https://github.com/Sarv/Inbox/compare/v1.5.4...HEAD
+[Unreleased]: https://github.com/Sarv/Inbox/compare/v1.6.0...HEAD
+[1.6.0]: https://github.com/Sarv/Inbox/releases/tag/v1.6.0
 [1.5.4]: https://github.com/Sarv/Inbox/releases/tag/v1.5.4
 [1.5.3]: https://github.com/Sarv/Inbox/releases/tag/v1.5.3
 [1.5.2]: https://github.com/Sarv/Inbox/releases/tag/v1.5.2

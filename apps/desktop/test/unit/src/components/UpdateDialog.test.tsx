@@ -20,6 +20,7 @@ interface Reply {
   success: boolean;
   data?: UpdateState;
   error?: string;
+  code?: string;
 }
 
 const updater = {
@@ -187,6 +188,17 @@ describe('UpdateDialog', () => {
     expect(view.container.textContent).toContain('That update is no longer ready');
     // And the button must be pressable again, not stuck on "Restarting…".
     expect(button(view, 'Restart now')).not.toBeNull();
+    view.unmount();
+  });
+
+  // The user was asked about a message and goes on writing it: nothing failed.
+  it('is itself again when the user chose to go on writing', async () => {
+    updater.install.mockResolvedValueOnce({ success: false, code: 'CANCELLED' });
+    const view = await mount(state({ phase: 'downloaded', version: '1.3.0' }));
+    fire(button(view, 'Restart now'), 'click');
+    await settle();
+    expect(view.container.textContent).not.toContain('no longer ready');
+    expect((button(view, 'Restart now') as HTMLButtonElement).disabled).toBe(false);
     view.unmount();
   });
 

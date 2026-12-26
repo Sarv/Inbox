@@ -1,3 +1,5 @@
+import type { EmailRecord } from '@sarvinbox/core';
+import { conversationFoldersOf } from '@sarvinbox/core/conversation-membership';
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 
 import type { InboxSection, SectionFilter } from '../../../../src/config/inbox-types';
@@ -6,6 +8,7 @@ import {
   adjustTotalForFilteredOut,
   assignThreadsToSections,
   buildThreads,
+  categoryMessageOf,
   conversationStarToggle,
   draftRecipientDisplay,
   NO_RECIPIENTS_LABEL,
@@ -18,12 +21,17 @@ import {
   isRead,
   isSmartPrioritizeEnabled,
   isUnreadCountable,
+  placeInSections,
   sortThreadsForDisplay,
+  threadCameBack,
+  threadListDate,
   threadMatchesViewFilter,
+  threadSnoozedUntil,
   threadRowCount,
   threadRowKey,
   threadStaysVisible,
   threadTagsString,
+  threadUnreadIn,
   visibleThreadsUnderFilter,
 } from '../../../../src/utils/thread-utils';
 import { emailRecord } from '../../../helpers/email-fixtures';
@@ -34,7 +42,8 @@ import { emailRecord } from '../../../helpers/email-fixtures';
  * (no localStorage), so tests install this and restore afterwards.
  */
 const installLocalStorage = (seed: Record<string, string> = {}) => {
-  const store = new Map(Object.entries(seed));
+  // Written since "Sort by" exists: the stored order is the user's own choice.
+  const store = new Map(Object.entries({ 'sarvinbox-agent-config-version': '4', ...seed }));
   (globalThis as any).localStorage = {
     getItem: (k: string) => (store.has(k) ? store.get(k)! : null),
     setItem: (k: string, v: string) => void store.set(k, v),
@@ -202,6 +211,25 @@ describe('isUnreadCountable', () => {
   });
 });
 
+describe('unread mail in the list of Trash or Spam', () => {
+  const bold = (...tags: string[]) => buildThreads(tags.map((tag, i) => email({ id: `m${i}`, threadId: 't', tags: tag })))[0];
+
+  // Breaks: the sidebar says "Spam 3" and not one row of the folder is bold, so
+  // nobody finds the three.
+  it('is bold there, as the sidebar counts it', () => {
+    expect(bold('|Spam|')).toMatchObject({ hasUnread: true, unreadCount: 1 });
+    expect(bold('|[Gmail]/Trash|', '|[Gmail]/Trash|read|')).toMatchObject({ hasUnread: true, unreadCount: 1 });
+    expect(bold('|Spam|read|')).toMatchObject({ hasUnread: false, unreadCount: 0 });
+    expect(bold('|Trash|draft|').hasUnread).toBe(false);
+    expect(bold('|Trash|deleted|').hasUnread).toBe(false);
+  });
+
+  // Breaks: a read conversation is bold in the Inbox because of a copy in Trash.
+  it('does not make a conversation bold that is listed elsewhere', () => {
+    expect(bold('|INBOX|read|', '|Trash|')).toMatchObject({ hasUnread: false, unreadCount: 0 });
+  });
+});
+
 describe('threadTagsString', () => {
   it('concatenates every loaded message\'s tags so a label on ANY message surfaces', () => {
     // The row must show a label even when it sits on an older message, so
@@ -231,6 +259,16 @@ describe('isSmartPrioritizeEnabled', () => {
     expect(isSmartPrioritizeEnabled()).toBe(false);
 
     installLocalStorage({ 'sarvinbox-agent-config': JSON.stringify({ autoPrioritize: true }) });
+    expect(isSmartPrioritizeEnabled()).toBe(false);
+  });
+
+  // Breaks: an install from before "Sort by" existed, whose stored default the
+  // user never chose, still has its mail reordered by AI score.
+  it('is false for a stored order that was a default, not a choice', () => {
+    const stored = { 'sarvinbox-agent-config': JSON.stringify({ enabled: true, autoPrioritize: true }) };
+    installLocalStorage({ ...stored, 'sarvinbox-agent-config-version': '3' });
+    expect(isSmartPrioritizeEnabled()).toBe(false);
+    localStorage.removeItem('sarvinbox-agent-config-version');
     expect(isSmartPrioritizeEnabled()).toBe(false);
   });
 
@@ -320,14 +358,51 @@ describe('buildThreads — grouping', () => {
 });
 
 describe('buildThreads — derived row state', () => {
-  it('points the category badge at the latest NON-draft message', () => {
-    // A draft reply is usually the newest email but carries no category; using
-    // it would blank the badge on an already-categorized conversation.
+  // Breaks: a mail and its reply came in the same second, and the row previews
+  // and names the older one, or changes from one load to the next.
+  it('takes the reply as the latest of two mails of the same second', () => {
+    const rows = [
+      email({ id: 'a-reply', threadId: 't1', date: 100, inReplyTo: '<b@x>' }),
+      email({ id: 'b-mail', threadId: 't1', date: 100, inReplyTo: null }),
+    ];
+    for (const order of [rows, [...rows].reverse()]) {
+      expect(buildThreads(order)[0].latestEmail.id).toBe('a-reply');
+    }
+  });
+
+  it('points at the latest NON-draft message', () => {
+    // A draft reply is usually the newest email; opening the row must not mean the draft.
     const [thread] = buildThreads([
       email({ id: 'real', threadId: 't', date: 100, tags: '|INBOX|read|' }),
       email({ id: 'aDraft', threadId: 't', date: 200, tags: '|Drafts|draft|' }),
     ]);
     expect(thread.badgeEmailId).toBe('real');
+  });
+
+  // THE regression (LT-041): a category given in the list landed on the user's own reply, and the
+  // conversation was not in that category's tab; and a conversation answered by the user lost its badge.
+  it.each([
+    ['your reply in Sent', '|Sent|read|', undefined],
+    ['your reply in a Sent folder of another name', '|Gesendet|read|', { folders: conversationFoldersOf([{ path: 'Gesendet', specialUse: '\\Sent' }]) }],
+    ['your reply in All Inboxes, whose accounts name their folders as they like', '|Gesendet|read|', { folders: null }],
+    ['your unsent reply', '|Drafts|draft|', undefined],
+  ] as const)('puts the categories on the newest received message, not on %s', (_what, tags, options) => {
+    const [thread] = buildThreads([
+      email({ id: 'first', threadId: 't', date: 100, tags: '|INBOX|read|' }),
+      email({ id: 'received', threadId: 't', date: 200, tags: '|INBOX|read|' }),
+      email({ id: 'mine', threadId: 't', date: 300, tags }),
+    ], options);
+    expect(thread.categoryEmailId).toBe('received');
+  });
+
+  // Breaks: a conversation with nothing received has no categories at all; mail to yourself is passed over.
+  it('puts the categories on the newest message when nothing was received', () => {
+    const idOf = (...rows: EmailRecord[]) => buildThreads(rows)[0].categoryEmailId;
+    const sent = (id: string, date: number, tags = '|Sent|read|') => email({ id, threadId: 't', date, tags });
+    expect(idOf(sent('s1', 100), sent('s2', 200))).toBe('s2');
+    expect(idOf(sent('s1', 100), sent('toMyself', 200, '|Sent|INBOX|read|'))).toBe('toMyself');
+    expect(idOf(sent('d', 100, '|Drafts|draft|'))).toBe('d');
+    expect(categoryMessageOf([])).toBeUndefined();
   });
 
   it('falls back to the latest message when the thread is nothing BUT a draft', () => {
@@ -454,9 +529,15 @@ describe('buildThreads — senderDisplay', () => {
     expect(thread.senderDisplay).toBe('first@x.com .. Latest'); // 2 loaded ⇒ multi-sender form
   });
 
-  it('yields an empty display when there is no sender information at all', () => {
+  // Changed deliberately (LT-089): mail without a From stood in the list with an empty sender column.
+  it('says "(no sender)" when there is no sender information at all, whole beside another name', () => {
     const [thread] = buildThreads([email({ threadId: 't', fromName: null, fromAddress: '' })]);
-    expect(thread.senderDisplay).toBe('');
+    expect(thread.senderDisplay).toBe('(no sender)');
+    const [two] = buildThreads([
+      email({ id: 'a', threadId: 't', date: 1, fromName: null, fromAddress: '' }),
+      email({ id: 'b', threadId: 't', date: 2, fromName: 'Latest Person', fromAddress: 'last@x.com' }),
+    ]);
+    expect(two.senderDisplay).toBe('(no sender) .. Latest');
   });
 
   it('falls back to the whole name when it starts with whitespace (no blank first name)', () => {
@@ -591,6 +672,32 @@ describe('sectionIsVisible', () => {
   });
 });
 
+// Breaks: a row an action just changed is shown in two sections, in none, or in
+// another one than the next read puts it in.
+describe('placeInSections', () => {
+  const row = (threadId: string, traits: Partial<EmailThread> = {}) => ({ threadId, ...traits }) as EmailThread;
+  const matches = (thread: EmailThread, filter: SectionFilter) =>
+    filter === 'important_unread' ? thread.isImportant && thread.hasUnread : filter === 'starred' ? thread.isStarred : false;
+  const ids = (placed: Map<string, EmailThread[]>) => Object.fromEntries([...placed].map(([id, rows]) => [id, rows.map((t) => t.threadId)]));
+
+  it('gives a conversation to the first section it fits, and the rest to "Everything else"', () => {
+    const rows = [row('both', { isImportant: true, hasUnread: true, isStarred: true }), row('plain'), row('star', { isStarred: true })];
+    expect(ids(placeInSections(rows, [
+      { id: 'a', filter: 'important_unread' }, { id: 'b', filter: 'starred' }, { id: 'c', filter: 'everything_else' },
+    ], matches))).toEqual({ a: ['both'], b: ['star'], c: ['plain'] });
+  });
+
+  it('lets "Everything else" stand above the others without taking their rows', () => {
+    const rows = [row('star', { isStarred: true }), row('plain')];
+    expect(ids(placeInSections(rows, [{ id: 'c', filter: 'everything_else' }, { id: 'b', filter: 'starred' }], matches)))
+      .toEqual({ c: ['plain'], b: ['star'] });
+  });
+
+  it('drops a row that fits no section when there is no "Everything else"', () => {
+    expect(ids(placeInSections([row('plain')], [{ id: 'b', filter: 'starred' }, { id: 'n', filter: 'none' }], matches))).toEqual({ b: [], n: [] });
+  });
+});
+
 describe('assignThreadsToSections', () => {
   // Sectioned inbox: every thread must land in exactly ONE section (a duplicate
   // row is the visible bug), and "everything_else" is the catch-all.
@@ -664,6 +771,71 @@ describe('assignThreadsToSections', () => {
     const spy = vi.fn(() => true);
     assignThreadsToSections([thread('a', 1, 'unread')], [section('s1', 'important')], spy);
     expect(spy).toHaveBeenCalledWith(expect.objectContaining({ threadId: 'a' }), 'important');
+  });
+});
+
+describe('snoozed mail in a row', () => {
+  // Breaks: mail that comes back from a snooze is on top in the database's page,
+  // and the window sorts it back down to the day it was sent.
+  it('stands and shows the time it came back in a list, and its own date in a search', () => {
+    const rows = [
+      email({ id: 'back', threadId: 'back', date: 100, returnedAt: 900, tags: '|INBOX|was_snoozed|' }),
+      email({ id: 'back-older', threadId: 'back', date: 50, tags: '|INBOX|read|' }),
+      email({ id: 'new', threadId: 'new', date: 500, tags: '|INBOX|' }),
+    ];
+    const listed = buildThreads(rows);
+    expect(listed.map((thread) => [thread.threadId, threadListDate(thread)])).toEqual([['back', 900], ['new', 500]]);
+    expect(buildThreads(rows, { order: 'date' }).map((thread) => [thread.threadId, threadListDate(thread)])).toEqual([['new', 500], ['back', 100]]);
+    // A row made elsewhere, without it, still has its message's date.
+    expect(threadListDate({ latestEmail: rows[2] })).toBe(500);
+  });
+
+  // THE regression (LT-076): mail snoozed together stood in a random order in Snoozed.
+  it('stands newest first among mail that comes back at the same time', () => {
+    const asleep = (id: string, date: number, snoozeUntil: number) => email({ id, threadId: id, date, tags: '|INBOX|snoozed|', snoozeUntil });
+    const rows = [asleep('a', 200, 5000), asleep('z', 300, 5000), asleep('soon', 1, 4000), asleep('c', 100, 5000), email({ id: 'awake', threadId: 'awake', date: 900, tags: '|INBOX|' })];
+    expect(buildThreads(rows, { order: 'snoozed' }).map((thread) => thread.threadId)).toEqual(['soon', 'z', 'a', 'c', 'awake']);
+  });
+
+  // Breaks: a conversation whose snoozed message is not its newest shows no
+  // countdown in the Snoozed view, or "Remove snooze" is missing for it.
+  it('says when the first of its snoozed messages comes back', () => {
+    const asleep = (id: string, snoozeUntil: number | null) => email({ id, threadId: 't', tags: '|INBOX|snoozed|', snoozeUntil });
+    const reply = email({ id: 'reply', threadId: 't', date: 999, tags: '|INBOX|' });
+    const [thread] = buildThreads([asleep('a', 800), asleep('b', 700), reply]);
+    expect(threadSnoozedUntil(thread)).toBe(700);
+    expect(threadCameBack(thread)).toBe(false);
+    // Marked but without a time: nothing would ever bring it back, so it is not asleep.
+    expect(threadSnoozedUntil({ emails: [asleep('c', null), reply] })).toBeNull();
+    expect(threadCameBack({ emails: [reply, email({ id: 'd', tags: '|INBOX|was_snoozed|' })] })).toBe(true);
+    expect(threadCameBack({ emails: [email({ id: 'e', tags: undefined as unknown as string })] })).toBe(false);
+  });
+});
+
+describe("the account's own folder names", () => {
+  const folders = { draftPaths: ['Entwürfe'], sentPaths: [], trashPaths: ['Papierkorb'], spamPaths: ['Werbung'] };
+
+  // Breaks: on a German server a deleted copy makes its conversation bold in the
+  // Inbox, while on an English one it does not; or a draft in Entwürfe reads as unread mail.
+  it('a copy in the own Trash, Spam or Drafts folder is not unread', () => {
+    const read = email({ id: 'read', threadId: 't', tags: '|INBOX|read|' });
+    for (const path of ['Papierkorb', 'Werbung', 'Entwürfe']) {
+      const copy = email({ id: 'copy', threadId: 't', tags: `|${path}|` });
+      expect(isUnreadCountable(copy, folders), path).toBe(false);
+      expect(isUnreadCountable(copy), `${path} without the folder list`).toBe(true);
+      expect(buildThreads([read, copy], { folders })[0].hasUnread, path).toBe(false);
+      // By itself it is a row of that folder's own list, where unread mail is bold; a draft never is.
+      expect(buildThreads([copy], { folders })[0].hasUnread, `${path} by itself`).toBe(path !== 'Entwürfe');
+    }
+    expect(buildThreads([email({ tags: '|Entwürfe|' })], { folders })[0]).toMatchObject({ draftCount: 1, hasDraft: true });
+  });
+
+  // Breaks: a conversation moves to another section in the window than the one
+  // the database put it in.
+  it('decide what is unread in the list on screen', () => {
+    const copy = email({ tags: '|INBOX|Papierkorb|' });
+    expect(threadUnreadIn(buildThreads([copy], { folders })[0], 'INBOX').unread).toBe(false);
+    expect(threadUnreadIn(buildThreads([copy])[0], 'INBOX').unread).toBe(true);
   });
 });
 
@@ -832,6 +1004,13 @@ describe('threadMatchesViewFilter', () => {
       expect(visible.map((t) => t.threadId)).toEqual(['a', 'b']);
     });
 
+    // Breaks: beside the list, "Newer" has nothing to go back to under "Filtered: Unread": what the reader came
+    // through has left it.
+    it('keeps the conversations the reader came through', () => {
+      const list = [read('a'), read('b'), unread('c')];
+      expect(visibleThreadsUnderFilter(list, { isUnread: true }, [], 'c-e', undefined, new Map([['b', null]])).map((t) => t.threadId)).toEqual(['b', 'c']);
+    });
+
     // Breaks: an empty filtered list renders as a blank pane instead of the
     // "no emails" state, because the caller was still counting unfiltered rows.
     it('can empty the list entirely', () => {
@@ -957,5 +1136,67 @@ describe('isDraftEmail / isDraftRow — the core membership predicate', () => {
   it('never takes a user folder that merely contains "draft" for Drafts', () => {
     expect(isDraftRow(email({ tags: '|Drafting|' }), FOLDERS)).toBe(false);
     expect(isDraftEmail(email({ tags: '|Drafting|' }), FOLDERS)).toBe(false);
+  });
+});
+
+describe('the order asked for by the caller', () => {
+  const priorityOn = () => installLocalStorage({ 'sarvinbox-agent-config': JSON.stringify({ enabled: true, autoPrioritize: true }) });
+  const daysAgo = (days: number) => Math.floor(Date.now() / 1000) - days * 86_400;
+
+  // Breaks: search results jump about in date (12:42, Dec 4, Dec 16, Dec 7) for
+  // everybody whose inbox is in priority order.
+  it('keeps search results newest first with Smart Prioritize on', () => {
+    priorityOn();
+    const rows = [
+      email({ id: 'a', threadId: 'high-old', date: 100, priorityScore: 90 }),
+      email({ id: 'b', threadId: 'low-new', date: 300, priorityScore: 1 }),
+      email({ id: 'c', threadId: 'mid', date: 200, priorityScore: 50 }),
+    ];
+    expect(buildThreads(rows, { order: 'date' }).map((t) => t.threadId)).toEqual(['low-new', 'mid', 'high-old']);
+    expect(buildThreads(rows).map((t) => t.threadId)).toEqual(['high-old', 'mid', 'low-new']);
+  });
+
+  // Breaks: mail that just arrived sinks to the bottom of a priority-ordered
+  // list until it is scored, so new mail looks missing.
+  it('puts new mail that waits for its score first, and old mail without one last', () => {
+    priorityOn();
+    const rows = [
+      email({ id: 'a', threadId: 'scored', date: daysAgo(3), priorityScore: 80 }),
+      email({ id: 'b', threadId: 'just-arrived', date: daysAgo(0) }),
+      email({ id: 'c', threadId: 'never-scored', date: daysAgo(40) }),
+    ];
+    expect(buildThreads(rows).map((t) => t.threadId)).toEqual(['just-arrived', 'scored', 'never-scored']);
+  });
+
+  // Breaks: mail that will never get a score stands above important unread mail
+  // for a day. One row per reason a message has no score although it is recent.
+  it.each([
+    ['the user\'s own reply', { tags: '|INBOX|Sent|' }],
+    ['a reply filed under Gmail\'s Sent', { tags: '|[Gmail]/Sent Mail|' }],
+    ['mail that was read before the AI came to it', { tags: '|INBOX|read|' }],
+    ['mail the AI has finished with, such as under "Skip AI checks"', { aiProcessedAt: 1_780_000_000 }],
+    ['a score of 0, which is a score', { priorityScore: 0 }],
+    ['a draft', { tags: '|Drafts|draft|' }],
+  ])('does not take %s for new mail', (_reason, over) => {
+    priorityOn();
+    const rows = [
+      email({ id: 'a', threadId: 'important', date: daysAgo(1), priorityScore: 95 }),
+      email({ id: 'b', threadId: 'other', date: daysAgo(0), ...over }),
+    ];
+    expect(buildThreads(rows).map((t) => t.threadId)).toEqual(['important', 'other']);
+  });
+
+  // Breaks: answering a low-priority conversation lifts it to the top of the
+  // list; or the draft of an answer hides that the message itself is new.
+  it('goes by the newest message of the conversation, drafts aside', () => {
+    priorityOn();
+    const rows = [
+      email({ id: 'a', threadId: 'important', date: daysAgo(1), priorityScore: 95 }),
+      email({ id: 'b1', threadId: 'answered', date: daysAgo(2), priorityScore: 20, tags: '|INBOX|read|' }),
+      email({ id: 'b2', threadId: 'answered', date: daysAgo(0), tags: '|Sent|' }),
+      email({ id: 'c1', threadId: 'new-with-draft', date: daysAgo(0) - 60 }),
+      email({ id: 'c2', threadId: 'new-with-draft', date: daysAgo(0), tags: '|Drafts|draft|' }),
+    ];
+    expect(buildThreads(rows).map((t) => t.threadId)).toEqual(['new-with-draft', 'important', 'answered']);
   });
 });

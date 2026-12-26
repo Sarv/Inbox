@@ -16,7 +16,7 @@
  * removed, for callers that read lines or only ask "is there any text?".
  */
 import { BoundedParser, normalizeHtmlStructure } from '@sarv-in/mailguard/html';
-import { compile } from 'html-to-text';
+import { compile, type DomNode, type FormatCallback, type SelectorDefinition } from 'html-to-text';
 
 import { MAX_HTML_PARSE_BYTES } from './mail-parse';
 
@@ -100,9 +100,72 @@ export function conversionLoad(html: string): number {
   return load;
 }
 
+/** The elements that frame a page. A browser shows what stands in, before and after them alike. */
+const PAGE_ELEMENTS: ReadonlySet<string> = new Set(['html', 'head', 'body']);
+
+/** A letter somebody reads: not a space, nor the invisible characters newsletters pad with. */
+const READABLE = /[^\u034f\s\u00ad\u200b-\u200f\u2060]/;
+
+/**
+ * `html` with everything a reader sees in the converter's reach.
+ *
+ * `html-to-text` converts the `<body>` it finds and nothing else, which is right
+ * for a page and wrong for a message with a page IN it: an answer above the
+ * quoted original, whose own `<html><head><body>` came along. The answer, the
+ * signature and a line under the page were dropped, in the text part we send and
+ * in the text of the mail we receive. Browsers ignore the frame of such a page,
+ * so where words stand outside a body its tags go, and its title with them,
+ * which would otherwise turn into words of the message.
+ *
+ * A page with all its words in its body is returned as it is, so its text stays
+ * what it always was. One linear read, and only for HTML that has a body at all.
+ */
+function withoutInnerPageFrames(html: string): string {
+  if (!/<body[\s/>]/i.test(html)) return html;
+  const cuts: Array<[from: number, to: number]> = [];
+  const open = { page: 0, unread: 0 };
+  let titleAt = -1;
+  let wordsOutside = false;
+  // The parser reports a closing tag up to its name; it ends at the next `>`.
+  const endOfTag = (): number => {
+    const at = html.indexOf('>', parser.endIndex);
+    return at === -1 ? html.length : at + 1;
+  };
+  const parser: BoundedParser = new BoundedParser({
+    onopentag(name) {
+      if (name === 'body') open.page += 1;
+      else if (NON_TEXT_ELEMENTS_FOR_LINES.has(name)) open.unread += 1;
+      if (name === 'title') titleAt = parser.startIndex;
+      else if (PAGE_ELEMENTS.has(name)) cuts.push([parser.startIndex, parser.endIndex + 1]);
+    },
+    onclosetag(name, isImplied) {
+      if (name === 'body') open.page -= 1;
+      else if (NON_TEXT_ELEMENTS_FOR_LINES.has(name)) open.unread -= 1;
+      if (isImplied) return;
+      if (name === 'title') cuts.push([titleAt, endOfTag()]);
+      else if (PAGE_ELEMENTS.has(name)) cuts.push([parser.startIndex, endOfTag()]);
+    },
+    ontext(text) {
+      wordsOutside ||= open.page === 0 && open.unread === 0 && READABLE.test(text);
+    },
+  });
+  parser.end(html);
+  if (!wordsOutside) return html;
+  const kept: string[] = [];
+  let from = 0;
+  for (const [start, end] of cuts) {
+    kept.push(html.slice(from, start));
+    from = end;
+  }
+  kept.push(html.slice(from));
+  // A line break for each, so that no word runs into the next.
+  return kept.join('\n');
+}
+
 /**
  * The HTML to give `html-to-text` for `html`: `normalizeHtmlStructure` of it
- * (`@sarv-in/mailguard/html`), never the HTML as written.
+ * (`@sarv-in/mailguard/html`), never the HTML as written, and without the frame
+ * of a page quoted inside it ({@link withoutInnerPageFrames}).
  *
  * Normalised because the parser underneath costs the square of a body that
  * nests without end, or repeats end tags that close nothing: a crafted 1.5 MB
@@ -119,7 +182,8 @@ export function conversionLoad(html: string): number {
  * that does (a reply chain of some 130 replies and 2.6 MB reaches it) keeps
  * its words, in order, and its lines, without the rest of its structure.
  */
-export function htmlForTextConversion(html: string): string {
+export function htmlForTextConversion(written: string): string {
+  const html = withoutInnerPageFrames(written);
   const normalized = noLongerThan(normalizeHtmlStructure(html), html.length);
   if (normalized.length * MAX_LOAD_PER_CHAR <= MAX_CONVERSION_LOAD) return normalized;
   if (conversionLoad(normalized) <= MAX_CONVERSION_LOAD) return normalized;
@@ -148,6 +212,31 @@ function isHighSurrogate(code: number): boolean {
 }
 
 /**
+ * One compiled converter per option set, built on first use. `convert()`
+ * recompiles its selector tree on EVERY call — profiled at two thirds of the
+ * time an unread review spends scanning 2,000 bodies — so compile once and reuse.
+ */
+const converters = new Map<string, (html: string) => string>();
+
+function converterFor(key: string, selectors: SelectorDefinition[]): (html: string) => string {
+  const cached = converters.get(key);
+  if (cached) return cached;
+  const converter = compile({ wordwrap: false, formatters: { lineOfCell, lineOfItem, paragraphOfMail }, selectors: [{ selector: 'img', format: 'skip' }, ...selectors] });
+  converters.set(key, converter);
+  return converter;
+}
+
+function convertToText(html: string, converter: (html: string) => string): string {
+  if (typeof html !== 'string' || html.trim() === '') return '';
+  const capped = html.length > MAX_HTML_PARSE_BYTES ? html.slice(0, MAX_HTML_PARSE_BYTES) : html;
+  try {
+    return converter(htmlForTextConversion(capped)).trim();
+  } catch {
+    return '';
+  }
+}
+
+/**
  * Visible text of an HTML fragment. Never throws — returns `''` for empty,
  * non-string, or unconvertible input, because every caller is on a path where a
  * malformed body must not fail the whole message.
@@ -157,35 +246,134 @@ function isHighSurrogate(code: number): boolean {
  * CPU work on the main thread. Converted from {@link htmlForTextConversion},
  * so a hostile body costs linear time and bounded memory.
  */
-/**
- * One compiled converter per option set, built on first use. `convert()`
- * recompiles its selector tree on EVERY call — profiled at two thirds of the
- * time an unread review spends scanning 2,000 bodies — so compile once and reuse.
- */
-const converters = new Map<boolean, (html: string) => string>();
-
-function converterFor(keepLinkHrefs: boolean): (html: string) => string {
-  const cached = converters.get(keepLinkHrefs);
-  if (cached) return cached;
-  const converter = compile({
-    wordwrap: false,
-    selectors: [
-      { selector: 'img', format: 'skip' },
-      ...(keepLinkHrefs ? [] : [{ selector: 'a', options: { ignoreHref: true } }]),
-    ],
-  });
-  converters.set(keepLinkHrefs, converter);
-  return converter;
+export function htmlToPlainText(html: string, options: HtmlToPlainTextOptions = {}): string {
+  return options.keepLinkHrefs === true
+    ? convertToText(html, converterFor('links', []))
+    : convertToText(html, converterFor('words', [{ selector: 'a', options: { ignoreHref: true } }]));
 }
 
-export function htmlToPlainText(html: string, options: HtmlToPlainTextOptions = {}): string {
-  if (typeof html !== 'string' || html.trim() === '') return '';
-  const capped = html.length > MAX_HTML_PARSE_BYTES ? html.slice(0, MAX_HTML_PARSE_BYTES) : html;
-  try {
-    return converterFor(options.keepLinkHrefs === true)(htmlForTextConversion(capped)).trim();
-  } catch {
-    return '';
+/** The converter's own node also knows its neighbours, which its types leave out. */
+type SiblingNode = DomNode & { prev?: SiblingNode | null; next?: SiblingNode | null; parent?: SiblingNode };
+
+/** What stands beside `elem`, without the space between tags. */
+function neighbour(elem: SiblingNode, side: 'prev' | 'next'): SiblingNode | null {
+  let beside = elem[side] ?? null;
+  while (beside && beside.type !== 'tag' && !(beside.type === 'text' && READABLE.test(beside.data ?? ''))) beside = beside[side] ?? null;
+  return beside;
+}
+
+/** Whether `elem` is the first (`prev`) or the last (`next`) thing to read in its table cell. */
+function isAtCellEdge(elem: SiblingNode, side: 'prev' | 'next'): boolean {
+  return !neighbour(elem, side) && (elem.parent?.name !== 'div' || isAtCellEdge(elem.parent, side));
+}
+
+/**
+ * A paragraph or a div in a table cell. The editor puts one into every cell, as
+ * other mail programs do: with the line breaks of an ordinary paragraph around it,
+ * each cell stood on a line of its own, and the tab before it on another. Here
+ * only what stands above and below it in its cell is a line apart.
+ */
+const lineOfCell: FormatCallback = (elem, walk, builder) => {
+  builder.openBlock({ leadingLineBreaks: isAtCellEdge(elem, 'prev') ? 0 : 1 });
+  if (!blankLines(elem)) walk(elem.children, builder);
+  builder.closeBlock({ trailingLineBreaks: isAtCellEdge(elem, 'next') ? 0 : 1 });
+};
+
+/**
+ * The empty lines a paragraph or a div stands for, 0 when there is anything in it. In
+ * HTML an empty one takes no room without a `<br>`, which is no line more.
+ */
+function blankLines(elem: SiblingNode): number {
+  let breaks = 0;
+  for (const child of (elem.children ?? []) as SiblingNode[]) {
+    if (child.type === 'tag' && child.name === 'br') breaks += 1;
+    else if (child.type === 'tag' || (child.type === 'text' && READABLE.test(child.data ?? ''))) return 0;
   }
+  return Math.max(1, breaks);
+}
+
+const isParagraph = (node: SiblingNode | null): node is SiblingNode => node?.type === 'tag' && node.name === 'p';
+
+/**
+ * A paragraph, an empty line apart from the next. The empty ones the writer typed between
+ * two are that many empty lines, not three for each.
+ */
+const paragraphOfMail: FormatCallback = (elem, walk, builder) => {
+  if (blankLines(elem)) {
+    // The next paragraph counts it, and the one before leaves an empty line anyway.
+    const before = neighbour(elem, 'prev');
+    if (isParagraph(neighbour(elem, 'next')) || (isParagraph(before) && !blankLines(before))) return;
+    builder.openBlock({ leadingLineBreaks: 1 });
+    builder.closeBlock({ trailingLineBreaks: 0 });
+    return;
+  }
+  let typed = 0;
+  for (let before = neighbour(elem, 'prev'); isParagraph(before); before = neighbour(before, 'prev')) {
+    const lines = blankLines(before);
+    if (!lines) break;
+    typed += lines;
+  }
+  builder.openBlock({ leadingLineBreaks: Math.max(2, typed + 1) });
+  walk(elem.children, builder);
+  builder.closeBlock({ trailingLineBreaks: 2 });
+};
+
+/** A paragraph of a list item: the item is the line. */
+const lineOfItem: FormatCallback = (elem, walk, builder) => {
+  builder.openBlock({ leadingLineBreaks: 1 });
+  if (!blankLines(elem)) walk(elem.children, builder);
+  builder.closeBlock({ trailingLineBreaks: 1 });
+};
+
+/**
+ * As the reader of a plain-text mail wants it: addresses kept once, lists
+ * compact, headings as written. A table row is a line and its cells stand apart
+ * by a tab; not the library's own table format, which lays out as many columns
+ * as a `colspan` in the quoted mail asks for.
+ */
+const MAIL_TEXT_SELECTORS: SelectorDefinition[] = [
+  { selector: 'a', options: { hideLinkHrefIfSameAsText: true } },
+  { selector: 'p', format: 'paragraphOfMail' },
+  { selector: 'li > p', format: 'lineOfItem' },
+  { selector: 'tr', format: 'block', options: { leadingLineBreaks: 1, trailingLineBreaks: 1 } },
+  // The title of a quoted page is no line of the message.
+  { selector: 'title', format: 'skip' },
+  ...['td', 'th'].flatMap((cell): SelectorDefinition[] => [
+    { selector: `* + ${cell}`, format: 'inlineSurround', options: { prefix: '\t' } },
+    ...['p', 'div', 'div > p', 'div > div'].map((block) => ({ selector: `${cell} > ${block}`, format: 'lineOfCell' })),
+  ]),
+  ...['h1', 'h2', 'h3', 'h4', 'h5', 'h6'].map((selector) => ({ selector, options: { uppercase: false } })),
+];
+
+/**
+ * The text/plain part of a message being sent or saved, from its finished HTML:
+ * the text, the signature and the quoted message, for everybody whose mail
+ * program shows that part.
+ *
+ * {@link htmlToPlainText} is what the app reads itself (a preview, a prompt), so
+ * it leaves the links out; here they are the message. The bytes of embedded
+ * pictures go first: one photo is longer than the most that is converted, and
+ * would push everything after it out of the text.
+ */
+export function mailTextPart(html: string): string {
+  if (typeof html !== 'string') return '';
+  return convertToText(html.replace(/\ssrc=(?:"data:[^"]*"|'data:[^']*')/gi, ''), converterFor('mail', MAIL_TEXT_SELECTORS));
+}
+
+/**
+ * The words of a message's text part. Some senders put their whole HTML page
+ * in it; kept as it came, the list's preview, search and every AI prompt read
+ * `<!DOCTYPE html>` and a style sheet. Only a text that STARTS as a page is
+ * converted: one that talks about tags is what the sender wrote.
+ */
+export function textOfTextPart(text: string | null | undefined): string {
+  if (!text) return '';
+  return startsAsHtmlPage(text) ? htmlToPlainText(text) : text;
+}
+
+/** Is this text part a whole HTML page, and not words that mention tags? */
+export function startsAsHtmlPage(text: string): boolean {
+  return /^\s*<(?:!doctype\s+html|html)[\s>]/i.test(text);
 }
 
 /** Elements whose content is code, never text a reader sees. */

@@ -21,7 +21,12 @@ vi.mock('electron', () => ({
   ipcMain: { handle: (name: string, fn: (...a: unknown[]) => unknown) => h.handlers.set(name, fn) },
 }));
 vi.mock('../../../../electron/shared', () => ({
-  requireStorage: () => ({ searchEmails: h.searchEmails, searchEmailsCount: h.searchEmailsCount, getFolder: h.getFolder }),
+  requireStorage: () => ({
+    searchEmails: h.searchEmails, searchEmailsCount: h.searchEmailsCount, getFolder: h.getFolder,
+    getFolders: async () => [{ id: 'folder-1', path: 'INBOX', name: 'INBOX' }],
+    getLabels: async () => [{ name: 'SENTINEL-search-label' }],
+    getCategoryDefinitions: () => [],
+  }),
 }));
 vi.mock('../../../../electron/services/accounts-registry', () => ({ readRegistryAccounts: () => [] }));
 vi.mock('../../../../electron/services/accounts-runtime', () => ({ ensureAccountRuntime: vi.fn() }));
@@ -46,7 +51,9 @@ const searchCount = (query: Record<string, unknown>) => h.handlers.get('ai:searc
 const SENTINEL = 'SENTINEL-search';
 let logs: CapturedLogs;
 beforeEach(() => {
-  h.searchEmails.mockReset().mockResolvedValue([{ id: 'e1' }]);
+  h.searchEmails.mockReset().mockImplementation(async (query: { limit?: number; headersOnly?: boolean }) =>
+    // The probe for a tag nobody uses: no email carries it.
+    (query.limit === 1 && query.headersOnly ? [] : [{ id: 'e1' }]));
   h.searchEmailsCount.mockReset().mockResolvedValue(1);
   h.getFolder.mockReset().mockResolvedValue({ path: 'INBOX' });
   logs = captureLogs({ setLogSink, setLogLevel, getLogLevel });
@@ -59,20 +66,33 @@ describe('ai:search and ai:searchCount — what reaches the log', () => {
     const res = await search({
       textQuery: `${SENTINEL} words`, subject: `${SENTINEL} subject`, from: `${SENTINEL}@bank.example`,
       to: 'Jane SENTINEL', cc: `${SENTINEL}-cc`, labels: [`${SENTINEL}-label`], doesntHave: `${SENTINEL}-not`,
-      isUnread: true, folderId: 'folder-1', aiCategory: 'invoice', limit: 50, offset: 100,
+      isUnread: true, folderId: 'folder-1', range: 'folder', aiCategory: 'invoice', limit: 50, offset: 100,
     });
 
-    expect(res).toEqual({ success: true, data: [{ id: 'e1' }] });
+    // Changed on purpose (search range): the answer says where it looked, and
+    // a label is a filter now (a tag on the email); storage ignored `labels`.
+    expect(res).toMatchObject({ success: true, data: [{ id: 'e1' }], range: { kind: 'folder', folder: { path: 'INBOX' } } });
     expect(h.searchEmails).toHaveBeenCalledWith(expect.objectContaining({
       query: `${SENTINEL} words`, subject: `${SENTINEL} subject`, from: `${SENTINEL}@bank.example`,
-      labels: [`${SENTINEL}-label`], folderPath: 'INBOX', aiCategory: 'invoice', limit: 50, offset: 100,
+      tags: [`${SENTINEL}-label`], folderPath: 'INBOX', aiCategory: 'invoice', limit: 50, offset: 100,
     }));
     expect(logs.containing(SENTINEL)).toEqual([]);
     expect(logs.containing('Executing structured query')).toEqual([
       '[INFO] [ai-handlers] [AI Search] Executing structured query: '
-        + 'fields=cc,doesntHave,from,isUnread,labels,subject,textQuery,to folder=set aiCategory=set limit=50 offset=100',
+        + 'fields=cc,doesntHave,from,isUnread,labels,range,subject,textQuery,to folder=set aiCategory=set limit=50 offset=100',
     ]);
     expect(logs.containing('[AI Search] Found 1 results (folder=INBOX, aiCategory=set)')).toHaveLength(1);
+  });
+
+  // Breaks: a name typed after in: that is no folder (the user's own words)
+  // is written to the log when nothing is found for it.
+  it('logs how many names were unknown, never the names', async () => {
+    const res = await search({ labels: [`${SENTINEL}-no-such-label`] });
+
+    expect(res).toMatchObject({ success: true, data: [], range: { unknown: [`${SENTINEL}-no-such-label`] } });
+    expect(h.searchEmails).not.toHaveBeenCalledWith(expect.objectContaining({ sortBy: 'date' }));
+    expect(logs.containing(SENTINEL)).toEqual([]);
+    expect(logs.containing('[AI Search] Found 0 results (unknown folders or labels=1)')).toHaveLength(1);
   });
 
   // Breaks: a custom category's slug (made from the name the user typed, e.g.
@@ -187,7 +207,7 @@ describe('ai:search and ai:searchCount — a folder this mailbox does not have',
   // Breaks: the fix over-reaches, and a search with no folder (All mail, a
   // virtual view) or a real folder stops returning anything.
   it.each([undefined, null, ''])('still searches the whole mailbox when no folder is named (%j)', async (folderId) => {
-    await expect(search({ textQuery: 'invoice', folderId })).resolves.toEqual({ success: true, data: [{ id: 'e1' }] });
+    await expect(search({ textQuery: 'invoice', folderId })).resolves.toMatchObject({ success: true, data: [{ id: 'e1' }], range: { kind: 'view' } });
     await expect(searchCount({ textQuery: 'invoice', folderId })).resolves.toEqual({ success: true, data: 1 });
     expect(h.getFolder).not.toHaveBeenCalled();
     expect(h.searchEmails).toHaveBeenCalledWith(expect.objectContaining({ folderPath: undefined, scope: 'all' }));

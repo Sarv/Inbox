@@ -1,7 +1,7 @@
 import { describe, it, expect } from 'vitest';
 
-import type { SearchQuery } from '../../../../src/services/ai-service';
 import { emailMatchesLiveSearchFilter, hasLiveSearchFilterTokens } from '../../../../src/utils/search-filter';
+import type { SearchQuery } from '../../../../src/utils/search-query';
 
 const q = (over: Partial<SearchQuery> = {}): SearchQuery => over as SearchQuery;
 

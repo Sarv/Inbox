@@ -28,6 +28,7 @@ import {
   accountLogLabel,
   createLoopYielder,
   createLogger,
+  errorDiagnostic,
   extensionDebugEnabled,
   getEventBus,
   planWorkflowEffects,
@@ -141,8 +142,14 @@ async function runOne(message: QueuedMessage): Promise<void> {
   // The body-ready pass is the second chance; nothing here needs a retry queue.
   if (!storage) return;
 
-  const email = await storage.getEmail(message.emailId);
-  if (!email) return;
+  const row = await storage.getEmail(message.emailId);
+  if (!row) return;
+
+  // A row does not say which mailbox it is in: each account has its own database. An
+  // extension is told, because a card naming only the message is looked for in the active
+  // account, and "Open the message" then does nothing for mail that came to another.
+  // One object from here on: the host writes what an extension changed onto it.
+  const email = { ...row, accountId: getAccountIdForStorage(storage) ?? row.accountId };
 
   const results = await manager.processEmail(email, undefined, undefined, message.stage);
   if (results.size === 0) return;
@@ -196,7 +203,7 @@ async function drain(): Promise<void> {
       try {
         await runOne(message);
       } catch (error) {
-        logger.error(`Extension workflows failed for ${message.emailId}:`, error);
+        logger.error(`Extension workflows failed for ${message.emailId}:`, errorDiagnostic(error));
       }
     }
   } finally {

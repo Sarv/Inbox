@@ -2,8 +2,10 @@ import { CalendarDays, Copy, Loader2, Mail, X } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 
 import type { ExternalOpenIntent } from '../types/default-apps';
-import type { LocalCalendar } from '../types/local-calendar';
+import type { LocalCalendar, SkippedCalendarEntry } from '../types/local-calendar';
 import { trapDialogTab } from '../utils/modal-focus';
+
+import { SkippedCalendarEntries } from './calendar/SkippedCalendarEntries';
 
 export type ExternalComposeSeed = Omit<Extract<ExternalOpenIntent, { kind: 'compose' }>, 'id' | 'kind'>;
 export interface ExternalOpenIntentsProps {
@@ -24,7 +26,7 @@ export function ExternalOpenIntents({ suppressed = false, onCompose, onOpenChang
   const [loadingCalendars, setLoadingCalendars] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
-  const [imported, setImported] = useState<{ count: number; calendarName: string } | null>(null);
+  const [imported, setImported] = useState<{ count: number; calendarName: string; skipped?: SkippedCalendarEntry[] } | null>(null);
   const [composeReady, setComposeReady] = useState(false);
   const [composeDeclined, setComposeDeclined] = useState(false);
   const [copied, setCopied] = useState(false);
@@ -151,7 +153,7 @@ export function ExternalOpenIntents({ suppressed = false, onCompose, onOpenChang
       const result = await calendarApi.importFileIcs({ calendarId, text: intent.text });
       if (!mounted.current || currentId.current !== id) return;
       if (!result.success) throw new Error(result.error);
-      setImported({ count: result.data.imported, calendarName: calendars.find(calendar => calendar.id === calendarId)?.name ?? 'the selected calendar' });
+      setImported({ count: result.data.imported, skipped: result.data.skipped, calendarName: calendars.find(calendar => calendar.id === calendarId)?.name ?? 'the selected calendar' });
     } catch (failure) { if (mounted.current && currentId.current === id) setError(failure instanceof Error ? failure.message : 'This calendar file could not be imported.'); }
     finally { if (pendingFor.current === id) pendingFor.current = null; if (mounted.current && currentId.current === id) setBusy(false); }
   };
@@ -167,7 +169,7 @@ export function ExternalOpenIntents({ suppressed = false, onCompose, onOpenChang
   return <div role="dialog" aria-modal="true" aria-labelledby="external-open-title" className="fixed inset-0 z-[245] flex items-center justify-center bg-black/45 p-4" onMouseDown={event => { if (event.target === event.currentTarget) void close(); }}>
     <div ref={dialog} className="max-h-full w-full max-w-lg overflow-y-auto rounded-lg border border-border bg-background p-6 text-foreground shadow-xl">
       <header className="flex items-start justify-between gap-4"><h2 id="external-open-title" ref={heading} tabIndex={-1} className="flex items-center gap-2 text-lg font-semibold outline-none">{intent.kind === 'compose' ? <Mail size={19} /> : <CalendarDays size={19} />}{title}</h2><button type="button" disabled={busy} onClick={() => void close()} aria-label="Close system-open request" className="rounded p-1 text-muted-foreground hover:bg-muted/50 disabled:opacity-50"><X size={18} /></button></header>
-      {intent.kind === 'calendar-import' ? <div className="mt-4 space-y-4 text-sm"><p className="break-words font-medium">{intent.filename}</p>{imported ? <p role="status">{imported.count} {imported.count === 1 ? 'event imported' : 'events imported'} into {imported.calendarName}.</p> : <><p className="leading-6 text-muted-foreground">Choose a local calendar for these events. Importing adds events to Inbox; it does not connect or sync another calendar.</p><p className="leading-6 text-muted-foreground">Import a local copy. This does not send a meeting response.</p>{loadingCalendars ? <p role="status" className="flex items-center gap-2 text-muted-foreground"><Loader2 size={14} className="animate-spin" />Loading local calendars…</p> : <label className="block text-sm">Calendar<select aria-label="Import into local calendar" value={calendarId} onChange={event => setCalendarId(event.target.value)} disabled={busy || !calendars.length} className="mt-2 block w-full rounded-md border border-border bg-background px-3 py-2 text-sm [color-scheme:light] dark:[color-scheme:dark]">{calendars.map(calendar => <option key={calendar.id} value={calendar.id}>{calendar.name}</option>)}</select></label>}</>}</div>
+      {intent.kind === 'calendar-import' ? <div className="mt-4 space-y-4 text-sm"><p className="break-words font-medium">{intent.filename}</p>{imported ? <p role="status">{imported.count} {imported.count === 1 ? 'event imported' : 'events imported'} into {imported.calendarName}.</p> : <><p className="leading-6 text-muted-foreground">Choose a local calendar for these events. Importing adds events to Inbox; it does not connect or sync another calendar.</p><p className="leading-6 text-muted-foreground">Import a local copy. This does not send a meeting response.</p>{loadingCalendars ? <p role="status" className="flex items-center gap-2 text-muted-foreground"><Loader2 size={14} className="animate-spin" />Loading local calendars…</p> : <label className="block text-sm">Calendar<select aria-label="Import into local calendar" value={calendarId} onChange={event => setCalendarId(event.target.value)} disabled={busy || !calendars.length} className="mt-2 block w-full rounded-md border border-border bg-background px-3 py-2 text-sm [color-scheme:light] dark:[color-scheme:dark]">{calendars.map(calendar => <option key={calendar.id} value={calendar.id}>{calendar.name}</option>)}</select></label>}</>}<SkippedCalendarEntries entries={imported?.skipped} /></div>
         : intent.kind === 'calendar-link' ? <div className="mt-4 space-y-4 text-sm"><p className="leading-6 text-muted-foreground">Calendar subscriptions are not supported in this local-calendar phase. This link has not been fetched or added. You can import an .ics file into a local calendar instead.</p><textarea aria-label="Calendar subscription URL" readOnly value={intent.url} rows={3} className="block w-full resize-none rounded-md border border-border bg-muted/30 p-3 text-xs leading-5" /><button type="button" onClick={() => void copyLink()} className={`${buttonClass} flex items-center gap-2`}><Copy size={14} />{copied ? 'Copied' : 'Copy link'}</button></div>
           : <p className="mt-4 text-sm leading-6 text-muted-foreground">{acceptedCompose.current === intent.id ? 'The email draft is open. Inbox could not clear this system-open request yet; retry to acknowledge it without creating another draft.' : composeDeclined ? 'Your current draft has been kept. Open this email link when you are ready to start its draft.' : 'This email link is waiting to open. Retry when you are ready.'}</p>}
       {error && <p role="alert" className="mt-4 text-sm leading-5 text-destructive">{error}</p>}

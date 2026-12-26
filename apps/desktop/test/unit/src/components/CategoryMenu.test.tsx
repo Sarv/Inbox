@@ -47,6 +47,22 @@ describe('manual category popup', () => {
     expect(document.querySelector('[role="dialog"]')).toBeNull();
   });
 
+  // Breaks: the button's tooltip lies over the first words of the open menu.
+  it('takes the tooltip away when the menu opens', async () => {
+    vi.useFakeTimers();
+    try {
+      const view = render(<CategoryMenu emailId="message" />);
+      const tooltips = () => [...document.querySelectorAll('span')].filter((span) => span.textContent === 'Categories');
+      fire(view.byLabel('Categories')!.parentElement, 'mouseover');
+      act(() => { vi.advanceTimersByTime(100); });
+      expect(tooltips()).toHaveLength(1);
+      fire(view.byLabel('Categories'), 'click');
+      await act(async () => { await vi.advanceTimersByTimeAsync(100); });
+      expect(document.querySelector('[role="dialog"]')).not.toBeNull();
+      expect(tooltips()).toHaveLength(0);
+    } finally { vi.useRealTimers(); }
+  });
+
   // Regression: Cancel must not send an IMAP write or retain the abandoned selection.
   it('discards edits on Cancel and Escape', async () => {
     const view = await open();

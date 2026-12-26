@@ -116,6 +116,22 @@ describe('ImapFlowClient — Message-ID map window', () => {
     expect(map.get('b@sent.example')).toBe(12);
   });
 
+  // Breaks: two messages carry one Message-ID, the listing shows only the later
+  // one, and an action meant for the other is carried out on it.
+  it('lists every message that carries an id, in the whole mailbox', async () => {
+    const { client, fetchAll } = makeClient({ path: 'Sent', exists: 4 });
+    fetchAll.mockResolvedValue([
+      ...envelopes, { uid: 12, envelope: { messageId: 'b@sent.example' } }, { uid: 15, envelope: { messageId: '<a@SENT.example>' } },
+      { uid: 16, envelope: {} }, { uid: 0, envelope: { messageId: '<c@sent.example>' } },
+    ] as typeof envelopes);
+
+    expect([...await client.fetchMessageIdToUidsMap('Sent')]).toEqual([['a@sent.example', [11, 15]], ['b@sent.example', [12]]]);
+    expect(rangeAsked(fetchAll)).toBe('1:*');
+    // The one-number answer keeps naming the newest, as before.
+    expect((await client.fetchMessageIdToUidMap('Sent')).get('a@sent.example')).toBe(15);
+    await expect(client.fetchMessageIdToUidsMap('INBOX')).rejects.toThrow(/Mailbox mismatch/);
+  });
+
   // The window must not cost the mailbox anchor: these UIDs are used to EXPUNGE,
   // so an answer from the wrong mailbox deletes an unrelated message.
   it('still refuses when the connection has another mailbox open', async () => {

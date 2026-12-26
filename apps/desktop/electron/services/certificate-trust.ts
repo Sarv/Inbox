@@ -30,6 +30,10 @@
  *     expired or not-yet-valid certificate cannot be approved. "Trust" stores the
  *     pin with the account's saved credentials (a write that fails loudly) and
  *     dials once more — for the same account, or not at all.
+ *   - A pin approved for changed settings (another host or port) replaces the
+ *     account's earlier one only once a connect with it has worked. When the
+ *     settings fail and the account keeps its own (`settingsKept`), the earlier
+ *     pin is what stays: they need it at the next connect.
  *   - OAuth connections never use pins and never ask.
  *
  * A vault that cannot be read gives no pin (the connection verifies against the
@@ -59,6 +63,7 @@ import {
   getAccountSecrets,
   removeAccountCertificatePin,
   setAccountCertificatePin,
+  settleCertificatePin,
   type CertificateKind,
   type CertificatePinRecord,
 } from './secure-credential-store';
@@ -92,19 +97,21 @@ export async function findCertificatePin(
   if (!wanted) return null;
   for (const id of new Set(ids)) {
     if (!id) continue;
-    const pin = (await getAccountSecrets(id))?.certificates?.[kind];
-    if (!hasUsablePin(pin) || normalizeHost(pin.host) !== wanted || pin.port !== port) continue;
-    return pin;
+    const approved = (await getAccountSecrets(id))?.certificates?.[kind];
+    // The one it is to replace counts too, for its own server, until then.
+    for (const pin of [approved, approved?.previous]) {
+      if (hasUsablePin(pin) && normalizeHost(pin.host) === wanted && pin.port === port) return pin;
+    }
   }
   return null;
 }
 
-/** Any certificate this account approved for `kind`, whatever its server. Throws when the vault cannot be read. */
+/** Any certificate this account approved for `kind`, whatever its server: the one it has connected with, if there are two. Throws when the vault cannot be read. */
 async function anyCertificatePin(ids: readonly string[], kind: CertificateKind): Promise<CertificatePinRecord | null> {
   for (const id of new Set(ids)) {
     if (!id) continue;
     const pin = (await getAccountSecrets(id))?.certificates?.[kind];
-    if (pin) return pin;
+    if (pin) return pin.previous ?? pin;
   }
   return null;
 }
@@ -474,6 +481,8 @@ export interface ConnectAnswer {
   error?: string;
   code?: string;
   retryable?: boolean;
+  /** The settings tried did not work, and the account goes on with the ones it had. */
+  settingsKept?: boolean;
 }
 
 export interface ApprovalOptions {
@@ -484,6 +493,27 @@ export interface ApprovalOptions {
    * switched accounts while the dialog was open), there is no retry.
    */
   sameTarget?: () => unknown;
+  /** The connect only tries the settings out: that it worked does not mean the account goes on with them. */
+  probe?: boolean;
+}
+
+/** Account+transport pairs with a question open, or a connect trying the certificate just approved. */
+const underReview = new Set<string>();
+
+/**
+ * A connect has ended: of two approved certificates (the account's own, and one
+ * for settings it was to change to) keep the one it goes on with. A failure that
+ * says nothing about that leaves both, each for its own server only; the next
+ * connect that works decides.
+ */
+async function settle(req: CertificateTrustRequest, answer: ConnectAnswer): Promise<void> {
+  const owner = req.ids[0];
+  if (!owner || (!answer.success && !answer.settingsKept)) return;
+  try {
+    await settleCertificatePin(owner, req.kind, { host: normalizeHost(req.host), port: req.port }, answer.success);
+  } catch (error) {
+    logger.warn(`[Certificates] ${req.kind} certificate for ${accountLogLabel(owner)}: the one no longer needed could not be dropped (${failureCause(error)})`);
+  }
 }
 
 /**
@@ -505,17 +535,32 @@ export async function withCertificateApproval<R extends ConnectAnswer>(
   const req = request();
   const armed = req ? takeCertificateReview(req.ids[0], req.kind) : false;
   const first = await attempt();
-  if (first.success || first.code !== CERTIFICATE_UNTRUSTED || !req || !armed) return first;
+  const pair = req ? armKey(req.ids[0] ?? '', req.kind) : '';
+  if (first.success || first.code !== CERTIFICATE_UNTRUSTED || !req || !armed) {
+    // Not while another connect of this account tries a new certificate: that one decides.
+    if (req && !options.probe && !underReview.has(pair)) await settle(req, first);
+    return first;
+  }
   const target = options.sameTarget?.();
-  const decision = await requestCertificateTrust(req);
-  if (decision.outcome === 'refused') {
-    return { success: false, error: decision.message, retryable: decision.retryable, code: CERTIFICATE_UNTRUSTED };
+  // Left as it is after all: whether the account goes on with its own settings is still true.
+  const kept = first.settingsKept ? { settingsKept: true } : {};
+  underReview.add(pair);
+  try {
+    const decision = await requestCertificateTrust(req);
+    if (decision.outcome === 'refused') {
+      return { success: false, error: decision.message, retryable: decision.retryable, code: CERTIFICATE_UNTRUSTED, ...kept };
+    }
+    if (options.sameTarget && options.sameTarget() !== target) {
+      logger.warn(`[Certificates] ${req.kind} review for ${accountLogLabel(req.ids[0])}: the account changed during the question; not retrying`);
+      await settle(req, first);
+      return { success: false, error: ACCOUNT_CHANGED_DURING_REVIEW, retryable: true, code: CERTIFICATE_UNTRUSTED, ...kept };
+    }
+    const second = await attempt();
+    if (!options.probe) await settle(req, second);
+    return second;
+  } finally {
+    underReview.delete(pair);
   }
-  if (options.sameTarget && options.sameTarget() !== target) {
-    logger.warn(`[Certificates] ${req.kind} review for ${accountLogLabel(req.ids[0])}: the account changed during the question; not retrying`);
-    return { success: false, error: ACCOUNT_CHANGED_DURING_REVIEW, retryable: true, code: CERTIFICATE_UNTRUSTED };
-  }
-  return attempt();
 }
 
 /** What the account settings show about an approved certificate (no PEM). */
@@ -534,7 +579,8 @@ export async function listAccountCertificates(accountId: string): Promise<Partia
   const certificates = (await getAccountSecrets(accountId))?.certificates ?? {};
   const out: Partial<Record<CertificateKind, CertificatePinSummary>> = {};
   for (const kind of ['imap', 'smtp'] as const) {
-    const pin = certificates[kind];
+    // Of two, the one the account has connected with (see settle).
+    const pin = certificates[kind]?.previous ?? certificates[kind];
     if (!pin) continue;
     out[kind] = { host: pin.host, port: pin.port, sha256: pin.sha256, approvedAt: pin.approvedAt, subject: pin.subject, issuer: pin.issuer, validTo: pin.validTo };
   }
@@ -556,6 +602,7 @@ export async function removeAccountCertificate(accountId: string, kind: Certific
 /** Test seam: forget every question and arm. */
 export function resetCertificateTrustForTest(): void {
   inFlight.clear();
+  underReview.clear();
   armedUntil.clear();
   lastArmedAt.clear();
   recentArms = [];

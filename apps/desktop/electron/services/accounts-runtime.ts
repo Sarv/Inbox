@@ -13,7 +13,7 @@ import { createHash } from 'crypto';
 import { existsSync, readdirSync, readFileSync, renameSync, unlinkSync, statSync, openSync, readSync, closeSync } from 'fs';
 import { join } from 'path';
 
-import { accountLogLabel, failureCause, redactAccountIds, SyncEngine, createLogger, UserFacingError } from '@sarvinbox/core';
+import { accountLogLabel, errorDiagnostic, failureCause, findInboxFolder, redactAccountIds, SyncEngine, createLogger, UserFacingError } from '@sarvinbox/core';
 import { SHARED_CONTACTS_FILE, SQLiteStorage } from '@sarvinbox/storage-node';
 import { app } from 'electron';
 
@@ -21,18 +21,24 @@ import type { AccountRuntime } from '../shared';
 import { claimDefaultRuntime, getAccountIdForStorage, getAccountRuntime, hasAccountRuntime, registerAccountRuntime, rekeyRuntime, sendToWindow, setCurrentAccount, unregisterRuntime } from '../shared';
 import { logPath } from '../utils/log-path';
 
-import { derivedAccountId, isRegisteredAccountId, listRegistryAccounts, registerRekeyedAccount, rekeySourceAccount, removeRegistryAccount } from './accounts-registry';
+import { forgetAccountRuns } from './account-run-marks';
+import { derivedAccountId, isRegisteredAccountId, listRegistryAccounts, readOwnAddresses, registerRekeyedAccount, rekeySourceAccount, removeRegistryAccount } from './accounts-registry';
 import { deleteAccountAttachments, rekeyAccountAttachments } from './attachment-cache';
+import { forgetUnsentMessagesOf } from './compose-journal';
 import { getMeta, readMeta, setMeta, writeMeta } from './core-db';
+import { KEPT_MAILBOXES_META_KEY, MAILBOX_ASIDE_META_PREFIX, MAILBOX_OPENED_META_PREFIX, parseTextList, PRIMARY_ACCOUNT_META_KEY } from './core-db-keys';
 import { getDbEncryptionKey } from './db-key-store';
 import { wireFolderCountBroadcast } from './folder-count-broadcast';
 import { attachAutocrypt } from './pgp-service';
 import { attachReputation } from './reputation-service';
 import { copyAccountSecrets, deleteAccountSecrets } from './secure-credential-store';
+import { mailboxUpgradeHooks } from './upgrade-window';
 const logger = createLogger('accounts-runtime');
 
 /** The legacy single-account database — owned by the primary account. */
 export const PRIMARY_DB_FILE = 'sarvinbox.db';
+/** The contact list, one file attached to every mailbox. */
+export { SHARED_CONTACTS_FILE };
 
 /**
  * Unread count for the "All Inboxes" badge and the per-account switcher number.
@@ -54,10 +60,7 @@ export const PRIMARY_DB_FILE = 'sarvinbox.db';
 export function accountInboxUnread(
   folders: Array<{ specialUse?: string | null; path?: string; name?: string; unreadCount?: number }>,
 ): number {
-  const inbox = folders.find(
-    (f) => f.specialUse === '\\Inbox' || (f.path || '').toLowerCase() === 'inbox',
-  );
-  return inbox?.unreadCount ?? 0;
+  return findInboxFolder(folders)?.unreadCount ?? 0;
 }
 
 /**
@@ -73,6 +76,61 @@ export function dbFileForAccount(accountId: string): string {
   return `sarvinbox-${hash}.db`;
 }
 
+// ===== Mailboxes that cannot be read =======================================
+
+/** Told by whoever opens a mailbox; it finds out what is wrong and asks the user (mailbox-recovery.ts). */
+export interface MailboxWatcher {
+  /**
+   * The file opened with the app's key. `made`: which of it and the contact list
+   * were not there (or held nothing) just before, so SQLite made them now.
+   */
+  opened(dbFile: string, accountId?: string | null, made?: string[]): void;
+  /** Opening or reading it failed. True when the file is damaged or locked, so that trying again is no use. */
+  failed(dbFile: string, accountId: string | null, error: unknown): boolean;
+}
+let mailboxWatcher: MailboxWatcher | null = null;
+export function watchMailboxes(watcher: MailboxWatcher | null): void {
+  mailboxWatcher = watcher;
+}
+
+/**
+ * Accounts whose mailbox is damaged or locked. They stay closed until the app
+ * starts again (or the account is removed): each background tick would otherwise
+ * try the same file once more.
+ */
+const unreadable = new Set<string>();
+
+/** Open `storage`, and have a failure looked into. THROWS what the opening threw. */
+export async function openMailbox(storage: SQLiteStorage, dbFile: string, accountId: string | null): Promise<void> {
+  const made = mailboxWatcher ? [dbFile, SHARED_CONTACTS_FILE].filter(holdsNothing) : [];
+  try {
+    await storage.initialize();
+  } catch (error) {
+    if (mailboxWatcher?.failed(dbFile, accountId, error) && accountId) unreadable.add(accountId);
+    throw error;
+  }
+  mailboxWatcher?.opened(dbFile, accountId, made);
+}
+
+/** No such file, or one of no bytes, which SQLite takes for a new database. Any doubt answers false. */
+function holdsNothing(dbFile: string): boolean {
+  try {
+    return !statSync(join(app.getPath('userData'), dbFile), { throwIfNoEntry: false })?.size;
+  } catch {
+    return false;
+  }
+}
+
+type StorageOptions = ConstructorParameters<typeof SQLiteStorage>[0];
+
+/** What the storage of `dbFile` tells about itself: that it is being upgraded, and damage found while it is open. */
+export function mailboxHooks(dbFile: string, accountId: () => string | null): Pick<StorageOptions, 'onDamage' | 'beforeUpgrade' | 'afterUpgrade'> {
+  return {
+    ...mailboxUpgradeHooks(dbFile),
+    onDamage: (error) => { mailboxWatcher?.failed(dbFile, accountId(), error); },
+  };
+}
+
 /**
  * Create (and initialize) a fresh runtime backed by `dbFile`: its own DB + sync
  * engine. The SMTP client is created lazily on connect (smtp-handlers), so it
@@ -83,24 +141,23 @@ export async function createAccountRuntime(
   accountId?: string,
 ): Promise<AccountRuntime> {
   const dbPath = join(app.getPath('userData'), dbFile);
-  // The primary account may be (re)opened here too; give it the larger cache and
-  // every OTHER account the modest default (8 MB) so 10 accounts don't multiply
-  // into ~320 MB of page cache. (Primary opened at startup in main.ts already
-  // passes 32 MB; this covers the re-open path.)
-  const isPrimaryDb = dbFile === PRIMARY_DB_FILE;
+  // Opened with the modest default page cache (8 MB), so ten accounts do not
+  // multiply into ~320 MB. The one on screen gets the large cache when it becomes
+  // the active account (sizePageCaches in shared.ts).
   const storage = new SQLiteStorage({
     dbPath,
     readonly: false,
     verbose: false,
     key: getDbEncryptionKey(),
-    cacheSizeKb: isPrimaryDb ? 32768 : 8192,
+    ownAddresses: readOwnAddresses,
     // Contacts live in ONE directory shared by every account (see
     // shared-contacts.ts); the id is what lets the directory record which
     // mailbox an address was actually seen in. Omitted only by callers that
     // genuinely have no account yet, which fall back to the DB file name.
     ...(accountId ? { accountId, providerHost: listRegistryAccounts().find((account) => account.id === accountId)?.imapConfig?.host } : {}),
+    ...mailboxHooks(dbFile, () => accountId ?? null),
   });
-  await storage.initialize();
+  await openMailbox(storage, dbFile, accountId ?? null);
   // The read-model drain repairs this account's badges on its own; this is what
   // makes the sidebar show the repair immediately instead of at the next action.
   wireFolderCountBroadcast(storage, {
@@ -120,7 +177,7 @@ export async function createAccountRuntime(
 
 // The primary pointer now lives in the core DB (registry_meta). The legacy
 // `primary-account.json` is migrated into it on first read, then removed.
-const PRIMARY_META_KEY = 'primary_account_id';
+const PRIMARY_META_KEY = PRIMARY_ACCOUNT_META_KEY;
 
 function legacyPrimaryFile(): string {
   return join(app.getPath('userData'), 'primary-account.json');
@@ -217,6 +274,13 @@ export function releaseAccountMaintenance(accountId: string): void {
 }
 
 /**
+ * Accounts whose database is being opened. That can take a while (a large mailbox
+ * waits for the notice about its upgrade), and whoever asks meanwhile gets the same
+ * runtime: two on one file would both stay open, one of them known to nobody.
+ */
+const opening = new Map<string, Promise<AccountRuntime | null>>();
+
+/**
  * Ensure `accountId` has an initialized runtime (its DB open), creating one if
  * needed, and return it. Deterministic DB ownership: the persisted PRIMARY
  * account reuses the already-open sarvinbox.db (claims the startup slot);
@@ -257,11 +321,26 @@ export async function ensureAccountRuntime(
     return null;
   }
 
+  if (unreadable.has(accountId)) {
+    logger.warn(`[Accounts] refused to open ${accountLogLabel(accountId)} — its mailbox cannot be read`);
+    return null;
+  }
+
   if (!registryChecked && !isRegisteredAccountId(accountId)) {
     logger.warn(`[Accounts] refused to open ${accountLogLabel(accountId)} — not a configured account`);
     return null;
   }
 
+  let opened = opening.get(accountId);
+  if (!opened) {
+    opened = openAccountRuntime(accountId).finally(() => { opening.delete(accountId); });
+    opening.set(accountId, opened);
+  }
+  return opened;
+}
+
+/** The opening itself, for ensureAccountRuntime only: it has checked the account, and no other opening of it runs. */
+async function openAccountRuntime(accountId: string): Promise<AccountRuntime | null> {
   const primary = loadPrimaryAccountId();
   // A legacy sarvinbox.db exists but its owner isn't established yet → don't
   // risk opening a wrong DB; wait until setActive claims it. With NO legacy DB
@@ -279,6 +358,12 @@ export async function ensureAccountRuntime(
 
   const dbFile = isPrimary ? PRIMARY_DB_FILE : dbFileForAccount(accountId);
   const rt = await createAccountRuntime(dbFile, accountId);
+  // Taken off the air meanwhile (see quiesceAccountRuntime): the file is not ours to hold.
+  if (underMaintenance.has(accountId)) {
+    logger.warn(`[Accounts] closed ${accountLogLabel(accountId)} again — database maintenance began while it was opened`);
+    await rt.storage?.close();
+    return null;
+  }
   registerAccountRuntime(accountId, rt);
   return rt;
 }
@@ -427,7 +512,7 @@ export async function rekeyAccount(oldId: string, newId: string): Promise<void> 
   if (from !== 'none' && to !== 'none') {
     throw new UserFacingError('Both ids already have a mail database, so neither was moved.');
   }
-  if (from === 'file' && getAccountRuntime(oldId)?.storage) {
+  if (from === 'file' && (getAccountRuntime(oldId)?.storage || opening.has(oldId))) {
     throw new UserFacingError('The account is open; its id changes at the next start.');
   }
 
@@ -449,6 +534,7 @@ export async function rekeyAccount(oldId: string, newId: string): Promise<void> 
   // The mail is under newId now: from here nothing may fail the change.
   if (from !== 'legacy' && primary === oldId) savePrimaryAccountId(newId);
   try { await deleteAccountSecrets(oldId); } catch (e) { logger.warn('[AccountMigration] the old id\'s secrets stay until its removal', failureCause(e)); }
+  try { rekeySetAsideMailboxes(oldId, newId); } catch (e) { logger.warn('[AccountMigration] the note of the set-aside mailboxes stays with the old id', failureCause(e)); }
   // Its cached attachments follow (an unsynced draft's files live only there).
   try { await rekeyAccountAttachments(oldId, newId); } catch (e) { logger.warn('[AccountMigration] attachment cache rekey failed', failureCause(e)); }
   rekeyRuntime(oldId, newId);
@@ -503,6 +589,9 @@ export async function quiesceAccountRuntime(
   options: { hold?: boolean } = {},
 ): Promise<void> {
   if (options.hold) underMaintenance.add(accountId);
+  // One that is being opened holds the file too. Its opener sees the hold and closes
+  // it again; without a hold it is registered, and closed below.
+  try { await opening.get(accountId); } catch { /* it did not open, and its opener was told */ }
   const rt = getAccountRuntime(accountId);
 
   // Disconnect the IMAP engine FIRST — primary connection, pool, and IDLE. The
@@ -522,6 +611,37 @@ export async function quiesceAccountRuntime(
   unregisterRuntime(accountId);
 }
 
+/** The name mailbox-recovery.ts gives a damaged mailbox, and the mailbox's own in it. */
+const SET_ASIDE_MAILBOX = /^(sarvinbox(?:-[0-9a-f]{32})?\.db)\.damaged-[0-9-]+$/;
+
+/**
+ * Delete the damaged mailbox files that were kept for a removed account: those that
+ * are called after one of its own `dbFiles`, and those the note says are its (from
+ * before its id changed, or the legacy file). The names come first, because the
+ * note is lost with a core DB that was restored or started anew. THROWS when the
+ * note cannot be read.
+ */
+function deleteSetAsideMailboxes(accountId: string, dbFiles: string[]): void {
+  const dir = app.getPath('userData');
+  for (const name of readdirSync(dir)) {
+    if (dbFiles.includes(SET_ASIDE_MAILBOX.exec(name)?.[1] ?? '')) deleteDbFiles(join(dir, name));
+  }
+  const key = MAILBOX_ASIDE_META_PREFIX + accountId;
+  for (const file of parseTextList(readMeta(key))) {
+    if (SET_ASIDE_MAILBOX.test(file)) deleteDbFiles(join(dir, file));
+  }
+  writeMeta(key, null);
+}
+
+/** An id change takes the note of the set-aside files along, or they would outlive the account. */
+function rekeySetAsideMailboxes(oldId: string, newId: string): void {
+  const files = parseTextList(readMeta(MAILBOX_ASIDE_META_PREFIX + oldId));
+  if (files.length === 0) return;
+  const key = MAILBOX_ASIDE_META_PREFIX + newId;
+  writeMeta(key, JSON.stringify([...new Set([...parseTextList(readMeta(key)), ...files])]));
+  writeMeta(MAILBOX_ASIDE_META_PREFIX + oldId, null);
+}
+
 export async function deleteAccountData(accountId: string): Promise<void> {
   if (!accountId) return;
   const isPrimary = loadPrimaryAccountId() === accountId;
@@ -532,14 +652,25 @@ export async function deleteAccountData(accountId: string): Promise<void> {
   await quiesceAccountRuntime(accountId, 'delete', { hold: true });
 
   try {
-    const dbFile = isPrimary ? PRIMARY_DB_FILE : dbFileForAccount(accountId);
-    deleteDbFiles(join(app.getPath('userData'), dbFile));
+    // The primary can have a file of its own as well: a damaged sarvinbox.db was set
+    // aside, and a core DB restored from before that names it as the primary again.
+    const dbFiles = [dbFileForAccount(accountId), ...(isPrimary ? [PRIMARY_DB_FILE] : [])];
+    for (const dbFile of dbFiles) deleteDbFiles(join(app.getPath('userData'), dbFile));
     if (isPrimary) clearPrimaryAccountId();
+    unreadable.delete(accountId);
+    // Added again, its file is new, and none is missing.
+    try { for (const dbFile of dbFiles) writeMeta(MAILBOX_OPENED_META_PREFIX + dbFile, null); } catch (e) { logger.warn('[Accounts] the note of a removed mailbox stays', errorDiagnostic(e)); }
+    // A damaged mailbox that was set aside is this account's mail as well.
+    try { deleteSetAsideMailboxes(accountId, dbFiles); } catch (e) { logger.warn('[Accounts] set-aside mailbox delete failed', errorDiagnostic(e)); }
 
     try { await deleteAccountSecrets(accountId); } catch (e) { logger.warn('[Accounts] vault delete failed', e); }
+    // What was being written from it is its data as well.
+    try { forgetUnsentMessagesOf(accountId); } catch (e) { logger.warn('[Accounts] unsent messages delete failed', errorDiagnostic(e)); }
     // Its cached attachments too (CASA M-7): they used to outlive the account.
     try { await deleteAccountAttachments(accountId); } catch (e) { logger.warn('[Accounts] attachment cache delete failed', e); }
-    logger.info('[Accounts] wiped account data', accountLogLabel(accountId), isPrimary ? '(primary/sarvinbox.db)' : `(${dbFile})`);
+    // Added again, it starts with an empty mailbox: nothing was counted or learned yet.
+    try { forgetAccountRuns(accountId); } catch (e) { logger.warn('[Accounts] could not forget what ran for a removed account', failureCause(e)); }
+    logger.info('[Accounts] wiped account data', accountLogLabel(accountId), isPrimary ? '(primary/sarvinbox.db)' : `(${dbFiles[0]})`);
   } finally {
     // The account is gone, but the id must not stay marked: re-adding the same
     // address later resolves to the same id, and it would be unopenable.
@@ -548,6 +679,22 @@ export async function deleteAccountData(accountId: string): Promise<void> {
 }
 
 // ===== Legacy DB leftover cleanup ==========================================
+
+/**
+ * Mailbox files on disk that belong to an account the list may have lost (it was
+ * restored from an older backup, or started anew: core-db-recovery.ts). No sweep
+ * takes them; the account finds its file again when it is added. THROWS when that
+ * cannot be read, so a caller about to delete stops.
+ */
+export function keptMailboxFiles(): string[] {
+  const dir = app.getPath('userData');
+  return parseTextList(readMeta(KEPT_MAILBOXES_META_KEY)).filter((file) => existsSync(join(dir, file)));
+}
+
+/** The attachment folders that go with {@link keptMailboxFiles}: both are named by the same hash of the account id. */
+export function keptAttachmentFolders(): string[] {
+  return keptMailboxFiles().flatMap((file) => /^sarvinbox-([0-9a-f]{32})\.db$/.exec(file)?.[1] ?? []);
+}
 
 /**
  * Delete ORPHANED per-account DB files left behind by older builds. Current
@@ -603,6 +750,7 @@ export function cleanupOrphanedAccountDbs(opts?: {
     ? new Set(opts.keepAccountIds.map((id) => dbFileForAccount(id)))
     : null;
   const staleAfterMs = opts?.staleAfterMs ?? 60 * 60 * 1000;
+  const keptForLostAccounts = new Set(keptMailboxFiles());
 
   const isStale = (name: string): boolean => {
     try { return Date.now() - statSync(join(dir, name)).mtimeMs >= staleAfterMs; }
@@ -632,7 +780,7 @@ export function cleanupOrphanedAccountDbs(opts?: {
   for (const name of entries) {
     if (/^sarvinbox-.+\.db$/.test(name)) {
       // Main DB files; the -wal/-shm sidecars are removed alongside each.
-      if (KEEP_EXACT.has(name)) continue;
+      if (KEEP_EXACT.has(name) || keptForLostAccounts.has(name)) continue;
       if (HASHED.test(name)) {
         // A live/background account DB is hashed. Remove ONLY when we have an
         // authoritative (supplied AND non-empty) keep-set AND this file isn't in

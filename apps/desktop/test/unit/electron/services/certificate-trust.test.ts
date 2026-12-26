@@ -1,4 +1,4 @@
-import { getLogLevel, setLogLevel, setLogSink, type CertificateInspection, type PresentedCertificate } from '@sarvinbox/core';
+import { getLogLevel, setLogLevel, setLogSink, type CertificateInspection, type IMAPConfig, type PresentedCertificate } from '@sarvinbox/core';
 import type { MessageBoxOptions } from 'electron';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -476,6 +476,90 @@ describe('applyCertificatePin — what a connection dials with', () => {
 
   it('finds nothing for an empty host', async () => {
     await expect(findCertificatePin(['acct-a'], 'imap', '', 993)).resolves.toBeNull();
+  });
+});
+
+// The account's own server is imap.office.lan:993, approved and in use; the user
+// tries port 1993, whose certificate is another one. What breaks: a try that
+// leads nowhere costs the account the approval its working settings need, and it
+// is refused at the next start.
+describe('a certificate approved for changed settings', () => {
+  const OWN: IMAPConfig = { host: 'imap.office.lan', port: 993, secure: true, username: 'me@office.lan', password: PASSWORD, authMethod: 'password' };
+  const NEW = { port: 1993 };
+  const stored = async () => (await getAccountSecrets('acct-a'))?.certificates?.imap;
+  const pinnedFor = async (port: number) => (await applyCertificatePin({ ...OWN, port }, 'imap', ['acct-a'])).certificatePin?.sha256;
+  beforeEach(async () => {
+    await setAccountCertificatePin('acct-a', 'imap', PIN());
+    inspect.mockImplementation(async () => inspection({ leaf: leaf({ sha256: OTHER_FP, pem: 'NEW-PEM' }) }));
+  });
+
+  // Breaks: while the new settings are tried, a reconnect with the ones in use is refused.
+  it('stands beside the one in use until the settings have worked, each for its own server only', async () => {
+    let during: Array<string | undefined> = [];
+    armCertificateReview('acct-a', 'imap');
+    const attempt = vi.fn().mockResolvedValueOnce(REFUSED)
+      .mockImplementationOnce(async () => { during = [await pinnedFor(993), await pinnedFor(1993), await pinnedFor(143)]; return { success: true }; });
+    await withCertificateApproval(attempt, () => request(NEW));
+    expect(during).toEqual([FP, OTHER_FP, undefined]);
+    // It worked: the server the account has left is not trusted any longer.
+    expect(await stored()).toMatchObject({ port: 1993, sha256: OTHER_FP });
+    expect([await pinnedFor(993), await pinnedFor(1993)]).toEqual([undefined, OTHER_FP]);
+  });
+
+  it('gives way again when they do not work and the account keeps its own settings', async () => {
+    await armedRefusedConnect(NEW, { success: false, error: 'x', code: 'CONNECTION_REFUSED', settingsKept: true });
+    expect(await stored()).toEqual(PIN());
+  });
+
+  // Breaks: a failure that says nothing about the settings (the network, just
+  // then) drops one of the two, and it is the one the account goes on with.
+  it('stays beside it when nothing is decided, until a connect works', async () => {
+    await armedRefusedConnect(NEW, { success: false, error: 'x', code: 'NETWORK_TIMEOUT' });
+    expect([await pinnedFor(993), await pinnedFor(1993)]).toEqual([FP, OTHER_FP]);
+    // The account window shows the one the account has connected with, and the
+    // next question names that one as the one to be replaced.
+    await expect(listAccountCertificates('acct-a')).resolves.toMatchObject({ imap: { port: 993, sha256: FP } });
+    showMessageBox.mockClear();
+    showMessageBox.mockResolvedValueOnce({ response: 1 });
+    await requestCertificateTrust(request({ port: 2993 }));
+    expect(shown().detail).toContain('already trusts a certificate for imap.office.lan:993');
+    // An automatic connect with the account's own settings works: they are what it uses.
+    await withCertificateApproval(async () => ({ success: true }), () => request());
+    expect(await stored()).toEqual(PIN());
+  });
+
+  // Breaks: "Add account" for a mailbox that is there already tests another
+  // port, the user keeps the connection they have, and it is refused from then on.
+  it('replaces nothing by a test alone, whatever its answer', async () => {
+    armCertificateReview('acct-a', 'imap');
+    const attempt = vi.fn().mockResolvedValueOnce(REFUSED).mockResolvedValue({ success: true });
+    await withCertificateApproval(attempt, () => request(NEW), { probe: true });
+    await withCertificateApproval(attempt, () => request(NEW), { probe: true });
+    expect([await pinnedFor(993), await pinnedFor(1993)]).toEqual([FP, OTHER_FP]);
+  });
+
+  // Breaks: the app's own reconnect works while the question is open, and takes
+  // away the certificate the user is just approving.
+  it('is not decided by another connect while the user is asked', async () => {
+    armCertificateReview('acct-a', 'imap');
+    const attempt = vi.fn().mockResolvedValueOnce(REFUSED).mockImplementationOnce(async () => {
+      await withCertificateApproval(async () => ({ success: true }), () => request());
+      return { success: true };
+    });
+    await withCertificateApproval(attempt, () => request(NEW));
+    expect(await stored()).toMatchObject({ port: 1993, sha256: OTHER_FP });
+  });
+
+  // Breaks: a vault that cannot be written turns a connect that worked into a
+  // failure, or loses one of the two; or the reason names the server.
+  it('leaves both when the choice cannot be saved, and says so in the log only', async () => {
+    armCertificateReview('acct-a', 'imap');
+    const attempt = vi.fn().mockResolvedValueOnce(REFUSED).mockImplementationOnce(async () => { dbState.failBlobWrite = true; return { success: true }; });
+    await expect(withCertificateApproval(attempt, () => request(NEW))).resolves.toEqual({ success: true });
+    dbState.failBlobWrite = false;
+    expect([await pinnedFor(993), await pinnedFor(1993)]).toEqual([FP, OTHER_FP]);
+    expect(logs.containing('could not be dropped')).toHaveLength(1);
+    expect(logs.containing('office.lan')).toEqual([]);
   });
 });
 

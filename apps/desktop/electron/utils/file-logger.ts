@@ -24,9 +24,11 @@ import { homedir } from 'os';
 import { dirname, join } from 'path';
 import { inspect } from 'util';
 
-import { isLogLevel, redactAccountIds, redactEmailAddresses, redactHomeDir, redactSecrets, toOneLine } from '@sarvinbox/core';
+import { failureCause, isLogLevel, redactAccountIds, redactEmailAddresses, redactHomeDir, redactSecrets, toOneLine } from '@sarvinbox/core';
 import { app } from 'electron';
 import pino from 'pino';
+
+import { sendToWindow } from '../shared';
 
 const MAX_BYTES = 20 * 1024 * 1024; // 20 MB hard cap on the file
 
@@ -81,11 +83,26 @@ let bytesWritten = 0;
 let redactAddresses = false;
 // The user's home folder, written as `~` in every line (read once at init).
 let home: string | undefined;
-// pino's async file destination (sonic-boom): buffered, NON-blocking writes on
-// a background flush, with a reliable flushSync on exit. Replaces the old
-// synchronous appendFileSync, which stalled the main-process event loop on every
-// flush — the whole point of moving to pino's engine.
-let stream: ReturnType<typeof pino.destination> | null = null;
+// pino's async file destination (sonic-boom): NON-blocking writes. Replaces the
+// old synchronous appendFileSync per line, which stalled the main-process event
+// loop on every flush — the whole point of moving to pino's engine. Null while
+// file logging is off (see stopFileLogging).
+type LogStream = ReturnType<typeof pino.destination>;
+let stream: LogStream | null = null;
+// The stream gets one chunk at a time; the lines that come in meanwhile wait
+// here. So whatever has not been handed over yet is OURS to write at shutdown,
+// with a plain write that fails when the disk is full. The stream's own
+// flushSync does not: it repeats a failed write for ever (every error but
+// "busy"), and a full disk froze the whole app in it.
+let waiting: string[] = [];
+let handedOver = 0; // lines in the chunk the stream is writing now
+let streamBusy = false;
+// While the file cannot be written: how many lines it is missing, and the timer
+// that tries again.
+let missingLines = 0;
+let recovering = false;
+let retryTimer: ReturnType<typeof setTimeout> | null = null;
+const RETRY_MS = 60_000;
 // Once true, console output goes ONLY to app.log, not the terminal. Flipped on
 // shutdown so Electron's ~1s of graceful-teardown logs don't spray onto the
 // terminal after the shell prompt has already returned (the "stuck" command line).
@@ -189,20 +206,127 @@ function trimIfNeeded(): void {
   }
 }
 
-/** Force-flush buffered lines to disk SYNCHRONOUSLY. Only needed on shutdown —
- *  sonic-boom flushes on its own in the background during normal operation. */
+/** Whether a failed write means there is no room left (the disk, or the user's
+ *  quota on it), as opposed to a file or folder that cannot be written. */
+function isDiskFull(error: unknown): boolean {
+  const code = (error as { code?: unknown } | null | undefined)?.code;
+  return code === 'ENOSPC' || code === 'EDQUOT';
+}
+
+/** Hand the waiting lines to the stream, unless it is still busy with the last ones. */
+function pump(): void {
+  if (!stream || streamBusy || waiting.length === 0) return;
+  const target = stream;
+  const chunk = waiting.join('');
+  handedOver = waiting.length;
+  waiting = [];
+  streamBusy = true;
+  try { target.write(chunk); } catch (error) { stopFileLogging(target, error); }
+}
+
+/** Whether lines are written now. One that is not, because the file cannot be
+ *  written, is counted, so the file can say later how many it is missing. */
+function takesLines(): boolean {
+  if (!active) return false;
+  if (!stream) missingLines += 1;
+  return stream !== null;
+}
+
+/** Queue one finished line, and rotate the file once it is over the cap. */
+function enqueue(line: string): void {
+  waiting.push(line);
+  bytesWritten += Buffer.byteLength(line);
+  pump();
+  if (bytesWritten >= MAX_BYTES) trimIfNeeded();
+}
+
+/** Open app.log for writing (async; it takes lines from the 'ready' event on). */
+function openLogStream(): void {
+  // Buffered and non-blocking; creates the file/dir owner-only (`mode` applies
+  // when sonic-boom creates it, here and on reopen).
+  const opened = pino.destination({ dest: logPath, sync: false, mkdir: true, mode: LOG_FILE_MODE });
+  // Nothing may call the stream's own flushSync, pino's exit hook included: see
+  // `waiting`. What it would write is written by flushFileLogger.
+  opened.flushSync = () => { /* see above */ };
+  // An 'error' nobody listens to becomes an uncaught exception.
+  opened.on('error', (error: unknown) => stopFileLogging(opened, error));
+  opened.on('drain', () => {
+    if (opened !== stream) return;
+    streamBusy = false;
+    handedOver = 0;
+    if (recovering) {
+      recovering = false;
+      missingLines = 0;
+      sendToWindow('system:disk-full', false);
+    }
+    pump();
+  });
+  stream = opened;
+  streamBusy = true;
+  opened.once('ready', () => {
+    if (opened !== stream) return;
+    streamBusy = false;
+    pump();
+  });
+}
+
+/**
+ * The file cannot be written (a full disk, a folder that went away): turn file
+ * logging off, and try again in a minute. The app must not notice: no throw, no
+ * wait, and the failed stream is closed, or pino's exit hook would still flush
+ * it at quit. The same failure is reported more than once (pino emits it again),
+ * so only the first report of the current stream counts.
+ */
+function stopFileLogging(failed: LogStream, error: unknown): void {
+  if (stream !== failed) return;
+  stream = null;
+  // The line that announces a new attempt is not one of the missing ones.
+  missingLines += Math.max(0, handedOver + waiting.length - (recovering ? 1 : 0));
+  waiting = [];
+  handedOver = 0;
+  streamBusy = false;
+  recovering = false;
+  try { failed.destroy(); } catch { /* it never opened */ }
+
+  if (isDiskFull(error)) sendToWindow('system:disk-full', true);
+  // To the terminal only: the file is what failed.
+  console.warn(`[file-logger] app.log cannot be written (${failureCause(error)}); trying again in ${RETRY_MS / 1000}s`);
+  retryTimer = setTimeout(resumeFileLogging, RETRY_MS);
+  retryTimer.unref?.();
+}
+
+/** Open a new stream and say in the file how much it is missing. */
+function resumeFileLogging(): void {
+  retryTimer = null;
+  if (stream) return;
+  try { bytesWritten = existsSync(logPath) ? statSync(logPath).size : 0; } catch { bytesWritten = 0; }
+  waiting = [logLine('WARN', undefined, `[file-logger] app.log could not be written for a while: ${missingLines} line(s) are missing here`)];
+  recovering = true;
+  openLogStream();
+}
+
+/**
+ * Write the lines that still wait to disk NOW, synchronously. Needed at shutdown
+ * and after a crash; in normal operation the stream takes them by itself. Never
+ * waits for a disk that cannot take them.
+ */
 export function flushFileLogger(): void {
-  if (!active || !stream) return;
-  try { stream.flushSync(); } catch { /* ignore */ }
+  if (!active || !stream || waiting.length === 0) return;
+  try {
+    appendFileSync(logPath, waiting.join(''), { mode: LOG_FILE_MODE });
+    waiting = [];
+  } catch (error) {
+    stopFileLogging(stream, error);
+  }
 }
 
 /**
  * Write one console call to the async pino/sonic-boom stream. Non-blocking:
- * sonic-boom buffers and flushes on a background tick, so this never does a
- * synchronous disk write on the event loop (the old appendFileSync did).
+ * the stream writes in the background, so this never does a synchronous disk
+ * write on the event loop (the old appendFileSync did).
  */
 function write(method: string, args: unknown[]): void {
-  if (!active || !stream) return;
+  if (!takesLines()) return;
   try {
     const raw = args.map(render).join(' ');
     // Keep a logger line's OWN level (TRACE/DEBUG/…) captured from its prefix;
@@ -213,10 +337,7 @@ function write(method: string, args: unknown[]): void {
     // file, and a legacy file name is built from the account's address.
     const name = prefix?.[2] ? scrub(prefix[2]) : undefined;
     const message = scrub(raw.replace(LOGGER_PREFIX, ''));
-    const line = logLine(level, name, message);
-    stream.write(line);
-    bytesWritten += Buffer.byteLength(line);
-    if (bytesWritten >= MAX_BYTES) trimIfNeeded();
+    enqueue(logLine(level, name, message));
   } catch {
     // ignore
   }
@@ -237,24 +358,25 @@ function write(method: string, args: unknown[]): void {
  * lines (write above) are trusted and keep their multi-line stacks.
  */
 export function appendExternalLog(source: string, level: unknown, name: unknown, text: string): void {
-  if (!active || !stream) return;
+  if (!takesLines()) return;
   try {
     const lowered = typeof level === 'string' ? level.toLowerCase() : '';
     const label = isLogLevel(lowered) ? lowered.toUpperCase() : 'INFO';
+    // A line of the window's logger brings its own time, level and name. The
+    // line written here has a time and a level already, so only its name is kept.
+    const own = LOGGER_PREFIX.exec(text);
+    const from = name || own?.[2];
     // The name is a component label: one line, none of its own brackets (it
     // sits inside `[...]`), and short — a longer one is dropped, not cut.
-    const safeName = typeof name === 'string' && name.length <= MAX_EXTERNAL_NAME
-      ? toOneLine(scrub(name.replace(/[[\]]/g, '')))
+    const safeName = typeof from === 'string' && from.length <= MAX_EXTERNAL_NAME
+      ? toOneLine(scrub(from.replace(/[[\]]/g, '')))
       : '';
     // Redact the whole record, THEN cut (see MAX_EXTERNAL_TEXT).
     const message = text.length > MAX_EXTERNAL_RECORD
       ? `[record of ${text.length} characters not written: over the ${MAX_EXTERNAL_RECORD / 1024} KB limit]`
-      : capLength(toOneLine(scrub(text)), MAX_EXTERNAL_TEXT);
+      : capLength(toOneLine(scrub(own ? text.slice(own[0].length) : text)), MAX_EXTERNAL_TEXT);
     const tag = safeName ? `[${source}] [${safeName}] ` : `[${source}] `;
-    const line = logLine(label, undefined, `${tag}${message}`);
-    stream.write(line);
-    bytesWritten += Buffer.byteLength(line);
-    if (bytesWritten >= MAX_BYTES) trimIfNeeded();
+    enqueue(logLine(label, undefined, `${tag}${message}`));
   } catch {
     // ignore
   }
@@ -283,9 +405,7 @@ export function initFileLogger(options: FileLoggerOptions = {}): string | null {
   try { mkdirSync(dirname(logPath), { recursive: true }); } catch { /* dir exists */ }
   bytesWritten = existsSync(logPath) ? statSync(logPath).size : 0;
   restrictLogFileModes();
-  // Open the async destination (buffered, non-blocking; creates the file/dir
-  // owner-only — `mode` applies when sonic-boom creates it, here and on reopen).
-  stream = pino.destination({ dest: logPath, sync: false, mkdir: true, mode: LOG_FILE_MODE });
+  openLogStream();
   active = true;
   if (bytesWritten > MAX_BYTES) trimIfNeeded();
 
@@ -312,8 +432,8 @@ export function initFileLogger(options: FileLoggerOptions = {}): string | null {
 
   // Where the file is, without the absolute path: the home folder names the user.
   console.log(`[file-logger] writing local logs to <userData>/app.log (cap ${MAX_BYTES / (1024 * 1024)} MB)`);
-  // Flush the first line immediately so app.log proves itself on startup rather
-  // than depending on the 1s timer / a later burst.
+  // Write the first line immediately so app.log proves itself on startup, even
+  // if the app ends before the stream has opened the file.
   flushFileLogger();
   return logPath;
 }

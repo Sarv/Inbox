@@ -11,6 +11,8 @@ import { captureLogs, type CapturedLogs } from '../../../../../../packages/core/
  */
 
 const VIEW_MODE = 'sarvinbox-view-mode';
+/** A settings blob the boot has nothing to add to (app-settings-sync.category-labels.test.ts covers the other case). */
+const SETTINGS = JSON.stringify({ categoryLabels: { enabled: false, folderMode: 'copy' } });
 
 let logs: CapturedLogs | null = null;
 afterEach(() => { logs?.stop(); logs = null; vi.unstubAllGlobals(); });
@@ -47,7 +49,7 @@ describe('a setting main did not store is not silent', () => {
   // Breaks: a write main refused looks stored. The window's own copy is kept
   // (the next boot pushes it again, as it then differs from the DB's).
   it('logs a write answered with success: false, naming no value', async () => {
-    const { storage } = await boot(async () => ({ success: false, error: 'The setting could not be saved.' }), { 'sarvinbox-settings': '{}' });
+    const { storage } = await boot(async () => ({ success: false, error: 'The setting could not be saved.' }), { 'sarvinbox-settings': SETTINGS });
     logs!.lines.length = 0;
     localStorage.setItem(VIEW_MODE, 'vertical');
     await settle();
@@ -58,7 +60,7 @@ describe('a setting main did not store is not silent', () => {
 
   // Breaks: a refused delete looks done (the DB still holds the value).
   it('logs a delete answered with success: false', async () => {
-    await boot(async () => ({ success: false }), { 'sarvinbox-settings': '{}' });
+    await boot(async () => ({ success: false }), { 'sarvinbox-settings': SETTINGS });
     logs!.lines.length = 0;
     localStorage.removeItem(VIEW_MODE);
     await settle();
@@ -67,7 +69,7 @@ describe('a setting main did not store is not silent', () => {
 
   // Breaks: a rejected call escapes as an unhandled rejection, or setItem throws.
   it('logs a call that failed, and setItem still stores locally', async () => {
-    const { storage } = await boot(() => Promise.reject(new Error('no handler')), { 'sarvinbox-settings': '{}' });
+    const { storage } = await boot(() => Promise.reject(new Error('no handler')), { 'sarvinbox-settings': SETTINGS });
     logs!.lines.length = 0;
     expect(() => localStorage.setItem(VIEW_MODE, 'horizontal')).not.toThrow();
     await settle();
@@ -77,7 +79,7 @@ describe('a setting main did not store is not silent', () => {
 
   // Breaks: the boot-time migration push (a value the DB lacks) is unchecked.
   it('logs a boot-time push main did not store', async () => {
-    const storage = new Map<string, string>([[VIEW_MODE, 'vertical'], ['sarvinbox-settings', '{}']]);
+    const storage = new Map<string, string>([[VIEW_MODE, 'vertical'], ['sarvinbox-settings', SETTINGS]]);
     vi.stubGlobal('localStorage', {
       getItem: (key: string) => storage.get(key) ?? null,
       setItem: (key: string, value: string) => { storage.set(key, String(value)); },
@@ -102,7 +104,7 @@ describe('a setting main did not store is not silent', () => {
   // Breaks: a value that differs from the DB's copy (a write that failed last
   // run) is pushed again at boot without checking the answer.
   it('logs a boot-time re-push of a differing value main did not store', async () => {
-    const storage = new Map<string, string>([[VIEW_MODE, 'vertical'], ['sarvinbox-settings', '{}']]);
+    const storage = new Map<string, string>([[VIEW_MODE, 'vertical'], ['sarvinbox-settings', SETTINGS]]);
     vi.stubGlobal('localStorage', {
       getItem: (key: string) => storage.get(key) ?? null,
       setItem: (key: string, value: string) => { storage.set(key, String(value)); },
@@ -111,7 +113,7 @@ describe('a setting main did not store is not silent', () => {
     vi.stubGlobal('window', {
       electronAPI: {
         identity: { setPolicy: vi.fn(async () => ({ success: true })) },
-        appSettings: { getAllSync: () => ({ [VIEW_MODE]: 'horizontal', 'sarvinbox-settings': '{}' }), set: vi.fn(async () => ({ success: false })), delete: vi.fn() },
+        appSettings: { getAllSync: () => ({ [VIEW_MODE]: 'horizontal', 'sarvinbox-settings': SETTINGS }), set: vi.fn(async () => ({ success: false })), delete: vi.fn() },
       },
       dispatchEvent: vi.fn(),
     });
@@ -126,7 +128,7 @@ describe('a setting main did not store is not silent', () => {
   // Breaks: a bridge that throws synchronously breaks localStorage writes for
   // the whole app (the mirror wraps every setItem / removeItem).
   it('keeps localStorage working when the bridge throws', async () => {
-    const { storage } = await boot(() => { throw new Error('bridge gone'); }, { 'sarvinbox-settings': '{}' });
+    const { storage } = await boot(() => { throw new Error('bridge gone'); }, { 'sarvinbox-settings': SETTINGS });
     expect(() => localStorage.setItem(VIEW_MODE, 'vertical')).not.toThrow();
     expect(storage.get(VIEW_MODE)).toBe('vertical');
     expect(() => localStorage.removeItem(VIEW_MODE)).not.toThrow();
@@ -136,7 +138,7 @@ describe('a setting main did not store is not silent', () => {
   // Breaks: every ordinary write logs a warning, or a key the mirror does not
   // manage (the account list, secrets) is sent to main at all.
   it('stays quiet when main stored it, and leaves unmanaged keys alone', async () => {
-    const { set, remove } = await boot(async () => ({ success: true }), { 'sarvinbox-settings': '{}' });
+    const { set, remove } = await boot(async () => ({ success: true }), { 'sarvinbox-settings': SETTINGS });
     logs!.lines.length = 0;
     localStorage.setItem(VIEW_MODE, 'vertical');
     localStorage.removeItem(VIEW_MODE);

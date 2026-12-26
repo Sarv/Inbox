@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
 
-import { isAuthTokenError, isStarttlsRefusedError, isTransientSendError, OutgoingMimeError } from '../../../src/smtp/smtp-errors';
+import { isAuthTokenError, isNoConnectionError, isStarttlsRefusedError, isTooLargeError, isTransientSendError, neverReachedServer, OutgoingMimeError } from '../../../src/smtp/smtp-errors';
 
 describe('isAuthTokenError', () => {
   it('matches the Sarv expired-token phrasing (the reported failure)', () => {
@@ -110,4 +110,67 @@ describe('isStarttlsRefusedError (CASA M-5)', () => {
     expect(isTransientSendError(err('x', { code: 'ETLS', command: 'STARTTLS', response: '502 no', responseCode: 502 }))).toBe(false);
     expect(isAuthTokenError(err('Error upgrading connection with STARTTLS: 502 no', { code: 'ETLS', responseCode: 502 }))).toBe(false);
   });
+});
+
+// What breaks if this block fails: a try that never reached the server uses up a
+// retry (mail is given up on after minutes offline), or, far worse, one whose
+// message may have been taken does not (it is delivered again and again).
+describe('isNoConnectionError', () => {
+  const failure = (fields: Record<string, unknown>) => Object.assign(new Error('x'), fields);
+
+  it('is true when the name was not found, or the connect itself failed', () => {
+    expect(isNoConnectionError(failure({ code: 'EDNS', command: 'CONN' }))).toBe(true);
+    expect(isNoConnectionError(failure({ code: 'ENOTFOUND', syscall: 'getaddrinfo' }))).toBe(true);
+    for (const originalCode of ['ECONNREFUSED', 'EHOSTUNREACH', 'ENETUNREACH', 'ENETDOWN', 'ETIMEDOUT']) {
+      expect(isNoConnectionError(failure({ code: 'ESOCKET', originalCode, syscall: 'connect', command: 'CONN' }))).toBe(true);
+    }
+    expect(isNoConnectionError(failure({ code: 'ETIMEDOUT', timeoutType: 'CONNECT_TIMEOUT', command: 'CONN' }))).toBe(true);
+  });
+
+  // nodemailer says 'CONN' for every one of these, whatever was already sent.
+  it('is false for a connection that was made and then lost', () => {
+    expect(isNoConnectionError(failure({ code: 'ESOCKET', originalCode: 'ECONNRESET', syscall: 'read', command: 'CONN' }))).toBe(false);
+    expect(isNoConnectionError(failure({ code: 'ESOCKET', originalCode: 'EPIPE', syscall: 'write', command: 'CONN' }))).toBe(false);
+    expect(isNoConnectionError(failure({ code: 'ECONNECTION', command: 'CONN' }))).toBe(false);
+    expect(isNoConnectionError(failure({ code: 'ETIMEDOUT', timeoutType: 'SOCKET_TIMEOUT', command: 'CONN' }))).toBe(false);
+    expect(isNoConnectionError(failure({ code: 'ETIMEDOUT', timeoutType: 'GREETING_TIMEOUT', command: 'CONN' }))).toBe(false);
+  });
+
+  it('is false once the server has answered, and for anything that is not an Error', () => {
+    expect(isNoConnectionError(failure({ syscall: 'connect', responseCode: 421 }))).toBe(false);
+    expect(isNoConnectionError({ syscall: 'connect' })).toBe(false);
+    expect(isNoConnectionError(undefined)).toBe(false);
+  });
+
+  it('asks every address of a host that has several', () => {
+    const refused = failure({ syscall: 'connect' });
+    expect(isNoConnectionError(new AggregateError([refused, refused]))).toBe(true);
+    expect(isNoConnectionError(new AggregateError([refused, failure({ syscall: 'read' })]))).toBe(false);
+    expect(isNoConnectionError(new AggregateError([]))).toBe(false);
+  });
+});
+
+describe('neverReachedServer', () => {
+  // Breaks: a send tried while the account had no sending connection counts as a failure.
+  it('knows the kinds that mean nothing was sent, and no others', () => {
+    for (const kind of ['no-connection', 'not-connected', 'not-initialized']) expect(neverReachedServer(kind)).toBe(true);
+    for (const kind of ['ESOCKET', 'ECONNECTION', 'ETIMEDOUT', 'EAUTH', undefined]) expect(neverReachedServer(kind)).toBe(false);
+  });
+});
+
+// What breaks if this goes red (W16): a message turned away for its size says
+// only "reply code 552", or a full mailbox at the other end says "your message
+// is too large".
+describe('isTooLargeError', () => {
+  it.each([
+    [{ responseCode: 552, response: '552 5.3.4 Message size exceeds fixed limit' }, true],
+    [{ code: 'EMESSAGE', message: 'Message size larger than allowed 2048' }, true],
+    [{ responseCode: 552, response: '552 5.2.2 Mailbox full' }, false],
+    [{ responseCode: 452, response: '452 4.3.4 try later 5.3.4' }, false],
+    [{ responseCode: 552 }, false],
+    [{ code: 'EMESSAGE', message: 'Message failed' }, false],
+    [null, false],
+    [undefined, false],
+    ['size', false],
+  ])('%j is %s', (error, tooLarge) => { expect(isTooLargeError(error)).toBe(tooLarge); });
 });

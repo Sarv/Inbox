@@ -3,6 +3,8 @@ import { useEffect, useRef, useState, type ReactNode } from 'react';
 
 import type { InboxAssistantChatSummary, InboxAssistantDashboard, InboxAssistantSource, InboxAssistantUsage } from '../../types/inbox-assistant';
 import type { LocalCalendarOpenEvent } from '../../types/local-calendar';
+import { formatDateTime } from '../../utils/clock';
+import { currentTimeZoneName } from '../../utils/time-zone-names';
 
 import { AssistantUsage } from './AssistantUsage';
 import './assistant-dashboard.css';
@@ -36,7 +38,7 @@ function amount(value: number | null | undefined): string {
 
 function dateLabel(value: number, options: Intl.DateTimeFormatOptions, timeZone?: string): string {
   if (!Number.isFinite(value)) return 'Date unavailable';
-  try { return new Intl.DateTimeFormat(undefined, { ...options, ...(timeZone ? { timeZone } : {}) }).format(value); }
+  try { return formatDateTime(value, { ...options, ...(timeZone ? { timeZone } : {}) }); }
   catch { return 'Date unavailable'; }
 }
 
@@ -190,7 +192,7 @@ export function AssistantDashboard({ accountIds, chats, visible = true, compact 
           </div>
 
           <aside className="assistant-dashboard-agenda" aria-label="Schedule and follow-ups">
-          <Panel title="Upcoming local meetings" caption={`Next 7 days · Local calendars only${data.meetings.timeZone ? ` · ${data.meetings.timeZone}` : ''}`}>
+          <Panel title="Upcoming local meetings" caption={`Next 7 days · Local calendars only${data.meetings.timeZone ? ` · ${currentTimeZoneName(data.meetings.timeZone)}` : ''}`}>
             {data.meetings.status === 'unavailable' ? <p className={emptyClass}>Local calendar events are unavailable. Refresh to try again.</p> : data.meetings.items.length ? <ul className="assistant-dashboard-list">{data.meetings.items.map(event => <li key={`${event.eventId}:${event.occurrenceId ?? event.startMs}`}>
               <button type="button" aria-label={`Open calendar event: ${event.title || '(Untitled event)'}`} disabled={!onOpenCalendarEvent} onClick={() => onOpenCalendarEvent?.({ eventId: event.eventId, startMs: event.startMs, ...(event.occurrenceId ? { occurrenceId: event.occurrenceId } : {}) })} className="assistant-dashboard-meeting">
                 <span aria-hidden="true" className="assistant-dashboard-calendar-day"><span>{dateLabel(event.startMs, { weekday: 'short' }, data.meetings.timeZone)}</span><strong>{dateLabel(event.startMs, { day: 'numeric' }, data.meetings.timeZone)}</strong></span>

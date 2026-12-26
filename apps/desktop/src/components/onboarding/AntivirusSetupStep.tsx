@@ -1,6 +1,9 @@
 import type { AntivirusSetupStatus } from '@sarvinbox/core';
-import { ArrowLeft, ArrowRight, CheckCircle2, Loader2, ShieldCheck } from 'lucide-react';
+import { ArrowLeft, ArrowRight, CheckCircle2, Loader2 } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
+
+import { ScannerPrivacyTerms } from '../antivirus/ScannerPrivacyTerms';
+import { useSarvScannerSignIn } from '../antivirus/useSarvScannerSignIn';
 
 import { ProviderIcon } from './ProviderIcon';
 
@@ -17,31 +20,33 @@ const providerName = (setup: AntivirusSetupStatus | null) => setup?.endpoint ===
 
 export function AntivirusSetupStep({ stage, active, accountId, onStageChange, onBack, onComplete }: AntivirusSetupStepProps) {
   const [setup, setSetup] = useState<AntivirusSetupStatus | null>(null);
-  const [challenge, setChallenge] = useState<string | null>(null);
-  const [attachmentConsent, setAttachmentConsent] = useState(false);
-  const [busy, setBusy] = useState<'loading' | 'connecting' | 'saving' | null>(null);
-  const [error, setError] = useState('');
+  const [loading, setLoading] = useState(false);
+  const [loadError, setLoadError] = useState('');
   const generation = useRef(0);
   const mounted = useRef(true);
   const api = window.electronAPI?.antivirus;
+  const signIn = useSarvScannerSignIn(accountId, { skippable: true });
+  const { challenge, consent: attachmentConsent, setConsent: setAttachmentConsent } = signIn;
+  const busy = loading ? 'loading' : signIn.busy;
+  const error = loadError || signIn.error;
   const protectedAccount = Boolean(accountId && setup?.configured && setup.enabled && !setup.savedCredentialsLocked && setup.allowedAccountIds.includes(accountId));
   const account = setup?.accounts?.find(value => value.id === accountId);
   const sessionOnly = setup?.credentialStorage === 'session';
+  const { reset } = signIn;
 
   useEffect(() => {
     mounted.current = true;
-    return () => { mounted.current = false; generation.current += 1; void api?.cancelSarvOAuth?.().catch(() => {}); };
-  }, [api]);
+    return () => { mounted.current = false; generation.current += 1; };
+  }, []);
 
   useEffect(() => {
     const current = ++generation.current;
-    setChallenge(null); setAttachmentConsent(false); setError('');
+    reset(); setLoadError('');
     if (!active) {
-      setBusy(null);
-      void api?.cancelSarvOAuth?.().catch(() => {});
+      setLoading(false);
       return;
     }
-    setBusy('loading');
+    setLoading(true);
     void (async () => {
       try {
         if (!api?.getOnboardingSetup) throw new Error('Scanner setup is unavailable in this app. Update Inbox or skip for now.');
@@ -50,19 +55,19 @@ export function AntivirusSetupStep({ stage, active, accountId, onStageChange, on
         if (!response.success || !response.data) throw new Error(response.error || 'Could not read scanner setup. Retry or skip for now.');
         setSetup(response.data);
       } catch (failure) {
-        if (current === generation.current && mounted.current) setError(failure instanceof Error ? failure.message : 'Could not read scanner setup. Retry or skip for now.');
+        if (current === generation.current && mounted.current) setLoadError(failure instanceof Error ? failure.message : 'Could not read scanner setup. Retry or skip for now.');
       } finally {
-        if (current === generation.current && mounted.current) setBusy(null);
+        if (current === generation.current && mounted.current) setLoading(false);
       }
     })();
-    return () => { generation.current += 1; void api?.cancelSarvOAuth?.().catch(() => {}); };
-  }, [active, accountId, api]);
+    return () => { generation.current += 1; reset(); };
+  }, [active, accountId, api, reset]);
 
   const result = () => ({ enabled: protectedAccount, ...(protectedAccount ? { providerName: providerName(setup) } : {}) });
   const leave = async (back = false) => {
     if (busy === 'saving') return;
     generation.current += 1;
-    setBusy(null); setChallenge(null); setAttachmentConsent(false); setError('');
+    setLoading(false); setLoadError(''); reset();
     await api?.cancelSarvOAuth?.().catch(() => {});
     if (!mounted.current) return;
     if (back) { if (stage === 'connection') onStageChange('provider'); else onBack(); }
@@ -70,45 +75,17 @@ export function AntivirusSetupStep({ stage, active, accountId, onStageChange, on
   };
 
   const connect = async () => {
-    if (!api?.connectSarvOAuth || busy || !accountId || (setup?.configured && !setup.savedCredentialsLocked)) return;
-    const current = ++generation.current;
-    setBusy('connecting'); setChallenge(null); setAttachmentConsent(false); setError('');
-    try {
-      const response = await api.connectSarvOAuth(accountId);
-      if (current !== generation.current || !mounted.current) return;
-      if (!response.success || !response.data) throw new Error(response.error || 'Scanner sign-in failed. Retry or skip for now.');
-      if (response.data.setup.endpoint !== 'https://av.sarv.com' || !response.data.setup.accounts?.some(account => account.id === accountId)) {
-        throw new Error('Scanner access does not match this mailbox. Retry or skip for now.');
-      }
-      setSetup(response.data.setup); setChallenge(response.data.challenge);
-    } catch (failure) {
-      if (current === generation.current && mounted.current) setError(failure instanceof Error ? failure.message : 'Scanner sign-in failed. Retry or skip for now.');
-    } finally {
-      if (current === generation.current && mounted.current) setBusy(null);
-    }
+    if (setup?.configured && !setup.savedCredentialsLocked) return;
+    setLoadError('');
+    const probed = await signIn.connect();
+    if (probed && mounted.current) setSetup(probed);
   };
 
   const enable = async () => {
-    if (!api?.completeSarvOAuth || busy || !challenge || !accountId || !attachmentConsent) return;
-    const current = ++generation.current;
-    setBusy('saving'); setError('');
-    try {
-      const response = await api.completeSarvOAuth({ challenge, accountId, attachmentConsent: true });
-      if (current !== generation.current || !mounted.current) return;
-      if (!response.success || !response.data) throw new Error(response.error || 'Could not enable antivirus. Retry sign-in or skip for now.');
-      if (!response.data.configured || !response.data.enabled || !response.data.allowedAccountIds.includes(accountId)) {
-        throw new Error('Antivirus was not enabled for this mailbox. Retry sign-in or skip for now.');
-      }
-      setSetup(response.data); setChallenge(null); setAttachmentConsent(false);
-      onComplete({ enabled: true, providerName: 'Sarv Antivirus' });
-    } catch (failure) {
-      if (current === generation.current && mounted.current) {
-        setChallenge(null); setAttachmentConsent(false);
-        setError(failure instanceof Error ? failure.message : 'Could not enable antivirus. Retry sign-in or skip for now.');
-      }
-    } finally {
-      if (current === generation.current && mounted.current) setBusy(null);
-    }
+    const saved = await signIn.enable();
+    if (!saved || !mounted.current) return;
+    setSetup(saved);
+    onComplete({ enabled: true, providerName: 'Sarv Antivirus' });
   };
 
   const warning = <p className="text-sm leading-relaxed text-muted-foreground">If you skip setup, Inbox warns before viewing or downloading unscanned attachments. Scanner errors and detected threats remain blocked when scanning is connected.</p>;
@@ -140,31 +117,19 @@ export function AntivirusSetupStep({ stage, active, accountId, onStageChange, on
           <section className="space-y-4 rounded-xl border border-border bg-muted/20 p-5">
             <div className="flex items-center gap-3"><ProviderIcon id="sarv" /><div><h3 className="font-medium">Sarv Antivirus</h3><p className="text-sm text-muted-foreground">https://av.sarv.com</p></div></div>
             {protectedAccount ? <p className="flex items-center gap-2 text-sm text-primary"><CheckCircle2 aria-hidden="true" className="h-4 w-4" />{providerName(setup)} is already protecting this mailbox.</p> : setup?.configured && !setup.savedCredentialsLocked ? (
-              <p className="text-sm text-muted-foreground">Your existing scanner connection is kept. Review its approved accounts in Extensions settings after onboarding to add this mailbox.</p>
+              <p className="text-sm text-muted-foreground">Your existing scanner connection is kept. Review its approved accounts in Security → Antivirus after onboarding to add this mailbox.</p>
             ) : challenge ? (
               <>
-                <div className="space-y-2 text-sm" aria-label="Scanner privacy details">
-                  <p className="flex items-center gap-2 font-medium"><ShieldCheck aria-hidden="true" className="h-4 w-4 text-primary" />Scanner access verified</p>
-                  <p>Mailbox: <span className="break-all font-medium">{account?.email || accountId}</span></p>
-                  <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-2 text-muted-foreground">
-                    <dt>Operator</dt><dd className="break-words">{setup?.operator}</dd>
-                    <dt>Region</dt><dd className="break-words">{setup?.region}</dd>
-                    <dt>Content lifetime</dt><dd>Up to {setup?.contentLifetimeSeconds} seconds in temporary memory</dd>
-                    <dt>Result lifetime</dt><dd>Up to {setup?.resultLifetimeSeconds} seconds</dd>
-                    <dt>Usage metadata</dt><dd>{setup?.metadataRetentionSeconds === undefined ? 'Not disclosed' : `Up to ${setup.metadataRetentionSeconds} seconds`}</dd>
-                    <dt>Privacy terms</dt><dd className="break-all">{setup?.privacyTermsVersion}</dd>
-                  </dl>
-                  {setup?.privacyPolicyUrl && <button type="button" onClick={() => { void window.electronAPI.app.openExternal(setup.privacyPolicyUrl!); }} className="text-primary underline underline-offset-2">Read scanner privacy policy</button>}
-                </div>
+                <ScannerPrivacyTerms setup={setup} mailbox={account?.email || accountId || ''} />
                 <label className="flex items-start gap-3 text-sm leading-relaxed"><input type="checkbox" checked={attachmentConsent} disabled={Boolean(busy)} onChange={event => setAttachmentConsent(event.target.checked)} className="mt-1 shrink-0" /><span>I agree to send attachments I view, open or download from {account?.email || 'this mailbox'} to {setup?.operator} under these privacy terms. Email body scanning stays off.</span></label>
                 <button type="button" disabled={!attachmentConsent || Boolean(busy)} onClick={() => { void enable(); }} className="flex items-center justify-center gap-2 rounded-lg bg-primary px-5 py-3 text-sm font-medium text-primary-foreground disabled:opacity-50">{busy === 'saving' ? <><Loader2 aria-hidden="true" className="h-4 w-4 animate-spin" />Enabling antivirus…</> : 'Enable antivirus'}</button>
               </>
             ) : (
               <>
                 <p className="text-sm leading-relaxed text-muted-foreground">Sign in with Sarv in your browser. An existing Sarv session can reuse your sign-in; scanner access is approved separately from email and AI.</p>
-                <p className="text-sm leading-relaxed text-muted-foreground">Connecting installs the optional attachment-scanning extension. After you review the scanner’s privacy terms, Inbox creates a scanning credential valid for 90 days. {sessionOnly ? 'It stays only in app memory for this session. Sign in again after quitting Inbox.' : 'When the system keychain is available, Inbox saves it securely on this device. Reconnect when it expires.'}</p>
+                <p className="text-sm leading-relaxed text-muted-foreground">After you review the scanner’s privacy terms, Inbox creates a scanning credential valid for 90 days. {sessionOnly ? 'It stays only in app memory for this session. Sign in again after quitting Inbox.' : 'When the system keychain is available, Inbox saves it securely on this device. Reconnect when it expires.'}</p>
                 <button type="button" disabled={Boolean(busy) || !accountId || !api?.connectSarvOAuth} onClick={() => { void connect(); }} className="flex items-center justify-center gap-2 rounded-lg bg-primary px-5 py-3 text-sm font-medium text-primary-foreground disabled:opacity-50">{busy === 'connecting' ? <><Loader2 aria-hidden="true" className="h-4 w-4 animate-spin" />Waiting for browser sign-in…</> : error ? 'Retry Sarv sign-in' : 'Connect with Sarv'}</button>
-                {busy === 'connecting' && <button type="button" onClick={() => { generation.current += 1; void api.cancelSarvOAuth().catch(() => {}); setBusy(null); setError('Antivirus sign-in was cancelled. You can retry or skip for now.'); }} className="text-sm text-primary underline underline-offset-2">Cancel sign-in</button>}
+                {busy === 'connecting' && <button type="button" onClick={signIn.cancel} className="text-sm text-primary underline underline-offset-2">Cancel sign-in</button>}
                 {!accountId && <p className="text-sm text-muted-foreground">Connect an email account before enabling scanner sharing.</p>}
               </>
             )}

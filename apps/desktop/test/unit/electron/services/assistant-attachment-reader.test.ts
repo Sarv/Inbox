@@ -65,7 +65,10 @@ describe('assistant attachment security gate', () => {
 
   it('reports missing scanner setup without opening dialogs, fetching or parsing', async () => {
     const f = fixture({ scanner: true, ready: false });
-    expect((await f.reader.read(ref)).status).toBe('blocked');
+    const result = await f.reader.read(ref);
+    expect(result.status).toBe('blocked');
+    // Breaks: the user is sent to Extensions, where scanning is no longer set up.
+    expect(result.message).toContain('Security → Antivirus');
     expect(f.scan).not.toHaveBeenCalled();
     expect(f.owned.read).not.toHaveBeenCalled();
     expect(f.deps.extract).not.toHaveBeenCalled();

@@ -27,8 +27,10 @@ import type {
   FirstSplitSaveResult,
   SpamReason,
   PendingOperationInput,
+  EmailTitle,
   RowIdentity,
   RowIdentityQuery,
+  ThreadRank,
 } from '@sarvinbox/core';
 import {
   bareSenderAddress,
@@ -37,15 +39,27 @@ import {
   createLogger,
   errorDiagnostic,
   firstMemberKeyOf,
+  hasTag,
   isSameFirstSplitKey,
+  isReceivedCopy,
   isSpamScore,
+  messageIdForLog,
   rescoreAuth,
+  SNOOZED_TAG,
+  WAS_SNOOZED_TAG,
+  yieldToEventLoop,
 } from '@sarvinbox/core';
 import Database from 'better-sqlite3';
 
 import { BodyStorageBackfill } from './body-storage-backfill';
 import { applyDbKey, encryptPlaintextDb, isExistingPlaintextDb } from './db-encryption';
+import { watchForDamage } from './db-health';
+import {
+  countDamagedSubjects, hasMailStoredBefore, nextHeaderRepairRows, readHeaderRepairState, writeHeaderRepair,
+  type HeaderRepairRow, type HeaderRepairState, type RepairedHeaderRow,
+} from './header-repair';
 import { InlineImageBackfill } from './inline-image-backfill';
+import { LeftoverSweep } from './leftover-sweep';
 import {
   AUTH_PENDING_INDEX,
   AUTH_REVERIFY_QUEUE_TABLE,
@@ -79,15 +93,29 @@ import {
 import { missingBodyClause } from './repositories/agent-eligibility';
 import { areBodyLengthsReady } from './repositories/body-metrics';
 import { rawBodyExpression } from './repositories/body-storage';
-import type { ConversationLightRow } from './repositories/email-repository';
+import { nameFromSender, type NameInMail, type NameRepair } from './repositories/contact-names';
+import {
+  countRefiledMail,
+  forgetGoneTrashedSpam,
+  hasRefiledMail,
+  judgeRefiledMail,
+  noteRefiledMail,
+  tallyMail,
+  watchDepartures,
+  watchRefiledMail,
+} from './repositories/contact-recount';
+import { forgetLongDeparted, giveBackDeparted } from './repositories/departed-mail';
+import type { ConversationLightRow, SectionPageOptions } from './repositories/email-repository';
 import {
   FirstSplitRepository,
   validateFirstSplitSave,
   type FirstSplitCandidate,
   type FirstSplitCandidateOptions,
 } from './repositories/first-split-repository';
+import { readMailRoles } from './repositories/mail-people';
+import { conversationFoldersIn, threadFolderExclusion } from './repositories/thread-sql';
 import { attachSharedContacts, SHARED_CONTACTS_FILE } from './shared-contacts';
-import { resolveThreadId, reattachOrphans, repairThreading as repairThreadingImpl } from './thread-resolver';
+import { joinNamedThreads, recomputeThreadRow, resolveThreadId, reattachOrphans, repairThreading as repairThreadingImpl } from './thread-resolver';
 
 
 const log = createLogger('Storage');
@@ -128,6 +156,13 @@ export interface SQLiteStorageConfig {
    * (tests, tools), where provenance simply isn't tracked.
    */
   accountId?: string;
+  /**
+   * The addresses of EVERY configured account, lowercased: mail may never name
+   * these contacts. Must THROW when they cannot be read, and then no contact is
+   * named at all until they can. Omitted where there is no account registry
+   * (tests, tools): no address is treated as the user's own.
+   */
+  ownAddresses?: () => ReadonlySet<string>;
   /** Provider host scopes provider-specific upgrades to this mailbox. */
   providerHost?: string;
   /**
@@ -138,7 +173,31 @@ export interface SQLiteStorageConfig {
    * active account a larger cache. Defaults to 8 MB when omitted.
    */
   cacheSizeKb?: number;
+  /**
+   * Called the first time a query on this open mailbox fails because the file is
+   * damaged (see `isDatabaseDamage`), on a later tick. A mailbox that does not
+   * even open throws from `initialize` instead.
+   */
+  onDamage?: (error: unknown) => void;
+  /**
+   * Called before a mailbox that already exists is upgraded, which holds the main
+   * thread until it is done: seconds, or minutes on a very large one. Awaited
+   * when it returns a promise, so the host can put a window on screen first.
+   */
+  beforeUpgrade?: () => void | Promise<void>;
+  /** Called when that upgrade ended, also when it failed. */
+  afterUpgrade?: () => void;
 }
+
+/**
+ * Why a stored message is still to be counted. `new`: it came in. `back`: it was
+ * here before, and was left out of the counts meanwhile. `sent`: the app sent it,
+ * and what it answers is recorded elsewhere, as an action of the user's.
+ */
+type Uncounted = 'new' | 'back' | 'sent';
+
+/** Page cache of a database opened without a size of its own, in KB. */
+const DEFAULT_CACHE_KB = 8192;
 
 /**
  * SQLite storage implementation
@@ -162,6 +221,12 @@ export class SQLiteStorage implements IEmailStorage {
   // one pass. Inert once the DB is marked complete. See body-storage-backfill.ts.
   private bodyStorage: BodyStorageBackfill | null = null;
   private inlineImages: InlineImageBackfill | null = null;
+  private leftovers: LeftoverSweep | null = null;
+
+  /** Mail whose people are not counted yet, by id. */
+  private readonly uncountedMail = new Map<string, Uncounted>();
+  /** Counting people runs one job at a time: a recount must not interleave with new arrivals. */
+  private contactWork: Promise<void> = Promise.resolve();
 
   // Repositories
   private _emailRepo: EmailRepository | null = null;
@@ -207,7 +272,7 @@ export class SQLiteStorage implements IEmailStorage {
 
   private get contactRepo(): ContactRepository {
     if (!this._contactRepo) {
-      this._contactRepo = new ContactRepository(() => this.db!, () => this.accountKey());
+      this._contactRepo = new ContactRepository(() => this.db!, () => this.accountKey(), this.config.ownAddresses);
     }
     return this._contactRepo;
   }
@@ -272,7 +337,42 @@ export class SQLiteStorage implements IEmailStorage {
 
   async initialize(): Promise<void> {
     if (this.initialized) return;
+    let upgrading = false;
+    // Awaited only when there is something to wait for: without a promise the
+    // whole open stays one uninterrupted step, as its callers expect.
+    const beforeUpgrade = (): void | Promise<void> => {
+      if (upgrading) return;
+      upgrading = true;
+      return this.config.beforeUpgrade?.();
+    };
+    try {
+      await this.open(beforeUpgrade);
+    } catch (error) {
+      // Half open is closed: a handle left behind keeps the file locked on
+      // Windows, where a damaged one could then not be moved out of the way.
+      try { this.db?.close(); } catch { /* the failure being reported matters more */ }
+      this.db = null;
+      throw error;
+    } finally {
+      if (upgrading) this.config.afterUpgrade?.();
+    }
+  }
 
+  /**
+   * Count every folder once after an upgrade: the stored numbers are the older
+   * version's, which did not count again after each change (a new draft) and
+   * counted some mail otherwise. They stayed wrong beside a right list until
+   * something in the folder changed. Numbers alone never keep a mailbox closed.
+   */
+  private async recountAfterUpgrade(): Promise<void> {
+    try {
+      await this.folderRepo.recalculateFolderCounts();
+    } catch (error) {
+      log.warn('[SQLiteStorage] The folders could not be counted after the upgrade:', errorDiagnostic(error));
+    }
+  }
+
+  private async open(beforeUpgrade: () => void | Promise<void>): Promise<void> {
     // Decide encrypt-vs-migrate BEFORE opening (opening a new/empty DB would make
     // the header look plaintext). A legacy plaintext DB → rekey in place.
     const legacyPlaintext = !!this.config.key && isExistingPlaintextDb(this.config.dbPath);
@@ -294,6 +394,8 @@ export class SQLiteStorage implements IEmailStorage {
     // the now-encrypted file.
     if (this.config.key) {
       if (legacyPlaintext) {
+        const ready = beforeUpgrade();
+        if (ready) await ready;
         encryptPlaintextDb(this.db, this.config.key);
         log.info(`[SQLiteStorage] Migrated plaintext DB to encrypted: ${basename(this.config.dbPath)}`);
       } else {
@@ -314,8 +416,8 @@ export class SQLiteStorage implements IEmailStorage {
     // open all session, so the total is (accounts × cacheSizeKb) — the caller
     // gives only the primary/active account a large cache and background
     // accounts a small one. Default 8 MB (still 4× SQLite's default).
-    const cacheKb = this.config.cacheSizeKb ?? 8192;
-    this.db.pragma(`cache_size = -${cacheKb}`); // negative = KiB
+    // Which account is active changes while they are open: see setCacheSize.
+    this.db.pragma(`cache_size = -${this.config.cacheSizeKb ?? DEFAULT_CACHE_KB}`); // negative = KiB
     // Keep temp b-trees (ORDER BY / GROUP BY on the tags scans) in memory
     // instead of spilling decrypted pages to a temp file on disk.
     this.db.pragma('temp_store = MEMORY');
@@ -327,7 +429,17 @@ export class SQLiteStorage implements IEmailStorage {
     this.attachDirectory();
 
     const migrationManager = createMigrationManager(this.db, { accountId: this.config.accountId, providerHost: this.config.providerHost });
+    const upgraded = migrationManager.needsUpgrade();
+    if (upgraded) {
+      const ready = beforeUpgrade();
+      if (ready) await ready;
+    }
     migrationManager.migrate();
+    watchDepartures(this.db);
+    forgetLongDeparted(this.db, Math.floor(Date.now() / 1000));
+    watchRefiledMail(this.db);
+    if (this.config.onDamage) watchForDamage(this.db, this.config.onDamage);
+    if (upgraded) await this.recountAfterUpgrade();
 
     this.initialized = true;
 
@@ -365,6 +477,10 @@ export class SQLiteStorage implements IEmailStorage {
     // delay is longer, which keeps the two from competing for the first minute.
     this.inlineImages = new InlineImageBackfill(() => this.db, dbLabel);
     this.inlineImages.start();
+
+    // Last and slowest: what nothing reads any more (see leftover-sweep.ts).
+    this.leftovers = new LeftoverSweep(() => this.db, dbLabel);
+    this.leftovers.start();
   }
 
   /**
@@ -433,6 +549,16 @@ export class SQLiteStorage implements IEmailStorage {
     attachSharedContacts(this.db!, this.sharedContactsPath(), this.config.key);
   }
 
+  /**
+   * Give this open database a larger or smaller page cache. A smaller one is
+   * emptied down to its size at once. Remembered for a later re-open.
+   */
+  setCacheSize(kilobytes: number): void {
+    if ((this.config.cacheSizeKb ?? DEFAULT_CACHE_KB) === kilobytes) return;
+    this.db?.pragma(`cache_size = -${Math.trunc(kilobytes)}`);
+    this.config.cacheSizeKb = kilobytes;
+  }
+
   async close(): Promise<void> {
     if (this.db) {
       this.readModel?.stop();
@@ -441,6 +567,8 @@ export class SQLiteStorage implements IEmailStorage {
       this.bodyStorage = null;
       this.inlineImages?.stop();
       this.inlineImages = null;
+      this.leftovers?.stop();
+      this.leftovers = null;
       this.db.close();
       this.db = null;
       this.initialized = false;
@@ -524,10 +652,21 @@ export class SQLiteStorage implements IEmailStorage {
     if (result.threadId !== email.threadId) {
       // Per-email reattach — TRACE (fires thousands of times on a large sync, so
       // it's dropped even in debug mode; set level=trace to see it).
-      log.trace(`reattach ${email.id} ${email.threadId} → ${result.threadId} (via ${result.via})`);
+      log.trace(`reattach ${email.id} ${messageIdForLog(email.threadId)} → ${messageIdForLog(result.threadId)} (via ${result.via})`);
       email.threadId = result.threadId;
     }
     return email;
+  }
+
+  /**
+   * One conversation from all those the stored email names (see the resolver's
+   * `joinNamedThreads`). Mutates `email.threadId`; returns the threads that
+   * were emptied.
+   */
+  private joinNamedThreads(email: EmailRecord): string[] {
+    const { threadId, previousThreadIds } = joinNamedThreads(this.db!, email);
+    email.threadId = threadId;
+    return previousThreadIds;
   }
 
   /**
@@ -541,32 +680,6 @@ export class SQLiteStorage implements IEmailStorage {
     const newTags = addTag(existing.tags || '||', folder.path);
     if (newTags !== existing.tags) {
       this.db!.prepare('UPDATE emails SET tags = ? WHERE id = ?').run(newTags, existing.id);
-    }
-  }
-
-  /**
-   * Recompute a thread row's metadata from its emails. Deletes the row
-   * when no emails reference it anymore (e.g. orphan reattachment
-   * drained it) so husk threads don't get re-queued for extraction.
-   */
-  private recomputeThreadMeta(threadId: string): void {
-    const stats = this.db!.prepare(`
-      SELECT
-        (SELECT id FROM emails WHERE thread_id = ? ORDER BY date ASC LIMIT 1) as first_id,
-        (SELECT id FROM emails WHERE thread_id = ? ORDER BY date DESC LIMIT 1) as last_id,
-        (SELECT MAX(date) FROM emails WHERE thread_id = ?) as last_date,
-        (SELECT COUNT(*) FROM emails WHERE thread_id = ?) as count,
-        (SELECT subject FROM emails WHERE thread_id = ? ORDER BY date ASC LIMIT 1) as subject
-    `).get(threadId, threadId, threadId, threadId, threadId) as any;
-    if (stats?.first_id) {
-      this.db!.prepare(`
-        UPDATE threads SET
-          first_message_id = ?, last_message_id = ?, last_message_date = ?,
-          message_count = ?, subject = ?
-        WHERE id = ?
-      `).run(stats.first_id, stats.last_id, stats.last_date, stats.count, stats.subject || '(No Subject)', threadId);
-    } else {
-      this.db!.prepare('DELETE FROM threads WHERE id = ?').run(threadId);
     }
   }
 
@@ -603,20 +716,22 @@ export class SQLiteStorage implements IEmailStorage {
       if (email.messageId) {
         const merged = reattachOrphans(this.db!, email.messageId, email.threadId);
         if (merged.changes > 0) {
-          log.trace(`reattached ${merged.changes} orphan(s) under ${email.threadId}`);
+          log.trace(`reattached ${merged.changes} orphan(s) under ${messageIdForLog(email.threadId)}`);
           for (const prevId of merged.previousThreadIds) {
-            this.recomputeThreadMeta(prevId);
+            recomputeThreadRow(this.db!, prevId);
           }
         }
       }
-      this.recomputeThreadMeta(email.threadId);
+      for (const prevId of this.joinNamedThreads(email)) recomputeThreadRow(this.db!, prevId);
+      recomputeThreadRow(this.db!, email.threadId);
     });
 
     insert();
     this.scheduleReadModelDrain();
   }
 
-  async insertEmailBatch(emails: EmailRecord[]): Promise<void> {
+  /** Answers the ids of what is no new mail: it left another folder of this mailbox a while ago. */
+  async insertEmailBatch(emails: EmailRecord[]): Promise<string[]> {
     this.ensureInitialized();
 
     // Sort by date (oldest first) so parents land before children.
@@ -636,9 +751,15 @@ export class SQLiteStorage implements IEmailStorage {
     // on error is safe/resumable rather than the old all-or-nothing rollback.
     const CHUNK_SIZE = 100;
 
+    const roles = readMailRoles(this.db!);
+    const wasHere = this.db!.prepare<[string], { in_counts: number; tags: string | null; folder_id: string | null }>(
+      'DELETE FROM temp.departed_mail WHERE message_id = ? RETURNING in_counts, tags, folder_id',
+    );
+    const movedHere: string[] = [];
     const insertChunk = this.db!.transaction((chunk: EmailRecord[]) => {
       // Resolve + insert one email at a time, in order.
       const inserted: EmailRecord[] = [];
+      const uncounted: Array<[EmailRecord, Uncounted]> = [];
       const orphanSourceThreads = new Set<string>();
       for (const email of chunk) {
         // Tolerate duplicate message_ids (re-delivered messages, or two
@@ -666,7 +787,18 @@ export class SQLiteStorage implements IEmailStorage {
           `).run(email.threadId, email.subject || '(No Subject)', email.id, email.id, email.date, 1);
         }
         this.emailRepo.insertSync(email);
+        if (giveBackDeparted(this.db!, email)) movedHere.push(email.id);
         inserted.push(email);
+        // Stored again after it was moved or its folder renumbered: it is in
+        // everyone's counts already, unless they were recounted without it.
+        const before = email.messageId ? wasHere.get(email.messageId) : undefined;
+        if (!before?.in_counts) uncounted.push([email, before ? 'back' : 'new']);
+        // Moved to Trash in another program: the user deleted this sender's mail.
+        if (before && email.fromAddress && roles.isTrash(email.tags, email.folderId) && !roles.isTrash(before.tags, before.folder_id)) {
+          this.contactRepo.upsertSenderStatsSync({ email: email.fromAddress, deletedCount: 1, eventDate: email.date });
+        }
+        // Moved into Spam or out of it there: its sender is a contact no more, or again.
+        if (before && email.fromAddress) noteRefiledMail(this.db!, email.fromAddress, before, email);
         // Pull any orphans (children whose in_reply_to == this.messageId
         // that landed earlier under their own standalone thread_id) and
         // remember which threads they came from so those get recomputed.
@@ -676,41 +808,147 @@ export class SQLiteStorage implements IEmailStorage {
             orphanSourceThreads.add(prevId);
           }
         }
+        for (const prevId of this.joinNamedThreads(email)) orphanSourceThreads.add(prevId);
       }
+      // Before the counting below reads it: mail that came to Trash from Spam is still spam.
+      judgeRefiledMail(this.db!);
 
       // Recompute thread metadata for every thread_id touched —
       // including the threads orphans were pulled OUT of (husks with
-      // zero emails left get deleted by recomputeThreadMeta).
+      // zero emails left get deleted by recomputeThreadRow).
       const touchedThreads = new Set(inserted.map(e => e.threadId));
       for (const prevId of orphanSourceThreads) {
         touchedThreads.add(prevId);
       }
+      const folders = conversationFoldersIn(this.db!);
       for (const threadId of touchedThreads) {
-        this.recomputeThreadMeta(threadId);
+        recomputeThreadRow(this.db!, threadId, folders);
       }
+      return uncounted;
     });
 
-    for (let i = 0; i < sortedAll.length; i += CHUNK_SIZE) {
-      insertChunk(sortedAll.slice(i, i + CHUNK_SIZE));
-      // Let the event loop breathe between chunks (skip the yield after the
-      // last chunk — nothing waits on it).
-      if (i + CHUNK_SIZE < sortedAll.length) {
-        await new Promise((resolve) => setImmediate(resolve));
+    // Only mail stored by THIS call: what the mailbox already had was counted
+    // when it first arrived, and counting it again showed people who wrote once
+    // as "2 emails".
+    const stored: EmailRecord[] = [];
+    try {
+      for (let i = 0; i < sortedAll.length; i += CHUNK_SIZE) {
+        const uncounted = insertChunk(sortedAll.slice(i, i + CHUNK_SIZE));
+        for (const [email, why] of uncounted) this.uncountedMail.set(email.id, why);
+        stored.push(...uncounted.map(([email]) => email));
+        // Let the event loop breathe between chunks (skip the yield after the
+        // last chunk — nothing waits on it).
+        if (i + CHUNK_SIZE < sortedAll.length) {
+          await yieldToEventLoop();
+        }
       }
+
+      // New mail dirties its thread like any tag write; settle the badge now,
+      // not on the next safety pump.
+      this.scheduleReadModelDrain();
+    } finally {
+      // Also when a later chunk failed: the chunks before it are stored, and the
+      // retry finds them already known, so nobody else would ever count them.
+      if (stored.length > 0) this.countLater(stored.map(({ id }) => id), async () => stored);
     }
+    return movedHere;
+  }
 
-    // New mail dirties its thread like any tag write; settle the badge now,
-    // not on the next safety pump.
-    this.scheduleReadModelDrain();
+  /** Do this after any counting already under way. A failure is the caller's, and holds nothing up. */
+  private afterContactWork<T>(work: () => Promise<T>): Promise<T> {
+    const job = this.contactWork.then(work);
+    this.contactWork = job.then(() => undefined, () => undefined);
+    return job;
+  }
 
-    // Auto-extract contacts
-    this.autoExtractContacts(emails).catch(err => {
-      log.error('[Storage] Failed to auto-extract contacts:', err);
+  /** Count mail that is in `uncountedMail` for the people in it. Never throws, and nobody waits for it. */
+  private countLater(ids: string[], load: () => Promise<EmailRecord[]>): void {
+    void this.afterContactWork(async () => {
+      try {
+        await this.autoExtractContacts(await load());
+      } catch (error) {
+        log.error('[Storage] Failed to auto-extract contacts:', errorDiagnostic(error));
+      } finally {
+        for (const id of ids) this.uncountedMail.delete(id);
+      }
+    });
+  }
+
+  /**
+   * Count the people of one message that was stored without insertEmailBatch:
+   * the copy of a mail the app just sent. Its Sent-folder sync finds it already
+   * known, so without this nobody the user writes to from the app is counted,
+   * or becomes a contact. Call it once, right after the row was added.
+   */
+  countSentCopy(id: string): void {
+    this.uncountedMail.set(id, 'sent');
+    this.countLater([id], async () => {
+      const email = await this.getEmail(id);
+      return email ? [email] : [];
+    });
+  }
+
+  /** Has mail left this mailbox that the counts still hold? Then they need a recount. */
+  hasMailLeftCounts(): boolean {
+    this.ensureInitialized();
+    return this.db!.prepare('SELECT 1 FROM temp.departed_mail WHERE in_counts = 1 LIMIT 1').get() !== undefined;
+  }
+
+  /**
+   * Count this mailbox's mail again, each stored message once, and write the
+   * numbers as totals: this account's share of each contact, and the contact's
+   * own numbers as the sum over all accounts. Running it again changes nothing.
+   *
+   * `create` is the user's Scan: it also adds the people the directory does not
+   * have, and restates everything known about each sender. Without it, it is
+   * the correction that runs by itself: it only touches contacts that exist, and
+   * leaves replies and deletions alone, which also hold what the user did with
+   * mail that is no longer stored.
+   *
+   * `formerKeys`: see ContactRepository.writeMailCounts.
+   */
+  async recountContacts(
+    { create = false, formerKeys = [] }: { create?: boolean; formerKeys?: readonly string[] } = {},
+  ): Promise<{ scanned: number; changed: number }> {
+    this.ensureInitialized();
+    return this.afterContactWork(async () => {
+      // Gone before anything is read, so the new numbers are without them.
+      const gone = this.db!.prepare('SELECT message_id FROM temp.departed_mail').pluck().all();
+      // Moves whose counting failed count here too, as what they were: spam that was deleted.
+      judgeRefiledMail(this.db!);
+      forgetGoneTrashedSpam(this.db!);
+      const tally = await tallyMail(() => this.db!, { skip: this.uncountedMail, full: create });
+      // Scan restates everything, so mail that comes back later is new to it. The
+      // correction keeps what the user did with mail that is gone (their
+      // replies), so there it must not be added a second time.
+      this.db!.prepare(`
+        ${create ? 'DELETE FROM temp.departed_mail' : 'UPDATE temp.departed_mail SET in_counts = 0'}
+         WHERE message_id IN (SELECT value FROM json_each(?))
+      `).run(JSON.stringify(gone));
+      try {
+        const changed = await this.contactRepo.writeMailCounts(tally.contacts, {
+          create,
+          // Before the account was known, this database was filed under its file name.
+          formerKeys: [...formerKeys, basename(this.config.dbPath)],
+          spamSenders: tally.spamSenders,
+        });
+        const senders = [...tally.senders].map(([email, counts]) => ({ email, ...counts }));
+        if (create) await this.contactRepo.setSenderStatsCounts(senders);
+        else await this.contactRepo.correctReceivedCounts(senders);
+        return { scanned: tally.scanned, changed };
+      } catch (error) {
+        // Not written, or half: the counts may still hold them, so ask for another recount.
+        this.db!.prepare(`
+          INSERT INTO temp.departed_mail (message_id, in_counts) SELECT value, 1 FROM json_each(?) WHERE true
+          ON CONFLICT(message_id) DO UPDATE SET in_counts = 1
+        `).run(JSON.stringify(gone));
+        throw error;
+      }
     });
   }
 
   private async autoExtractContacts(emails: EmailRecord[]): Promise<void> {
-    const { hasTag, hasSentFolderTag } = require('./repositories/email-repository');
+    const roles = readMailRoles(this.db!);
 
     // Wrap the entire extraction pass in ONE better-sqlite3 transaction so
     // it commits (and fsyncs) once instead of once per statement. A large
@@ -718,13 +956,17 @@ export class SQLiteStorage implements IEmailStorage {
     // The callback must be synchronous, so it calls the repo's *Sync methods.
     const extract = this.db!.transaction((batch: EmailRecord[]) => {
       for (const email of batch) {
+        const why = this.uncountedMail.get(email.id);
         const tags = email.tags || '||';
-        const isSentFolder = hasSentFolderTag(tags);
-        this.contactRepo.extractFromEmailSync(email, isSentFolder ? 'sent' : 'received');
+        const isSentFolder = roles.isSent(tags, email.folderId);
+        // Mail in Spam makes nobody a contact. The sender's own statistics still count it.
+        if (!isSentFolder && roles.isSpam(tags, email.folderId, email.messageId)) this.contactRepo.noteSpamSenderSync(email.fromAddress);
+        else this.contactRepo.extractFromEmailSync(email, isSentFolder ? 'sent' : 'received');
 
         if (isSentFolder && email.toAddress) {
-          const isReply = !!email.inReplyTo || (email.subject || '').match(/^Re:/i) !== null;
-          const recipients = parseAddresses(email.toAddress);
+          if (why === 'back') continue;
+          const isReply = why !== 'sent' && (!!email.inReplyTo || (email.subject || '').match(/^Re:/i) !== null);
+          const recipients = new Set(parseAddresses(email.toAddress).map((to) => to.trim().toLowerCase()));
           for (const addr of recipients) {
             this.contactRepo.upsertSenderStatsSync({
               email: addr,
@@ -735,7 +977,7 @@ export class SQLiteStorage implements IEmailStorage {
           }
         } else if (!isSentFolder && email.fromAddress) {
           const isRead = hasTag(tags, 'read');
-          const isTrashFolder = tags.toLowerCase().includes('|trash|') || tags.toLowerCase().includes('|deleted');
+          const isTrashFolder = why !== 'back' && roles.isTrash(tags, email.folderId);
           this.contactRepo.upsertSenderStatsSync({
             email: email.fromAddress,
             receivedCount: 1,
@@ -764,7 +1006,6 @@ export class SQLiteStorage implements IEmailStorage {
 
     // Track read tag transitions for sender_stats.read_count
     if (updates.tags) {
-      const { hasTag } = require('./repositories/email-repository');
       const existing = await this.emailRepo.get(id);
       if (existing?.fromAddress) {
         const wasRead = hasTag(existing.tags, 'read');
@@ -836,8 +1077,14 @@ export class SQLiteStorage implements IEmailStorage {
 
   setServerCategories(emailId: string, categories: string[], gmailImportant?: boolean | null): void {
     this.ensureInitialized();
-    this.emailRepo.setServerCategories(emailId, categories, gmailImportant);
+    this.emailRepo.setServerCategories(emailId, categories, gmailImportant, this.serverKeepsCategories());
     this.scheduleReadModelDrain();
+  }
+
+  private serverKeepsCategories: () => boolean = () => true;
+
+  setServerKeepsCategories(keeps: () => boolean): void {
+    this.serverKeepsCategories = keeps;
   }
 
   setEmailManualImportance(emailId: string, important: boolean): void {
@@ -920,16 +1167,19 @@ export class SQLiteStorage implements IEmailStorage {
 
   async getAllEmails(options: { limit?: number; offset?: number } = {}): Promise<EmailRecord[]> {
     this.ensureInitialized();
+    this.catchUpReadModel();
     return this.emailRepo.getAll(options);
   }
 
-  async getImportantEmails(options: { limit?: number; offset?: number } = {}): Promise<EmailRecord[]> {
+  async getImportantEmails(options: { limit?: number; offset?: number; priorityFirst?: boolean } = {}): Promise<EmailRecord[]> {
     this.ensureInitialized();
+    this.catchUpReadModel();
     return this.emailRepo.getImportant(options);
   }
 
   async getStarredEmails(options: { limit?: number; offset?: number } = {}): Promise<EmailRecord[]> {
     this.ensureInitialized();
+    this.catchUpReadModel();
     return this.emailRepo.getStarred(options);
   }
 
@@ -943,6 +1193,7 @@ export class SQLiteStorage implements IEmailStorage {
 
   async getAllCount(): Promise<number> {
     this.ensureInitialized();
+    this.catchUpReadModel();
     return this.emailRepo.getAllCount();
   }
 
@@ -953,52 +1204,39 @@ export class SQLiteStorage implements IEmailStorage {
 
   async getImportantCount(): Promise<number> {
     this.ensureInitialized();
+    this.catchUpReadModel();
     return this.emailRepo.getImportantCount();
   }
 
   async getStarredCount(): Promise<number> {
     this.ensureInitialized();
+    this.catchUpReadModel();
     return this.emailRepo.getStarredCount();
   }
 
   async getUnreadImportantCount(): Promise<number> {
     this.ensureInitialized();
+    this.catchUpReadModel();
     return this.emailRepo.getUnreadImportantCount();
   }
 
   // ========== Section Queries (per-section independent pagination) ==========
 
-  async getEmailsBySection(filter: string, options: { limit: number; offset: number; folderPath?: string; viewFilter?: ViewFilter }): Promise<EmailRecord[]> {
+  async getEmailsBySection(filter: string, options: SectionPageOptions): Promise<EmailRecord[]> {
+    return this.getConversationRows((await this.getSectionRanks(filter, options)).map((rank) => rank.threadId), options.folderPath);
+  }
+
+  /** A section page without its messages, for merging the pages of several accounts. */
+  async getSectionRanks(filter: string, options: SectionPageOptions): Promise<ThreadRank[]> {
     this.ensureInitialized();
     this.catchUpReadModel();
-    // Read-model fast path (thread_folders indexed scan) when enabled + ready and
-    // the view is folder-scoped. Falls through to the legacy GROUP BY otherwise.
-    if (this.emailRepo.readModelReadsEnabled()) {
-      const folderId = this.emailRepo.folderIdForPath(options.folderPath);
-      if (folderId) {
-        return this.emailRepo.listSectionFast(filter, folderId, {
-          limit: options.limit, offset: options.offset, viewFilter: options.viewFilter,
-        });
-      }
-    }
-    switch (filter) {
-      case 'important_unread':
-        return this.emailRepo.getImportantUnread(options);
-      case 'starred':
-        return this.emailRepo.getStarredNotImportantUnread(options);
-      case 'everything_else':
-        return this.emailRepo.getEverythingElse(options);
-      case 'important':
-        return this.emailRepo.getImportantSection(options);
-      case 'unread':
-        return this.emailRepo.getUnreadSection(options);
-      case 'not_important':
-        return this.emailRepo.getNotImportantSection(options);
-      case 'read':
-        return this.emailRepo.getReadSection(options);
-      default:
-        return [];
-    }
+    return this.emailRepo.sectionRanks(filter, options);
+  }
+
+  /** The list rows of these conversations: every message of each, newest first. */
+  async getConversationRows(threadIds: string[], folderPath?: string): Promise<EmailRecord[]> {
+    this.ensureInitialized();
+    return this.emailRepo.getConversationRows(threadIds, folderPath);
   }
 
   async getSectionCount(filter: string, folderPath?: string, viewFilter?: ViewFilter): Promise<number> {
@@ -1029,10 +1267,26 @@ export class SQLiteStorage implements IEmailStorage {
     return this.searchRepo.count(query);
   }
 
+  /** Of the UIDs a mail server matched in a folder, the emails to take on its word (SearchQuery.serverMatchIds). */
+  serverMatchedEmailIds(folderId: string, uids: readonly number[], text?: string): string[] {
+    this.ensureInitialized();
+    return uids.length > 0 ? this.searchRepo.serverMatches(folderId, uids, text) : [];
+  }
+
   async getEmailsByFolder(folderId: string, options: PaginationOptions & { categoryTag?: string; collapseThreads?: boolean }): Promise<EmailRecord[]> {
     this.ensureInitialized();
     this.catchUpReadModel();
     return this.emailRepo.getByFolder(folderId, options);
+  }
+
+  /** One page of a folder's conversations, each with its messages in that folder, and how many there are. */
+  async getFolderConversations(folderPath: string, options: { limit: number; offset: number }): Promise<{ emails: EmailRecord[]; total: number }> {
+    this.ensureInitialized();
+    this.catchUpReadModel();
+    return {
+      emails: this.emailRepo.getFolderConversations(folderPath, options),
+      total: this.emailRepo.countFolderConversations(folderPath),
+    };
   }
 
   /** Thread-grained "of N" denominator for a folder view, matching
@@ -1048,9 +1302,9 @@ export class SQLiteStorage implements IEmailStorage {
     return this.emailRepo.countFolderFast(folderId, viewFilter);
   }
 
-  async getEmailsByThread(threadId: string): Promise<EmailRecord[]> {
+  async getEmailsByThread(threadId: string, openFolderPath?: string): Promise<EmailRecord[]> {
     this.ensureInitialized();
-    return this.emailRepo.getByThread(threadId);
+    return this.emailRepo.getByThread(threadId, openFolderPath);
   }
 
   // ---- Conversation membership (core predicate; see EmailRepository) ----
@@ -1222,7 +1476,7 @@ export class SQLiteStorage implements IEmailStorage {
 
   async syncFolders(folders: FolderRecord[]): Promise<void> {
     this.ensureInitialized();
-    return this.folderRepo.sync(folders);
+    if (await this.folderRepo.sync(folders) > 0) this.scheduleReadModelDrain();
   }
 
   async getFolders(): Promise<FolderRecord[]> {
@@ -1243,6 +1497,13 @@ export class SQLiteStorage implements IEmailStorage {
   async updateFolder(id: string, updates: Partial<FolderRecord>): Promise<void> {
     this.ensureInitialized();
     return this.folderRepo.update(id, updates);
+  }
+
+  async renameFolder(id: string, to: { path: string; name: string }): Promise<boolean> {
+    this.ensureInitialized();
+    const isRenamed = await this.folderRepo.rename(id, to);
+    if (isRenamed) this.scheduleReadModelDrain();
+    return isRenamed;
   }
 
   async deleteFolder(id: string): Promise<void> {
@@ -1274,6 +1535,17 @@ export class SQLiteStorage implements IEmailStorage {
     this.ensureInitialized();
     return this.folderRepo.invalidateFolderMembership(folderId);
   }
+
+  async releaseFolderUids(folderId: string): Promise<{ released: number }> {
+    this.ensureInitialized();
+    return this.folderRepo.releaseFolderUids(folderId);
+  }
+
+  async rowsAwaitingUid(folderId: string): Promise<Array<{ id: string; messageId: string }>> {
+    this.ensureInitialized();
+    return this.folderRepo.rowsAwaitingUid(folderId);
+  }
+
 
   async getEmailFolders(emailId: string): Promise<{ folderId: string; uid: number | null; flags: string[] }[]> {
     this.ensureInitialized();
@@ -1364,6 +1636,11 @@ export class SQLiteStorage implements IEmailStorage {
     return this.emailRepo.getMinUidInFolder(folderId);
   }
 
+  async getHighestUidInFolder(folderId: string): Promise<number | null> {
+    this.ensureInitialized();
+    return this.folderRepo.highestUid(folderId);
+  }
+
   async recalculateFolderCounts(folderPaths?: string[]): Promise<void> {
     this.ensureInitialized();
     return this.folderRepo.recalculateFolderCounts(folderPaths);
@@ -1403,6 +1680,20 @@ export class SQLiteStorage implements IEmailStorage {
    */
   scheduleReadModelDrain(): void {
     this.readModel?.schedule();
+    this.countRefiledLater();
+  }
+
+  /** Whether {@link countRefiledLater} has work in the queue that has not started. */
+  private refiledQueued = false;
+
+  /** Mail went into Spam or out of it: put its senders' numbers right, after the counting under way. */
+  private countRefiledLater(): void {
+    if (this.refiledQueued || !this.db || !hasRefiledMail(this.db)) return;
+    this.refiledQueued = true;
+    this.afterContactWork(async () => {
+      this.refiledQueued = false;
+      if (this.db) await countRefiledMail(() => this.db!, this.contactRepo, this.uncountedMail);
+    }).catch((error) => log.error('[Storage] Failed to count mail moved into or out of Spam:', errorDiagnostic(error)));
   }
 
   /**
@@ -1610,9 +1901,9 @@ export class SQLiteStorage implements IEmailStorage {
     return this.contactRepo.applyEnrichment(input);
   }
 
-  async applyPhoneClassification(email: string, officePhone: string | null, directPhone: string | null, linkedinUrl: string | null = null): Promise<void> {
+  async applyPhoneClassification(email: string, officePhone: string | null, directPhone: string | null, linkedinUrl: string | null = null): Promise<boolean> {
     this.ensureInitialized();
-    this.contactRepo.applyPhoneClassification(email, officePhone, directPhone, linkedinUrl);
+    return this.contactRepo.applyPhoneClassification(email, officePhone, directPhone, linkedinUrl);
   }
 
   async applyPersonalUrls(email: string, urls: { twitter?: string | null; website?: string | null; socials?: string[] }): Promise<void> {
@@ -1673,6 +1964,60 @@ export class SQLiteStorage implements IEmailStorage {
   async getRecentInboundEmailsForContact(email: string, limit = 20, bodyReadyOnly = false) {
     this.ensureInitialized();
     return this.contactRepo.getRecentInboundEmails(email, limit, bodyReadyOnly);
+  }
+
+  /** See ContactRepository.countInboundTexts. */
+  countInboundTexts(email: string): { mails: number; texts: number } {
+    this.ensureInitialized();
+    return this.contactRepo.countInboundTexts(email);
+  }
+
+  /** Give the user's own addresses their own names in the shared directory; see the repository. */
+  repairOwnContactNames(own: ReadonlyMap<string, string | null>): number {
+    this.ensureInitialized();
+    return this.contactRepo.repairOwnNames(own);
+  }
+
+  /** Correct names that mail once supplied wrongly; see the repository. */
+  async correctContactNames(repair: NameRepair): Promise<number> {
+    this.ensureInitialized();
+    return this.contactRepo.correctNames(repair);
+  }
+
+  /** Take removed accounts out of everyone's counts; see the repository. */
+  async keepContactCountsOf(accountIds: readonly string[]): Promise<number> {
+    this.ensureInitialized();
+    return this.afterContactWork(() => this.contactRepo.keepOnlySharesOf(accountIds));
+  }
+
+  /** Take back facts filed under the wrong person; see the repository. */
+  async repairForeignContactFacts(ownDomains: readonly string[], nameInMail?: NameInMail): Promise<number> {
+    this.ensureInitialized();
+    return this.contactRepo.repairForeignFacts(ownDomains, nameInMail);
+  }
+
+  /** What an address calls itself in this mailbox; see NameInMail. */
+  nameInMail(address: string, accepts: (name: string) => boolean): string | null {
+    this.ensureInitialized();
+    return nameFromSender(this.db!, address, accepts);
+  }
+
+  /** What contacts have from signatures; see the repository. */
+  getSignatureFacts(): ReturnType<ContactRepository['getSignatureFacts']> {
+    this.ensureInitialized();
+    return this.contactRepo.getSignatureFacts();
+  }
+
+  /** See ContactRepository.correctSignatureFacts. */
+  correctSignatureFacts(...args: Parameters<ContactRepository['correctSignatureFacts']>): boolean {
+    this.ensureInitialized();
+    return this.contactRepo.correctSignatureFacts(...args);
+  }
+
+  /** See ContactRepository.readFreeMailPhonesAgain. */
+  readFreeMailPhonesAgain(): void {
+    this.ensureInitialized();
+    this.contactRepo.readFreeMailPhonesAgain();
   }
 
   async extractContactsFromEmail(email: EmailRecord, direction: 'sent' | 'received'): Promise<void> {
@@ -1800,7 +2145,7 @@ export class SQLiteStorage implements IEmailStorage {
   }
 
   /** See ContactRepository.setPhoneMiningState. */
-  setPhoneMiningState(email: string, through: number, phones: Record<string, number>): void {
+  setPhoneMiningState(email: string, through: number | null, phones: Record<string, number>): void {
     this.ensureInitialized();
     this.contactRepo.setPhoneMiningState(email, through, phones);
   }
@@ -1983,6 +2328,57 @@ export class SQLiteStorage implements IEmailStorage {
       return n;
     });
     return run(rows);
+  }
+
+  // ---- header repair (see header-repair.ts) --------------------------------
+
+  /** Where this account's header repair stands; null when it never started. Throws when unreadable. */
+  getHeaderRepairState(): HeaderRepairState | null {
+    this.ensureInitialized();
+    return readHeaderRepairState(this.db!);
+  }
+
+  /**
+   * The "header repair done" mark: every subject and name stored from a damaged
+   * ENVELOPE has been read again, or the account never had any. Until then a
+   * name taken from this account's mail may still be a damaged one. Throws when
+   * the database cannot be read.
+   */
+  isHeaderRepairDone(): boolean {
+    return this.getHeaderRepairState()?.done === true;
+  }
+
+  /** Whether mail stored before `before` (unix seconds) exists, and how many new subjects show the damage. */
+  getHeaderRepairEvidence(before: number): { olderMail: boolean; damagedSubjects: number } {
+    this.ensureInitialized();
+    const olderMail = hasMailStoredBefore(this.db!, before);
+    return { olderMail, damagedSubjects: olderMail ? countDamagedSubjects(this.db!) : 0 };
+  }
+
+  /** The next rows to read again from the server, and the state to store with them. */
+  getHeaderRepairRows(
+    state: HeaderRepairState & { done: false },
+    before: number,
+    limit: number,
+  ): { rows: HeaderRepairRow[]; next: HeaderRepairState } {
+    this.ensureInitialized();
+    return nextHeaderRepairRows(this.db!, state, before, limit);
+  }
+
+  /**
+   * Write repaired headers with the position they bring the repair to: the
+   * rows, their conversations and the search index, or none of it. Returns how
+   * many rows were written.
+   */
+  saveHeaderRepair(rows: readonly RepairedHeaderRow[], state: HeaderRepairState): number {
+    this.ensureInitialized();
+    const changed = this.db!.transaction(() => {
+      const written = writeHeaderRepair(this.db!, rows, state);
+      for (const threadId of written.retitled) recomputeThreadRow(this.db!, threadId);
+      return written.changed;
+    })();
+    if (changed > 0) this.scheduleReadModelDrain();
+    return changed;
   }
 
   // ---- authentication re-check (v101) --------------------------------------
@@ -2288,6 +2684,11 @@ export class SQLiteStorage implements IEmailStorage {
     return missingBodyClause('', areBodyLengthsReady(this.db!));
   }
 
+  /** `AND …`: the mail a body is downloaded for: not in Trash or Spam, whatever this account calls them, and not given up on. */
+  private worthABody(): string {
+    return `${threadFolderExclusion('emails', conversationFoldersIn(this.db!))} AND instr(tags, '|nobody|') = 0`;
+  }
+
   getEmailIdsWithoutBody(limit: number = 200): string[] {
     this.ensureInitialized();
     const rows = this.db!.prepare(
@@ -2309,14 +2710,7 @@ export class SQLiteStorage implements IEmailStorage {
       SELECT id FROM emails
       WHERE ${this.missingBody()}
         AND instr(tags, '|read|') = 0
-        AND instr(tags, '|Spam|') = 0
-        AND instr(tags, '|Junk|') = 0
-        AND instr(tags, '|Trash|') = 0
-        AND instr(tags, '|[Gmail]/Spam|') = 0
-        AND instr(tags, '|[Gmail]/Trash|') = 0
-        AND instr(tags, '|Junk Email|') = 0
-        AND instr(tags, '|Deleted Items|') = 0
-        AND instr(tags, '|nobody|') = 0
+        ${this.worthABody()}
       ORDER BY date DESC LIMIT ?
     `).all(limit) as { id: string }[];
     return rows.map(r => r.id);
@@ -2331,14 +2725,7 @@ export class SQLiteStorage implements IEmailStorage {
       SELECT COUNT(*) AS n FROM emails
       WHERE ${this.missingBody()}
         AND instr(tags, '|read|') = 0
-        AND instr(tags, '|Spam|') = 0
-        AND instr(tags, '|Junk|') = 0
-        AND instr(tags, '|Trash|') = 0
-        AND instr(tags, '|[Gmail]/Spam|') = 0
-        AND instr(tags, '|[Gmail]/Trash|') = 0
-        AND instr(tags, '|Junk Email|') = 0
-        AND instr(tags, '|Deleted Items|') = 0
-        AND instr(tags, '|nobody|') = 0
+        ${this.worthABody()}
     `).get() as { n: number };
     return row?.n || 0;
   }
@@ -2355,14 +2742,7 @@ export class SQLiteStorage implements IEmailStorage {
     const row = this.db!.prepare(`
       SELECT COUNT(*) AS n FROM emails
       WHERE ${this.missingBody()}
-        AND instr(tags, '|Spam|') = 0
-        AND instr(tags, '|Junk|') = 0
-        AND instr(tags, '|Trash|') = 0
-        AND instr(tags, '|[Gmail]/Spam|') = 0
-        AND instr(tags, '|[Gmail]/Trash|') = 0
-        AND instr(tags, '|Junk Email|') = 0
-        AND instr(tags, '|Deleted Items|') = 0
-        AND instr(tags, '|nobody|') = 0
+        ${this.worthABody()}
     `).get() as { n: number };
     return row?.n || 0;
   }
@@ -2430,14 +2810,7 @@ export class SQLiteStorage implements IEmailStorage {
     const rows = this.db!.prepare(`
       SELECT id FROM emails
       WHERE ${this.missingBody()}
-        AND instr(tags, '|Spam|') = 0
-        AND instr(tags, '|Junk|') = 0
-        AND instr(tags, '|Trash|') = 0
-        AND instr(tags, '|[Gmail]/Spam|') = 0
-        AND instr(tags, '|[Gmail]/Trash|') = 0
-        AND instr(tags, '|Junk Email|') = 0
-        AND instr(tags, '|Deleted Items|') = 0
-        AND instr(tags, '|nobody|') = 0
+        ${this.worthABody()}
       ORDER BY date DESC
       LIMIT ? OFFSET ?
     `).all(limit, Math.max(0, offset)) as { id: string }[];
@@ -2479,14 +2852,7 @@ export class SQLiteStorage implements IEmailStorage {
       SELECT id FROM emails
       WHERE thread_id IN (${placeholders})
         AND ${this.missingBody()}
-        AND instr(tags, '|Spam|') = 0
-        AND instr(tags, '|Junk|') = 0
-        AND instr(tags, '|Trash|') = 0
-        AND instr(tags, '|[Gmail]/Spam|') = 0
-        AND instr(tags, '|[Gmail]/Trash|') = 0
-        AND instr(tags, '|Junk Email|') = 0
-        AND instr(tags, '|Deleted Items|') = 0
-        AND instr(tags, '|nobody|') = 0
+        ${this.worthABody()}
       ORDER BY date DESC
       LIMIT ?
     `).all(...threadIds, limit) as { id: string }[];
@@ -2551,8 +2917,8 @@ export class SQLiteStorage implements IEmailStorage {
     if (!email) throw new Error(`Email not found: ${emailId}`);
 
     const originalTags = email.tags;
-    let newTags = addTag(email.tags, 'snoozed');
-    newTags = removeTag(newTags, 'was_snoozed');
+    let newTags = addTag(email.tags, SNOOZED_TAG);
+    newTags = removeTag(newTags, WAS_SNOOZED_TAG);
 
     await this.emailRepo.update(emailId, {
       tags: newTags,
@@ -2572,23 +2938,82 @@ export class SQLiteStorage implements IEmailStorage {
     };
   }
 
-  async unsnoozeEmail(emailId: string, markUnread: boolean = true): Promise<void> {
+  /**
+   * End a snooze. By default because its time came: the mail is unread again,
+   * says that it was snoozed until it is opened, and stands in the lists at this
+   * moment instead of the day it was sent (`snooze_until` keeps the moment, see
+   * `returnedAtOf`). With `cameBack` false the user ended it, and the mail is as
+   * it was. The user's own reply comes back with its conversation, but is never
+   * unread mail. Answers whether the mail was read until now, which the server
+   * still believes, and whether the user received it; undefined for mail that is
+   * not here.
+   */
+  async unsnoozeEmail(emailId: string, cameBack: boolean = true): Promise<{ markedUnread: boolean; received: boolean } | undefined> {
     this.ensureInitialized();
-    const { removeTag, addTag } = require('./repositories/email-repository');
+    const { removeTag, addTag, hasTag } = require('./repositories/email-repository');
     const email = await this.getEmail(emailId);
-    if (!email) return;
+    if (!email) return undefined;
+    const received = isReceivedCopy(email.tags, conversationFoldersIn(this.db!));
+    // Nothing to end: also not twice, when two passes met the same mail.
+    if (!hasTag(email.tags, SNOOZED_TAG)) return { markedUnread: false, received };
 
-    let tags = removeTag(email.tags, 'snoozed');
-    tags = addTag(tags, 'was_snoozed');
-    if (markUnread) {
-      tags = removeTag(tags, 'read');
-    }
+    let tags = removeTag(email.tags, SNOOZED_TAG);
+    if (cameBack) tags = addTag(tags, WAS_SNOOZED_TAG);
+    if (cameBack && received) tags = removeTag(tags, 'read');
 
     await this.emailRepo.update(emailId, {
       tags,
-      snoozeUntil: null,
+      snoozeUntil: cameBack ? Math.floor(Date.now() / 1000) : null,
       snoozeOriginalTags: null,
     } as any);
+    this.scheduleReadModelDrain();
+    return { markedUnread: cameBack && received && hasTag(email.tags, 'read'), received };
+  }
+
+  /**
+   * Snooze the whole conversation of one message, all of it or none
+   * ({@link EmailRepository.snoozeConversation}). Answers the ids, none when the
+   * message is gone. {@link snoozeEmail} is for one message of it.
+   */
+  async snoozeConversation(emailId: string, snoozeUntil: number): Promise<string[]> {
+    this.ensureInitialized();
+    const ids = this.emailRepo.snoozeConversation(emailId, snoozeUntil);
+    this.scheduleReadModelDrain();
+    return ids;
+  }
+
+  /** The user ended the snooze: the whole conversation is as it was. Null when the message is gone. */
+  async unsnoozeConversation(emailId: string): Promise<string[] | null> {
+    this.ensureInitialized();
+    const ids = this.emailRepo.unsnoozeConversation(emailId);
+    if (ids?.length) this.scheduleReadModelDrain();
+    return ids;
+  }
+
+  /** New mail came into a conversation that sleeps ({@link EmailRepository.wakeAnsweredConversation}). */
+  async wakeAnsweredConversation(newEmailId: string): Promise<string[]> {
+    this.ensureInitialized();
+    const ids = this.emailRepo.wakeAnsweredConversation(newEmailId);
+    if (ids.length > 0) this.scheduleReadModelDrain();
+    return ids;
+  }
+
+  /**
+   * Take the snooze off mail that went to Trash or Spam since: by a filter, a
+   * bulk action, or in another mail program. Left alone it came back as unread
+   * in the Trash, or in the Inbox when it was restored. Returns how many.
+   */
+  async clearSnoozesOfDeletedMail(): Promise<number> {
+    this.ensureInitialized();
+    const cleared = this.emailRepo.clearSnoozesOfDeletedMail();
+    if (cleared > 0) this.scheduleReadModelDrain();
+    return cleared;
+  }
+
+  /** The mail was opened: its "was snoozed" mark has done its work. */
+  async forgetWasSnoozed(emailId: string): Promise<void> {
+    this.ensureInitialized();
+    await this.emailRepo.removeTag(emailId, WAS_SNOOZED_TAG);
     this.scheduleReadModelDrain();
   }
 
@@ -2704,11 +3129,21 @@ export class SQLiteStorage implements IEmailStorage {
     this.dirtyThreadsForCategorySlug(def.slug);
   }
 
+  createCategoryDefinition(input: Parameters<AIRepository['createCategoryDefinition']>[0]): ReturnType<AIRepository['createCategoryDefinition']> {
+    this.ensureInitialized();
+    return this.aiRepo.createCategoryDefinition(input);
+  }
+
+  restoreCategoryDefinition(slug: string): CategoryDefinition | null {
+    this.ensureInitialized();
+    return this.aiRepo.restoreCategoryDefinition(slug);
+  }
+
   deleteCategoryDefinition(slug: string): boolean {
     this.ensureInitialized();
     const result = this.aiRepo.deleteCategoryDefinition(slug);
-    // Deletion leaves the stale |slug| in email tags but drops it from the
-    // definitions, so affected threads become "unlabelled" — re-dirty them.
+    // The mail that loses the tag is queued by the emails triggers, but a tag that stays
+    // (it is also a folder's or a label's) still stops counting as a category.
     this.dirtyThreadsForCategorySlug(slug);
     return result;
   }
@@ -2761,7 +3196,12 @@ export class SQLiteStorage implements IEmailStorage {
 
   async getEmailsByDynamicCategory(categorySlug: string, options: { limit?: number; offset?: number; folderId?: string } = {}): Promise<EmailRecord[]> {
     this.ensureInitialized();
-    return this.aiRepo.getEmailsByDynamicCategory(categorySlug, options);
+    return this.aiRepo.getEmailsByDynamicCategory(categorySlug, { ...options, orTags: this.labelRepo.folderPathsOf(categorySlug) });
+  }
+
+  countEmailsByDynamicCategory(slug: string): number {
+    this.ensureInitialized();
+    return this.aiRepo.countEmailsByDynamicCategory(slug, this.labelRepo.folderPathsOf(slug));
   }
 
   getDynamicCategoryCounts(folderId?: string, mode: 'unread' | 'total' = 'unread'): DynamicCategoryCounts {
@@ -2992,9 +3432,9 @@ export class SQLiteStorage implements IEmailStorage {
   async savePendingOperation(op: PendingOperationInput): Promise<number> {
     this.ensureInitialized();
     const result = this.db!.prepare(`
-      INSERT OR REPLACE INTO pending_operations (type, folder_path, uid, data, status, retry_count, uid_validity, message_id)
-      VALUES (?, ?, ?, ?, 'pending', ?, ?, ?)
-    `).run(op.type, op.folderPath, op.uid, op.data ? JSON.stringify(op.data) : null, op.retryCount, op.uidValidity ?? null, op.messageId ?? null);
+      INSERT OR REPLACE INTO pending_operations (type, folder_path, uid, data, status, retry_count, uid_validity, message_id, next_retry_at)
+      VALUES (?, ?, ?, ?, 'pending', ?, ?, ?, ?)
+    `).run(op.type, op.folderPath, op.uid, op.data ? JSON.stringify(op.data) : null, op.retryCount, op.uidValidity ?? null, op.messageId ?? null, op.notBefore ?? null);
     return Number(result.lastInsertRowid);
   }
 
@@ -3002,12 +3442,12 @@ export class SQLiteStorage implements IEmailStorage {
     this.ensureInitialized();
     const ids: number[] = [];
     const insert = this.db!.prepare(`
-      INSERT OR REPLACE INTO pending_operations (type, folder_path, uid, data, status, retry_count, uid_validity, message_id)
-      VALUES (?, ?, ?, ?, 'pending', ?, ?, ?)
+      INSERT OR REPLACE INTO pending_operations (type, folder_path, uid, data, status, retry_count, uid_validity, message_id, next_retry_at)
+      VALUES (?, ?, ?, ?, 'pending', ?, ?, ?, ?)
     `);
     const transaction = this.db!.transaction((items: PendingOperationInput[]) => {
       for (const op of items) {
-        const result = insert.run(op.type, op.folderPath, op.uid, op.data ? JSON.stringify(op.data) : null, op.retryCount, op.uidValidity ?? null, op.messageId ?? null);
+        const result = insert.run(op.type, op.folderPath, op.uid, op.data ? JSON.stringify(op.data) : null, op.retryCount, op.uidValidity ?? null, op.messageId ?? null, op.notBefore ?? null);
         ids.push(Number(result.lastInsertRowid));
       }
     });
@@ -3015,11 +3455,12 @@ export class SQLiteStorage implements IEmailStorage {
     return ids;
   }
 
-  async getPendingOperations(): Promise<Array<{ id: number; type: string; folderPath: string; uid: number; data: any; status: string; retryCount: number; createdAt: number; uidValidity: number | null; messageId: string | null }>> {
+  async getPendingOperations(): Promise<Array<{ id: number; type: string; folderPath: string; uid: number; data: any; status: string; retryCount: number; createdAt: number; uidValidity: number | null; messageId: string | null; notBefore: number | null }>> {
     this.ensureInitialized();
     // Exclude dead-lettered ('failed') rows — those are surfaced/retried
     // explicitly and must not be auto-reloaded into the live queue on startup.
-    const rows = this.db!.prepare("SELECT * FROM pending_operations WHERE status != 'failed' ORDER BY created_at ASC").all() as any[];
+    // created_at has whole seconds, so the row id settles which came first.
+    const rows = this.db!.prepare("SELECT * FROM pending_operations WHERE status != 'failed' ORDER BY created_at ASC, id ASC").all() as any[];
     return rows.map(row => ({
       id: row.id,
       type: row.type,
@@ -3031,6 +3472,8 @@ export class SQLiteStorage implements IEmailStorage {
       createdAt: row.created_at,
       uidValidity: row.uid_validity ?? null,
       messageId: row.message_id ?? null,
+      // An action held for its Undo time (the column doubles as "not before").
+      notBefore: row.next_retry_at ?? null,
     }));
   }
 
@@ -3058,6 +3501,31 @@ export class SQLiteStorage implements IEmailStorage {
     return rows.map(row => row.uid);
   }
 
+  async getPendingOperationMessageIds(folderPath?: string): Promise<string[]> {
+    this.ensureInitialized();
+    // For one folder the rule of getPendingOperationUidsByFolder, minus the UID
+    // space: a Message-ID still names the message after a re-key. For the whole
+    // account every row counts, failed ones included: the user may retry them.
+    // A 'readBack' only asks the server: it is no change of the user to protect.
+    const rows = this.db!.prepare(
+      `SELECT DISTINCT message_id AS messageId FROM pending_operations
+       WHERE message_id IS NOT NULL AND message_id != '' AND type != 'readBack'${folderPath === undefined ? '' : ` AND folder_path = ? AND (
+        status IN ('pending','executing') OR (status = 'failed' AND type IN (
+          'setImportance','setCategorySelection','applyCategoryLabel','removeCategoryLabel'
+        ))
+      )`}`
+    ).all(...(folderPath === undefined ? [] : [folderPath])) as Array<{ messageId: string }>;
+    return rows.map(row => row.messageId);
+  }
+
+  async notePendingOperations(ids: number[], note: Record<string, unknown>): Promise<void> {
+    this.ensureInitialized();
+    const add = this.db!.prepare("UPDATE pending_operations SET data = json_patch(COALESCE(data, '{}'), ?) WHERE id = ?");
+    this.db!.transaction((list: number[]) => {
+      for (const id of list) add.run(JSON.stringify(note), id);
+    })(ids);
+  }
+
   async updatePendingOperationStatus(id: number, status: string): Promise<void> {
     this.ensureInitialized();
     this.db!.prepare('UPDATE pending_operations SET status = ? WHERE id = ?').run(status, id);
@@ -3081,25 +3549,53 @@ export class SQLiteStorage implements IEmailStorage {
       for (const c of chunks(query.ids)) run(`id IN (${c.map(() => '?').join(',')})`, c);
     } else if ('messageIds' in query) {
       for (const c of chunks(query.messageIds)) run(`message_id IN (${c.map(() => '?').join(',')})`, c);
+    } else if (query.uids === undefined) {
+      run('folder_id = ?', [query.folderId]);
     } else {
       for (const c of chunks(query.uids)) run(`folder_id = ? AND uid IN (${c.map(() => '?').join(',')})`, [query.folderId, ...c]);
     }
     return found;
   }
 
-  async claimPendingOperations(ids: number[]): Promise<number[]> {
+  async getEmailTitles(ids: string[]): Promise<EmailTitle[]> {
+    this.ensureInitialized();
+    const read = this.db!.prepare('SELECT id, subject, from_name AS fromName, from_address AS fromAddress FROM emails WHERE id = ?');
+    return ids.flatMap((id) => (read.get(id) as EmailTitle | undefined) ?? []);
+  }
+
+  async claimPendingOperations(ids: number[], now: number = Math.floor(Date.now() / 1000)): Promise<number[]> {
     this.ensureInitialized();
     if (ids.length === 0) return [];
     // Compare-and-set, as claimPendingSend: only a row STILL waiting moves to
     // 'executing'. A row discarded from the Outbox, dead-lettered, or replaced
     // by a newer identical action since the queue read it changes nothing, and
-    // the queue must not send its command.
-    const claim = this.db!.prepare("UPDATE pending_operations SET status = 'executing' WHERE id = ? AND status = 'pending'");
+    // the queue must not send its command. Neither may a row whose Undo time is
+    // still running. A claim clears the hold: from here on the server may have
+    // the change, so Undo must not take the row back (cancelHeldOperations).
+    const claim = this.db!.prepare(`
+      UPDATE pending_operations SET status = 'executing', next_retry_at = NULL
+       WHERE id = ? AND status = 'pending' AND (next_retry_at IS NULL OR next_retry_at <= ?)
+    `);
     const claimed: number[] = [];
     this.db!.transaction((list: number[]) => {
-      for (const id of list) if (claim.run(id).changes > 0) claimed.push(id);
+      for (const id of list) if (claim.run(id, now).changes > 0) claimed.push(id);
     })(ids);
     return claimed;
+  }
+
+  async cancelHeldOperations(ids: number[]): Promise<number[]> {
+    this.ensureInitialized();
+    if (ids.length === 0) return [];
+    // One statement per row, so the check and the removal cannot be split by a
+    // drain that claims it. Only a row still held counts: one that was claimed
+    // once has lost its hold, even when a dropped connection put it back to
+    // 'pending' — the server may already have carried it out.
+    const cancel = this.db!.prepare("DELETE FROM pending_operations WHERE id = ? AND status = 'pending' AND next_retry_at IS NOT NULL");
+    const cancelled: number[] = [];
+    this.db!.transaction((list: number[]) => {
+      for (const id of list) if (cancel.run(id).changes > 0) cancelled.push(id);
+    })(ids);
+    return cancelled;
   }
 
   async updatePendingOperationRetry(id: number, retryCount: number): Promise<void> {
@@ -3258,8 +3754,13 @@ export class SQLiteStorage implements IEmailStorage {
     // (which also parks next_retry_at in the future) read as "scheduled again",
     // and the message would reappear under Scheduled with a delivery time that
     // is really a retry time.
+    // created_at becomes the time a SCHEDULED send was due (now, when it is sent
+    // early): the outbox gives up on a send that has waited too long, and one
+    // written last week for today has not waited for a week.
     this.db!.prepare(
-      `UPDATE pending_sends SET next_retry_at = NULL, scheduled_at = NULL, updated_at = unixepoch() WHERE id = ? AND status = 'pending'`,
+      `UPDATE pending_sends SET next_retry_at = NULL,
+         created_at = CASE WHEN scheduled_at IS NULL THEN created_at ELSE MAX(created_at, MIN(scheduled_at, unixepoch())) END,
+         scheduled_at = NULL, updated_at = unixepoch() WHERE id = ? AND status = 'pending'`,
     ).run(id);
   }
 
@@ -3392,14 +3893,26 @@ export class SQLiteStorage implements IEmailStorage {
 
   async resetPendingSend(id: number): Promise<void> {
     this.ensureInitialized();
-    this.db!.prepare(
-      "UPDATE pending_sends SET status = 'pending', next_retry_at = NULL, updated_at = unixepoch() WHERE id = ?"
-    ).run(id);
+    // A fresh start: every try and the whole waiting time again (created_at is
+    // where that time begins). Never for a send being transmitted or already
+    // accepted by the server: put back to 'pending' it would go out twice.
+    this.db!.prepare(`
+      UPDATE pending_sends
+      SET status = 'pending', retry_count = 0, next_retry_at = NULL, scheduled_at = NULL,
+          created_at = unixepoch(), updated_at = unixepoch()
+      WHERE id = ? AND status IN ('pending', 'failed') AND COALESCE(smtp_accepted, 0) = 0
+    `).run(id);
   }
 
   async deletePendingSend(id: number): Promise<void> {
     this.ensureInitialized();
     this.db!.prepare('DELETE FROM pending_sends WHERE id = ?').run(id);
+  }
+
+  async discardPendingSend(id: number): Promise<boolean> {
+    this.ensureInitialized();
+    this.db!.prepare("DELETE FROM pending_sends WHERE id = ? AND status <> 'executing'").run(id);
+    return !this.db!.prepare('SELECT 1 FROM pending_sends WHERE id = ?').get(id);
   }
 
   async deleteFailedSends(): Promise<number> {
@@ -3488,6 +4001,12 @@ export class SQLiteStorage implements IEmailStorage {
     return this.labelRepo.list();
   }
 
+  /** Why a new label cannot have this name, as a sentence for the user, or undefined. */
+  async labelNameProblem(name: string) {
+    this.ensureInitialized();
+    return this.labelRepo.nameProblem(name);
+  }
+
   async createLabel(input: LabelInput, syncedToServer = false) {
     this.ensureInitialized();
     return this.labelRepo.create(input, syncedToServer);
@@ -3495,12 +4014,17 @@ export class SQLiteStorage implements IEmailStorage {
 
   async updateLabel(id: string, updates: Partial<LabelInput>) {
     this.ensureInitialized();
-    return this.labelRepo.update(id, updates);
+    const label = this.labelRepo.update(id, updates);
+    // A new name is a new tag on every mail that has the label.
+    this.scheduleReadModelDrain();
+    return label;
   }
 
   async deleteLabel(id: string) {
     this.ensureInitialized();
     this.labelRepo.delete(id);
+    // It is off the mail that had it.
+    this.scheduleReadModelDrain();
   }
 
   // ========== Threading Repair ==========

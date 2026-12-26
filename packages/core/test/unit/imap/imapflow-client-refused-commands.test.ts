@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { isConnectionError } from '../../../src/imap/imap-errors';
+import { isConnectionError, isMailboxMissing } from '../../../src/imap/imap-errors';
 import { ImapFlowClient } from '../../../src/imap/imapflow-client';
 
 /**
@@ -309,6 +309,28 @@ describe('ImapFlowClient.appendMessage / removeGmailLabels — a refused command
   });
 });
 
+describe('ImapFlowClient.deleteMailbox — done only when the server was asked', () => {
+  const withDelete = (mailboxDelete: () => Promise<unknown>) => {
+    const s = makeServer(['IMAP4rev1']);
+    Object.assign(s.inner, { mailboxDelete });
+    return s.client.deleteMailbox('Sarv Inbox/Old');
+  };
+
+  // Regression: ImapFlow answers nothing, and throws nothing, when it could not
+  // send the DELETE. A folder that is still on the server was reported as removed.
+  it('throws when no DELETE was sent', async () => {
+    await expect(withDelete(async () => undefined)).rejects.toMatchObject({ code: 'DELETE_FAILED' });
+  });
+
+  // Breaks if a folder that is gone already, or one the server refused to
+  // delete, is reported as the other.
+  it('takes "no such mailbox" for done, and a refusal for a failure', async () => {
+    await expect(withDelete(async () => ({ path: 'Sarv Inbox/Old' }))).resolves.toBeUndefined();
+    await expect(withDelete(async () => { throw new Error('NO Mailbox does not exist'); })).resolves.toBeUndefined();
+    await expect(withDelete(async () => { throw new Error('NO permission denied'); })).rejects.toThrow();
+  });
+});
+
 describe('ImapFlowClient.deleteAndExpunge without UIDPLUS — checked before the plain EXPUNGE', () => {
   // Regression: the \Deleted STORE was refused, the EXPUNGE then removed
   // nothing of ours, and the delete was reported done.
@@ -381,5 +403,18 @@ describe('ImapFlowClient.deleteAndExpunge without UIDPLUS — checked before the
     await s.client.deleteAndExpunge([1]);
     expect(s.uids('INBOX')).toEqual([2, 3]);
     expect(s.flagsOf(3)).toEqual(['\\Deleted']);
+  });
+});
+
+describe('ImapFlowClient.selectFolder — a folder the server does not have', () => {
+  // Breaks: a folder deleted or renamed by another program looks like one the server just will not open, and stays in the app for good.
+  it.each([[true, true], [undefined, false]])('says whether it is missing (%s) or only refused', async (mailboxMissing, isMissing) => {
+    const s = makeServer(['IMAP4rev1']);
+    Object.assign(s.inner, {
+      mailboxOpen: async () => { throw Object.assign(new Error('Command failed'), { responseStatus: 'NO', responseText: 'No', mailboxMissing }); },
+    });
+    const refused = await s.client.selectFolder('Projects').catch((error: unknown) => error);
+    expect(refused).toMatchObject({ code: 'SELECT_FOLDER_ERROR' });
+    expect(isMailboxMissing(refused)).toBe(isMissing);
   });
 });

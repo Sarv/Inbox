@@ -9,6 +9,7 @@ import {
 } from '../../services/onboarding-ai-connection';
 
 import { ProviderIcon } from './ProviderIcon';
+import { SetupError } from './SetupError';
 
 export type AISetupStage = 'provider' | 'connection' | 'model';
 export interface AISetupStepProps {
@@ -125,7 +126,8 @@ export function AISetupStep({ context = 'onboarding', editingProvider, onSavingC
     } catch (cause) {
       if (activeRef.current && request.current === id) {
         setError(abort.signal.aborted ? 'The connection timed out. Please try again.'
-          : cause instanceof Error ? cause.message : 'Could not connect. Please try again.');
+          // A TypeError is the engine's own text, never a sentence written for the user.
+          : cause instanceof Error && !(cause instanceof TypeError) ? cause.message : 'Could not connect. Please try again.');
       }
     } finally {
       if (request.current === id) {
@@ -281,7 +283,6 @@ export function AISetupStep({ context = 'onboarding', editingProvider, onSavingC
           : stage === 'connection' ? 'Connect your account to see which models are available.'
             : context === 'settings' ? 'Choose and test a model before saving this provider.' : 'Pick the model Inbox will use. We will test it before enabling AI.'}</p>
       </div>
-      {error && <div role="alert" className="rounded-xl border border-destructive/20 bg-destructive/10 p-3.5 text-sm text-destructive">{error}</div>}
       {stage === 'provider' ? (
         <div className="grid gap-3 sm:grid-cols-2">
           {choices.map((choice) => (
@@ -302,6 +303,7 @@ export function AISetupStep({ context = 'onboarding', editingProvider, onSavingC
           {stage === 'connection' && (isOAuth ? (
             <div className="space-y-4 rounded-2xl border border-input p-5">
               <p className="text-sm leading-6 text-muted-foreground">Your Sarv sign-in also connects AI. An existing Sarv session is reused without another sign-in.</p>
+              <SetupError message={error} />
               <button type="button" onClick={connect} disabled={busy} className={`${primaryClass} w-full`}>{busy && <Loader2 className="h-4 w-4 animate-spin" />}{connection.sarv ? 'Use current Sarv connection' : 'Sign in with Sarv'}</button>
               {connection.sarv && <button type="button" onClick={() => { void loadSarv(connection, undefined, true); }} disabled={busy} className="block text-sm text-primary hover:underline">Sign in with a different Sarv account</button>}
               {error && (connection.savedSarvProvider || connection.sarv) && <button type="button" onClick={() => {
@@ -319,6 +321,7 @@ export function AISetupStep({ context = 'onboarding', editingProvider, onSavingC
               {selected === 'custom' && <label className="block space-y-2 text-sm font-medium">Authentication<select aria-label="Authentication" value={connection.useApiKey ? 'key' : 'none'} onChange={(event) => edit({ useApiKey: event.target.value === 'key' })} disabled={busy} className={fieldClass}><option value="key">API key</option><option value="none">No authentication</option></select></label>}
               {connection.useApiKey && <label className="block space-y-2 text-sm font-medium">API key<input type="password" value={connection.apiKey} onChange={(event) => edit({ apiKey: event.target.value })} disabled={busy} autoComplete="off" spellCheck={false} className={fieldClass} placeholder={connection.storedProviderId ? 'Saved — leave blank to keep it' : 'Paste your API key'} /><span className="block text-xs font-normal leading-5 text-muted-foreground">Saved in your device credential vault after you choose and test a model. Storage protection is shown in Security → Overview.</span></label>}
               {selected === 'sarv' && <button type="button" onClick={() => { edit({ authMethod: 'oauth' }); void loadSarv({ ...connection, authMethod: 'oauth' }); }} disabled={busy} className="text-sm text-primary hover:underline">Use Sarv sign-in instead</button>}
+              <SetupError message={error} />
               <button type="submit" disabled={busy} className={`${primaryClass} w-full`}>{busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <ArrowRight className="h-4 w-4" />}Check connection</button>
               <p className="text-xs leading-5 text-muted-foreground">This checks your configuration and lists models. It does not send any email content.</p>
             </form>
@@ -338,7 +341,9 @@ export function AISetupStep({ context = 'onboarding', editingProvider, onSavingC
               {connection.manualModel ? <label className="block space-y-2 text-sm font-medium">Model ID<input value={connection.model} disabled={busy} onChange={(event) => { setConsent(false); saveConnection({ ...connection, model: event.target.value }); }} className={fieldClass} placeholder="Enter the exact model ID" /><span className="block text-xs font-normal text-muted-foreground">This server does not publish a catalog. Enter its exact model ID; the next step verifies it.</span></label>
                 : <label className="block space-y-2 text-sm font-medium">Model<select aria-label="Model" value={connection.model} disabled={busy} onChange={(event) => { setConsent(false); saveConnection({ ...connection, model: event.target.value }); }} className={fieldClass}><option value="">Select an available model</option>{connection.models.map((model) => <option key={model.id} value={model.id}>{model.name}</option>)}</select></label>}
               <label className="flex cursor-pointer items-start gap-3 rounded-xl border border-input p-4"><input type="checkbox" checked={consent} onChange={(event) => setConsent(event.target.checked)} disabled={busy} className="mt-1" /><span className="text-xs leading-6"><span className="block text-sm font-medium">Allow AI to process my email</span>{disclosure}</span></label>
+              <SetupError message={error} />
               <button type="button" disabled={busy || !connection.verified || !connection.model.trim() || !consent} onClick={enableAI} className={`${primaryClass} w-full`}>{busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <ArrowRight className="h-4 w-4" />}{busy ? 'Testing and saving…' : context === 'settings' ? 'Test model and save provider' : 'Test model and enable AI'}</button>
+              {!busy && connection.verified && !(consent && connection.model.trim()) && <p className="text-xs leading-5 text-muted-foreground">{connection.model.trim() ? 'To continue, tick “Allow AI to process my email”.' : 'To continue, choose a model.'}</p>}
               <p className="text-xs leading-5 text-muted-foreground">The test sends a short sample prompt. Your provider may charge for this request.</p>
             </>
           )}

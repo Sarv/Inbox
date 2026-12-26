@@ -12,9 +12,11 @@
  * means, so there is exactly one implementation of the meaning.
  */
 
-import { createLogger, type EmailRecord, type SyncableFlagTag } from '@sarvinbox/core';
+import { createLogger, failureCause, type EmailRecord, type SyncableFlagTag } from '@sarvinbox/core';
 
 import { getSyncEngineForStorage } from '../shared';
+
+import { hasServerIdentity } from './held-mail-change';
 
 const logger = createLogger('flag-push');
 
@@ -38,17 +40,17 @@ export async function pushFlagToServer(
   change: FlagChange
 ): Promise<void> {
   const syncEngine = getSyncEngineForStorage(storage);
-  if (!syncEngine || !email.uid) return;
+  if (!syncEngine || !hasServerIdentity(email)) return;
 
   try {
     const folder = await storage.getFolder(email.folderId);
     if (!folder?.path) return;
     if (change.tag === 'starred') {
-      await syncEngine.markAsStarred(folder.path, email.uid, change.value);
+      await syncEngine.markAsStarred(folder.path, email.uid || 0, change.value, email.id);
     } else {
-      await syncEngine.markAsRead(folder.path, email.uid, change.value);
+      await syncEngine.markAsRead(folder.path, email.uid || 0, change.value, email.id);
     }
   } catch (error) {
-    logger.warn(`Could not push ${change.tag} for ${email.id} to the server:`, error);
+    logger.warn(`Could not push ${change.tag} for ${email.id} to the server: ${failureCause(error)}`);
   }
 }

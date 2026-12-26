@@ -459,6 +459,12 @@ export interface ExtensionInfo {
    */
   heldBack?: boolean;
 
+  /**
+   * It is running, but its own code has kept failing since it started: how often, and when
+   * last (epoch milliseconds). Absent until that has happened a few times.
+   */
+  problems?: { count: number; lastAt: number };
+
   /** Activation timestamp */
   activatedAt?: number;
 

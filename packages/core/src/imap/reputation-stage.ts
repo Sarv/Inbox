@@ -44,6 +44,7 @@
  */
 import type { SpamAssessment } from '@sarv-in/mailguard';
 
+import { failureCause } from '../utils/error-diagnostic';
 import {
   UNKNOWN,
   reputationAssessment,
@@ -199,7 +200,7 @@ export class ReputationStage {
     try {
       return await this.provider.lookup(query);
     } catch (e) {
-      return unknownResult(this.provider.name, query, `Lookup failed: ${(e as Error)?.message ?? e}`);
+      return unknownResult(this.provider.name, query, `Lookup failed: ${failureCause(e)}`);
     }
   }
 

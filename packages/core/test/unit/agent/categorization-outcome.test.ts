@@ -73,6 +73,14 @@ describe('classifyCategorizationPass', () => {
       .toBe('not-ready');
   });
 
+  // Breaks: mail that arrives while the app is starting or reconnecting is closed as "AI
+  // is off" (or "no provider") and is never sorted, though the user never said so.
+  it('waits while the window has not settled the AI settings, whatever they look like', () => {
+    expect(classifyCategorizationPass(pass({ skipped: true, aiDisabledByUser: true, settingsPending: true }))).toBe('not-ready');
+    expect(classifyCategorizationPass(pass({ skipped: true, providerConfigured: false, settingsPending: true }))).toBe('not-ready');
+    expect(classifyCategorizationPass(pass({ settingsPending: true }))).toBe('success');
+  });
+
   // Omitting the flag is the conservative default: treat the skip as not-ready
   // (a provider is presumed to exist) rather than accidentally finalizing mail.
   it('defaults an unspecified provider state to not-ready, never no-provider', () => {
@@ -170,5 +178,17 @@ describe('decideCategorizationAction', () => {
       expect(decideCategorizationAction(outcome, limit, MAX_PARSE_RETRIES).type)
         .toBe('finalize');
     }
+  });
+});
+
+describe('a provider that is down', () => {
+  // Breaks: an hour of a refused key or a dead connection uses up every email's tries, and
+  // the mail of that hour is never sorted.
+  it('makes a failed call a wait without a strike, and leaves a rejected email its budget', () => {
+    const pass = { parseFailed: false, failed: true, skipped: false, aiDisabledByUser: false, providerConfigured: true };
+    expect(classifyCategorizationPass({ ...pass, providerUnavailable: true })).toBe('not-ready');
+    expect(classifyCategorizationPass(pass)).toBe('call-failure');
+    // The provider answered: what it said about this email is what counts.
+    expect(classifyCategorizationPass({ ...pass, parseFailed: true, providerUnavailable: true })).toBe('parse-failure');
   });
 });

@@ -27,7 +27,8 @@ same set; we neither create nor control those.
 | 4 | `sarvinbox-core.db` | file | **Shared core DB** — OAuth tokens, credential vault, the `account_registry` table, image-allowlist, pipeline state, **and** `agent-config` / `ai-secrets` / `pipeline-ai-config` (migrated from loose JSON). | KEEP |
 | 5 | `sarvinbox-core.db-shm` | file | SQLite shared-memory sidecar for #4. | KEEP |
 | 6 | `sarvinbox-core.db-wal` | file | SQLite write-ahead-log sidecar for #4. | KEEP |
-| 7 | `sarvinbox-core.db.bak` | file | Automatic backup of the core DB. | SAFE (backup) |
+| 7 | `sarvinbox-core.db.bak`, `sarvinbox-core.db.bak.old` | file | Automatic backups of the core DB: the last one, and an earlier one, which is replaced at most once a day and never by a copy without accounts. Written only from a core DB that opened and passed a check, and offered at startup when #4 is damaged or missing. Removing an account deletes the older one. | KEEP (backup) |
+| 7a | `<database>.damaged-<date>` (+ sidecars) | file | A damaged mailbox, contact list or core DB that the user agreed to replace. Never deleted by the app, except a mailbox's when its account is removed. | SAFE once nothing in it is needed |
 | 8 | `db-key.bin` | file | **Database key** (the passphrase each file's ChaCha20-Poly1305 page key is derived from) that decrypts every `sarvinbox-*.db`. | NEVER |
 | 9 | `attachment-cache/` | dir | Downloaded attachment files, cached per email. | SAFE (re-downloads) |
 
@@ -61,7 +62,7 @@ same set; we neither create nor control those.
 | 28 | `Shared Dictionary/` | dir | Network compression-dictionary storage. | SAFE |
 | 29 | `blob_storage/` | dir | Blob-URL / large-request-body storage. | SAFE |
 | 30 | `Preferences` | file | Chromium per-profile prefs. | KEEP |
-| 31 | `Local State` | file | Chromium global (cross-profile) state. | KEEP |
+| 31 | `Local State` | file | Chromium global (cross-profile) state. Electron also keeps the main window's size and place here (`windowStatePersistence`). | KEEP |
 | 32 | `Network Persistent State` | file | QUIC / HTTP-2 per-server config. | SAFE |
 | 33 | `TransportSecurity` | file | HSTS / HPKP state. | SAFE |
 | 34 | `Trust Tokens` (+ `-journal`) | file | Private State (Trust) Tokens API store. | SAFE |

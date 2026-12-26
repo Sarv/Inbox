@@ -3,12 +3,10 @@
 import {
   assessAttachmentSignals,
   authenticationFailed,
-  domainOfAddress,
   isSpamScore,
   mergeAssessments,
   type SpamAssessment,
 } from '@sarv-in/mailguard';
-import libmime from 'libmime';
 import type { ParsedMail } from 'mailparser';
 
 import { classifyFolder, findFolderByType, isOwnMailFolder, type ClassifiableFolder } from '../config/folder-mapping';
@@ -20,18 +18,24 @@ import type { FilterRule } from '../types/filters';
 import { IMAPError, type IMAPMessage, type IIMAPClient } from '../types/imap';
 import type { EmailRecord, FolderRecord, PgpStatus } from '../types/models';
 import type { IEmailStorage } from '../types/storage';
-import { hasCalendarMimePart, sanitizeIcsText } from '../utils/calendar';
+import { fileNamesOfStructure, messagePartName } from '../utils/attachment-parts';
+import { hasCalendarMimePart, MAX_ICS_CHARS, sanitizeIcsText } from '../utils/calendar';
 import { hasCidRefs, resolveCidImages, type CidImagePart } from '../utils/cid-images';
+import { conversationFoldersOf } from '../utils/conversation-membership';
 import { createDeferredFetchError } from '../utils/deferred-fetch-error';
+import { EMPTY_BODY, fileFieldsOf, hasNothingToRead } from '../utils/empty-body';
 import { errorDiagnostic, failureCause } from '../utils/error-diagnostic';
-import { collectFilterActions, computeFilterActionResult } from '../utils/filters';
+import { createLoopYielder, createTurnQueue } from '../utils/event-loop';
+import { collectFilterActions, computeFilterActionResult, filtersActOn, rulesWithoutText } from '../utils/filters';
 import { refreshCountsForFolders } from '../utils/folder-counts';
 import { mapGmailLabels, matchKnownCategory, type GmailFolderRole, type KnownCategory } from '../utils/gmail-labels';
-import { htmlToPlainText } from '../utils/html-text';
-import { emailContentHash, generateId, generateThreadId, synthesizedMessageId } from '../utils/id';
+import { htmlToPlainText, textOfTextPart } from '../utils/html-text';
+import { emailContentHash, generateId, generateThreadId, originalMessageId } from '../utils/id';
+import { isLabelTag } from '../utils/label-folders';
 import { folderLogLabel } from '../utils/log-labels';
 import { logger } from '../utils/logger';
-import { parseMail } from '../utils/parse-mail';
+import { messageIdSearchValue } from '../utils/message-id';
+import { messageFiles, parseMail } from '../utils/parse-mail';
 import {
   isStarredSourceFolder,
 } from '../utils/provider';
@@ -48,7 +52,11 @@ import {
   transcodeDetectedCharset,
 } from './charset-repair';
 import { mapEnvelopeFields } from './envelope-mapper';
-import { autocryptSighting, headerStage, type AutocryptSink } from './header-stage';
+import type { FetchedBody } from './fetch-body-queued';
+import { autocryptSighting, headerStage, reputationSubjectOf, type AutocryptSink } from './header-stage';
+import { isServerRefusal } from './imap-errors';
+import { createMailMatcher, isStoredAs, ownMailId } from './mail-identity';
+import { messagesUnder, uidsOfStoredMail } from './message-lookup';
 import { attachmentSizesFromSource } from './raw-mime-part';
 import type { ReputationLookup } from './reputation-stage';
 import { withFolderSelected } from './with-folder';
@@ -60,6 +68,8 @@ export interface ShapedBody {
   contentType: 'text' | 'html' | 'multipart';
   attachments: { name: string; size: number; contentType: string }[];
   calendarIcs: string | null;
+  /** Read successfully, and there is no text in it — see EmailRecord.bodyEmpty. */
+  bodyEmpty?: boolean;
   /** OpenPGP shape — see EmailRecord.pgpStatus. Absent means neither. */
   pgp?: PgpStatus | null;
 }
@@ -74,6 +84,9 @@ export interface ParsedBody extends ShapedBody {
 }
 
 /** The first line of a text — where inline PGP armor must stand; see parseBody. */
+/** "BEGIN:VCALENDAR" in base64 (15 bytes, so the encoding never depends on what follows). */
+const BASE64_VCALENDAR = 'QkVHSU46VkNBTEVOREFS';
+
 const firstLine = (text: string): string => text.split('\n', 1)[0].trimEnd();
 
 /** The top-level PGP/MIME shape, or null — never a throw: a message that
@@ -140,6 +153,8 @@ const ADDITION_RECONCILE_MAX = 200;
 // stalling the drain. Small sub-batches keep each FETCH well under the timeout (~250ms/
 // header here → ~25s for 100) and let partial progress stick even if a later one fails.
 const ADDITION_FETCH_BATCH = 100;
+/** Senders the blocklists are asked about at the same time (a handful of DNS queries each). */
+const LOOKUPS_AT_ONCE = 12;
 
 /**
  * Is this fetched message really the one we asked for?
@@ -162,13 +177,10 @@ const ADDITION_FETCH_BATCH = 100;
  * "discard and let the retry heal it", never as a hard failure.
  */
 export function isExpectedMessage(
-  message: Pick<IMAPMessage, 'envelope'>,
+  message: IMAPMessage,
   expectedMessageId: string | null | undefined,
 ): boolean {
-  const fetched = message.envelope?.messageId || '';
-  const expected = expectedMessageId || '';
-  if (!fetched || !expected) return true;
-  return fetched === expected;
+  return !message.envelope?.messageId || !expectedMessageId || isStoredAs(message, expectedMessageId);
 }
 
 /**
@@ -224,6 +236,8 @@ export interface ProcessResult {
    * cycle) — see RealtimeManager.handleNewMessages.
    */
   relinkedFromFolders: string[];
+  /** Rows that were in this folder all along and only took their (new) UID. */
+  renumbered?: number;
   /**
    * UIDs the server RETURNED but that hit a TRANSIENT per-message error (e.g. a
    * convert/insert hiccup) and were NOT stored. Callers that track "already tried"
@@ -235,6 +249,7 @@ export interface ProcessResult {
    */
   erroredUids: number[];
 }
+
 
 /**
  * Message Processor
@@ -270,12 +285,28 @@ export interface IngestServerActions {
  */
 export const STALE_SWEEP_MIN_INTERVAL_MS = 15 * 60 * 1000;
 
+/**
+ * How many rows filed in a folder have no server UID, given how many have one.
+ * 0 when the storage cannot say: then nothing waits for a number.
+ */
+export async function rowsWithoutUid(storage: IEmailStorage, folderId: string, withUid: number): Promise<number> {
+  try {
+    const filed = await storage.countEmailsFiledIn?.(folderId);
+    return typeof filed === 'number' ? Math.max(0, filed - withUid) : 0;
+  } catch {
+    return 0;
+  }
+}
+
 export class MessageProcessor {
   private config: MessageProcessorConfig;
   // Supplies UIDs (per folder) that have a pending local flag op not yet sent to
   // the server. syncFlags skips these so a server-wins reconciliation can't
   // revert a just-made local change (e.g. read springing back to unread).
   private pendingUidsProvider?: (folderPath: string) => Promise<Set<number>>;
+  // The same messages by Message-ID, which still names them after the server has
+  // numbered the folder anew (see OperationQueue.getPendingMessageIds).
+  private pendingMessageIdsProvider?: (folderPath?: string) => Promise<Set<string>>;
 
   // Per-folder set of server UIDs the ADDITION reconcile has already fetched this
   // session and found to be non-progressing — a message that lives PRIMARILY in
@@ -289,6 +320,9 @@ export class MessageProcessor {
   // Session-only + size-capped: it's a pure convergence optimisation, safe to lose
   // (a restart just re-verifies), never a source of truth.
   private reconcileTriedUids = new Map<string, Set<number>>();
+  // How many rows filed in the folder had no server UID when the set above was
+  // last used: one more means a row that a UID already tried may now belong to.
+  private reconcileUidless = new Map<string, number>();
 
   // Per-folder ids the stale-membership sweep (Phase 2b) has already verified as
   // PRESENT on the server this session. A legitimately cross-folder message (a
@@ -347,14 +381,40 @@ export class MessageProcessor {
   // accounts, and absent in a host (or test) that never wires one.
   private reputationLookup?: ReputationLookup;
 
+  // Texts are fetched in parallel and often arrive together. Reading and storing several
+  // large ones in one go stops the whole app for a second, so each waits for its own turn.
+  private nextTextTurn = createTurnQueue();
+
   /** Wire the pending-op source (see SyncEngine). */
   setPendingUidsProvider(fn: (folderPath: string) => Promise<Set<number>>): void {
     this.pendingUidsProvider = fn;
   }
 
+  /** Wire the same source by Message-ID (see SyncEngine). */
+  setPendingMessageIdsProvider(fn: (folderPath?: string) => Promise<Set<string>>): void {
+    this.pendingMessageIdsProvider = fn;
+  }
+
   /** Wire the server-side actions ingest mirrors (see SyncEngine). */
   setServerActions(actions: Partial<IngestServerActions>): void {
     this.serverActions = actions;
+  }
+
+  // Told that a folder gained mail no per-message event announces: a hole the
+  // reconcile filled, a message another client moved back here.
+  private onFolderChanged?: (folderPath: string) => void;
+
+  /** Wire who hears that a folder's list has to be read again (see SyncEngine). */
+  setOnFolderChanged(fn: (folderPath: string) => void): void {
+    this.onFolderChanged = fn;
+  }
+
+  /** Recount the folder, then say that its list changed. Without the second half
+   *  the mail was in the database and the open list stayed short of it until the
+   *  user went to another folder and back. */
+  private async announceFolderChange(storage: IEmailStorage, folder: FolderRecord, context: string): Promise<void> {
+    await refreshCountsForFolders(storage, [folder.path], context);
+    this.onFolderChanged?.(folder.path);
   }
 
   /**
@@ -407,7 +467,9 @@ export class MessageProcessor {
     // filter-rule application, and the `email:synced` pipeline emit. Without this,
     // paging in a lakh of old mails would fire a lakh of AI categorisations and
     // wake the body-prefetch backlog for the entire archive.
-    opts?: { quiet?: boolean }
+    // `client` = the connection the messages were read on: asked whether the
+    // mail a row stands for is still under its old number, beside the new one.
+    opts?: { quiet?: boolean; client?: IIMAPClient }
   ): Promise<ProcessResult> {
     const quiet = opts?.quiet === true;
     const result: ProcessResult = {
@@ -433,6 +495,15 @@ export class MessageProcessor {
     // message arrived here but still carries its old folder's tag; that folder
     // needs a reconcile to drop the now-stale membership.
     const relinkedFrom = new Set<string>();
+    // Mail another mail program moved into this folder.
+    let relinked = 0;
+    // Every tag of the mail that spam filing and the user's rules changed below. The folders
+    // among them are recounted at the end: a sync recounts only the folder it reads, so the
+    // folder a rule files into kept its old total for good.
+    const refiledTags = new Set<string>();
+    const noteRefiled = (before: string, after: string): void => {
+      for (const tag of [...parseTags(before), ...parseTags(after)]) refiledTags.add(tag);
+    };
     const isSentFolder = this.isSentFolder(folderPath);
     const isStarredFolder = isStarredSourceFolder(folderPath);
     // The user's own outgoing mail is never spam-scored — see isOwnMailFolder,
@@ -448,15 +519,36 @@ export class MessageProcessor {
     // this folder (relink) apart from a stale sync racing a local move-AWAY (skip)
     // — see the `movedAway` guard below. Same source syncFlags uses to avoid
     // reverting local changes.
-    const pendingUids = (await this.pendingUidsProvider?.(folderPath)) ?? new Set<number>();
+    const pendingUids = new Set(await this.pendingUidsProvider?.(folderPath));
+    // ...and by Message-ID: after a UIDVALIDITY change the server shows the same
+    // message under a new number, and a waiting archive must still hold it back.
+    const pendingMessageIds = new Set(await this.pendingMessageIdsProvider?.(folderPath));
+    // The pages of a first sync are 500 messages, half a second of work in one go: the rest
+    // of the app gets a turn between the sub-batches. The user can move mail of this very
+    // page meanwhile, so those are added. None is taken out: this page was read before
+    // whatever has finished by now, and would undo it.
+    const breathe = createLoopYielder();
+    const letOthersRun = async (): Promise<void> => {
+      if (!await breathe()) return;
+      for (const uid of await this.pendingUidsProvider?.(folderPath) ?? []) pendingUids.add(uid);
+      for (const id of await this.pendingMessageIdsProvider?.(folderPath) ?? []) pendingMessageIds.add(id);
+    };
 
-    // Dedup within this in-flight batch — the storage existence check
-    // below can't see rows that haven't been inserted yet, so two
-    // same-messageId mails in one batch would both pass it.
-    const seenMessageIds = new Set<string>();
+    const asked = quiet || ownMail || !this.reputationLookup
+      ? new Map<IMAPMessage, Promise<SpamAssessment | null>>()
+      : await this.askAboutSenders(messages, storage, pendingMessageIds, this.reputationLookup);
+
+    // Which stored row each message is. It also knows the messages of this
+    // in-flight batch: the storage can't see rows that haven't been inserted
+    // yet, so one mail twice in one batch would come out new both times.
+    const matcher = createMailMatcher(
+      { folderId: folder.id, path: folderPath, sentPath: labelCtx.roleToPath.get('sent') },
+      opts?.client && messagesUnder(opts.client, folder),
+    );
 
     // Process in smaller sub-batches for memory efficiency
     for (let i = 0; i < messages.length; i += this.config.batchSize) {
+      await letOthersRun();
       const batch = messages.slice(i, i + this.config.batchSize);
       const emailRecords: EmailRecord[] = [];
 
@@ -491,19 +583,10 @@ export class MessageProcessor {
           // Remember that it WAS synthesised: the spam signals score a missing
           // Message-ID, and the stand-in must not pass for the real header.
           message.messageIdSynthesized = true;
-          message.envelope.messageId = synthesizedMessageId({
-            fromAddress: message.envelope.from?.[0]?.address,
-            internalDate: message.date,
-            subject: message.envelope.subject,
-            toAddress: message.envelope.to?.map((addr) => addr.address).join(','),
-            size: message.size,
-          });
+          message.envelope.messageId = ownMailId(message);
         }
       }
-      const existingByMessageId = new Map(
-        (await storage.getEmailsByMessageIds(usable.map((m) => m.envelope.messageId)))
-          .map((e) => [e.messageId, e]),
-      );
+      await matcher.read(usable, storage);
 
       // Sender lookups (spammer list, trusted senders) that failed in this
       // sub-batch, logged ONCE after it: a store that is unreadable mid-sync
@@ -514,14 +597,20 @@ export class MessageProcessor {
         try {
           result.maxUid = Math.max(result.maxUid, message.uid);
 
-          if (seenMessageIds.has(message.envelope.messageId)) {
+          // Its row, and the Message-ID it is stored under: another one than the
+          // server's when that belongs to a different mail (see mail-identity).
+          const { id: messageId, row: existing, isRepeat } = matcher.match(message);
+          if (isRepeat) {
             result.skipped++;
             continue;
           }
-          seenMessageIds.add(message.envelope.messageId);
+          const hasPendingOp = pendingUids.has(message.uid) || pendingMessageIds.has(messageId);
 
-          // Check for existing message (from the batched lookup above)
-          const existing = existingByMessageId.get(message.envelope.messageId) || null;
+          // Deleted here, and the server has not been told yet: it is not new mail.
+          if (!existing && pendingMessageIds.has(messageId)) {
+            result.skipped++;
+            continue;
+          }
 
           if (existing) {
             // The row currently lives in a DIFFERENT folder and lost this folder's
@@ -537,15 +626,19 @@ export class MessageProcessor {
             //      Trash→Inbox "disappears everywhere" bug.
             // A pending op on this exact uid is the discriminator.
             const movedAway = existing.folderId !== folder.id && !hasTag(existing.tags || '||', folderPath);
-            const isRestoreRace = movedAway && pendingUids.has(message.uid);
+            const isRestoreRace = movedAway && hasPendingOp;
+            if (existing.folderId === folder.id && existing.uid !== message.uid) {
+              result.renumbered = (result.renumbered ?? 0) + 1;
+            }
             if (!isRestoreRace) {
-              await storage.linkEmailToFolder(existing.id, folder.id, message.uid, pendingUids.has(message.uid) ? undefined : message.flags);
+              await storage.linkEmailToFolder(existing.id, folder.id, message.uid, hasPendingOp ? undefined : message.flags);
               // External move-BACK: the row still carries its previous folder
               // tag(s), which the source expunged on the move. Note those source
               // folders so the caller can reconcile them promptly — a reconcile
               // (not a blind drop) is model-safe: it only removes memberships the
               // server confirms are gone, so a Gmail label that still applies stays.
               if (movedAway) {
+                relinked += 1;
                 for (const tok of parseTags(existing.tags || '')) {
                   if (tok && tok !== folderPath && !(FLAG_TAG_NAMES as readonly string[]).includes(tok)) {
                     relinkedFrom.add(tok);
@@ -554,21 +647,34 @@ export class MessageProcessor {
               }
             }
 
-            if (!pendingUids.has(message.uid) && !isRestoreRace && storage.setServerCategories) {
-              const classified = mapServerClassification({ flags: message.flags, labels: message.labels, categories: message.categories,
+            const gmail = gmailSource || message.labels !== undefined || message.gmailCategoriesKnown !== undefined;
+            // This mail is filed in another folder and the message read here is a copy of it,
+            // such as the one in a label folder. A copy has flags of its own (Gmail's belong to
+            // the mail): it never gets a mark that is set later, and keeps one that is taken
+            // off. So the message the mail is filed under decides, as it does in syncFlags,
+            // and a copy says only which category folder it is in.
+            const isCopy = !gmail && existing.folderId !== folder.id;
+
+            if (!hasPendingOp && !isRestoreRace && storage.setServerCategories) {
+              const classified = mapServerClassification({ flags: isCopy ? [] : message.flags, labels: message.labels, categories: message.categories,
                 folderPath, knownCategories: labelCtx.knownCategories });
-              const categories = this.mergeProviderCategories(labelCtx, existing.tags || '||', existing.serverCategories ?? [], classified.categories, message.labels !== undefined || message.gmailCategoriesKnown !== undefined, message.gmailCategoriesKnown);
+              const categories = isCopy
+                ? [...new Set([...existing.serverCategories ?? [], ...classified.categories])]
+                : this.mergeProviderCategories(labelCtx, existing.tags || '||', existing.serverCategories ?? [], classified.categories, message.labels !== undefined || message.gmailCategoriesKnown !== undefined, message.gmailCategoriesKnown);
               if (message.gmailCategoriesKnown !== undefined && existing.gmailCategoriesPending !== !message.gmailCategoriesKnown) {
                 await storage.updateEmail(existing.id, { gmailCategoriesPending: !message.gmailCategoriesKnown });
               }
-              const gmail = gmailSource || message.labels !== undefined || message.gmailCategoriesKnown !== undefined;
               await storage.setServerCategories(existing.id, [...categories, ...(!gmail && classified.important ? ['important'] : [])], gmail ? classified.important : null);
             }
 
             // Update starred if in special folder
-            if (isStarredFolder || message.flags.includes('\\Flagged')) {
-              if (!hasTag(existing.tags || '||', 'starred')) {
-                await storage.updateEmail(existing.id, { tags: addTag(existing.tags || '||', 'starred') });
+            if (isStarredFolder || (!isCopy && message.flags.includes('\\Flagged'))) {
+              // Read again: `existing` is from before this message was linked to
+              // its folder and given its categories, and the user may have moved
+              // it meanwhile. Writing those old tags back would undo all three.
+              const current = (await storage.getEmail(existing.id))?.tags ?? existing.tags ?? '||';
+              if (!hasTag(current, 'starred')) {
+                await storage.updateEmail(existing.id, { tags: addTag(current, 'starred') });
                 result.updated++;
               } else {
                 result.skipped++;
@@ -619,6 +725,7 @@ export class MessageProcessor {
 
           // Convert to EmailRecord
           const email = await this.convertMessage(message, folder.id, folderPath, labelCtx, {
+            messageId,
             knownSpammer,
             trustedSender,
             ownMail,
@@ -627,7 +734,7 @@ export class MessageProcessor {
             // Withheld in quiet/backfill mode with the rest of the reactive
             // work: a sweep of old mail must not become thousands of DNS
             // queries sent to an operator on the user's behalf.
-            reputation: quiet ? undefined : this.reputationLookup,
+            reputation: quiet ? undefined : (subject) => asked.get(message) ?? this.reputationLookup?.(subject) ?? Promise.resolve(null),
           });
 
           // Apply folder-specific settings
@@ -640,7 +747,7 @@ export class MessageProcessor {
 
           emailRecords.push(email);
         } catch (error) {
-          logger.error(`Error processing message UID ${message.uid}:`, error);
+          logger.error(`Error processing message UID ${message.uid}:`, errorDiagnostic(error));
           result.errors++;
           // Transient per-message failure — record so callers don't mark it
           // "tried" and suppress a message that was never actually stored.
@@ -656,7 +763,16 @@ export class MessageProcessor {
 
       // Insert batch
       if (emailRecords.length > 0) {
-        await storage.insertEmailBatch(emailRecords);
+        const moved = new Set(await storage.insertEmailBatch(emailRecords));
+        // Its row went when the old folder said "gone", and is back with all that
+        // was on it. It did not arrive: no spam or filter rule files it (whoever
+        // moved it did), nobody is told of new mail, and the AI does not start over.
+        const movedHere = emailRecords.filter((email) => moved.has(email.id));
+        const arrived = emailRecords.filter((email) => !moved.has(email.id));
+        relinked += movedHere.length;
+        for (const email of movedHere) {
+          await storage.setServerCategories?.(email.id, email.serverCategories ?? [], email.gmailImportant ?? null);
+        }
 
         // No per-email linkEmailToFolder here: insertEmailBatch already
         // inserted rows whose tags carry the folder path (added in
@@ -679,28 +795,32 @@ export class MessageProcessor {
         // about which folder is spam or how a move rewrites the tags. The row
         // keeps its `spam` tag either way: with no spam folder at all it still
         // stays out of the AI pipeline and says why on the shield. Skipped in
-        // quiet/backfill mode with the rest of the reactive work.
+        // quiet/backfill mode with the rest of the reactive work, and for mail
+        // the user deleted or wrote (filtersActOn): it lay in Trash, and a
+        // report of its sender must not take it out again.
         // Ids the spam filter re-filed: a user rule may still flag or label
         // them, but must not move them a second time — spam wins.
         const spamFiled = new Set<string>();
         if (!quiet) {
           let filed = 0;
-          for (const email of emailRecords) {
+          for (const email of arrived) {
             // The user's word outranks the score: a trusted sender's
             // authenticated mail arrives with the `ham` verdict and stays put.
             if (!isSpamScore(email.spamScore) || email.spamUserVerdict === 'ham') continue;
             try {
               const folders = await getAllFolders();
-              const moved = computeFilterActionResult(email, [{ type: 'moveToSpam' }], folders);
-              if (!moved.changed) continue;
-              await storage.updateEmail(email.id, { folderId: moved.folderId, tags: moved.tags });
+              if (!filtersActOn(email, folder, conversationFoldersOf(folders))) continue;
+              const filing = computeFilterActionResult(email, [{ type: 'moveToSpam' }], folders);
+              if (!filing.changed) continue;
+              await storage.updateEmail(email.id, { folderId: filing.folderId, tags: filing.tags });
+              noteRefiled(email.tags || '', filing.tags);
               // Mirror the move on the server — see queueServerAction. The uid
               // still names the message in the folder the server has it in.
               this.queueServerAction('moveToSpam', email.uid, [folder.path, email.uid, email.id]);
               // Keep the in-memory record current: the filter rules and the
               // email:synced event below read it, and must see the re-file.
-              email.folderId = moved.folderId;
-              email.tags = moved.tags;
+              email.folderId = filing.folderId;
+              email.tags = filing.tags;
               spamFiled.add(email.id);
               filed += 1;
             } catch (err) {
@@ -721,19 +841,23 @@ export class MessageProcessor {
         let filterRules: FilterRule[] | null = null;
 
         try {
-          filterRules = quiet ? [] : await storage.getEnabledFilterRules();
+          // Without the rules that need the text: it is not here yet.
+          filterRules = quiet ? [] : rulesWithoutText(await storage.getEnabledFilterRules());
         } catch (err) {
-          logger.error('[Filters] Failed to load filter rules:', err);
+          logger.error('[Filters] Failed to load filter rules:', errorDiagnostic(err));
           filterRules = [];
         }
         if (filterRules.length > 0) {
           const folders = await getAllFolders();
+          const members = conversationFoldersOf(folders);
           // One summary per batch, as the spam re-file above: a line per
           // message would name every matched sender on a first sync.
           let filteredMessages = 0;
           let appliedActions = 0;
-          for (const email of emailRecords) {
+          for (const email of arrived) {
             try {
+              // Filters are for received mail: not Sent, Drafts, Trash or Spam.
+              if (!filtersActOn(email, folder, members)) continue;
               const actions = collectFilterActions(email, filterRules);
               if (actions.length === 0) continue;
               // A message the spam filter already filed keeps its flag and
@@ -741,7 +865,10 @@ export class MessageProcessor {
               const applicable = (spamFiled.has(email.id) || providerSpamFolder || providerSpamUids.has(email.uid) || (email.spamUserVerdict !== 'ham' && hasTag(email.tags || '||', 'spam'))) ? actions.filter((a) => !MOVE_ACTIONS.has(a.type)) : actions;
               const before = { folderId: email.folderId, tags: email.tags || '' };
               const { tags, folderId, changed } = computeFilterActionResult(email, applicable, folders);
-              if (changed) await storage.updateEmail(email.id, { tags, folderId });
+              if (changed) {
+                await storage.updateEmail(email.id, { tags, folderId });
+                noteRefiled(before.tags, tags);
+              }
 
               // Server side. Flags first, while the uid still names the message
               // in this folder; then the move — mirrored from the RESULT of the
@@ -766,14 +893,14 @@ export class MessageProcessor {
               appliedActions += applicable.length;
             } catch (err) {
               // Non-fatal — a bad rule must not break sync.
-              logger.error(`[Filters] Failed to apply rules for ${email.id}:`, err);
+              logger.error(`[Filters] Failed to apply rules for ${email.id}:`, errorDiagnostic(err));
             }
           }
           if (filteredMessages > 0) logger.info(`[Filters] Applied ${appliedActions} action(s) to ${filteredMessages} message(s)`);
         }
 
         result.inserted += emailRecords.length;
-        for (const email of emailRecords) {
+        for (const email of arrived) {
           result.insertedIds.push(email.id);
         }
 
@@ -792,8 +919,16 @@ export class MessageProcessor {
         // trigger categorisation or wake the body-prefetch backlog.
         if (!quiet) {
           const eventBus = getEventBus();
-          for (const email of emailRecords) {
+          for (const email of arrived) {
             eventBus.emit(createEvent.emailSynced(email, folder.path, true));
+          }
+        } else {
+          // Only extensions hear of the user's own sent mail that comes in this
+          // way. On Gmail it comes in through All Mail, with the Sent label.
+          const sentPath = labelCtx.roleToPath.get('sent');
+          for (const email of arrived) {
+            const sentIn = classifyFolder(folder) === 'sent' ? folder.path : sentPath && hasTag(email.tags, sentPath) ? sentPath : null;
+            if (sentIn) getEventBus().emit(createEvent.emailSentCopy(email, sentIn));
           }
         }
       }
@@ -808,7 +943,48 @@ export class MessageProcessor {
     }
 
     result.relinkedFromFolders = [...relinkedFrom];
+    if (refiledTags.size > 0) await refreshCountsForFolders(storage, refiledTags, 'filing new mail by a rule or as spam');
+    // Mail another client moved into this folder is no arrival (no `new-email`),
+    // but the open list has to show it. A quiet caller announces its own work.
+    if (relinked > 0 && !quiet) await this.announceFolderChange(storage, folder, `move into ${folderLogLabel(folder.path)}`);
     return result;
+  }
+
+  /**
+   * Ask the blocklists about the senders of all the NEW mail of a batch at once,
+   * {@link LOOKUPS_AT_ONCE} at a time, instead of about each when its turn comes:
+   * a lookup takes up to a few seconds, and on a first sync of a large mailbox
+   * the newest mail used to come in ten at a time. Each answer is still awaited
+   * before its message is stored, so a listed sender is never seen in the Inbox;
+   * the lookup has its own time limit. Mail that is known, or deleted here a
+   * moment ago, is not asked about.
+   */
+  private async askAboutSenders(
+    messages: IMAPMessage[],
+    storage: IEmailStorage,
+    pendingMessageIds: ReadonlySet<string>,
+    lookup: ReputationLookup,
+  ): Promise<Map<IMAPMessage, Promise<SpamAssessment | null>>> {
+    const asked = new Map<IMAPMessage, Promise<SpamAssessment | null>>();
+    const named = messages.filter((message) => message.envelope?.messageId);
+    if (named.length < 2 || typeof storage.getRowIdentities !== 'function') return asked;
+    let known: Set<string>;
+    try {
+      const rows = await storage.getRowIdentities({ messageIds: named.map((message) => message.envelope.messageId) });
+      known = new Set(rows.map((row) => row.messageId));
+    } catch {
+      return asked; // each is then asked about in its turn
+    }
+    const lanes: Promise<unknown>[] = Array.from({ length: LOOKUPS_AT_ONCE }, () => Promise.resolve());
+    for (const message of named) {
+      const { messageId } = message.envelope;
+      if (known.has(messageId) || pendingMessageIds.has(messageId)) continue;
+      const lane = asked.size % LOOKUPS_AT_ONCE;
+      const answer = lanes[lane].then(() => lookup(reputationSubjectOf(message))).catch(() => null);
+      lanes[lane] = answer;
+      asked.set(message, answer);
+    }
+    return asked;
   }
 
   /**
@@ -840,7 +1016,7 @@ export class MessageProcessor {
         if (folder) roleToPath.set(role, folder.path);
       }
     } catch (e) {
-      logger.warn(`[GmailLabels] could not resolve folder roles: ${(e as Error).message}`);
+      logger.warn(`[GmailLabels] could not resolve folder roles: ${failureCause(e)}`);
     }
     try {
       const defs = await (storage as { getCategoryDefinitions?: () => Promise<KnownCategory[]> })
@@ -952,7 +1128,7 @@ export class MessageProcessor {
       // The rows now belong to folders they weren't counted in. The sidebar
       // badge reads the STORED count, so without this the repair files mail
       // into INBOX/labels that the badge never admits exists.
-      await refreshCountsForFolders(storage, touchedTags, `Gmail label repair of ${folder.path}`);
+      await refreshCountsForFolders(storage, touchedTags, `Gmail label repair of ${folderLogLabel(folder.path)}`);
     }
     if (storage.setServerCategories && classificationUpdates.length > 0) {
       const stillPending = (await this.pendingUidsProvider?.(folder.path)) ?? new Set<number>();
@@ -976,6 +1152,8 @@ export class MessageProcessor {
     folderPath?: string,
     labelCtx?: GmailLabelContext,
     opts?: {
+      /** What the row is stored under, where that is not the server's Message-ID. */
+      messageId?: string;
       /** The user has reported this sender (a `spammers` row). */
       knownSpammer?: boolean;
       /**
@@ -996,7 +1174,7 @@ export class MessageProcessor {
       reputation?: ReputationLookup;
     },
   ): Promise<EmailRecord> {
-    const messageId = message.envelope.messageId;
+    const messageId = opts?.messageId ?? message.envelope.messageId;
 
     // Address + subject display fields (decoded) — shared with the repair path.
     const envelopeFields = mapEnvelopeFields(message.envelope);
@@ -1090,25 +1268,10 @@ export class MessageProcessor {
     // all from the headers this fetch already carried. Derived by the shared
     // `headerStage` so the backfill that sweeps older mail cannot compute a
     // different answer for the same message.
-    const { auth, spam, originIp, unsubscribe } = headerStage(message, {
+    const { auth, spam, originIp, unsubscribe, automaticReply } = headerStage(message, {
       knownSpammer: opts?.knownSpammer === true,
       ownMail: opts?.ownMail === true,
     });
-
-    // The sender's key, offered in their Autocrypt header. Own mail carries
-    // the user's own key, which the keyring already holds.
-    if (this.autocryptSink && opts?.ownMail !== true) {
-      const sighting = autocryptSighting(message);
-      if (sighting) {
-        try {
-          this.autocryptSink(sighting);
-        } catch (error) {
-          // The kind of failure only: a keyring error's message can quote the
-          // key or the sender's address it was handed (CASA 4.1.4).
-          logger.warn('Autocrypt sink failed', errorDiagnostic(error));
-        }
-      }
-    }
 
     // What the blocklists say about the sender, added to the header stage's
     // own signals. This is the only part of the score that costs a network
@@ -1124,22 +1287,7 @@ export class MessageProcessor {
     // message land in the inbox and then leave it. Own mail is never scored,
     // so it is never looked up — the user's own outgoing server has no
     // business being reported to a blocklist operator.
-    const reputation =
-      spam && opts?.reputation
-        ? await opts.reputation({
-            ip: originIp,
-            // The REGISTRABLE domains, which is what a domain blocklist lists:
-            // `mail.sarv.com` is not an entry, `sarv.com` is. Reply-To too — a
-            // clean From with a notorious Reply-To is where the answers go.
-            domains: [
-              ...new Set(
-                [envelopeFields.fromAddress, envelopeFields.replyTo]
-                  .map((address) => domainOfAddress(address))
-                  .filter((domain): domain is string => !!domain),
-              ),
-            ],
-          })
-        : null;
+    const reputation = spam && opts?.reputation ? await opts.reputation(reputationSubjectOf(message)) : null;
     // The body stage — what the message SAYS and what it carries — but only
     // when this fetch actually brought a body. Most do not: bodies load
     // lazily here, so for the majority of mail this runs later, in
@@ -1183,7 +1331,30 @@ export class MessageProcessor {
     const providerSpam = opts?.providerSpamFolder || classifyFolder({ path: folderPath || '' }) === 'spam' ||
       mapGmailLabels(message.labels ?? []).roles.includes('spam') ||
       message.flags.some((flag) => /^(?:\\|\$)?(?:junk|spam)$/i.test(flag));
-    if (providerSpam || (scored?.isSpam && !trusted)) tagList.push('spam');
+    const judgedSpam = providerSpam || (scored?.isSpam === true && !trusted);
+    if (judgedSpam) tagList.push('spam');
+
+    // The sender's key, offered in their Autocrypt header. Own mail carries
+    // the user's own key, which the keyring already holds.
+    //
+    // Only from mail that may speak for its From address: a message that FAILED
+    // sender authentication, or that lies in Spam (or was just judged spam), is
+    // the one a forger sends to have the app encrypt the next reply to the
+    // forger's key. Mail with no verdict still counts: many servers write none,
+    // and refusing it would mean never learning a key there. The sighting says
+    // whether anybody vouched for the mail, and the keyring weighs it so.
+    if (this.autocryptSink && opts?.ownMail !== true && !judgedSpam && !authenticationFailed(auth)) {
+      const sighting = autocryptSighting(message, auth);
+      if (sighting) {
+        try {
+          this.autocryptSink(sighting);
+        } catch (error) {
+          // The kind of failure only: a keyring error's message can quote the
+          // key or the sender's address it was handed (CASA 4.1.4).
+          logger.warn('Autocrypt sink failed', errorDiagnostic(error));
+        }
+      }
+    }
     const tags = buildTags([...new Set(tagList)]);
 
     return {
@@ -1261,6 +1432,10 @@ export class MessageProcessor {
 
       // OpenPGP shape, when this fetch carried the body (see parseBody).
       pgpStatus: parsedBody?.pgp ?? null,
+      bodyEmpty: parsedBody?.bodyEmpty === true,
+
+      // Sent by a program: a vacation notice, a bounce, a notification.
+      autoReply: automaticReply,
 
       // AI
       hasEmbedding: false,
@@ -1290,7 +1465,7 @@ export class MessageProcessor {
       const pgpMime = pgpMimeShape(bytes);
       if (pgpMime === 'encrypted') return encryptedPlaceholder();
       const parsed = await parseMail(bytes);
-      const repaired = await this.repairMisdeclaredCharset(bytes, this.shapeParsedBody(parsed, body));
+      const repaired = await this.repairMisdeclaredCharset(bytes, this.shapeParsedBody(parsed));
       // Inline ("traditional") PGP lives inside an ordinary text part, and IS
       // that part: the armor opens the body. One merely quoted further down
       // (a mail about PGP, a forwarded key) leaves the message ordinary.
@@ -1306,7 +1481,7 @@ export class MessageProcessor {
       // TEXT decodes, never an attachment's bytes.
       return { ...shaped, attachmentSpam: this.attachmentStage(parsed) };
     } catch (error) {
-      logger.warn('Failed to parse email body:', error);
+      logger.warn('Failed to parse email body:', errorDiagnostic(error));
     }
 
     // A body that would not parse is not scored either: no parts, no verdict.
@@ -1326,7 +1501,7 @@ export class MessageProcessor {
    */
   private attachmentStage(parsed: ParsedMail): SpamAssessment {
     return assessAttachmentSignals(
-      this.realAttachments(parsed.attachments || []).map(({ part, name, contentType }) => ({
+      this.realAttachments(parsed).map(({ part, name, contentType }) => ({
         filename: name,
         mimeType: contentType,
         content: part.content,
@@ -1345,27 +1520,21 @@ export class MessageProcessor {
    * a part nobody looked at.
    */
   private realAttachments(
-    rawAttachments: ParsedMail['attachments'],
+    parsed: ParsedMail,
   ): Array<{ part: ParsedMail['attachments'][number]; name: string; contentType: string }> {
-    return (rawAttachments || [])
-      // cid: images and `related` parts are the message's own presentation,
-      // not files sent to the reader.
-      .filter((a) => a.contentDisposition !== 'inline' && !a.related)
+    // Pictures the page itself draws are the message's own presentation, not
+    // files sent to the reader. Everything else is (a PDF Apple Mail placed in
+    // the text, a photo nothing in the HTML refers to).
+    return messageFiles(parsed)
       // A PGP/MIME signature (signature.asc) is the message's own envelope,
       // shown as the reader's badge, not a file sent to the reader.
-      .filter((a) => (a.contentType || '').toLowerCase() !== 'application/pgp-signature')
-      .map((part) => ({
-        part,
-        name: this.resolveAttachmentName(part),
-        contentType: part.contentType || 'application/octet-stream',
-      }))
+      .filter(({ contentType }) => contentType.toLowerCase() !== 'application/pgp-signature')
       // Drop the invite's inline text/calendar event body. Google Calendar
       // ships it as an unnamed attachment part alongside the real invite.ics;
-      // mailparser surfaces it (no filename → "attachment") but it isn't a
-      // downloadable file — it's the event, rendered as the card. Gmail lists
-      // only invite.ics. Gated on the generic name so a NAMED calendar file
-      // (invite.ics) is always kept.
-      .filter((att) => !(att.name === 'attachment' && /calendar|ics/i.test(att.contentType)));
+      // mailparser surfaces it but it isn't a downloadable file — it's the
+      // event, rendered as the card. Gmail lists only invite.ics. Gated on the
+      // missing name so a NAMED calendar file (invite.ics) is always kept.
+      .filter(({ part, contentType }) => messagePartName(part) !== '' || !/calendar|\bics\b/i.test(contentType));
   }
 
   /**
@@ -1373,7 +1542,7 @@ export class MessageProcessor {
    * of {@link parseBody} so the charset-repair path can shape a SECOND parse of
    * the same message and compare the two.
    */
-  private shapeParsedBody(parsed: ParsedMail, body: string): ShapedBody {
+  private shapeParsedBody(parsed: ParsedMail): ShapedBody {
     const rawAttachments = parsed.attachments || [];
 
     // Capture a calendar invite (text/calendar part or .ics attachment) so the
@@ -1383,13 +1552,13 @@ export class MessageProcessor {
     // checks it; malformed/oversized ICS is dropped (returns null).
     const calendarIcs = this.extractCalendarIcs(rawAttachments);
 
-    const attachments = this.realAttachments(rawAttachments).map(({ part, name, contentType }) => ({
+    const attachments = this.realAttachments(parsed).map(({ part, name, contentType }) => ({
       name,
       size: typeof part.size === 'number' ? part.size : 0,
       contentType,
     }));
 
-    if (parsed.html) {
+    if (parsed.html && parsed.html.trim()) {
       // Put back any `cid:` image mailparser declined to rewrite (see
       // cid-images.ts) BEFORE the HTML is stored, so the repaired body flows
       // through inline-image relocation and the renderer like any other.
@@ -1399,17 +1568,25 @@ export class MessageProcessor {
       // 205 of 26,185 real rows. cleanBody is what the list snippet, the
       // filters and every AI prompt read, so those mails looked bodyless even
       // though the HTML was fully downloaded. Derive the text from the HTML.
+      // The same for a text part with nothing in it (a space, a line break),
+      // which many senders put beside their page.
+      const ownText = textOfTextPart(parsed.text);
+      const cleanBody = hasNothingToRead(ownText) ? htmlToPlainText(html) : ownText;
       return {
         rawBody: html,
-        cleanBody: parsed.text || htmlToPlainText(html),
+        cleanBody,
         contentType: 'html',
         attachments,
         calendarIcs,
+        ...(hasNothingToRead(cleanBody, html) ? { bodyEmpty: true } : {}),
       };
-    } else if (parsed.text) {
-      return { rawBody: parsed.text, cleanBody: parsed.text, contentType: 'text', attachments, calendarIcs };
+    } else if (parsed.text && !hasNothingToRead(parsed.text)) {
+      return { rawBody: parsed.text, cleanBody: textOfTextPart(parsed.text), contentType: 'text', attachments, calendarIcs };
     }
-    return { rawBody: body, cleanBody: body, contentType: 'text', attachments, calendarIcs };
+    // Read, and there is no text in it: a mail that is only a PDF, a photo or an
+    // invitation. This used to return the message's SOURCE, so the reader showed
+    // headers and base64, and the list previewed them.
+    return { rawBody: EMPTY_BODY, cleanBody: '', contentType: 'text', attachments, calendarIcs, bodyEmpty: true };
   }
 
   /**
@@ -1465,7 +1642,7 @@ export class MessageProcessor {
     const before = countReplacementChars(primary.rawBody) + countReplacementChars(primary.cleanBody);
     try {
       const reparsed = await parseMail(transcoded.bytes);
-      const candidate = this.shapeParsedBody(reparsed, '');
+      const candidate = this.shapeParsedBody(reparsed);
       const after = countReplacementChars(candidate.rawBody) + countReplacementChars(candidate.cleanBody);
       if (after >= before) return primary;
       // Fewer replacement characters is necessary but NOT sufficient: the
@@ -1489,7 +1666,7 @@ export class MessageProcessor {
     } catch (error) {
       // The repair is strictly optional — a re-parse that throws just means the
       // original stands. Never let it take down a body that did parse.
-      logger.warn('Charset re-parse failed; keeping the original body:', error);
+      logger.warn('Charset re-parse failed; keeping the original body:', errorDiagnostic(error));
       return primary;
     }
   }
@@ -1499,17 +1676,25 @@ export class MessageProcessor {
    * one carries a calendar invite (a `text/calendar` part or a `.ics` file).
    * Returns null when there is none or when the content fails the shared safety
    * guard (size cap + `BEGIN:VCALENDAR` sanity check). Never throws.
+   *
+   * Google sends the same invite twice (inline and as invite.ics), and either
+   * copy can arrive damaged: a mail server that re-encodes parts has delivered
+   * the inline copy as base64 still labelled `7bit`, with the second one cut off
+   * at the end of the message. So every copy is tried, and a complete one wins.
    */
   private extractCalendarIcs(
     attachments: Array<{ content?: unknown; contentType?: string; filename?: string }>
   ): string | null {
-    const part = attachments.find((a) => {
+    const invites = attachments.filter((a) => {
       const ct = (a.contentType || '').toLowerCase();
       const fn = (a.filename || '').toLowerCase();
       return ct.includes('text/calendar') || ct.includes('application/ics') || fn.endsWith('.ics');
-    });
-    const content = part?.content;
-    if (content == null) return null;
+    }).map((part) => this.icsText(part.content)).filter((ics): ics is string => ics !== null);
+    return invites.find((ics) => /END:VCALENDAR$/i.test(ics)) ?? invites[0] ?? null;
+  }
+
+  /** One calendar part's text, through the shared safety guard. */
+  private icsText(content: unknown): string | null {
     let text: string;
     if (typeof content === 'string') {
       text = content;
@@ -1522,41 +1707,12 @@ export class MessageProcessor {
     } else {
       return null;
     }
-    return sanitizeIcsText(text);
-  }
-
-  /**
-   * Resolve an attachment's display filename. mailparser's decoded `filename`
-   * is the primary source, but it occasionally comes back empty even when the
-   * part's Content-Disposition/Content-Type params DO carry a name (unusual
-   * encodings, some Google Calendar PDFs) — recover it from the part headers
-   * (same fields the BODYSTRUCTURE walk reads), decoding RFC2047 encoded-words.
-   * Only falls back to the generic "attachment" when no name exists anywhere.
-   */
-  private resolveAttachmentName(a: {
-    filename?: string;
-    headers?: Map<string, unknown>;
-  }): string {
-    const direct = (a.filename || '').trim();
-    if (direct) return direct;
-
-    const headerParam = (name: string, key: string): string | undefined => {
-      const h = a.headers?.get(name) as { params?: Record<string, string> } | undefined;
-      const v = h?.params?.[key];
-      return typeof v === 'string' && v.trim() ? v.trim() : undefined;
-    };
-    const raw =
-      headerParam('content-disposition', 'filename') ||
-      headerParam('content-type', 'name') ||
-      headerParam('content-type', 'filename');
-    if (raw) {
-      try {
-        return libmime.decodeWords(raw).trim() || raw;
-      } catch {
-        return raw;
-      }
+    // Still base64 because the part's Content-Transfer-Encoding is wrong: the
+    // prefix is exactly how "BEGIN:VCALENDAR" encodes. Size-checked first.
+    if (text.length <= 2 * MAX_ICS_CHARS && text.trimStart().startsWith(BASE64_VCALENDAR)) {
+      text = Buffer.from(text, 'base64').toString('utf8');
     }
-    return 'attachment';
+    return sanitizeIcsText(text);
   }
 
   /**
@@ -1568,7 +1724,7 @@ export class MessageProcessor {
     uid: number,
     storage: IEmailStorage,
     emailId: string
-  ): Promise<{ rawBody: string; cleanBody: string; contentType: string; source: string } | null> {
+  ): Promise<FetchedBody | null> {
     // Errors propagate to the caller (sync-engine body-fetch queue), which logs
     // each failure once with retry context. Deliberately no try/catch here —
     // catching just to rethrow double-printed every transient failure.
@@ -1586,7 +1742,8 @@ export class MessageProcessor {
         fetchBody: true,
         fetchBodyStructure: true,
       }));
-      return found[0];
+      // Never just the first: an answer can carry another message as well.
+      return found.find((m) => m.uid === targetUid);
     };
 
     // Resolve the message by its stored UID. A row can carry NO uid at all —
@@ -1608,45 +1765,54 @@ export class MessageProcessor {
           ? `Body fetch identity mismatch for ${emailId} (UID ${uid} in ${folderLogLabel(folderPath)}): expected ${target.messageId}, server returned ${message?.envelope?.messageId}`
           : `Body fetch: no message at UID ${uid || '(none)'} for ${emailId} in ${folderLogLabel(folderPath)} — resolving by message-id`,
       );
-      // HEADER search is matched without angle brackets because servers
-      // substring-match the raw header value; a bracketed query misses on some.
-      const bare = target.messageId.replace(/^<|>$/g, '');
-      let correctedUid: number | undefined;
-      let hitCount = 0;
+      const onServer = messageIdSearchValue(originalMessageId(target.messageId));
+      let found: Awaited<ReturnType<typeof uidsOfStoredMail>>;
       try {
-        const hits = await withFolderSelected(client, folderPath, () =>
-          client.search({ header: [{ name: 'message-id', value: bare }] }));
-        hitCount = hits.length;
-        correctedUid = hits.find((u) => u !== uid);
+        found = await withFolderSelected(client, folderPath, async () => {
+          const hits = onServer ? await client.search({ header: [{ name: 'message-id', value: onServer }] }) : [];
+          return hits.length > 0 ? uidsOfStoredMail(client, storage, folderPath, target, hits) : { uids: [], unread: 0 };
+        });
       } catch (err) {
         // The SEARCH itself failed (timeout, dropped socket, server busy). That
         // is evidence about the CONNECTION, not about the message — returning
         // null here made the prefetcher read "server has no such message" and
         // retire perfectly live mail. Defer instead; the next tick asks again.
         logger.warn(`HEADER Message-ID search failed in ${folderLogLabel(folderPath)}: ${failureCause(err)}`);
-        throw createDeferredFetchError(`message-id search failed in "${folderPath}"`);
+        throw createDeferredFetchError(`message-id search failed in "${folderLogLabel(folderPath)}"`);
       }
+      // Another mail with its Message-ID that cannot be told from it: the text of
+      // that one must never stand on this row, so no verdict.
+      if (found.uids.length > 1) throw createDeferredFetchError(`${found.uids.length} messages in "${folderLogLabel(folderPath)}" can be this one`);
+      const [correctedUid] = found.uids;
       if (correctedUid === undefined) {
         // Zero hits IS a verdict: the server was asked for this message-id and
-        // has none. But hits we couldn't use (only the stale UID came back) mean
-        // the server says the message is there while the FETCH disagreed — a
+        // has none, or none but another mail's. But a hit that then fetched as
+        // something else (or as nothing) means the mailbox moved under us — a
         // contradiction, so ask again later rather than retiring the row.
-        if (hitCount > 0) {
-          throw createDeferredFetchError(`UID ${uid} disagrees with the message-id search in "${folderPath}"`);
+        if (found.unread > 0) {
+          logger.warn(`${found.unread} message(s) found for ${emailId} do not match — will retry`);
+          throw createDeferredFetchError(`the message-id search disagrees with what "${folderLogLabel(folderPath)}" holds`);
         }
         logger.trace(`Could not re-resolve ${emailId} by message-id in ${folderLogLabel(folderPath)} — leaving body empty`);
         return null;
       }
+      // The same UID again: the mail is there while the first FETCH found nothing. A
+      // pooled session is told of mail that came since its last command only by the
+      // next one, so the fetch was ahead of it. It knows the message now. Put off
+      // instead, new mail had no preview line, and no AI sorting, until the
+      // background download came by.
       const corrected = await fetchOne(correctedUid);
       if (!corrected || !isExpectedMessage(corrected, target.messageId)) {
         // The search pointed at a UID that then fetched as something else (or as
         // nothing): the mailbox moved under us mid-operation. Deferred, not a
         // verdict — a re-resolve on the next tick usually lands.
         logger.warn(`Re-resolved UID ${correctedUid} for ${emailId} still does not match — will retry`);
-        throw createDeferredFetchError(`re-resolved UID ${correctedUid} did not match in "${folderPath}"`);
+        throw createDeferredFetchError(`re-resolved UID ${correctedUid} did not match in "${folderLogLabel(folderPath)}"`);
       }
-      logger.info(`Repaired ${uid ? 'stale' : 'missing'} UID for ${emailId} in ${folderLogLabel(folderPath)}: ${uid || '(none)'} -> ${correctedUid}`);
-      await storage.updateEmail(emailId, { uid: correctedUid });
+      if (correctedUid !== uid) {
+        logger.info(`Repaired ${uid ? 'stale' : 'missing'} UID for ${emailId} in ${folderLogLabel(folderPath)}: ${uid || '(none)'} -> ${correctedUid}`);
+        await storage.updateEmail(emailId, { uid: correctedUid });
+      }
       message = corrected;
     }
 
@@ -1666,6 +1832,7 @@ export class MessageProcessor {
       return null;
     }
 
+    await this.nextTextTurn();
     const parsed = await this.parseBody(message.body);
 
     // Update storage. Attachment name+size are authoritative here (parsed from
@@ -1677,6 +1844,7 @@ export class MessageProcessor {
       cleanBody: parsed.cleanBody,
       contentType: parsed.contentType,
       pgpStatus: parsed.pgp ?? null,
+      bodyEmpty: parsed.bodyEmpty === true,
     };
     // Reconcile attachment metadata from the source (authoritative, matches the
     // download path). When the source has none, correct the flag/count — a
@@ -1710,6 +1878,9 @@ export class MessageProcessor {
       update.calendarIcs = parsed.calendarIcs;
     }
 
+    // Before the row is read again below, never between that read and the write.
+    await this.nextTextTurn();
+    let spamByBody = false;
     // The body stage, finally. This row was scored at sync from its headers
     // alone, because that is all a sync carries — bodies download lazily, so
     // for most mail THIS is the first moment the content and attachment rules
@@ -1746,64 +1917,39 @@ export class MessageProcessor {
         // folder is already in, and the shield says why.
         // Never on a message the user cleared ("Not spam", or a trusted
         // sender): their verdict outranks whatever the body scored.
-        if (isSpamScore(scored.score) && !hasTag(target.tags, 'spam') && target.spamUserVerdict !== 'ham') {
-          update.tags = addTag(target.tags, 'spam');
+        if (isSpamScore(scored.score)) {
+          // Read again: `target` is from before the download, and its tags would
+          // take back what the user did meanwhile (read, starred, moved, cleared).
+          const now = (await storage.getEmail(emailId)) ?? target;
+          if (!hasTag(now.tags, 'spam') && now.spamUserVerdict !== 'ham') {
+            update.tags = addTag(now.tags, 'spam');
+            spamByBody = !isSpamScore(target.spamScore);
+          }
         }
       }
     }
 
     await storage.updateEmail(emailId, update);
+    // Whoever files mail in the background hears of it once, and only here: a
+    // mark found in the Inbox later may be on mail somebody put there.
+    if (spamByBody) getEventBus().emit({ type: 'email:spam-by-body', emailId, timestamp: Date.now() });
 
     // Return the full raw source alongside the parsed body so the caller can
     // cache it for "Show Original" — it is downloaded here anyway and would
     // otherwise be discarded, forcing a second fetch later.
-    return { ...parsed, source: message.body };
+    return { ...parsed, source: message.body, files: fileFieldsOf(update) };
   }
 
   /**
    * Extract attachment info from body structure
    */
-  private extractAttachmentInfo(bodyStructure: any): {
+  private extractAttachmentInfo(bodyStructure: IMAPMessage['bodyStructure']): {
     hasAttachments: boolean;
     count: number;
-    names: string[];
   } {
-    const names: string[] = [];
-
-    const walk = (struct: any) => {
-      if (!struct) return;
-
-      // Skip multipart containers — only check leaf parts
-      if (struct.type !== 'multipart') {
-        const disposition = struct.disposition?.type?.toLowerCase();
-        const filename =
-          struct.disposition?.params?.filename ||
-          struct.params?.name ||
-          struct.params?.filename;
-
-        if (disposition === 'attachment' && filename) {
-          // Explicit attachment
-          names.push(libmime.decodeWords(filename));
-        } else if (filename && disposition !== 'inline') {
-          // Has a filename but no explicit disposition — treat as attachment
-          // (some servers omit disposition entirely)
-          names.push(libmime.decodeWords(filename));
-        }
-      }
-
-      // Recurse into parts
-      if (Array.isArray(struct.parts)) {
-        struct.parts.forEach(walk);
-      }
-    };
-
-    walk(bodyStructure);
-
-    return {
-      hasAttachments: names.length > 0,
-      count: names.length,
-      names,
-    };
+    // The body fetch's own rule, as far as the structure can answer it.
+    const count = fileNamesOfStructure(bodyStructure).length;
+    return { hasAttachments: count > 0, count };
   }
 
   /**
@@ -1845,8 +1991,9 @@ export class MessageProcessor {
     // caller can refresh the connection's acquiredAt; a genuinely hung command
     // (no progress > 120s) is still evicted, so leak-safety is preserved.
     touch?: () => void,
-  ): Promise<{ updated: number; deleted: number }> {
-    const result = { updated: 0, deleted: 0 };
+  ): Promise<{ updated: number; deleted: number; incomplete?: boolean }> {
+    // `incomplete`: mail the server has and this database has not could not be fetched.
+    const result: { updated: number; deleted: number; incomplete?: boolean } = { updated: 0, deleted: 0 };
 
     // Two maps drive the whole pass:
     //  - serverFlagsMap: uid -> flags   (Phase 1 flag reconciliation)
@@ -2688,8 +2835,22 @@ export class MessageProcessor {
       if (missingFromLocal.length > 0 && serverExists != null && typeof storage.countEmailsWithFolderTag === 'function') {
         try {
           tagCount = await storage.countEmailsWithFolderTag(folder.path);
-          genuinelyMissing = Math.max(0, serverExists - tagCount);
+          // A label's tag is on mail of other folders too, so the count says nothing
+          // here. Not on Gmail, where a message's folders ARE its labels.
+          if (client.supportsGmailLabels?.() || !await isLabelTag(storage, folder.path)) {
+            genuinelyMissing = Math.max(0, serverExists - tagCount);
+          }
         } catch { /* fall back to the folder_id diff */ }
+        if (tagCount !== null) {
+          // Rows filed here without a server number (moved here on this computer,
+          // or released by a re-key) carry the folder's tag, so by tags alone they
+          // look present and would never get their number: no flag change, delete
+          // or archive could then reach the server for them.
+          const uidless = await rowsWithoutUid(storage, folder.id, localUids.length);
+          genuinelyMissing = Math.max(genuinelyMissing, Math.min(uidless, missingFromLocal.length));
+          if (uidless > (this.reconcileUidless.get(folder.path) ?? 0)) this.reconcileTriedUids.delete(folder.path);
+          this.reconcileUidless.set(folder.path, uidless);
+        }
       }
 
       // Exclude UIDs we've already fetched this session and that made no progress
@@ -2728,7 +2889,7 @@ export class MessageProcessor {
         // inserts nothing (all-or-nothing). Sub-batching keeps each FETCH under the op
         // timeout and makes partial progress durable — if a later sub-batch fails, the
         // earlier ones are already inserted and the rest drains next sync.
-        let inserted = 0, linked = 0, unchanged = 0, attempted = 0;
+        let inserted = 0, linked = 0, renumbered = 0, unchanged = 0, attempted = 0;
         const triedSet = tried ?? new Set<number>();
         for (let i = 0; i < toFetch.length; i += ADDITION_FETCH_BATCH) {
           const sub = toFetch.slice(i, i + ADDITION_FETCH_BATCH);
@@ -2740,7 +2901,7 @@ export class MessageProcessor {
             });
             attempted += sub.length;
             if (fetched.length > 0) {
-              const r = await this.processBatch(fetched, folder, storage, undefined, { quiet: true });
+              const r = await this.processBatch(fetched, folder, storage, undefined, { quiet: true, client });
               inserted += r.inserted;
               // Keep these apart. `updated` is real convergence (a row gained
               // this folder's tag); `skipped` is a no-op (the row already had
@@ -2750,7 +2911,8 @@ export class MessageProcessor {
               // closes while the log says it is closing every cycle. That line
               // cost real debugging time; the two numbers must stay separate.
               linked += r.updated;
-              unchanged += r.skipped;
+              renumbered += r.renumbered ?? 0;
+              unchanged += r.skipped - (r.renumbered ?? 0);
               // Mark tried ONLY the UIDs the server RETURNED and we actually
               // ACCOUNTED FOR (stored, matched, or permanently unprocessable). A UID
               // requested-but-not-returned (partial FETCH) or one that hit a
@@ -2768,6 +2930,9 @@ export class MessageProcessor {
             touch?.();
           } catch (e) {
             logger.warn(`[syncFlags] ${folderLogLabel(folder.path)}: addition reconcile sub-batch failed (${inserted} inserted so far, rest next sync): ${failureCause(e)}`);
+            // A message the server refuses to hand out for good is no reason to
+            // say, at every sync from now on, that this one left mail out.
+            if (!isServerRefusal(e)) result.incomplete = true;
             break; // keep what stuck; the remainder drains on the next sync
           }
         }
@@ -2783,8 +2948,8 @@ export class MessageProcessor {
         if (attempted > 0) {
           logger.info(
             `[syncFlags] ${folderLogLabel(folder.path)}: addition reconcile inserted ${inserted}, linked ${linked}, `
-            + `unchanged ${unchanged}, of ${attempted} attempted`
-            + `${inserted + linked === 0 ? ' — NO PROGRESS: every message was already present' : ''}`,
+            + `numbered ${renumbered}, unchanged ${unchanged}, of ${attempted} attempted`
+            + `${inserted + linked + renumbered === 0 ? ' — NO PROGRESS: every message was already present' : ''}`,
           );
         }
         if (inserted + linked > 0) {
@@ -2798,7 +2963,7 @@ export class MessageProcessor {
           // path (a full recount is a ~200ms synchronous main-thread stall);
           // membership this batch added to OTHER folders via Gmail labels is
           // picked up when those folders sync.
-          await refreshCountsForFolders(storage, [folder.path], `addition reconcile of ${folder.path}`);
+          await this.announceFolderChange(storage, folder, `addition reconcile of ${folderLogLabel(folder.path)}`);
         }
       }
     }
@@ -2916,6 +3081,7 @@ export class MessageProcessor {
     // "not here" be trusted, so this runs under the same proof as the diff.
     if (serverListComplete && serverExists != null) {
       try {
+        result.deleted += await this.dropRowsWithoutNewUid(client, folder, storage, serverUidsSet, onDeleted, touch);
         const unlinked = await this.sweepStaleMemberships(
           client, folder, storage, serverUidsSet, serverExists, localUids, onDeleted, touch,
         );
@@ -2930,6 +3096,77 @@ export class MessageProcessor {
     }
 
     return result;
+  }
+
+  /**
+   * After the server numbered `folder` anew, its rows wait for their new UID
+   * (`releaseFolderUids`). The ones whose message is still there get it from the
+   * re-sync; the rest have left the server, and this removes them, the way the
+   * diff above removes a row whose UID is gone. Needs the COMPLETE server list.
+   *
+   * The same for a row that was filed here while the server has its message in
+   * another folder it carries too: it leaves this one only.
+   *
+   * Removed only on proof: every message the server lists already has its own row
+   * here, so nothing is left that a waiting row could be; or, once the re-sync has
+   * fetched every message it can, the server answers that it holds none with that
+   * Message-ID. A row an operation is still waiting for is never touched.
+   */
+  private async dropRowsWithoutNewUid(
+    client: IIMAPClient,
+    folder: FolderRecord,
+    storage: IEmailStorage,
+    serverUidsSet: Set<number>,
+    onDeleted?: (emailId: string, uid: number) => void,
+    touch?: () => void,
+  ): Promise<number> {
+    const all = await storage.rowsAwaitingUid?.(folder.id) ?? [];
+    if (all.length === 0) return 0;
+    const pending = (await this.pendingMessageIdsProvider?.()) ?? new Set<string>();
+    const waiting = all.filter((row) => !pending.has(row.messageId));
+    if (waiting.length === 0) return 0;
+
+    // The same caution as the deletion diff: one empty answer may be a blip.
+    if (serverUidsSet.size === 0 && waiting.length > 5 && !this.foldersSeenEmpty.has(folder.id)) {
+      this.foldersSeenEmpty.add(folder.id);
+      logger.warn(`Server returned 0 UIDs but ${waiting.length} rows of ${folderLogLabel(folder.path)} wait for a new one — deferring until a second empty read`);
+      return 0;
+    }
+
+    // Read again: the addition reconcile above has just given out numbers.
+    const known = new Set((await storage.getEmailUidsInFolder?.(folder.id) ?? []).map((row) => row.uid));
+    const unmatched = [...serverUidsSet].filter((uid) => !known.has(uid));
+    const tried = this.reconcileTriedUids.get(folder.path);
+    // Mail the re-sync has not fetched yet: any waiting row may be one of them.
+    if (unmatched.some((uid) => !tried?.has(uid))) return 0;
+
+    let gone = waiting;
+    if (unmatched.length > 0) {
+      if (typeof client.search !== 'function') return 0;
+      gone = [];
+      const present = this.staleSweepVerified.get(folder.path) ?? new Set<string>();
+      const candidates = waiting.filter((row) => !present.has(row.id) && messageIdSearchValue(row.messageId));
+      for (const row of candidates.slice(0, MessageProcessor.STALE_SWEEP_MAX_SEARCHES)) {
+        const hits = await withFolderSelected(client, folder.path, () =>
+          client.search({ header: [{ name: 'message-id', value: messageIdSearchValue(row.messageId) }] }));
+        touch?.();
+        // A hit keeps the row and nothing more: the search matches parts of an
+        // id, so its UID may be another message's.
+        if (hits.length === 0) gone.push(row);
+        else present.add(row.id);
+      }
+      this.staleSweepVerified.set(folder.path, present);
+    }
+
+    const CHUNK = 500;
+    for (let i = 0; i < gone.length; i += CHUNK) {
+      const chunk = gone.slice(i, i + CHUNK);
+      await storage.unlinkOrDeleteEmailsFromFolder(chunk.map((row) => row.id), folder.id);
+      // One event per row, but not for thousands (see the deletion pass).
+      if (gone.length <= CHUNK) for (const row of chunk) onDeleted?.(row.id, 0);
+    }
+    if (gone.length > 0) logger.info(`[syncFlags] ${folderLogLabel(folder.path)}: ${gone.length} row(s) without a new UID are no longer on the server — removed`);
+    return gone.length;
   }
 
   /**
@@ -2967,6 +3204,12 @@ export class MessageProcessor {
     const members = await storage.getFolderMembersOutsideUidSpace(folder.id, folder.path);
     if (members.length === 0) {
       this.staleSweepVerified.delete(folder.path);
+      this.staleSweepLastRun.set(folder.path, Date.now());
+      return 0;
+    }
+    // The user put them there: the app keeps a label for itself, so the server
+    // has none of this mail in the folder, and says so at every check.
+    if (await isLabelTag(storage, folder.path)) {
       this.staleSweepLastRun.set(folder.path, Date.now());
       return 0;
     }

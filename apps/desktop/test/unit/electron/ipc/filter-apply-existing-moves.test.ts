@@ -17,15 +17,17 @@ vi.mock('electron', () => ({
   ipcMain: { handle: (name: string, fn: (...a: unknown[]) => unknown) => h.handlers.set(name, fn) },
 }));
 vi.mock('../../../../electron/shared', () => ({
+  getCurrentAccountId: () => null,
   requireStorage: () => h.storage,
   getSyncEngine: () => h.syncEngine,
 }));
 vi.mock('../../../../electron/services/filter-matching', () => ({
-  emailsMatchingRule: () => [],
-  scanEmailsForFilter: () => [
-    { id: 'row-a', folderId: 'f-inbox', uid: 7, tags: '|INBOX|', subject: 'newsletter', fromAddress: 'news@example.test' },
-    { id: 'row-b', folderId: 'f-inbox', uid: 8, tags: '|INBOX|', subject: 'newsletter', fromAddress: 'news@example.test' },
-  ],
+  pagesMatchingRule: async function* () {
+    yield [
+      { id: 'row-a', folderId: 'f-inbox', uid: 7, tags: '|INBOX|', subject: 'newsletter', fromAddress: 'news@example.test' },
+      { id: 'row-b', folderId: 'f-inbox', uid: 8, tags: '|INBOX|', subject: 'newsletter', fromAddress: 'news@example.test' },
+    ];
+  },
 }));
 
 import { registerFilterHandlers } from '../../../../electron/ipc/filter-handlers';
@@ -51,12 +53,11 @@ describe('filters:applyToExisting — server moves carry the row they are for', 
     h.handlers.clear();
     engine = {
       isConnected: vi.fn(() => true),
-      markAsRead: vi.fn(async () => 'success'),
-      star: vi.fn(async () => 'success'),
-      archive: vi.fn(async () => 'success'),
-      moveToSpam: vi.fn(async () => 'success'),
-      moveToTrash: vi.fn(async () => 'success'),
-      move: vi.fn(async () => 'success'),
+      bulkMarkAsRead: vi.fn(async () => 'success'),
+      bulkArchive: vi.fn(async () => 'success'),
+      bulkMoveToSpam: vi.fn(async () => 'success'),
+      bulkMoveToTrash: vi.fn(async () => 'success'),
+      bulkMove: vi.fn(async () => 'success'),
     };
     h.syncEngine = engine;
     registerFilterHandlers();
@@ -67,23 +68,27 @@ describe('filters:applyToExisting — server moves carry the row they are for', 
       getFolders: async () => FOLDERS,
       getFilterRules: async () => [rule(actions)],
       updateEmail: vi.fn(async () => {}),
+      bulkUpdateTags: vi.fn(async () => {}),
+      recalculateFolderCounts: vi.fn(async () => {}),
     };
     return h.handlers.get('filters:applyToExisting')!({}, 'r1') as Promise<{ success: boolean }>;
   };
 
   it.each([
-    { action: { type: 'archive' }, method: 'archive', args: (uid: number, id: string) => ['INBOX', uid, id] },
-    { action: { type: 'moveToSpam' }, method: 'moveToSpam', args: (uid: number, id: string) => ['INBOX', uid, id] },
-    { action: { type: 'delete' }, method: 'moveToTrash', args: (uid: number, id: string) => ['INBOX', uid, id] },
-    { action: { type: 'moveToFolder', value: 'Work' }, method: 'move', args: (uid: number, id: string) => ['INBOX', uid, 'Work', id] },
+    // CHANGED (workflow-tools-13): one bulk move per folder instead of one move per email.
+    { action: { type: 'archive' }, method: 'bulkArchive', args: ['INBOX', [7, 8], ['row-a', 'row-b']] },
+    { action: { type: 'moveToSpam' }, method: 'bulkMoveToSpam', args: ['INBOX', [7, 8], ['row-a', 'row-b']] },
+    { action: { type: 'delete' }, method: 'bulkMoveToTrash', args: ['INBOX', [7, 8], ['row-a', 'row-b']] },
+    { action: { type: 'moveToFolder', value: 'Work' }, method: 'bulkMove', args: ['INBOX', [7, 8], 'Work', ['row-a', 'row-b']] },
   ])('$method sends each row id with its source UID', async ({ action, method, args }) => {
     expect(await apply([action])).toMatchObject({ success: true });
-    expect(engine[method].mock.calls).toEqual([args(7, 'row-a'), args(8, 'row-b')]);
+    // CHANGED: with the change made here (the queue runs it once the moves are on disk), and nothing left in the Outbox when it is refused.
+    expect(engine[method].mock.calls).toEqual([[...args, { file: expect.any(Function), takesBack: true }]]);
   });
 
-  // Flag actions keep the row where it is, so its UID still names it: no id needed.
-  it('flag actions send the UID alone', async () => {
+  // Breaks: a flag for mail whose number is not known here (the row id finds it) is never sent.
+  it('flag actions send each row id too', async () => {
     await apply([{ type: 'markRead' }]);
-    expect(engine.markAsRead.mock.calls).toEqual([['INBOX', 7], ['INBOX', 8]]);
+    expect(engine.bulkMarkAsRead.mock.calls).toEqual([['INBOX', [7, 8], ['row-a', 'row-b'], { takesBack: true }]]);
   });
 });

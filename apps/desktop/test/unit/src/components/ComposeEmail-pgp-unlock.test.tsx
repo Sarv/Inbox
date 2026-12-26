@@ -13,7 +13,7 @@ import { act, cleanup, fire, render, settle, typeInto } from '../../../helpers/r
 
 const h = vi.hoisted(() => ({
   send: vi.fn(), pgp: vi.fn(), failure: vi.fn(), listOwnKeys: vi.fn(), unlock: vi.fn(), signingKeyLocked: vi.fn(),
-  pgpState: null as Record<string, unknown> | null,
+  pgpState: null as Record<string, unknown> | null, thread: [] as object[],
 }));
 vi.mock('../../../../src/store/email-store', () => ({
   useEmailStore: (selector?: (state: unknown) => unknown) => {
@@ -21,6 +21,7 @@ vi.mock('../../../../src/store/email-store', () => ({
       accounts: [{ id: 'work', email: 'work@example.com', identities: ['work@example.com', 'alias@example.com'] }],
       activeAccountId: 'work',
       imapConfig: { username: 'work@example.com' },
+      threadEmails: h.thread,
     };
     return selector ? selector(state) : state;
   },
@@ -30,19 +31,20 @@ vi.mock('../../../../src/components/useCompose', () => ({
     to: initialDraft?.to ?? 'buyer@example.com', cc: '', bcc: '', pendingTo: [], pendingCc: [], pendingBcc: [],
     subject: initialDraft?.subject ?? 'Proposal', htmlBody: initialDraft?.htmlContent ?? '<p>Please review.</p>', plainBody: 'Please review.',
     attachments: [], sending: false, showCc: false, showBcc: false, showPolishModal: false,
-    mergeEmails: (value: string) => value ? value.split(', ') : [], getSignature: () => '', sendEmail: h.send,
+    recipients: { to: initialDraft?.to ? [initialDraft.to] : ['buyer@example.com'], cc: [], bcc: [] }, sendProblem: null, showSendProblem: false, readyToSend: () => true,
+    getSignature: () => '', sendEmail: h.send,
     setTo: vi.fn(), setCc: vi.fn(), setBcc: vi.fn(), setPendingTo: vi.fn(), setPendingCc: vi.fn(), setPendingBcc: vi.fn(),
     setSubject: vi.fn(), setHtmlBody: vi.fn(), setBody: vi.fn(), setAttachments: vi.fn(), setSending: vi.fn(),
     setShowCc: vi.fn(), setShowBcc: vi.fn(), setShowPolishModal: vi.fn(), setPolishMode: vi.fn(),
   }),
 }));
-vi.mock('../../../../src/hooks/useDraftAutosave', () => ({ useDraftAutosave: () => ({ markDiscarded: () => 'draft-message-id', closeAction: vi.fn() }) }));
+vi.mock('../../../../src/hooks/useDraftAutosave', () => ({ useDraftAutosave: () => ({ composeId: 'composer-1', markDiscarded: () => 'draft-message-id', markSent: () => 'draft-message-id', closeAction: vi.fn() }) }));
 vi.mock('../../../../src/hooks/useForwardAttachments', () => ({ useForwardAttachments: () => ({ blocked: false }) }));
 vi.mock('../../../../src/hooks/useCloseComposePrompt', () => ({ useCloseComposePrompt: () => ({ requestClose: vi.fn(), isAsking: () => false, closePromptDialog: null }) }));
 // The hook's answer for what the composer asks: the restored request as the
 // user's own choice (what the real hook does), unless a test says otherwise.
 vi.mock('../../../../src/hooks/usePgpCompose', () => ({
-  usePgpCompose: (...args: unknown[]) => { h.pgp(...args); return { state: h.pgpState ?? { encrypt: true, request: args[3] ?? undefined, downgrade: false } }; },
+  usePgpCompose: (...args: unknown[]) => { h.pgp(...args); return { state: h.pgpState ?? { encrypt: true, request: args[3] ?? undefined, downgrade: false }, settled: async () => true }; },
 }));
 vi.mock('../../../../src/services/ai-service', () => ({ getDefaultProvider: () => null }));
 vi.mock('../../../../src/utils/attachment-reminder', () => ({ checkAttachmentBeforeSend: async () => true }));
@@ -62,6 +64,7 @@ const RESTORED = { to: 'buyer@example.com', subject: 'Proposal', htmlContent: '<
 beforeEach(() => {
   vi.clearAllMocks();
   h.pgpState = null;
+  h.thread = [];
   h.send.mockResolvedValue(undefined);
   h.listOwnKeys.mockResolvedValue({ success: true, data: [{ fingerprint: 'A', unlocked: false }] });
   h.signingKeyLocked.mockResolvedValue({ success: true, data: false });
@@ -158,7 +161,8 @@ describe('ComposeEmail reopened for a locked signing key', () => {
     await settle();
     expect(h.send).not.toHaveBeenCalled();
     expect(onClose).not.toHaveBeenCalled();
-    expect(h.failure).toHaveBeenCalledWith(expect.objectContaining({ message: PGP_FAILURE_MESSAGE }));
+    // With the composer it was written in, so that the notice goes when it is sent again (LT-105).
+    expect(h.failure).toHaveBeenCalledWith(expect.objectContaining({ message: PGP_FAILURE_MESSAGE }), 'composer-1');
   });
 
   // Breaks: the prompt appears on a composer nobody refused, or survives a switch to full screen after unlocking.
@@ -170,8 +174,40 @@ describe('ComposeEmail reopened for a locked signing key', () => {
   // Breaks: the prompt is lost when the composer goes full screen before the user unlocks.
   it('keeps the prompt in full screen', async () => {
     const view = render(<ComposeEmail mode="new" draft={RESTORED} onClose={vi.fn()} />);
-    fire(view.all('button').find((button) => button.getAttribute('title') === 'Full screen') ?? null, 'click');
+    fire(view.all('button').find((button) => button.getAttribute('aria-label') === 'Full screen') ?? null, 'click');
     await settle();
     expect(prompt(view)?.textContent).toContain(PGP_UNLOCK_TO_SIGN);
+  });
+});
+
+describe('ComposeEmail in an encrypted conversation', () => {
+  const answered = { id: 'answered', threadId: 'thread', accountId: 'work', subject: 'Plan', fromAddress: 'buyer@example.com', fromName: 'Buyer',
+    toAddress: 'work@example.com', ccAddress: null, date: 100, cleanBody: 'The plan.', rawBody: '<p>The plan.</p>' };
+  const startsEncrypted = () => h.pgp.mock.lastCall?.[2];
+
+  // Breaks (EXT-P1): an answer or a forward in the popup, of a message without
+  // the mark in a conversation that has been encrypted, starts with encryption
+  // off and goes out readable; or it loses it when the reader moves on.
+  it.each(['reply', 'replyAll', 'forward'] as const)('starts encrypted when any message of it is, and stays so (%s)', async (mode) => {
+    const popup = () => <ComposeEmail mode={mode} replyToEmail={answered} onClose={vi.fn()} />;
+    h.thread = [answered];
+    render(popup());
+    expect(startsEncrypted()).toBe(false);
+    cleanup();
+
+    h.thread = [{ id: 'first', threadId: 'thread', pgpStatus: 'encrypted' }, answered];
+    const view = render(popup());
+    expect(startsEncrypted()).toBe(true);
+    h.thread = [{ id: 'other', threadId: 'elsewhere' }];
+    h.pgp.mockClear();
+    view.rerender(popup());
+    expect(startsEncrypted()).toBe(true);
+  });
+
+  // Breaks: a new message, written while such a conversation is open, cannot go to somebody without a key.
+  it('leaves a new message alone', () => {
+    h.thread = [{ id: 'first', threadId: 'thread', pgpStatus: 'encrypted' }];
+    render(<ComposeEmail mode="new" onClose={vi.fn()} />);
+    expect(startsEncrypted()).toBe(false);
   });
 });

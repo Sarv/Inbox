@@ -16,6 +16,8 @@ const h = vi.hoisted(() => ({
   current: 'acct-a',
   /** Main's account registry. */
   registry: [] as Array<Record<string, unknown>>,
+  /** The try-out connection changed settings get first: the server takes them. */
+  probe: vi.fn(async (_cfg: Record<string, unknown>) => {}),
   engine: {
     isConnected: vi.fn(() => false),
     connect: vi.fn(async (_cfg: Record<string, unknown>) => {}),
@@ -25,8 +27,17 @@ const h = vi.hoisted(() => ({
     initializePool: vi.fn(async () => { throw new Error('stop here'); }),
     isConnecting: vi.fn(() => false),
     isForceReconnecting: vi.fn(() => false),
+    keepReconnecting: vi.fn(() => true),
     forceReconnect: vi.fn(async () => {}),
     disconnect: vi.fn(async () => {}),
+    // Bridged to the window before every connect (bridgeConnectionEvents).
+    onDisconnect: vi.fn(),
+    onReconnect: vi.fn(),
+    onReconnecting: vi.fn(),
+    onReconnectFailed: vi.fn(),
+    onAuthError: vi.fn(),
+    on: vi.fn(),
+    onSecurityError: vi.fn(),
   },
 }));
 
@@ -52,11 +63,17 @@ vi.mock('@sarvinbox/core', async () => ({
   ...(await import('../../../../../../packages/core/src/utils/tls')),
   withTimeout: (p: Promise<unknown>) => p,
   accountIdFor: (user: string, host?: string) => (host ? `acct-${user}--${host}` : `acct-${user}`),
-  ImapFlowClient: class {},
+  ImapFlowClient: class {
+    setShuttingDown() { /* no-op */ }
+    on() { /* no-op */ }
+    connect = h.probe;
+    disconnect = async () => {};
+  },
   isAuthError: () => false,
   isQuotaError: () => false,
   // The real rule (pure): which failures were refused before any credential was sent.
   isSecurityRefusalError: (await import('../../../../../../packages/core/src/imap/imap-errors')).isSecurityRefusalError,
+  isConnectTimeoutError: (await import('../../../../../../packages/core/src/imap/imap-errors')).isConnectTimeoutError,
   isStartTlsUnavailableError: (e: { code?: string } | undefined) => e?.code === 'STARTTLS_UNAVAILABLE',
   STARTTLS_UNAVAILABLE: 'STARTTLS_UNAVAILABLE',
   isTerminalOAuthError: () => false,
@@ -68,7 +85,7 @@ vi.mock('@sarvinbox/core', async () => ({
 vi.mock('../../../../electron/services/core-db', async () => await import('../../../../electron/services/__testing__/fake-core-db'));
 vi.mock('../../../../electron/services/accounts-registry', () => ({ readRegistryAccounts: () => h.registry }));
 vi.mock('../../../../electron/services/quota-backoff', () => ({
-  createQuotaBackoff: () => ({ remainingMs: () => 0, park: vi.fn(), clear: vi.fn(), parkOnError: () => ({ reason: null }) }),
+  createQuotaBackoff: () => ({ remainingMs: () => 0, forgetTimeout: vi.fn(), networkChanged: vi.fn(), park: vi.fn(), clear: vi.fn(), parkOnError: () => ({ reason: null }) }),
 }));
 vi.mock('../../../../electron/shared', () => ({
   getStorage: () => null,
@@ -94,7 +111,8 @@ vi.mock('../../../../electron/services/oauth-service', () => ({
   attachImapBearer: (c: unknown) => c,
 }));
 vi.mock('../../../../electron/services/body-prefetch-scheduler', () => ({ kickBodyPrefetchScheduler: vi.fn() }));
-vi.mock('../../../../electron/services/backfill-scheduler', () => ({ kickBackfillScheduler: vi.fn() }));
+vi.mock('../../../../electron/services/backfill-scheduler', () => ({ kickBackfillScheduler: vi.fn(), wakeBackfillIfBehind: vi.fn(async () => {}) }));
+vi.mock('../../../../electron/services/outbox-service', () => ({ wakeOutboxOf: vi.fn(async () => {}), notifyOutboxChanged: vi.fn() }));
 vi.mock('../../../../electron/services/connection-health', () => ({ markConnectionUnstable: vi.fn() }));
 vi.mock('../../../../electron/services/imap-account-store', () => ({
   saveImapAccount: vi.fn(), loadImapAccount: vi.fn(), clearImapAccount: vi.fn(),
@@ -131,6 +149,7 @@ beforeEach(async () => {
   h.vaultLocked = false;
   h.handlers.clear();
   h.engine.connect.mockReset().mockResolvedValue(undefined);
+  h.probe.mockReset().mockResolvedValue(undefined);
   h.engine.isConnectedWith.mockReset().mockImplementation((cfg) => h.engine.connect.mock.calls.some(([c]) => c === cfg));
   h.engine.isConnected.mockReset().mockReturnValue(false);
   registerSyncHandlers();
@@ -198,6 +217,32 @@ describe('imap:connect', () => {
     const res = await h.handlers.get('imap:connect')!({}, { ...SAVED, host: 'imap.new.com', password: 'typed' }, 'acct-a');
     expect(res).toEqual({ success: false, error: OTHER_INCOMING_SERVER, retryable: false });
     expect(h.engine.connect).not.toHaveBeenCalled();
+  });
+
+  // The app was started during an outage, so nothing has connected in this run,
+  // and the user types a password. Breaks: a mistyped one goes straight to the
+  // account's own connection: the saved one, which is right, is no longer tried,
+  // and the account asks for its password once the server is back.
+  it('tries a password other than the saved one on the side first, before anything has connected', async () => {
+    h.probe.mockRejectedValueOnce(Object.assign(new Error('x'), { code: 'ECONNREFUSED' }));
+    const res = await h.handlers.get('imap:connect')!({}, { ...SAVED, password: 'mistyped' }, 'acct-a');
+    expect(res).toMatchObject({ success: false, settingsKept: true });
+    expect(h.probe).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ password: 'mistyped' }));
+    expect(h.engine.connect).not.toHaveBeenCalled();
+    // The saved one typed again changes nothing: one sign-in, not two.
+    h.probe.mockClear();
+    await h.handlers.get('imap:connect')!({}, { ...SAVED, password: 'imap-pw' }, 'acct-a');
+    expect(h.probe).not.toHaveBeenCalled();
+    expect(h.engine.connect).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ password: 'imap-pw' }));
+  });
+
+  // The keychain is locked: which password is saved cannot be told. Breaks: the
+  // password the user has just typed is refused, or waits for the keychain.
+  it('uses a typed password while the saved one cannot be read', async () => {
+    h.vaultLocked = true;
+    await h.handlers.get('imap:connect')!({}, { ...SAVED, password: 'typed' }, 'acct-a');
+    expect(h.probe).not.toHaveBeenCalled();
+    expect(h.engine.connect).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ password: 'typed' }));
   });
 
   // Cold start: the keychain isn't readable yet, so the vault read THROWS.

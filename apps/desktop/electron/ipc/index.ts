@@ -28,6 +28,7 @@ import { registerImageTrustHandlers } from './image-trust-handlers';
 import { registerInboxAssistantHandlers } from './inbox-assistant-handlers';
 import { registerLabelHandlers } from './label-handlers';
 import { registerLocalDataHandlers } from './local-data-handlers';
+import { registerMessageSourceHandlers } from './message-source-handlers';
 import { registerMiscHandlers } from './misc-handlers';
 import { registerNotificationHandlers } from './notification-handlers';
 import { registerOAuthHandlers } from './oauth-handlers';
@@ -58,6 +59,7 @@ export function registerAllHandlers(): void {
   registerSyncHandlers();
   registerFolderHandlers();
   registerEmailHandlers();
+  registerMessageSourceHandlers();
   registerImageTrustHandlers();
   registerSmtpHandlers();
   registerContactsHandlers();

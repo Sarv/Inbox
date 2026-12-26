@@ -30,7 +30,7 @@ vi.mock('../../../../electron/services/account-target', async () => {
   resolveNamedOrActiveAccountTarget: async (id?: string) => {
     const owner = id || 'account-a';
     if (!h.accounts.has(owner)) throw unavailable();
-    return { storage: h.accounts.get(owner), accountId: owner, syncEngine: { isConnected: () => h.connected, getClient: () => ({ appendMessage: h.append }) } };
+    return { storage: h.accounts.get(owner), accountId: owner, syncEngine: { isConnected: () => h.connected, onSpareConnection: (work: any) => work({ appendMessage: h.append }) } };
   },
   };
 });

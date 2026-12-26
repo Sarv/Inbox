@@ -25,6 +25,8 @@ const email = () => emailRecord({
   id: 'm1', fromAddress: 'vendor@example.com', toAddress: 'buyer@sarv.com', subject: 'Quote', tags: '|INBOX|',
   rawBody: '<p>Prices attached.</p>',
 });
+// No account registry here: the run uses the address its start options carry.
+vi.mock('../../../../electron/services/accounts-registry', () => ({ resolveAccountIdentity: () => ({ email: '', name: '', aliases: [] }) }));
 vi.mock('../../../../electron/shared', () => ({
   getMainWindow: () => ({ isDestroyed: () => false, webContents: { send: h.send } }),
   requireStorage: () => ({
@@ -170,6 +172,50 @@ describe('standalone categorizer — category names in the log', () => {
     expect(logs.containing('acme-sentinel')).toEqual([]);
     expect(relayed().filter((line) => line.includes('acme-sentinel'))).toEqual([]);
     expect(logs.containing(`Saved 1 categorizations (needs_response:1 ${categoryLogLabel('acme-sentinel-invoices', false)}:1)`)).toHaveLength(1);
+  });
+});
+
+describe('standalone categorizer — a run of network failures', () => {
+  /** A bulk run whose provider never answers: past the 2, 4 and 8 s retries, then stopped. */
+  const outage = async () => {
+    vi.useFakeTimers();
+    const service = new AICategorizationService();
+    try {
+      const run = service.start(PROVIDER, 'bulk', { userEmail: 'buyer@sarv.com' });
+      await vi.advanceTimersByTimeAsync(50_000);
+      service.stop();
+      await run;
+    } finally { service.stop(); vi.useRealTimers(); }
+  };
+
+  // Breaks (CASA 6.2.1): the "could not reach the AI endpoint" line, which also goes to the
+  // window, carries the error's text, its hidden cause's text or the AI
+  // server's host again; or no longer says what kind of failure it was.
+  it.each([
+    ['the hidden cause\'s code', () => Object.assign(new TypeError(`fetch failed ${SENTINEL}`), { cause: Object.assign(new Error(`getaddrinfo ENOTFOUND ai.${SENTINEL}.example`), { code: 'ENOTFOUND' }) }), 'ENOTFOUND'],
+    ['the error\'s own code', () => Object.assign(new Error(`connect ECONNREFUSED ${SENTINEL}`), { code: 'ECONNREFUSED' }), 'ECONNREFUSED'],
+    ['the class when there is no code', () => new TypeError(`fetch failed ${SENTINEL}`), 'TypeError'],
+  ])('names it by %s', async (_name, failure, code) => {
+    h.fetch.mockImplementation(async () => { throw failure(); });
+
+    await outage();
+
+    expectNoSentinel();
+    const lines = relayed().filter((line) => line.includes('could not reach the AI endpoint'));
+    expect(lines.length).toBeGreaterThan(0);
+    for (const line of lines) expect(line).toMatch(new RegExp(`${code}\\b(?!.*(?:host|openai))`));
+  });
+
+  // The same line for a server that answers 502 with a page of its own.
+  it('names an HTTP failure by its status alone', async () => {
+    h.fetch.mockImplementation(async () => new Response(`<html>${SENTINEL}</html>`, { status: 502 }));
+
+    await outage();
+
+    expectNoSentinel();
+    const lines = relayed().filter((line) => line.includes('could not reach the AI endpoint'));
+    expect(lines.length).toBeGreaterThan(0);
+    for (const line of lines) { expect(line).toContain('HTTP 502'); expect(line).not.toContain('host'); }
   });
 });
 

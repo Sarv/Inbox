@@ -20,9 +20,18 @@ const h = vi.hoisted(() => ({
   probeConnect: vi.fn(async () => {}),
   engine: {
     isConnected: vi.fn(() => false),
+    isConnecting: vi.fn(() => false),
     isForceReconnecting: vi.fn(() => false),
     connect: vi.fn(async () => {}),
     isRealTimeActive: vi.fn(() => false),
+    // Bridged to the window before every connect (bridgeConnectionEvents).
+    onDisconnect: vi.fn(),
+    onReconnect: vi.fn(),
+    onReconnecting: vi.fn(),
+    onReconnectFailed: vi.fn(),
+    onAuthError: vi.fn(),
+    on: vi.fn(),
+    onSecurityError: vi.fn(),
   },
 }));
 
@@ -60,7 +69,7 @@ vi.mock('@sarvinbox/core', async () => ({
   applyFolderDrift: async () => ({}),
 }));
 vi.mock('../../../../electron/services/quota-backoff', () => ({
-  createQuotaBackoff: () => ({ remainingMs: () => 0, park: vi.fn(), clear: vi.fn(), parkOnError: () => ({ reason: 'other' }) }),
+  createQuotaBackoff: () => ({ remainingMs: () => 0, forgetTimeout: vi.fn(), networkChanged: vi.fn(), park: vi.fn(), clear: vi.fn(), parkOnError: () => ({ reason: 'other' }) }),
 }));
 vi.mock('../../../../electron/shared', () => ({
   getStorage: () => null,
@@ -86,7 +95,8 @@ vi.mock('../../../../electron/services/oauth-service', () => ({
   attachImapBearer: (c: unknown) => c,
 }));
 vi.mock('../../../../electron/services/body-prefetch-scheduler', () => ({ kickBodyPrefetchScheduler: vi.fn() }));
-vi.mock('../../../../electron/services/backfill-scheduler', () => ({ kickBackfillScheduler: vi.fn() }));
+vi.mock('../../../../electron/services/backfill-scheduler', () => ({ kickBackfillScheduler: vi.fn(), wakeBackfillIfBehind: vi.fn(async () => {}) }));
+vi.mock('../../../../electron/services/outbox-service', () => ({ wakeOutboxOf: vi.fn(async () => {}), notifyOutboxChanged: vi.fn() }));
 vi.mock('../../../../electron/services/connection-health', () => ({ markConnectionUnstable: vi.fn() }));
 vi.mock('../../../../electron/services/imap-account-store', () => ({
   saveImapAccount: vi.fn(), loadImapAccount: vi.fn(), clearImapAccount: vi.fn(),

@@ -1,12 +1,21 @@
+import { errorDiagnostic } from '@sarvinbox/core/error-diagnostic';
+import { createLogger } from '@sarvinbox/core/logger';
 import { Loader2, GitMerge, HardDrive } from 'lucide-react';
 import { useCallback, useEffect, useState } from 'react';
 
+import { useEmailStore } from '../../store/email-store';
 import { useConfirm } from '../ConfirmDialog';
 import { formatBytes } from '../quota-format';
 
 import { summariseCompaction } from './compaction-summary';
 import { EraseLocalDataSection } from './EraseLocalDataSection';
+import { SettingRow, SettingSelect, SettingsSection } from './SettingRow';
+import { defaultSettings, type SettingsTabProps } from './types';
 import { UpdatesSection } from './UpdatesSection';
+
+/** How much mail is fetched first. The mark follows the real default. */
+const firstFetchOptions = (byDefault: number) =>
+  [100, 250, 500, 1000, 2500, 5000].map((value) => ({ value, label: `${value.toLocaleString()}${value === byDefault ? ' (Default)' : ''}` }));
 
 interface AccountStorageUsage {
   accountId: string;
@@ -24,6 +33,11 @@ interface AccountStorageUsage {
   worthwhile: boolean;
 }
 
+const log = createLogger('AdvancedTab');
+
+const RETHREAD_FAILED = 'Your emails could not be grouped. Try again in a moment.';
+const COMPRESS_FAILED = 'The mailbox could not be compressed. Your mail is as it was. Try again in a moment.';
+
 type NoticeTone = 'success' | 'warning';
 
 const NOTICE_STYLES: Record<NoticeTone, string> = {
@@ -33,22 +47,21 @@ const NOTICE_STYLES: Record<NoticeTone, string> = {
     'border-amber-200 bg-amber-50 text-amber-900 dark:border-amber-800 dark:bg-amber-900/20 dark:text-amber-200',
 };
 
-export function AdvancedTab() {
+export function AdvancedTab({ settings, updateSetting }: SettingsTabProps) {
   const { confirm, confirmDialog } = useConfirm();
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
-  const [usage, setUsage] = useState<AccountStorageUsage[] | null>(null);
+  // 'unreadable': the sizes could not be read, which is not "there is no mail".
+  const [usage, setUsage] = useState<AccountStorageUsage[] | 'unreadable' | null>(null);
   const [compacting, setCompacting] = useState<string | null>(null);
   const [storageNotice, setStorageNotice] = useState<{ text: string; tone: NoticeTone } | null>(null);
 
   const loadUsage = useCallback(async () => {
     try {
       const result = await window.electronAPI.storage.getUsage();
-      setUsage(result.success ? (result.data ?? []) : []);
+      setUsage(result.success ? (result.data ?? []) : 'unreadable');
     } catch {
-      // A failed size read is not worth an error banner — the section simply
-      // shows nothing rather than blocking the rest of the Advanced tab.
-      setUsage([]);
+      setUsage('unreadable'); // main logged why; the rest of the tab still works
     }
   }, []);
 
@@ -63,31 +76,32 @@ export function AdvancedTab() {
       // Dry run first to preview how many emails would be regrouped.
       const dry = await window.electronAPI.emails.repairThreading({ dryRun: true });
       if (!dry.success || !dry.data) {
-        setNotice(`Could not scan: ${dry.error ?? 'unknown error'}`);
+        setNotice(dry.error ?? RETHREAD_FAILED);
         return;
       }
       const n = dry.data.emailsRetargeted ?? 0;
       if (n === 0) {
-        setNotice('Everything is already grouped — nothing to re-thread.');
+        setNotice('Your emails are already grouped into conversations. There is nothing to do.');
         return;
       }
       const ok = await confirm({
-        title: 'Re-thread emails',
-        message: `${n} email${n === 1 ? '' : 's'} will be grouped into conversations with other emails that share the same subject and sender. This updates existing mail and can't be undone automatically. Continue?`,
-        confirmLabel: 'Re-thread',
+        title: 'Group emails into conversations',
+        message: `${n} email${n === 1 ? '' : 's'} will be grouped into conversations with other emails that share the same subject and sender. This cannot be undone. Continue?`,
+        confirmLabel: 'Group',
         destructive: false,
       });
       if (!ok) return;
 
       const applied = await window.electronAPI.emails.repairThreading({ dryRun: false });
       if (applied.success) {
-        setNotice(`Regrouped ${applied.data?.emailsRetargeted ?? n} emails. Reloading…`);
+        setNotice(`${applied.data?.emailsRetargeted ?? n} emails grouped. Reloading…`);
         setTimeout(() => window.location.reload(), 1200);
       } else {
-        setNotice(`Re-thread failed: ${applied.error ?? 'unknown error'}`);
+        setNotice(applied.error ?? RETHREAD_FAILED);
       }
     } catch (error) {
-      setNotice(`Re-thread failed: ${(error as Error).message}`);
+      log.error('Grouping existing emails failed', errorDiagnostic(error));
+      setNotice(RETHREAD_FAILED);
     } finally {
       setBusy(false);
     }
@@ -97,12 +111,12 @@ export function AdvancedTab() {
     setStorageNotice(null);
 
     const ok = await confirm({
-      title: 'Compress database',
+      title: 'Compress mailbox',
       message:
         // Name the host here too. One address can be configured on two servers,
         // and confirming a ten-minute rebuild of the wrong database because both
         // rows read the same email is exactly the mistake this prevents.
-        `Rebuild the database for ${account.email}` +
+        `Rebuild the mailbox file for ${account.email}` +
         `${account.host ? ` on ${account.host}` : ''}, reclaiming about ` +
         `${formatBytes(account.freeBytes)} of disk space.\n\n` +
         // "Compress" is a word people associate with lossy formats and with
@@ -128,12 +142,18 @@ export function AdvancedTab() {
       if (result.success && result.data) {
         setStorageNotice(summariseCompaction(result.data));
       } else {
-        setStorageNotice({ text: result.error ?? 'Compressing failed.', tone: 'warning' });
+        setStorageNotice({ text: result.error ?? COMPRESS_FAILED, tone: 'warning' });
       }
     } catch (error) {
-      setStorageNotice({ text: `Compressing failed: ${(error as Error).message}`, tone: 'warning' });
+      log.error('Compressing a mailbox failed', errorDiagnostic(error));
+      setStorageNotice({ text: COMPRESS_FAILED, tone: 'warning' });
     } finally {
       setCompacting(null);
+      // The mailbox was closed for this, and its connection with it, also when it
+      // failed. For the account that is open the next regular check would connect
+      // again only a minute or two later, and new mail waited that long.
+      const store = useEmailStore.getState();
+      if (store.activeAccountId === account.accountId) void store.ensureConnectionAndSync();
       // Re-read the sizes either way: on success to show the new figures, on
       // failure so the panel isn't left showing a number the user just acted on.
       await loadUsage();
@@ -146,30 +166,47 @@ export function AdvancedTab() {
 
       <UpdatesSection />
 
+      <SettingsSection title="Downloading mail">
+        <p className="text-sm text-muted-foreground">
+          These numbers decide what is fetched first, not what you keep. Older mail follows in the background.
+        </p>
+        <SettingRow title="Emails fetched first in each folder" help="A small number shows a folder sooner on a slow connection.">
+          <SettingSelect
+            label="Emails fetched first in each folder"
+            value={settings.maxEmailsPerFolder}
+            options={firstFetchOptions(defaultSettings.maxEmailsPerFolder)}
+            onChange={(value) => updateSetting('maxEmailsPerFolder', value)}
+          />
+        </SettingRow>
+        <SettingRow title="Full messages fetched first" help="For this many of the latest emails the whole text is fetched at once, so that you can read and search them right away.">
+          <SettingSelect
+            label="Full messages fetched first"
+            value={settings.bodyDownloadLimit}
+            options={firstFetchOptions(defaultSettings.bodyDownloadLimit)}
+            onChange={(value) => updateSetting('bodyDownloadLimit', value)}
+          />
+        </SettingRow>
+      </SettingsSection>
+
       <div className="border-b border-border pb-6">
         <h3 className="text-sm font-semibold mb-4 text-muted-foreground uppercase tracking-wider">
           Storage
         </h3>
         <p className="text-sm text-muted-foreground mb-3">
-          When you delete mail, the space it used is freed inside the database file but the file
-          itself does not shrink — that space is held back for future mail instead of being returned
-          to your disk. On a busy mailbox it can build up into gigabytes. Compressing rebuilds the
-          file without the empty space, and hands it back to your disk.
+          Each account keeps its mail in one file on this computer. When you delete mail, the file does
+          not get smaller: the empty space is kept for new mail. Compressing gives it back to your disk.
         </p>
         {/* The single most important sentence in this section. "Compress" reads
             to most people as a lossy or archiving operation, and this is the
             place to say — before they click anything — that it is neither. */}
         <p className="text-sm text-muted-foreground mb-3">
           <span className="font-medium text-foreground">Your mail is not touched.</span> Nothing is
-          deleted, shortened, archived or moved back to the server, and no attachment quality is
-          reduced. Every message, flag and label stays exactly as it is — only the empty space goes.
-          The rebuild is verified before it replaces the old file, and if it is interrupted the
-          original is left intact.
+          deleted, shortened or moved, and attachments keep their quality. The new file is checked
+          before it replaces the old one.
         </p>
         <p className="text-sm text-muted-foreground mb-4">
-          This can take several minutes on a large mailbox, and mail sync for that account pauses
-          while it runs. Accounts only offer the button once there is enough wasted space for the
-          rebuild to be worth its time.
+          It can take several minutes, and new mail for that account waits until it is done. You can
+          press the button once there is enough empty space to be worth it.
         </p>
 
         {storageNotice && (
@@ -183,10 +220,12 @@ export function AdvancedTab() {
         {usage === null ? (
           <div className="flex items-center gap-2 text-sm text-muted-foreground">
             <Loader2 className="h-4 w-4 animate-spin" />
-            Checking database size…
+            Checking the size of your mail…
           </div>
+        ) : usage === 'unreadable' ? (
+          <p className="text-sm text-muted-foreground">The size of your mail could not be measured just now.</p>
         ) : usage.length === 0 ? (
-          <p className="text-sm text-muted-foreground">No open account databases to compress.</p>
+          <p className="text-sm text-muted-foreground">There is no mail on this computer to compress.</p>
         ) : (
           <div className="space-y-3">
             {usage.map((account) => (
@@ -206,9 +245,9 @@ export function AdvancedTab() {
                   <div className="text-xs text-muted-foreground">
                     {formatBytes(account.fileBytes)} on disk
                     {account.freeBytes > 0 ? (
-                      <> · {formatBytes(account.freeBytes)} reclaimable ({Math.round(account.freeRatio * 100)}%)</>
+                      <> · {formatBytes(account.freeBytes)} empty ({Math.round(account.freeRatio * 100)}%)</>
                     ) : (
-                      <> · nothing to reclaim</>
+                      <> · no empty space</>
                     )}
                   </div>
                   {/* Say WHY the button is dead. A greyed control with no reason
@@ -216,7 +255,7 @@ export function AdvancedTab() {
                       database is fine. */}
                   {!account.worthwhile && (
                     <div className="mt-0.5 text-xs text-muted-foreground">
-                      Nothing worth compressing yet — SQLite will reuse this space itself.
+                      Nothing worth compressing yet. New mail will fill the empty space.
                     </div>
                   )}
                 </div>
@@ -244,12 +283,11 @@ export function AdvancedTab() {
 
       <div className="border-b border-border pb-6">
         <h3 className="text-sm font-semibold mb-4 text-muted-foreground uppercase tracking-wider">
-          Conversation Threading
+          Conversations
         </h3>
         <p className="text-sm text-muted-foreground mb-4">
-          New mail is grouped into conversations automatically. Run this once to also group your
-          existing emails — messages that share the same subject and sender are combined into a
-          single conversation thread.
+          New mail is grouped into conversations by itself. Use this once if older emails with the same
+          subject and sender still show one by one.
         </p>
 
         {notice && (
@@ -264,7 +302,7 @@ export function AdvancedTab() {
           className="flex items-center gap-2 px-4 py-2 bg-primary text-primary-foreground rounded-md text-sm font-medium hover:bg-primary/90 disabled:opacity-50 disabled:cursor-not-allowed"
         >
           {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <GitMerge className="h-4 w-4" />}
-          Re-thread existing emails
+          Group older emails
         </button>
       </div>
       <EraseLocalDataSection />

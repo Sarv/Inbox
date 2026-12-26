@@ -42,6 +42,20 @@ export interface CategorizationPass {
    * only an explicit `false` triggers the no-provider finalize.
    */
   providerConfigured?: boolean;
+  /**
+   * The app window is still starting or reconnecting and has not settled the AI
+   * settings (UnifiedPipelineConfig.assistReady === false). Whatever the switch
+   * or the provider look like right now, this is not the user's answer: a skip is
+   * `not-ready`, never `ai-off` or `no-provider`, which close the email for good.
+   */
+  settingsPending?: boolean;
+  /**
+   * The call threw because the provider refuses or cannot be reached (sign-in, credit,
+   * rate limit, network, a fault on its side), so it says nothing about this email: the
+   * outcome is `not-ready` and costs no strike. A rejection of this one email leaves it
+   * unset and stays a `call-failure`, or it would be retried for ever.
+   */
+  providerUnavailable?: boolean;
 }
 
 export type CategorizationOutcome =
@@ -61,7 +75,7 @@ export type CategorizationOutcome =
    * temporarily unavailable) so a real outage still retries instead of giving up.
    */
   | 'no-provider'
-  /** AI is on but not usable yet (config not pushed, or globally paused). */
+  /** AI is on but not usable now (config not pushed, paused, or the provider is down or refusing everything). */
   | 'not-ready';
 
 /**
@@ -76,8 +90,9 @@ export type CategorizationOutcome =
  */
 export function classifyCategorizationPass(pass: CategorizationPass): CategorizationOutcome {
   if (pass.parseFailed) return 'parse-failure';
-  if (pass.failed) return 'call-failure';
+  if (pass.failed) return pass.providerUnavailable ? 'not-ready' : 'call-failure';
   if (pass.skipped) {
+    if (pass.settingsPending) return 'not-ready';
     if (pass.aiDisabledByUser) return 'ai-off';
     // AI Assist is on but no call was made. If NO provider exists anywhere,
     // nothing will ever categorize this email — finalize it (like ai-off) rather

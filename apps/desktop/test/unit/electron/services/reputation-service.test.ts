@@ -100,6 +100,7 @@ import {
   attachReputation,
   availableBlocklists,
   blocklistProviderName,
+  blocklistStatus,
   getReputationCache,
   getReputationSettings,
   linkReputationStage,
@@ -545,6 +546,16 @@ describe('the one cache', () => {
     expect(cache.count()).toBe(2);
   });
 
+  // Breaks: a note an older build stored with a caught error's text (CASA
+  // 6.2.1) is handed on after the update; or a list's own note is lost.
+  it('hands on a stored note without the error text an older build put in it', () => {
+    const cache = new ReputationCache(new Database(':memory:'));
+    cache.set('domain', 'old.example', { status: 'unknown', hits: [], note: 'Lookup failed: getaddrinfo ENOTFOUND SENTINEL' }, 'test', T0);
+    cache.set('domain', 'refused.example', { status: 'unknown', hits: [], note: 'URIBL refused the query' }, 'test', T0);
+    expect(cache.get('domain', 'old.example', T0)).toEqual({ status: 'unknown', hits: [], note: 'Lookup failed' });
+    expect(cache.get('domain', 'refused.example', T0)?.note).toBe('URIBL refused the query');
+  });
+
   it('reads a corrupt hits column as no hits, and keeps user report counts', () => {
     const db = new Database(':memory:');
     const cache = new ReputationCache(db);
@@ -640,6 +651,27 @@ describe('the report loop', () => {
   });
 });
 
+// Breaks (LT-135): the Security page says "off" of a service that cannot be asked, or the other way
+// round, so a user looks for a switch they never touched.
+describe('why the blocklists are not asked', () => {
+  it.each([
+    ['on', saved({})],
+    ['off', saved({ enabled: false })],
+    ['off', saved({ zones: ['gone.example'] })],
+    ['bad-servers', saved({ servers: ['not an address'] })],
+  ])('is %s', (status, setting) => {
+    store(setting);
+    wired();
+    expect(blocklistStatus()).toBe(status);
+  });
+
+  it('is not "off" while the settings cannot be read', () => {
+    h.settingsUnreadable = true;
+    wired();
+    expect(blocklistStatus()).toBe('unreadable');
+  });
+});
+
 /**
  * Where the Sarv bearer goes. The address is a setting the renderer writes, and
  * the bearer is also the Sarv mailbox's XOAUTH2 credential, so main asks Sarv's
@@ -669,6 +701,7 @@ describe('the Sarv bearer goes to Sarv’s reputation service only', () => {
       expect(oauth.listSignedInAccounts).not.toHaveBeenCalled();
       expect(oauth.getValidAccessToken).not.toHaveBeenCalled();
       expect(blocklistProviderName()).toBeNull();
+      expect(blocklistStatus()).toBe('no-service');
       expect(linkReputationStage()).toBeNull();
     } finally {
       log.restore();

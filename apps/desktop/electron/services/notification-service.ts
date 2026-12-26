@@ -18,10 +18,10 @@
  * Send-failures / reauth / sync-state stay on the in-app banner channel — this
  * service is ONLY for new inbound mail.
  */
-import { createLogger, getEventBus } from '@sarvinbox/core';
+import { createLogger, errorDiagnostic, getEventBus } from '@sarvinbox/core';
 import { Notification } from 'electron';
 
-import { getMainWindow } from '../shared';
+import { findStorageForEmail, getAccountIdForStorage, getMainWindow } from '../shared';
 import { isReleaseBundle } from '../utils/dev-mode';
 import { restoreAndFocusWindow } from '../utils/window-focus';
 
@@ -59,7 +59,11 @@ const COALESCE_MS = 5_000;      // buffer window: collapse a burst into one flus
 const SUMMARY_THRESHOLD = 3;    // >= this many in a flush -> one summary toast
 const SOUND_MIN_GAP_MS = 3_000; // rate-limit the sound across flushes
 
-interface PendingItem { accountId: string; sender: string; subject: string; emailId: string; }
+interface PendingItem {
+  accountId: string; sender: string; subject: string; emailId: string;
+  /** The AI called it important, or asks for an answer. */
+  important?: boolean;
+}
 let buffer: PendingItem[] = [];
 let flushTimer: ReturnType<typeof setTimeout> | null = null;
 let lastSoundAt = 0;
@@ -109,6 +113,9 @@ export interface NewMailNotice {
    *  path (AI hasn't run yet): 'all' mode notifies anyway; 'important' mode waits
    *  for the post-categorisation call where this is populated. */
   categories?: string[];
+  /** No AI verdict will come (AI off, no provider, a filter keeps the AI away, given up):
+   *  'important' mode then announces unread Inbox mail instead of staying silent. */
+  noVerdict?: boolean;
   tags?: string;             // |-delimited; used to exclude Sent/Spam/Trash
   folderId?: string | null;  // for focus suppression
 }
@@ -143,15 +150,19 @@ export function notifyNewMail(m: NewMailNotice): void {
     if (!dateSec || dateSec < SERVICE_STARTED_AT) return drop(`older than launch (${dateSec} < ${SERVICE_STARTED_AT})`);
     // Inbound only.
     if (NON_INBOUND_RE.test(m.tags || '')) return drop('not inbound (sent/spam/trash)');
+    // Read elsewhere, or marked read by the user's own filter.
+    if ((m.tags || '').includes('|read|')) return drop('already read');
     // Per-account opt-out (default on when the account isn't in the map yet).
     if (config.accounts[m.accountId]?.notify === false) return drop('notifications are off for its account');
     // Mode filter. 'all' fires regardless of AI (arrival path is fine). Only
     // 'important' needs the AI verdict: on the arrival path categories are
     // UNDEFINED, so we bail and let the post-categorisation call decide.
     if (config.mode === 'important') {
-      if (!m.categories) return drop('important mode, AI not run yet (waiting for post-cat)');
-      const important = m.categories.includes('important') || m.categories.includes('needs_response');
-      if (!important) return drop('important mode, mail not important');
+      if (!m.categories && m.noVerdict) {
+        // Moved out of the Inbox by the user's own filter: they chose not to see it there.
+        if (!(m.tags || '').includes('|INBOX|')) return drop('important mode, no AI verdict, not in the Inbox');
+      } else if (!m.categories) return drop('important mode, AI not run yet (waiting for post-cat)');
+      else if (!m.categories.includes('important') && !m.categories.includes('needs_response')) return drop('important mode, mail not important');
     }
     // Focus/DND: don't ping for mail you're actively looking at.
     const win = getMainWindow();
@@ -163,16 +174,17 @@ export function notifyNewMail(m: NewMailNotice): void {
       return drop('window focused on this account+folder');
     }
     notified.add(m.emailId);
-    logger.info(`[notifications] QUEUED ${m.emailId} for a toast`);
+    if (logger.isLevelEnabled('trace')) logger.trace(`[notifications] QUEUED ${m.emailId} for a toast`);
     buffer.push({
       accountId: m.accountId,
       sender: (m.fromName || m.fromAddress || 'New mail').trim(),
       subject: (m.subject || '(no subject)').trim(),
       emailId: m.emailId,
+      important: config.mode === 'important' && !!m.categories,
     });
     if (!flushTimer) flushTimer = setTimeout(flush, COALESCE_MS);
   } catch (e) {
-    logger.warn('notifyNewMail failed:', (e as Error).message);
+    logger.warn('notifyNewMail failed:', errorDiagnostic(e));
   }
 }
 
@@ -210,8 +222,7 @@ function flush(): void {
 
   if (items.length >= SUMMARY_THRESHOLD) {
     // Burst -> ONE summary toast + at most one sound.
-    const modeWord = config.mode === 'important' ? 'important ' : '';
-    const title = `${items.length} new ${modeWord}emails`;
+    const title = `${items.length} new ${items.every((item) => item.important) ? 'important ' : ''}emails`;
     const body = summarize(items, multiAccount);
     if (nativeOk) {
       const n = new Notification({ title, body, silent: !playSound });
@@ -264,16 +275,15 @@ export interface FollowUpDueNotice {
 }
 
 /**
- * "No reply yet" for a follow-up reminder the user set. Shown whatever the
- * new-mail mode is — the user asked for exactly this one — but silent outside
- * working hours like every other toast. Clicking opens the sent message's thread.
+ * A notification the user asked for himself (a follow-up reminder, a snoozed
+ * mail). Shown whatever the new-mail mode is, but silent outside working hours
+ * like every other toast. A click opens `target`, else the window.
  */
-export function notifyFollowUpDue(notice: FollowUpDueNotice): void {
-  const title = `No reply from ${notice.recipients || 'your recipients'}`;
-  const body = notice.subject || '(no subject)';
+function showReminder({ title, body, accountId, target }: {
+  title: string; body: string; accountId?: string; target: { accountId: string; emailId: string; threadId?: string } | null;
+}): void {
   const multiAccount = Object.keys(config.accounts).length > 1;
-  const subtitle = multiAccount ? config.accounts[notice.accountId]?.label || undefined : undefined;
-  const target = notice.emailId ? { accountId: notice.accountId, emailId: notice.emailId, threadId: notice.threadId ?? undefined } : null;
+  const subtitle = multiAccount && accountId ? config.accounts[accountId]?.label || undefined : undefined;
   const silent = notificationShouldBeSilent();
   if (Notification.isSupported()) {
     const toast = new Notification({ title, subtitle, body, silent });
@@ -281,6 +291,51 @@ export function notifyFollowUpDue(notice: FollowUpDueNotice): void {
     toast.show();
   }
   if (wantsInAppToast()) sendInApp({ title, body, subtitle, ...(target ?? {}) });
+}
+
+/** "No reply yet" for a follow-up reminder the user set. Clicking opens the sent message's thread. */
+export function notifyFollowUpDue(notice: FollowUpDueNotice): void {
+  showReminder({
+    title: `No reply from ${notice.recipients || 'your recipients'}`,
+    body: notice.subject || '(no subject)',
+    accountId: notice.accountId,
+    target: notice.emailId ? { accountId: notice.accountId, emailId: notice.emailId, threadId: notice.threadId ?? undefined } : null,
+  });
+}
+
+export interface SnoozeReturnedNotice {
+  accountId: string;
+  emailId: string;
+  threadId: string | null;
+  sender: string;
+  subject: string;
+}
+
+/**
+ * Snoozed mail that is back in the lists, in ONE notification however many it
+ * is: after a night with the app closed that can be a whole list of them. The
+ * last mail given of a conversation speaks for it.
+ */
+export function notifySnoozeReturned(returned: readonly SnoozeReturnedNotice[]): void {
+  // A snoozed conversation has a snooze on each of its messages.
+  const conversations = [...new Map(returned.map((notice) => [JSON.stringify([notice.accountId, notice.threadId ?? notice.emailId]), notice])).values()];
+  if (conversations.length === 0) return;
+  if (conversations.length === 1) {
+    const [{ accountId, emailId, threadId, sender, subject }] = conversations;
+    showReminder({
+      title: `Back from snooze: ${sender || 'unknown sender'}`,
+      body: subject || '(no subject)',
+      accountId,
+      target: { accountId, emailId, threadId: threadId ?? undefined },
+    });
+    return;
+  }
+  const multiAccount = Object.keys(config.accounts).length > 1;
+  showReminder({
+    title: `${conversations.length} snoozed emails are back`,
+    body: summarize(conversations.map((notice) => ({ ...notice, sender: notice.sender || 'unknown sender' })), multiAccount),
+    target: null,
+  });
 }
 
 /**
@@ -323,11 +378,16 @@ export function startNotificationService(): void {
     unsubscribeArrival = getEventBus().on('email:synced' as any, (event: any) => {
       if (!event?.isNew) return;
       const e = event.email;
-      logger.info(`[notifications] arrival email:synced isNew=true hasEmail=${!!e} emailId=${e?.id || event.emailId}`);
+      if (logger.isLevelEnabled('trace')) logger.trace(`[notifications] arrival email:synced isNew=true hasEmail=${!!e} emailId=${e?.id || event.emailId}`);
       if (!e) return;
+      const emailId = e.id || event.emailId;
+      // Synced from the Inbox and no longer in it: the user's own filter moved it.
+      if (/^inbox$/i.test(event.folder ?? '') && !(e.tags || '').includes('|INBOX|')) { notified.add(emailId); return; }
       notifyNewMail({
-        emailId: e.id || event.emailId,
-        accountId: event.accountId || e.accountId || 'active',
+        emailId,
+        // The event names no account: the one whose database holds the email. Without
+        // it the per-account switch, the account label and the click all miss.
+        accountId: getAccountIdForStorage(findStorageForEmail(emailId, event.accountId || e.accountId)) ?? '',
         fromName: e.fromName,
         fromAddress: e.fromAddress,
         subject: e.subject,
@@ -338,7 +398,7 @@ export function startNotificationService(): void {
       });
     });
   } catch (err) {
-    logger.warn('startNotificationService failed:', (err as Error).message);
+    logger.warn('startNotificationService failed:', errorDiagnostic(err));
   }
 }
 

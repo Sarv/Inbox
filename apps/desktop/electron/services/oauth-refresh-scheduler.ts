@@ -118,12 +118,16 @@ function sendToRenderer(channel: string, payload: unknown): void {
   }
 }
 
+/** What the window is told, whatever the provider answered (CASA 6.2.1: never an error's own text). */
+const REAUTH_REASON = 'The saved sign-in for this account ended. New mail will not arrive until you sign in again.';
+
 /**
- * `reason` is what the account's banner says; `logReason` is what app.log
- * says, built with `oauthFailureForLog` (CASA 6.5.1: the failure's code, the
- * HTTP status and the OAuth error code — never the provider's error text).
+ * `logReason` is what app.log says, built with `oauthFailureForLog` (CASA
+ * 6.5.1: the failure's code, the HTTP status and the OAuth error code — never
+ * the provider's error text).
  */
-function notifyReauthRequired(provider: OAuthProviderId, email: string, reason: string, logReason: string): void {
+function notifyReauthRequired(provider: OAuthProviderId, email: string, logReason: string): void {
+  const reason = REAUTH_REASON;
   logger.error(`[OAuthRefresh] ${oauthSignInLogLabel(provider, email)} needs re-login — ${logReason}`);
 
   // Record it FIRST, and unconditionally. Everything below is a delivery
@@ -247,7 +251,6 @@ async function runRefresh(provider: OAuthProviderId, email: string): Promise<voi
       notifyReauthRequired(
         provider,
         email,
-        `${consecutive}${(err as Error).message}`,
         `${consecutive}${oauthFailureForLog(err)}`,
       );
       return;

@@ -40,7 +40,7 @@ describe('local calendar timezone arithmetic', () => {
     expect(() => addLocalDays('2026-02-30', 1)).toThrow();
     expect(() => wallClockToInstant('2026-02-30T09:00', 'UTC')).toThrow();
     expect(() => wallClockToInstant('2026-02-20T25:00', 'UTC')).toThrow();
-    expect(() => instantToWallClock(0, 'Not/AZone')).toThrow('Unsupported timezone');
+    expect(() => instantToWallClock(0, 'Not/AZone')).toThrow('This time zone is not known.');
   });
 });
 

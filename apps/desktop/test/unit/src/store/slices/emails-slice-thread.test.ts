@@ -83,6 +83,31 @@ describe('loadThread', () => {
     return (h.state.threadEmails as Array<{ id: string }>).map((each) => each.id);
   };
 
+  // Breaks (AI82-4): an answer the AI sent by itself puts the spinner over the
+  // conversation, and the reply being written there is gone with what was typed.
+  it.each([[undefined, true], [{ quiet: true }, false]])('shows the spinner only when it is not quiet (%o)', async (options, spins) => {
+    let finish!: (value: { success: boolean; data: unknown[] }) => void;
+    const h = harness({ getThread: () => new Promise(resolve => { finish = resolve; }) });
+    const loading = h.slice.loadThread('t1', options);
+    expect(h.state.loadingThread).toBe(spins);
+    finish({ success: true, data: [row('a')] });
+    await loading;
+    expect(h.state.loadingThread).toBe(false);
+    expect(h.state.threadEmails).toHaveLength(1);
+  });
+
+  // Breaks: "Show" on the "1 new message" bar takes the reply being written off the
+  // page for a moment, and it comes back as an empty box.
+  it('shows the new messages without the spinner', async () => {
+    const h = harness({ getThread: async () => { spun.push(h.state.loadingThread); return { success: true, data: [row('a'), row('b')] }; } },
+      { threadEmails: [row('a')], pendingThreadEmailIds: ['b'] });
+    const spun: boolean[] = [];
+    await h.slice.showPendingThreadMessages();
+    expect(spun).toEqual([false]);
+    expect(h.state.threadEmails).toHaveLength(2);
+    expect(h.state.pendingThreadEmailIds).toEqual([]);
+  });
+
   // The reply box is seeded from the thread's draft: dropping drafts here
   // (they are not MESSAGES — the view excludes them) would lose it.
   it('keeps a draft for the compose box', async () => {
@@ -108,6 +133,13 @@ describe('loadThread', () => {
     expect(await load([row('a'), row('d', { tags: '|draft|', rawBody: '', cleanBody: '' })])).toEqual(['a']);
   });
 
+  // Breaks: an unfinished reply that so far holds only a file (the text of such a
+  // mail is stored as one blank line) disappears from its conversation.
+  it('keeps a draft that holds only an attached file', async () => {
+    const onlyAFile = { rawBody: '\n', cleanBody: '', bodyEmpty: true, hasAttachments: true };
+    expect(await load([row('a'), row('d', { tags: '|draft|', ...onlyAFile })])).toEqual(['a', 'd']);
+  });
+
   // Breaks: the blank-draft filter used a bare `|draft|` check of its own, so
   // the reader's SENT reply — a Sent copy that kept a stale `|draft|` tag,
   // body not downloaded yet — vanished from the open thread. It is the ONE
@@ -128,6 +160,43 @@ describe('loadThread', () => {
   it('keeps an all-junk conversation, even beside a draft', async () => {
     expect(await load([row('s1', { tags: '|Spam|' }), row('s2', { tags: '|Spam|' })])).toEqual(['s1', 's2']);
     expect(await load([row('s1', { tags: '|Spam|' }), row('d', { tags: '|draft|' })])).toEqual(['s1', 'd']);
+  });
+
+  // Breaks (LT-033): a deleted or reported reply cannot be read: Trash and Spam open the
+  // conversation that lives on, beside "Delete forever" for the mail that is not shown.
+  describe('opened from Trash or Spam', () => {
+    const folders = [...FOLDERS, { id: 'f3', path: 'INBOX.Trash', name: 'Trash', specialUse: null }, { id: 'f4', path: 'Spam', name: 'Spam', specialUse: '\\Junk' }];
+    const binned = row('second', { tags: '|INBOX.Trash|' });
+    const asked = async (over: Record<string, unknown>) => {
+      const getThread = vi.fn(async (..._args: unknown[]) => ({ success: true, data: [binned] }));
+      const h = harness({ getThread }, {
+        folders, viewAccountId: null, activeAccountId: 'acct-a', selectedFolderId: 'f3', selectedEmailId: 'second',
+        emails: [binned], searchResults: [], searchQuery: '', ...over,
+      });
+      await h.slice.loadThread('t1');
+      expect(h.state.threadEmails).toEqual([binned]); // what main sends is what is read
+      return getThread.mock.lastCall!.slice(2);
+    };
+
+    it('asks for what that folder holds of it', async () => {
+      expect(await asked({})).toEqual(['INBOX.Trash']);
+      expect(await asked({ selectedFolderId: 'f4', emails: [row('second', { tags: '|Spam|' })] })).toEqual(['Spam']);
+      // Read again after the row left the list, while the mail is still open.
+      expect(await asked({ emails: [], threadEmails: [binned] })).toEqual(['INBOX.Trash']);
+      // A search in Trash, started from another folder.
+      expect(await asked({ selectedFolderId: 'f1', emails: [], searchQuery: 'x', searchFolderId: 'f3', searchResults: [binned] })).toEqual(['INBOX.Trash']);
+    });
+
+    it('asks for the whole conversation everywhere else', async () => {
+      expect(await asked({ selectedFolderId: 'f1', emails: [row('second')] })).toEqual([]);
+      expect(await asked({ selectedFolderId: null })).toEqual([]);
+      // A search over all mail with Trash behind it.
+      expect(await asked({ searchQuery: 'x', searchFolderId: null, searchResults: [row('second')] })).toEqual([]);
+      // A source the Inbox Agent opened over the Trash list, and a mail of another account.
+      expect(await asked({ emails: [], threadEmails: [row('second')] })).toEqual([]);
+      expect(await asked({ emails: [] })).toEqual([]);
+      expect(await asked({ viewAccountId: 'acct-b' })).toEqual([]);
+    });
   });
 
   // The thread's account is stamped WITH its rows: the first-split cache is
@@ -202,6 +271,41 @@ describe('noteNewEmailForOpenThread', () => {
   });
 });
 
+describe('noteNewEmailForOpenThread for a conversation of another account', () => {
+  const opened = (over: Record<string, unknown> = {}) => {
+    const get = vi.fn(async (id: string, _accountId?: string) => ({ success: true, data: row(id) }));
+    return { get, h: harness({ get }, { activeAccountId: 'acct-b', threadAccountId: 'acct-a', selectedEmailId: 'a', threadEmails: [row('a')], ...over }) };
+  };
+
+  // Breaks: a reply arrives in the conversation that is open from All Inboxes, and
+  // nothing says so because its account is not the active one.
+  it('asks that account for its mail, and shows the note', async () => {
+    const { get, h } = opened();
+    await h.slice.noteNewEmailForOpenThread('n', 'acct-a');
+    expect(get).toHaveBeenCalledExactlyOnceWith('n', 'acct-a');
+    expect(h.state.pendingThreadEmailIds).toEqual(['n']);
+  });
+
+  // Breaks: the same conversation exists in two of the user's accounts, and the
+  // copy that arrived in the other one is announced here.
+  it('says nothing of mail that arrived in a different account', async () => {
+    const { get, h } = opened();
+    await h.slice.noteNewEmailForOpenThread('n', 'acct-c');
+    await h.slice.noteNewEmailForOpenThread('n');
+    expect(get).not.toHaveBeenCalled();
+    expect(h.state.pendingThreadEmailIds).toEqual([]);
+  });
+
+  // Breaks: the note of one account's conversation appears over the same
+  // conversation of another, opened while the mail was read.
+  it('drops the note when another account\'s copy is open by then', async () => {
+    const { get, h } = opened();
+    get.mockImplementation(async (id: string) => { h.state.threadAccountId = 'acct-b'; return { success: true, data: row(id) }; });
+    await h.slice.noteNewEmailForOpenThread('n', 'acct-a');
+    expect(h.state.pendingThreadEmailIds).toEqual([]);
+  });
+});
+
 describe('the thread loaders’ failure paths', () => {
   // A failed read must neither throw into the caller nor leave the spinner on.
   it('logs a failed thread read and clears the spinner', async () => {
@@ -209,7 +313,8 @@ describe('the thread loaders’ failure paths', () => {
     const h = harness({ getThread: async () => { throw new Error('db closed'); } });
     await h.slice.loadThread('t1');
     expect(h.state.loadingThread).toBe(false);
-    expect(error.mock.calls.some((call) => String(call[0]).includes('[EmailsSlice] Failed to load thread t1: db closed'))).toBe(true);
+    expect(error.mock.calls.some((call) => String(call[0]).includes('[EmailsSlice] Failed to load thread'))).toBe(true);
+    expect(JSON.stringify(error.mock.calls)).not.toContain('db closed');
     error.mockRestore();
   });
 
@@ -221,7 +326,9 @@ describe('the thread loaders’ failure paths', () => {
     );
     await h.slice.noteNewEmailForOpenThread('n');
     expect(h.state.pendingThreadEmailIds).toEqual([]);
-    expect(warn.mock.calls.some((call) => String(call[0]).includes('noteNewEmailForOpenThread failed for n: ipc down'))).toBe(true);
+    expect(warn.mock.calls.some((call) => String(call[0]).includes('noteNewEmailForOpenThread failed for n'))).toBe(true);
+    // The error's own words can quote mail.
+    expect(JSON.stringify(warn.mock.calls)).not.toContain('ipc down');
     warn.mockRestore();
   });
 });

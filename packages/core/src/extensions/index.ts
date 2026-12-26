@@ -143,6 +143,7 @@ export { capabilityArgumentPermissions } from './capability-permissions';
 export {
   loadExtension,
   discoverExtensions,
+  lacksProgramFiles,
   validateManifest,
   satisfiesVersion,
   MANIFEST_FILENAME,
@@ -240,6 +241,7 @@ export {
   LOG_WINDOW_MS,
   MAX_EXTENSION_LOG_LINE,
   writeExtensionLog,
+  writeExtensionNotice,
   type ExtensionLogLevel,
   type LogBudget,
   type LogBudgetVerdict,

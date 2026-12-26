@@ -8,6 +8,7 @@ import {
   type ReactNode,
   type Ref,
 } from 'react';
+import { createPortal } from 'react-dom';
 
 interface TooltipProps {
   children: ReactNode;
@@ -24,7 +25,9 @@ interface TooltipProps {
 
 /**
  * Custom tooltip component that shows immediately on hover.
- * Positions just below the trigger element so it never covers the button.
+ * Positions just below the trigger element so it never covers the button. Drawn
+ * in the page's body: inside the trigger, a parent that is moved by a transform
+ * is what "fixed" counts from, and the row buttons' names were off the screen.
  * Supports optional keyboard shortcut hints rendered as styled kbd badges.
  * Pass a string[] for multiple shortcuts separated by "or".
  * Set hidden=true to suppress tooltip (e.g. when a dropdown is open).
@@ -91,9 +94,10 @@ export function Tooltip({ children, content, shortcut, className, hidden, delayM
       }, [])}
     >
       {children}
-      {isVisible && !hidden && (content || shortcuts.length > 0) && (
+      {isVisible && !hidden && (content || shortcuts.length > 0) && createPortal(
         <div
           ref={tooltipRef}
+          role="tooltip"
           className={`fixed z-[9999] flex items-center gap-2 px-2.5 py-1.5 text-xs font-medium text-white bg-gray-900 dark:bg-gray-700 rounded-md shadow-lg pointer-events-none ${maxWidth ? '' : 'whitespace-nowrap'}`}
           style={{
             top: coords ? coords.top : -9999,
@@ -114,7 +118,8 @@ export function Tooltip({ children, content, shortcut, className, hidden, delayM
               ))}
             </span>
           )}
-        </div>
+        </div>,
+        document.body,
       )}
     </div>
   );
@@ -160,6 +165,8 @@ interface IconButtonProps {
    *  same whichever way it is set, such as one segment of a switch. Left out,
    *  the button is a plain action and carries no pressed state at all. */
   pressed?: boolean;
+  /** A tick box: whether it is ticked. The name stays the same either way. */
+  checked?: boolean;
   /** The button element — for a caller that measures it or returns focus to
    *  it (a menu trigger). */
   ref?: Ref<HTMLButtonElement>;
@@ -190,6 +197,7 @@ export function IconButton({
   size = 'md',
   variant = 'ghost',
   pressed,
+  checked,
   ref,
   tooltipHidden,
   'aria-haspopup': ariaHasPopup,
@@ -205,6 +213,8 @@ export function IconButton({
         disabled={disabled}
         aria-label={tooltip}
         aria-pressed={pressed}
+        role={checked === undefined ? undefined : 'checkbox'}
+        aria-checked={checked}
         aria-haspopup={ariaHasPopup}
         aria-expanded={ariaExpanded}
         aria-controls={ariaControls}

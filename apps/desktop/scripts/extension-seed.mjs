@@ -7,8 +7,8 @@
 
 import { isAbsolute, join, relative } from 'node:path';
 
-/** The archive rule the app installs with; a seed is unpacked by the same one. */
-export { isAllowedArchiveEntry } from '../electron/services/extension-archive-rules.mjs';
+/** The archive rules the app installs with; a seed is unpacked and checked by the same ones. */
+export { isAllowedArchiveEntry, missingPanelPages } from '../electron/services/extension-archive-rules.mjs';
 
 /**
  * The extension id rule: lower-case letters, digits and dashes, starting with

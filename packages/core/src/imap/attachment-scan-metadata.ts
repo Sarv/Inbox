@@ -2,6 +2,7 @@ import { Headers } from '@zone-eu/mailsplit';
 import libmime from 'libmime';
 
 import type { BodyStructure, IIMAPClient } from '../types/imap';
+import { madeUpPartName, unnamedFilePartsOf } from '../utils/attachment-parts';
 
 const MAX_PARTS = 200;
 const MAX_HEADER_BYTES = 64 * 1024;
@@ -48,6 +49,7 @@ export async function attachmentScanNodes(
     if (candidates.length > MAX_PARTS) throw new Error('Too many MIME parts to inspect safely');
   }
 
+  const unnamedFiles = unnamedFilePartsOf(structure);
   const result: BodyStructure[] = [];
   const deadline = Date.now() + METADATA_TIMEOUT_MS;
   let totalBytes = 0;
@@ -74,12 +76,12 @@ export async function attachmentScanNodes(
       const contentType = libmime.parseHeaderValue(headers.getFirst('content-type'));
       const recovered = decodedName(disposition.params.filename || contentType.params.name || contentType.params.filename);
       const kind = (disposition.value || '').trim().toLowerCase();
-      if (recovered || kind === 'attachment') {
+      if (recovered || kind === 'attachment' || unnamedFiles.has(node.part!)) {
         result.push({ ...node,
           // Match ImapFlow's transfer decoder, including legal MIME comments,
           // so the short-base64 refusal examines the encoding actually decoded.
           encoding: libmime.parseHeaderValue(headers.getFirst('content-transfer-encoding')).value.replace(/\(.*\)/g, '').trim().toLowerCase(),
-          disposition: { type: kind || 'attachment', params: { filename: recovered || `Attachment ${node.part}` } },
+          disposition: { type: kind || 'attachment', params: { filename: recovered || madeUpPartName(node.part, contentType.value) } },
         });
       }
     } finally { raw?.fill(0); }

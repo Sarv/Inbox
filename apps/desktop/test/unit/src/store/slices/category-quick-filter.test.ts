@@ -84,6 +84,8 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+// `listed`: a category tab is a list, so snoozed mail stays out of its rows and its
+// total alike. Without it a snoozed mail came back in the tab the moment a filter was on.
 describe('category tabs retaining an inbox quick-filter', () => {
   it('loads Finance unread matches and refills the same later page after marking its 25 rows read', async () => {
     const h = harness();
@@ -95,8 +97,8 @@ describe('category tabs retaining an inbox quick-filter', () => {
     expect(h.get().emails.map((email: any) => email.id)).toEqual(Array.from({ length: 25 }, (_, i) => `unread-${i}`));
     expect(h.get().emailsTotal).toBe(53);
     expect(h.get().hasMoreEmails).toBe(true);
-    expect(h.search).toHaveBeenLastCalledWith({ aiCategory: 'finance', folderId: 'inbox', isUnread: true, limit: 25, offset: 0 });
-    expect(h.searchCount).toHaveBeenCalledWith({ aiCategory: 'finance', folderId: 'inbox', isUnread: true });
+    expect(h.search).toHaveBeenLastCalledWith({ aiCategory: 'finance', folderId: 'inbox', listed: true, isUnread: true, limit: 25, offset: 0 });
+    expect(h.searchCount).toHaveBeenCalledWith({ aiCategory: 'finance', folderId: 'inbox', listed: true, isUnread: true });
 
     await h.get().goToEmailPage(1);
     const selected = h.get().emails.map((email: any) => email.id);
@@ -118,7 +120,7 @@ describe('category tabs retaining an inbox quick-filter', () => {
     await vi.waitFor(() => expect(h.get().emailsTotal).toBe(28));
 
     expect(h.get().emails.map((email: any) => email.id)).toEqual(Array.from({ length: 25 }, (_, i) => `read-${i + 25}`));
-    expect(h.search).toHaveBeenLastCalledWith({ aiCategory: 'finance', folderId: 'inbox', isUnread: false, limit: 25, offset: 0 });
+    expect(h.search).toHaveBeenLastCalledWith({ aiCategory: 'finance', folderId: 'inbox', listed: true, isUnread: false, limit: 25, offset: 0 });
   });
 
   it.each([
@@ -132,7 +134,7 @@ describe('category tabs retaining an inbox quick-filter', () => {
     await h.get().loadAICategoryEmails('finance');
 
     expect(h.get().emailsTotal).toBe(total);
-    expect(h.searchCount).toHaveBeenCalledWith({ aiCategory: 'finance', folderId: 'inbox', ...fields });
+    expect(h.searchCount).toHaveBeenCalledWith({ aiCategory: 'finance', folderId: 'inbox', listed: true, ...fields });
     expect(h.get().emails).toHaveLength(Math.min(25, total));
   });
 
@@ -159,7 +161,7 @@ describe('category tabs retaining an inbox quick-filter', () => {
     await h.get().loadMoreEmails();
 
     expect(h.get().emails.map((email: any) => email.id)).toEqual(Array.from({ length: 50 }, (_, i) => `unread-${i}`));
-    expect(h.search).toHaveBeenLastCalledWith({ aiCategory: 'finance', folderId: 'inbox', isUnread: true, limit: 25, offset: 25 });
+    expect(h.search).toHaveBeenLastCalledWith({ aiCategory: 'finance', folderId: 'inbox', listed: true, isUnread: true, limit: 25, offset: 25 });
     expect(h.getByCategory).not.toHaveBeenCalled();
   });
 
@@ -187,5 +189,69 @@ describe('category tabs retaining an inbox quick-filter', () => {
     expect(h.get().emailsTotal).toBe(106);
     expect(h.search).not.toHaveBeenCalled();
     expect(h.searchCount).not.toHaveBeenCalled();
+  });
+});
+
+describe('a quick filter chosen in All Email', () => {
+  const allEmail = { selectedFolderId: null, selectedVirtualFolder: 'virtual-all' };
+
+  // Breaks: with inbox sections, "Unread" in All Email shows the first rows of
+  // each inbox section and nothing after them.
+  it('searches the whole mailbox a page at a time', async () => {
+    const h = harness(allEmail);
+    await h.get().search('is:unread');
+
+    expect(h.get().activeInboxFilter ?? null).toBeNull();
+    expect(h.get().loadAllSections).not.toHaveBeenCalled();
+    expect(h.get()).toMatchObject({ searchQuery: 'is:unread', searchTotal: 54, searchHasMore: true });
+    expect(h.get().searchResults).toHaveLength(25);
+  });
+
+  // Breaks: the inbox loses its sections for the same click.
+  it('still narrows the sections of the inbox', async () => {
+    const h = harness();
+    await h.get().search('is:unread');
+
+    expect(h.get()).toMatchObject({ activeInboxFilter: { isUnread: true }, searchQuery: '' });
+    expect(h.search).not.toHaveBeenCalled();
+  });
+});
+
+// What breaks if this fails (DAY-1): the filter word is typed a second time, and the
+// whole inbox is listed under an empty search box.
+describe('the word of a quick filter typed again', () => {
+  const words: Array<[string, object, string]> = [
+    ['is:unread', { isUnread: true }, 'Unread'], ['is:read', { isUnread: false }, 'Read'], ['is:starred', { isFlagged: true }, 'Starred'],
+    ['has:attachment', { hasAttachments: true }, 'Has attachment'], ['is:uncategorized', { noCategory: true }, 'Not sorted by AI'],
+  ];
+  it.each(words)('keeps %s, also after another search', async (word, filter, label) => {
+    const h = harness();
+    const isOn = () => expect(h.get()).toMatchObject({ searchQuery: '', activeInboxFilter: filter, activeInboxFilterLabel: label });
+    await h.get().search(word);
+    isOn();
+    await h.get().search(word);
+    isOn();
+    await h.get().search('kiosk');
+    expect(h.get().searchQuery).toBe('kiosk');
+    await h.get().search(word);
+    isOn();
+  });
+
+  // Breaks: `is:unread` typed in Finance leaves Finance and narrows the Inbox.
+  it('is searched for in an open category', async () => {
+    const h = harness({ viewingAICategory: 'finance' });
+    await h.get().search('is:unread', { aiCategory: 'finance' });
+    expect(h.get()).toMatchObject({ searchQuery: 'is:unread', activeInboxFilter: null, viewingAICategory: 'finance' });
+    expect(h.search).toHaveBeenCalledWith(expect.objectContaining({ aiCategory: 'finance', isUnread: true }));
+  });
+
+  // Breaks: "Clear filter" leaves the list narrowed, or its name on screen.
+  it('goes off when it is cleared', async () => {
+    const h = harness();
+    await h.get().search('is:unread');
+    await h.get().setInboxFilter(null);
+    expect(h.get()).toMatchObject({ activeInboxFilter: null, activeInboxFilterLabel: null });
+    await h.get().setInboxFilter({ isUnread: true });
+    expect(h.get()).toMatchObject({ activeInboxFilter: { isUnread: true }, activeInboxFilterLabel: null });
   });
 });

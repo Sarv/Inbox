@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import { PANEL_SCHEME } from '../../../../../packages/core/src/extensions/panel-assets';
+import { checkAIEndpoint, isLocalAIEndpoint } from '../../../../../packages/core/src/utils/ai-provider-auth';
 import { ATTACHMENT_SCHEME } from '../../../../../packages/core/src/utils/attachment-kind';
 import { APP_CSP_DIRECTIVES, APP_IMG_SRC, buildAppCsp, injectCspMeta } from '../../../vite/app-csp';
 
@@ -40,6 +41,24 @@ describe('the app document policy', () => {
     for (const name of ['frame-src', 'connect-src', 'media-src']) {
       expect(directive(name)).not.toContain('http:');
     }
+  });
+
+  // Breaks: an AI address the app accepts is one its page may not call, so the check fails
+  // in the released app only ("Could not reach this address"): that was every model server
+  // on this computer. Or the page is opened for http, to every port of this computer. What
+  // the policy keeps closed goes through main (aiProviderFetch, ai-provider-proxy.ts).
+  it.each([
+    ['https://api.example/v1', 'the window'],
+    ['http://127.0.0.1:1234/v1', 'main'],
+    ['http://localhost:11434/v1', 'main'],
+    ['http://[::1]:11434/v1', 'main'],
+    ['http://models.lan.example/v1', 'nobody'],
+  ])('an AI provider at %s is asked by %s', (address, by) => {
+    const allowedHere = directive('connect-src').split(' ').includes(new URL(address).protocol);
+    expect(allowedHere).toBe(by === 'the window');
+    expect(isLocalAIEndpoint(address)).toBe(by === 'main');
+    expect(checkAIEndpoint(address).ok).toBe(by !== 'nobody');
+    expect(directive('connect-src')).toBe(`connect-src 'self' https: ${ATTACHMENT_SCHEME}:`);
   });
 
   // Breaks: the in-app attachment viewer renders blank in the PACKAGED app only

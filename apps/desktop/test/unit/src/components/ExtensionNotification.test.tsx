@@ -1,6 +1,7 @@
 // @vitest-environment happy-dom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { createExtensionUIBackend, noteWindowGone, takeHeldProblems } from '../../../../electron/services/extension-ui-backend';
 import { ExtensionNotification } from '../../../../src/components/ExtensionNotification';
 import { act, fire, render, type Mounted } from '../../../helpers/render';
 
@@ -33,6 +34,11 @@ vi.mock('../../../../src/store/email-store', () => ({
   useEmailStore: (select: (state: { activeAccountId: string | null }) => unknown) =>
     select({ activeAccountId: h.activeAccountId }),
 }));
+
+// happy-dom drops a length with max() in it, so the position is read as a plain one.
+vi.mock('../../../../src/components/extensions/panel-inset', () => ({ besidePanel: () => '356px' }));
+
+vi.mock('../../../../electron/shared', () => ({ sendToWindow: () => false, findStorageForEmail: () => null, getAccountIdForStorage: () => null }));
 
 vi.mock('../../../../src/utils/open-email-from-notification', () => ({
   openEmailFromNotification: (emailId: string, accountId?: string) => {
@@ -516,5 +522,67 @@ describe('ExtensionNotification: problems from before it was listening', () => {
 
     expect(view.container.textContent).toBe('');
     view.unmount();
+  });
+
+  /** What main hands over at a start: its real queue, not a hand-made list. */
+  const startWith = async (raise: (backend: ReturnType<typeof createExtensionUIBackend>) => void) => {
+    noteWindowGone();
+    raise(createExtensionUIBackend(() => false));
+    (window as unknown as { electronAPI: { extensions: Record<string, unknown> } }).electronAPI.extensions.takeHeldProblems =
+      async () => takeHeldProblems();
+    mounted = render(<ExtensionNotification />);
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+  };
+  const onScreen = () => mounted!.all('.text-sm.font-medium').map((title) => title.textContent);
+  const close = (index = 0) => fire(mounted!.all('[aria-label="Dismiss"]')[index]!, 'click');
+
+  // Regression: of six cards that waited for the window only the last three were shown. The
+  // others were gone for good, though their extension had noted them as given, and the first
+  // to go was the one saying that an extension does not work.
+  it('shows every card that waited, the broken extension first, as there is room', async () => {
+    await startWith((backend) => {
+      backend.reportProblem?.('old', { id: 'extension-problem', title: 'Old extension has a problem' });
+      for (let n = 1; n <= 5; n += 1) backend.notify('receipts', { id: `r${n}`, title: `Renewal ${n}` });
+    });
+
+    expect(onScreen()).toEqual(['Old extension has a problem', 'Renewal 5', 'Renewal 4']);
+    close();
+    expect(onScreen()).toEqual(['Renewal 5', 'Renewal 4', 'Renewal 3']);
+    for (let n = 0; n < 3; n += 1) close();
+    expect(onScreen()).toEqual(['Renewal 2', 'Renewal 1']);
+    close();
+    close();
+    expect(mounted!.container.innerHTML).toBe('');
+  });
+
+  // Regression: a card raised a moment after the start pushes a waiting one out for good, or
+  // takes the place of one its extension has since corrected without removing the old one.
+  it('keeps the waiting ones when new cards arrive, and takes back what its extension takes back', async () => {
+    await startWith((backend) => {
+      for (let n = 1; n <= 3; n += 1) backend.notify('receipts', { id: `r${n}`, title: `Renewal ${n}` });
+    });
+    for (let n = 1; n <= 4; n += 1) push(card({ id: `otp:c${n}`, title: `Code ${n}` }));
+    expect(onScreen()).toEqual(['Code 4', 'Code 3', 'Code 2']);
+
+    push(card({ id: 'receipts:r3', title: 'Renewal 3, corrected' }));
+    act(() => { h.dismiss?.({ id: 'receipts:r2', extensionId: 'receipts' }); });
+    for (let n = 0; n < 3; n += 1) close();
+    expect(onScreen()).toEqual(['Renewal 1']);
+  });
+
+  // Regression: a card that is to stay for five seconds uses them up behind the others, and
+  // is told to its extension as shown and expired without anybody having seen it.
+  it('counts the time of a card from when it is on screen', async () => {
+    await startWith((backend) => {
+      backend.notify('receipts', { id: 'r1', title: 'Renewal 1', timeoutMs: 5_000 });
+      for (let n = 2; n <= 4; n += 1) backend.notify('receipts', { id: `r${n}`, title: `Renewal ${n}` });
+    });
+    act(() => { vi.advanceTimersByTime(60_000); });
+    expect(h.actions).toEqual([]);
+    close();
+    expect(onScreen()).toContain('Renewal 1');
+    act(() => { vi.advanceTimersByTime(5_001); });
+    expect(onScreen()).toEqual(['Renewal 3', 'Renewal 2']);
+    expect(h.actions.at(-1)).toMatchObject({ notificationId: 'receipts:r1', action: { action: 'expire' } });
   });
 });

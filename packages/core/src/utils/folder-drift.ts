@@ -73,6 +73,10 @@ export interface FolderDriftInput {
   serverUidValidity?: number;
   /** `FolderRecord.uidValidity` — what our stored rows were synced under. */
   localUidValidity?: number | null;
+  /** `UIDNEXT` the server just reported: every message in the folder has a lower UID. */
+  serverUidNext?: number;
+  /** The first UID we have not asked the server for yet (see {@link firstUidToAsk}). Absent for a folder whose new mail is not this check's to fetch. */
+  nextUid?: number;
 }
 
 export interface FolderDriftPlan {
@@ -86,6 +90,16 @@ export interface FolderDriftPlan {
    * the server holds FEWER messages than we do.
    */
   reconcileDeletions: boolean;
+  /**
+   * The server put mail into the folder since we last asked: fetch it from this
+   * UID on. Absent when there is none. Another device moved it there, or a rule on
+   * the server, and without this it was in no list and no search until somebody
+   * opened the folder.
+   *
+   * By `UIDNEXT`, not by the number of messages: ours counts conversations, and
+   * would be behind at every check. A UID is asked for once.
+   */
+  fetchMailFrom?: number;
   /**
    * Recompute this folder's stored counts FROM our own rows — no network.
    *
@@ -125,10 +139,22 @@ function isUsable(value: number | null | undefined): value is number {
   return typeof value === 'number' && Number.isFinite(value) && value > 0;
 }
 
+/** How many UIDs below `UIDNEXT` the first look at a folder asks for, at most. */
+const FIRST_LOOK_UIDS = 50;
+
+/**
+ * Where to begin asking for a folder's new mail when this run of the app has not
+ * asked yet: above the highest UID stored for it, and never far back. What is
+ * older the background download fetches, which goes over every folder once.
+ */
+export function firstUidToAsk(serverUidNext: number, highestStoredUid: number | null | undefined): number {
+  return Math.max(1, (highestStoredUid ?? 0) + 1, serverUidNext - FIRST_LOOK_UIDS);
+}
+
 export function planFolderDrift(input: FolderDriftInput): FolderDriftPlan {
   const {
     previousUnseen, currentUnseen, serverMessages, localTotal, localUnread,
-    serverModseq, syncedModseq, serverUidValidity, localUidValidity,
+    serverModseq, syncedModseq, serverUidValidity, localUidValidity, serverUidNext, nextUid,
   } = input;
 
   // The server rebuilt the folder (RFC 3501 §2.3.1.1). Our UIDs, our counts and
@@ -166,6 +192,7 @@ export function planFolderDrift(input: FolderDriftInput): FolderDriftPlan {
     // be caught by the count comparison, and vice versa.
     reconcileFlags: uidValidityChanged || modseqAhead || unseenDrift,
     reconcileDeletions: uidValidityChanged || serverMessages < localTotal,
+    fetchMailFrom: isUsable(nextUid) && isUsable(serverUidNext) && serverMessages > 0 && nextUid < serverUidNext ? nextUid : undefined,
     recountFromRows: anyUnreadDisagrees,
   };
 }
@@ -182,6 +209,8 @@ export interface FolderDriftTargets {
   refreshFolderFlags(folderPath: string): Promise<number>;
   /** Content-sync the folder so the guarded deletion detection runs. */
   syncFolderContent(folderPath: string): Promise<void>;
+  /** Fetch the folder's mail from this UID on; resolves to the number of messages that came into it here. */
+  fetchNewMail(folderPath: string, fromUid: number): Promise<number>;
   /** Recompute the folder's stored counts FROM the rows (the single source of truth). */
   recount(folderPath: string): Promise<void>;
   /** Read the folder's stored counts back after the recount. */
@@ -189,7 +218,7 @@ export interface FolderDriftTargets {
   /** Tell the renderer THIS folder moved, so it re-runs the folder's list query. */
   notify(folderPath: string): void;
   /** One reconcile failing must never sink the sweep — report and carry on. */
-  onError(stage: 'flags' | 'deletions' | 'counts', folderPath: string, error: Error): void;
+  onError(stage: 'flags' | 'deletions' | 'new mail' | 'counts', folderPath: string, error: Error): void;
 }
 
 export interface FolderDriftSubject {
@@ -259,6 +288,14 @@ export async function applyFolderDrift(
       await targets.syncFolderContent(folder.path);
     } catch (error) {
       targets.onError('deletions', folder.path, error as Error);
+    }
+  }
+
+  if (plan.fetchMailFrom) {
+    try {
+      if (await targets.fetchNewMail(folder.path, plan.fetchMailFrom) > 0) targets.notify(folder.path);
+    } catch (error) {
+      targets.onError('new mail', folder.path, error as Error);
     }
   }
 }

@@ -57,6 +57,7 @@ import {
   removeAccountCertificatePin,
   setAccountCertificatePin,
   setAccountSecrets,
+  settleCertificatePin,
 } from '../../../../electron/services/secure-credential-store';
 import { asPlatform } from '../../../helpers/as-platform';
 
@@ -545,6 +546,59 @@ describe('approved certificates (CASA 4.1.2)', () => {
     await expect(removeAccountCertificatePin(['acct-other'], 'imap')).rejects.toThrow();
     dbState.fail.delete('blob-read');
     await expect(getAccountSecrets('acct-other')).resolves.toEqual({ imap: { password: 'precious', ...STRICT } });
+  });
+
+  const at = (port: number) => ({ ...PIN, port });
+  const imapPin = async () => (await getAccountSecrets('acct-a'))?.certificates?.imap;
+
+  // Breaks: approving a certificate for a server that then does not work loses
+  // the one the account connects with, or a server the user gave up on between
+  // two tries stays trusted.
+  it('keeps the certificate that has worked beside a new one for another server', async () => {
+    // Only what was approved before counts, never what the caller says was.
+    await setAccountCertificatePin('acct-a', 'imap', { ...at(993), previous: at(1) });
+    expect(await imapPin()).toEqual(at(993));
+    await setAccountCertificatePin('acct-a', 'imap', at(1993));
+    expect(await imapPin()).toEqual({ ...at(1993), previous: at(993) });
+    await setAccountCertificatePin('acct-a', 'imap', at(2993));
+    expect(await imapPin()).toEqual({ ...at(2993), previous: at(993) });
+    // The same server again (it renewed its certificate): nothing to keep.
+    await setAccountCertificatePin('acct-a', 'imap', { ...at(993), sha256: 'NEW' });
+    expect(await imapPin()).toEqual({ ...at(993), sha256: 'NEW' });
+    // Another server on the same port is another server.
+    await setAccountCertificatePin('acct-a', 'imap', { ...at(993), host: 'mail.office.lan' });
+    expect((await imapPin())?.previous).toMatchObject({ host: 'imap.office.lan', sha256: 'NEW' });
+  });
+
+  // Breaks: the wrong one of the two is dropped: the account's own server is
+  // refused at the next connect, or one it has left stays trusted.
+  it.each([
+    ['the new settings worked', 1993, true, at(1993)],
+    ['the new settings failed', 1993, false, at(993)],
+    ['the account connected with its own again', 993, true, at(993)],
+    ['its own failed, which says nothing about the new ones', 993, false, { ...at(1993), previous: at(993) }],
+    ['a third server is of no concern', 143, true, { ...at(1993), previous: at(993) }],
+  ])('settles which one stays: %s', async (_name, port, worked, kept) => {
+    await setAccountCertificatePin('acct-a', 'smtp', at(465));
+    await setAccountCertificatePin('acct-a', 'imap', at(993));
+    await setAccountCertificatePin('acct-a', 'imap', at(1993));
+    await settleCertificatePin('acct-a', 'imap', { host: PIN.host, port }, worked);
+    expect((await getAccountSecrets('acct-a'))?.certificates).toEqual({ imap: kept, smtp: at(465) });
+  });
+
+  // Breaks: every connect rewrites the whole vault, or an unreadable vault is
+  // taken for one without certificates and overwritten.
+  it('writes nothing when there is only one, and refuses while the vault cannot be read', async () => {
+    await setAccountCertificatePin('acct-a', 'imap', at(993));
+    dbState.failBlobWrite = true;
+    await expect(settleCertificatePin('acct-a', 'imap', at(993), true)).resolves.toBeUndefined();
+    await expect(settleCertificatePin('acct-none', 'imap', at(993), true)).resolves.toBeUndefined();
+    dbState.failBlobWrite = false;
+    await setAccountCertificatePin('acct-a', 'imap', at(1993));
+    dbState.fail.add('blob-read');
+    await expect(settleCertificatePin('acct-a', 'imap', at(1993), true)).rejects.toThrow();
+    dbState.fail.delete('blob-read');
+    expect(await imapPin()).toEqual({ ...at(1993), previous: at(993) });
   });
 
   // Breaks: a pin is written under no account at all.

@@ -6,7 +6,7 @@ import { parseExtensionsConfig } from '@sarvinbox/core';
 import { c as createTar, x as extractTar } from 'tar';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
-import { isAllowedArchiveEntry, isSeedableId, seedPaths } from '../../../scripts/extension-seed.mjs';
+import { isAllowedArchiveEntry, isSeedableId, missingPanelPages, seedPaths } from '../../../scripts/extension-seed.mjs';
 
 /**
  * What the build may write when it seeds the default extensions into
@@ -114,5 +114,49 @@ describe('isAllowedArchiveEntry', () => {
     expect(isAllowedArchiveEntry('.', { type: 'SymbolicLink' })).toBe(false);
     expect(isAllowedArchiveEntry('dist\\main.js', { type: 'File' })).toBe(true);
     expect(isAllowedArchiveEntry('dist/main.js', null)).toBe(false);
+  });
+});
+
+describe('panel folder rules', () => {
+  // Breaks: a panel's files are dropped from the archive, or something that is not part of
+  // a page (or sits deeper than the layout allows) is unpacked with them.
+  it('takes the files a panel page is made of, and nothing else in that folder', () => {
+    const file = { type: 'File' };
+    for (const name of ['index.html', 'panel.css', 'panel.js', 'logo.svg', 'shot.png']) {
+      expect(isAllowedArchiveEntry(`panel/${name}`, file), name).toBe(true);
+      expect(isAllowedArchiveEntry(`./panel/${name}`, file), name).toBe(true);
+    }
+    for (const name of ['run.sh', 'x.node', 'deep/index.html', '../dist/x.html', '.html/..', 'index.html/']) {
+      expect(isAllowedArchiveEntry(`panel/${name}`, file), name).toBe(false);
+    }
+  });
+
+  // Breaks: a link named like a panel page is unpacked and points wherever its author chose.
+  it('takes the folder only as a folder and its pages only as files', () => {
+    expect(isAllowedArchiveEntry('./panel/', { type: 'Directory' })).toBe(true);
+    expect(isAllowedArchiveEntry('panel/', { type: 'SymbolicLink' })).toBe(false);
+    expect(isAllowedArchiveEntry('panel/index.html', { type: 'SymbolicLink' })).toBe(false);
+    expect(isAllowedArchiveEntry('panel/index.html', { type: 'Link' })).toBe(false);
+  });
+
+  // Breaks: a manifest whose panel page was not unpacked goes unnoticed, or a manifest of an
+  // odd shape (a stranger wrote it) ends the check with an exception.
+  it('names the panel pages that are not there', () => {
+    const manifest = { contributes: { panels: [{ entry: 'panel/a.html' }, { entry: 'panel/b.html' }] } };
+    expect(missingPanelPages(manifest, (page) => page === 'panel/a.html')).toEqual(['panel/b.html']);
+    expect(missingPanelPages(manifest, () => true)).toEqual([]);
+    for (const odd of [null, undefined, 'x', {}, { contributes: null }, { contributes: { panels: 'x' } }, { contributes: { panels: [null, {}, { entry: 7 }, { entry: '' }] } }]) {
+      expect(missingPanelPages(odd, () => false)).toEqual([]);
+    }
+  });
+});
+
+describe('the icon of a bundled extension', () => {
+  // Breaks: the antivirus icon is black on the dark theme's near-black, so it is not there. It
+  // is shown as an image, where `currentColor` is black and no style of ours can reach it.
+  it('names its own colour', () => {
+    const icon = readFileSync(resolve(import.meta.dirname, '../../../../../extensions/clamav-scan/icon.svg'), 'utf8');
+    expect(icon).not.toContain('currentColor');
+    expect(icon).toMatch(/stroke="#[0-9a-f]{6}"/i);
   });
 });

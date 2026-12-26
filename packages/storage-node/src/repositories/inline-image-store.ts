@@ -61,6 +61,7 @@ import { createHash } from 'node:crypto';
 
 import {
   SizeBudgetedLru,
+  createByteBudget,
   findDataImages,
   findInlineImageRefs,
   hasInlineImageRefs,
@@ -72,7 +73,7 @@ import type Database from 'better-sqlite3';
 
 import { prepared } from '../statement-cache';
 
-import { BODY_METRICS_STATE_TABLE } from './body-storage';
+import { BODY_METRICS_STATE_TABLE, EMAIL_BODIES_TABLE } from './body-storage';
 
 /** Content-addressed image bytes. One row per DISTINCT image. */
 export const INLINE_IMAGES_TABLE = 'inline_images';
@@ -397,28 +398,99 @@ export function inlineImageStats(db: Database.Database): {
   return { images: blobs.images, bytes: blobs.bytes, links: links.links };
 }
 
+/** One page of the image walk: the pictures no email uses, and where to go on. */
+export interface UnreferencedImagePage {
+  hashes: string[];
+  /** Pass as `after` for the next page; null once the last page was read. */
+  next: string | null;
+}
+
 /**
- * Delete blob rows no email references any more, returning how many went.
+ * The pictures no email references any more, one page of the store at a time.
  *
  * Orphans appear when mail is deleted: the delete trigger drops that email's
  * edges, and an image only that mail used is then unreferenced. Driven off the
  * edge table rather than by scanning bodies for refs — the edge set is exact and
  * indexed, whereas a body scan would have to read every body to answer.
  *
+ * Selects hashes and nothing else, so the walk stays in the primary-key index and
+ * never touches a picture's bytes.
+ */
+export function unreferencedImages(db: Database.Database, after = '', limit = 500): UnreferencedImagePage {
+  const page = prepared(db, `SELECT hash FROM ${INLINE_IMAGES_TABLE} WHERE hash > ? ORDER BY hash LIMIT ?`)
+    .all(after, limit) as Array<{ hash: string }>;
+  const used = prepared(db, IMAGE_USED_SQL);
+  return {
+    hashes: page.map((row) => row.hash).filter((hash) => !used.get(hash)),
+    next: page.length === limit ? page[page.length - 1].hash : null,
+  };
+}
+
+const IMAGE_USED_SQL = `SELECT 1 FROM ${EMAIL_INLINE_IMAGES_TABLE} WHERE hash = ? LIMIT 1`;
+
+/**
+ * Delete one picture, unless an email references it by now. True when it went.
+ *
  * Deliberately NOT a trigger. A body rewrite deletes an email's edges before
  * inserting the new ones, so a trigger firing on that delete would see the
  * image as momentarily unreferenced and destroy bytes the very next statement
- * is about to reference — with no copy left anywhere. Sweeping explicitly, well
- * away from the write path, cannot race that way.
+ * is about to reference — with no copy left anywhere. A statement of its own,
+ * outside every body write's transaction, cannot race that way.
+ */
+export function deleteImageIfUnreferenced(db: Database.Database, hash: string): boolean {
+  return prepared(
+    db,
+    `DELETE FROM ${INLINE_IMAGES_TABLE} WHERE hash = @hash
+       AND NOT EXISTS (SELECT 1 FROM ${EMAIL_INLINE_IMAGES_TABLE} l WHERE l.hash = @hash)`,
+  ).run({ hash }).changes > 0;
+}
+
+/**
+ * Delete every picture no email references, in one go, returning how many went.
+ * For tests and tools: on a real mailbox it would hold the main thread, so the app
+ * goes through `LeftoverSweep`, which does the same in small paced steps.
  */
 export function collectUnreferencedImages(db: Database.Database): number {
-  const info = db
-    .prepare(
-      `DELETE FROM ${INLINE_IMAGES_TABLE}
-        WHERE NOT EXISTS (
-          SELECT 1 FROM ${EMAIL_INLINE_IMAGES_TABLE} l WHERE l.hash = ${INLINE_IMAGES_TABLE}.hash
-        )`,
-    )
-    .run();
-  return info.changes;
+  let removed = 0;
+  let after: string | null = '';
+  while (after !== null) {
+    const page: UnreferencedImagePage = unreferencedImages(db, after);
+    for (const hash of page.hashes) if (deleteImageIfUnreferenced(db, hash)) removed += 1;
+    after = page.next;
+  }
+  return removed;
+}
+
+/**
+ * Record the edges a stored body is missing, one page of bodies at a time.
+ *
+ * Nothing ever deleted a picture before `LeftoverSweep`, so an edge that some older
+ * version forgot to write did no harm and left no trace. It would now cost the
+ * picture. So the bodies themselves are read once, before the first delete, and
+ * whatever they reference is made an edge. Returns the last id read, or null at the end.
+ */
+export function recordMissingImageLinks(
+  db: Database.Database,
+  after: string,
+  { rows = 50, chars = 1024 * 1024 }: { rows?: number; chars?: number } = {},
+): { next: string | null; added: number } {
+  const ids = prepared(db, `SELECT email_id FROM ${EMAIL_BODIES_TABLE} WHERE email_id > ? ORDER BY email_id LIMIT ?`)
+    .all(after, rows) as Array<{ email_id: string }>;
+  const read = prepared(db, `SELECT raw_body FROM ${EMAIL_BODIES_TABLE} WHERE email_id = ?`);
+  // Only for an email that is still there: the edge table's foreign key points at it.
+  const insert = prepared(db, `INSERT INTO ${EMAIL_INLINE_IMAGES_TABLE} (email_id, hash)
+    SELECT id, @hash FROM emails WHERE id = @id ON CONFLICT(email_id, hash) DO NOTHING`);
+  const budget = createByteBudget(chars);
+  let next: string | null = null;
+  let added = 0;
+  for (const { email_id: id } of ids) {
+    const body = (read.get(id) as { raw_body: string | null } | undefined)?.raw_body;
+    if (typeof body === 'string' && hasInlineImageRefs(body)) {
+      for (const hash of findInlineImageRefs(body)) added += insert.run({ id, hash }).changes;
+    }
+    next = id;
+    budget.spend(typeof body === 'string' ? body.length : 0);
+    if (budget.isExhausted()) return { next, added };
+  }
+  return { next: ids.length === rows ? next : null, added };
 }

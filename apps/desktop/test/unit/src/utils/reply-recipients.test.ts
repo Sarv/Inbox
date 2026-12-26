@@ -23,8 +23,8 @@ describe('replyRecipients', () => {
 
   // Our own message: back to the people we wrote to, never to ourselves.
   it('replies to our own message\'s recipients, case-insensitively', () => {
-    expect(replyRecipients(sent, 'reply', ME)).toEqual({ to: 'alice@example.com', cc: '' });
-    expect(replyRecipients(sent, 'replyAll', ME)).toEqual({ to: 'alice@example.com', cc: 'carol@example.com' });
+    expect(replyRecipients(sent, 'reply', ME)).toEqual({ to: 'Alice <alice@example.com>', cc: '' });
+    expect(replyRecipients(sent, 'replyAll', ME)).toEqual({ to: 'Alice <alice@example.com>', cc: 'carol@example.com' });
   });
 
   // Unknown own address (not configured yet): behave as before, answer the sender.
@@ -43,7 +43,7 @@ describe('replyRecipients', () => {
     expect(replyRecipients({ fromAddress: 'Alice <ALICE@example.com>',
       toAddress: 'alice@example.com, Bob <bob@example.com>, BOB@example.com, me@example.com',
       ccAddress: 'BOB@example.com, Carol <carol@example.com>, CAROL@example.com, ALICE@example.com',
-    }, 'replyAll', ME)).toEqual({ to: 'ALICE@example.com', cc: 'bob@example.com, carol@example.com' });
+    }, 'replyAll', ME)).toEqual({ to: 'Alice <ALICE@example.com>', cc: 'Bob <bob@example.com>, Carol <carol@example.com>' });
   });
 
   it.each(['reply', 'replyAll'] as const)('follows up an own send-as alias in %s mode', mode => {
@@ -57,6 +57,48 @@ describe('replyRecipients', () => {
   it.each(['reply', 'replyAll'] as const)('answers external Cc when a self-sent alias message has no external To (%s)', mode => {
     expect(replyRecipients({ fromAddress: 'sales@work.test', toAddress: 'owner@work.test, sales@work.test', ccAddress: 'client@example.com, CLIENT@example.com' },
       mode, 'owner@work.test', ['sales@work.test'])).toEqual({ to: 'client@example.com', cc: '' });
+  });
+
+  // The answer went to the no-reply From; the address asked for was never used.
+  // Two addresses, as the row will hold them once every Reply-To is stored.
+  it('answers every Reply-To address instead of the sender', () => {
+    const ticket = { ...incoming, replyTo: 'help@shop.test, desk@shop.test' };
+    expect(replyRecipients(ticket, 'reply', ME)).toEqual({ to: 'help@shop.test, desk@shop.test', cc: '' });
+    // Nobody twice, and the sender not copied: they asked for answers elsewhere.
+    expect(replyRecipients({ ...ticket, toAddress: 'me@example.com, HELP@shop.test, bob@example.com, alice@example.com' }, 'replyAll', ME))
+      .toEqual({ to: 'help@shop.test, desk@shop.test', cc: 'bob@example.com, carol@example.com' });
+  });
+
+  // A Reply-To that is the user's own alias would send the answer to themselves.
+  it('answers the sender when the Reply-To is one of our own addresses', () => {
+    expect(replyRecipients({ ...incoming, replyTo: 'Alias@example.com' }, 'reply', ME, ['alias@example.com'])).toEqual({ to: 'alice@example.com', cc: '' });
+  });
+
+  // Our own sent mail carries our Reply-To: a follow-up goes to the people, not there.
+  it('keeps the people we wrote to when our own message has a Reply-To', () => {
+    expect(replyRecipients({ ...sent, replyTo: 'crm@tools.test' }, 'replyAll', ME)).toEqual({ to: 'Alice <alice@example.com>', cc: 'carol@example.com' });
+  });
+
+  // Every answer went to bare addresses: the people read "customer@shop.test" where every other mail app writes their name.
+  it('keeps the names the message gives, written so that the field can hold them', () => {
+    const named = { fromAddress: 'jane@example.org', fromName: 'Doe, Jane', toAddress: 'me@example.com, "Rao, Priya" <priya@example.org>', ccAddress: '"J. Lee" <lee@example.org>' };
+    expect(replyRecipients(named, 'replyAll', ME)).toEqual({ to: '"Doe, Jane" <jane@example.org>', cc: '"Rao, Priya" <priya@example.org>, "J. Lee" <lee@example.org>' });
+    // A Reply-To person is not the sender: only a name written there is theirs.
+    expect(replyRecipients({ ...named, replyTo: 'desk@example.org' }, 'reply', ME).to).toBe('desk@example.org');
+    expect(replyRecipients({ ...named, fromName: 'jane@example.org' }, 'reply', ME).to).toBe('jane@example.org');
+  });
+
+  // Breaks (W27): the names of a mail as it is stored, in lists of their own, are lost.
+  it('finds the names a synced message keeps beside its addresses', () => {
+    const synced = { fromAddress: 'jane@example.org', fromName: 'Jane', toAddress: 'me@example.com, priya@example.org', toNames: 'Me, Priya', ccAddress: 'lee@example.org', ccNames: 'Lee, J.' };
+    expect(replyRecipients(synced, 'replyAll', ME)).toEqual({ to: 'Jane <jane@example.org>', cc: 'Priya <priya@example.org>, "Lee, J." <lee@example.org>' });
+  });
+
+  // Breaks (LT-064): one "Singh, Neha" among the people of a mail, and Reply All goes to
+  // all of them without a name.
+  it('keeps every name when some of them hold a comma', () => {
+    const synced = { fromAddress: 'jane@example.org', fromName: 'Jane', toAddress: 'me@example.com, neha@example.org, raj@example.org', toNames: '"Kapoor, Asha", "Singh, Neha", Raj' };
+    expect(replyRecipients(synced, 'replyAll', ME)).toEqual({ to: 'Jane <jane@example.org>', cc: '"Singh, Neha" <neha@example.org>, Raj <raj@example.org>' });
   });
 
   it('plain reply to an incoming message does not add other recipients', () => {

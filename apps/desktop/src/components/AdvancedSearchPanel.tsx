@@ -1,9 +1,18 @@
 import type { FilterCondition } from '@sarvinbox/core';
+import { errorDiagnostic } from '@sarvinbox/core/error-diagnostic';
+import { createLogger } from '@sarvinbox/core/logger';
 import { Filter as FilterIcon, Paperclip, X } from 'lucide-react';
 import { useState, useEffect, useRef, useCallback } from 'react';
 
+import { useEscapeToClose } from '../hooks/useEscapeToClose';
 import { useEmailStore } from '../store/email-store';
+import { chosenSearchRange, searchRangeOptions } from '../store/search-range';
 import { openFilterEditor } from '../utils/filter-draft-bridge';
+
+import { ALL_MAIL, DATE_PERIODS, EMPTY_SEARCH, missingDatePart, paramsFromQuery, queryFromParams, searchPlaceOptions, sizeProblem, THIS_FOLDER, type AdvancedSearchParams } from './advanced-search';
+import { Tooltip } from './Tooltip';
+
+const log = createLogger('AdvancedSearch');
 
 interface Contact {
   id: string;
@@ -12,25 +21,13 @@ interface Contact {
   displayName: string | null;
 }
 
-interface AdvancedSearchParams {
-  from: string;
-  to: string;
-  subject: string;
-  hasWords: string;
-  doesntHave: string;
-  sizeOperator: 'greater' | 'less';
-  sizeValue: string;
-  sizeUnit: 'MB' | 'KB' | 'bytes';
-  dateWithin: string;
-  dateValue: string;
-  searchIn: string;
-  hasAttachment: boolean;
-}
+/** The name the user typed for a contact wins over the one from mail. */
+const suggestionName = (contact: Contact): string | null => contact.displayName || contact.name;
 
 interface AdvancedSearchPanelProps {
   isOpen: boolean;
   onClose: () => void;
-  onSearch: (query: string, skipAI?: boolean) => void;
+  onSearch: (query: string) => void;
   initialQuery?: string;
 }
 
@@ -38,16 +35,19 @@ interface AdvancedSearchPanelProps {
 function ContactAutocomplete({
   value,
   onChange,
-  placeholder,
   label,
+  autoFocus = false,
+  showSuggestions,
+  setShowSuggestions,
 }: {
   value: string;
   onChange: (value: string) => void;
-  placeholder?: string;
   label: string;
+  autoFocus?: boolean;
+  showSuggestions: boolean;
+  setShowSuggestions: (show: boolean) => void;
 }) {
   const [suggestions, setSuggestions] = useState<Contact[]>([]);
-  const [showSuggestions, setShowSuggestions] = useState(false);
   const [loading, setLoading] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
   const suggestionsRef = useRef<HTMLDivElement>(null);
@@ -73,7 +73,7 @@ function ContactAutocomplete({
         setSuggestions(result.data.contacts || []);
       }
     } catch (error) {
-      console.error('Failed to fetch contacts:', error);
+      log.error('could not load contact suggestions', errorDiagnostic(error));
     } finally {
       setLoading(false);
     }
@@ -89,6 +89,7 @@ function ContactAutocomplete({
 
   // Close suggestions when clicking outside
   useEffect(() => {
+    if (!showSuggestions) return;
     const handleClickOutside = (e: MouseEvent) => {
       if (
         suggestionsRef.current &&
@@ -101,12 +102,13 @@ function ContactAutocomplete({
     };
     document.addEventListener('mousedown', handleClickOutside);
     return () => document.removeEventListener('mousedown', handleClickOutside);
-  }, []);
+  }, [showSuggestions, setShowSuggestions]);
 
+  // The cursor stays in the field: what is typed next belongs to this form.
   const handleSelect = (contact: Contact) => {
     onChange(contact.email);
     setShowSuggestions(false);
-    inputRef.current?.blur();
+    inputRef.current?.focus();
   };
 
   return (
@@ -117,9 +119,10 @@ function ContactAutocomplete({
           ref={inputRef}
           type="text"
           value={value}
-          onChange={(e) => onChange(e.target.value)}
-          onFocus={() => setShowSuggestions(true)}
-          placeholder={placeholder}
+          aria-label={label}
+          autoFocus={autoFocus}
+          onChange={(e) => { onChange(e.target.value); setShowSuggestions(true); }}
+          onClick={() => setShowSuggestions(true)}
           className="w-full px-3 py-1.5 bg-background border-b border-input focus:border-primary focus:outline-none text-sm"
         />
 
@@ -135,17 +138,18 @@ function ContactAutocomplete({
               suggestions.map((contact) => (
                 <button
                   key={contact.id}
+                  onMouseDown={(e) => e.preventDefault()}
                   onClick={() => handleSelect(contact)}
                   className="w-full px-3 py-2 text-left hover:bg-accent flex items-center gap-2 text-sm"
                 >
                   <div className="w-7 h-7 rounded-full bg-primary/10 flex items-center justify-center text-xs font-medium text-primary flex-shrink-0">
-                    {(contact.name || contact.email)[0].toUpperCase()}
+                    {(suggestionName(contact) || contact.email)[0].toUpperCase()}
                   </div>
                   <div className="min-w-0 flex-1">
-                    {contact.name && (
-                      <div className="font-medium truncate">{contact.name}</div>
+                    {suggestionName(contact) && (
+                      <div className="font-medium truncate">{suggestionName(contact)}</div>
                     )}
-                    <div className={`truncate ${contact.name ? 'text-muted-foreground text-xs' : ''}`}>
+                    <div className={`truncate ${suggestionName(contact) ? 'text-muted-foreground text-xs' : ''}`}>
                       {contact.email}
                     </div>
                   </div>
@@ -162,137 +166,32 @@ function ContactAutocomplete({
 }
 
 export function AdvancedSearchPanel({ isOpen, onClose, onSearch, initialQuery = '' }: AdvancedSearchPanelProps) {
-  const { folders } = useEmailStore();
+  const store = useEmailStore();
+  const range = chosenSearchRange(store) === 'all' ? ALL_MAIL : THIS_FOLDER;
+  const [params, setParams] = useState<AdvancedSearchParams>(EMPTY_SEARCH);
+  const searchIn = params.searchIn || range;
+  /** The contact field whose suggestions are open. */
+  const [suggesting, setSuggesting] = useState<'from' | 'to' | null>(null);
 
-  const [params, setParams] = useState<AdvancedSearchParams>({
-    from: '',
-    to: '',
-    subject: '',
-    hasWords: '',
-    doesntHave: '',
-    sizeOperator: 'greater',
-    sizeValue: '',
-    sizeUnit: 'MB',
-    dateWithin: '',
-    dateValue: '',
-    searchIn: 'all',
-    hasAttachment: false,
+  // Escape closes the suggestions first, then the form, and never the mail behind it.
+  useEscapeToClose(isOpen, () => {
+    if (suggesting && params[suggesting]) setSuggesting(null);
+    else onClose();
   });
 
-  // Parse initial query into fields
+  // The form shows the search in the box, whichever of the two wrote it.
   useEffect(() => {
-    if (initialQuery) {
-      const newParams = { ...params };
+    if (isOpen) { setParams(paramsFromQuery(initialQuery)); setSuggesting(null); }
+  }, [isOpen, initialQuery]);
 
-      // Parse from:
-      const fromMatch = initialQuery.match(/from:(\S+)/i);
-      if (fromMatch) newParams.from = fromMatch[1];
-
-      // Parse to:
-      const toMatch = initialQuery.match(/to:(\S+)/i);
-      if (toMatch) newParams.to = toMatch[1];
-
-      // Parse subject:
-      const subjectMatch = initialQuery.match(/subject:(?:"([^"]+)"|(\S+))/i);
-      if (subjectMatch) newParams.subject = subjectMatch[1] || subjectMatch[2];
-
-      // Parse has:attachment
-      if (/has:attachment/i.test(initialQuery)) {
-        newParams.hasAttachment = true;
-      }
-
-      // Parse label:/in:
-      const labelMatch = initialQuery.match(/(?:label:|in:)(\S+)/i);
-      if (labelMatch) newParams.searchIn = labelMatch[1];
-
-      // Parse larger:/smaller:
-      const sizeMatch = initialQuery.match(/(larger|smaller):(\d+)([mk]?)/i);
-      if (sizeMatch) {
-        newParams.sizeOperator = sizeMatch[1].toLowerCase() === 'larger' ? 'greater' : 'less';
-        newParams.sizeValue = sizeMatch[2];
-        newParams.sizeUnit = sizeMatch[3]?.toLowerCase() === 'm' ? 'MB' : sizeMatch[3]?.toLowerCase() === 'k' ? 'KB' : 'bytes';
-      }
-
-      // Remaining text as "has words"
-      const remaining = initialQuery
-        .replace(/from:\S+/gi, '')
-        .replace(/to:\S+/gi, '')
-        .replace(/subject:(?:"[^"]+"|(\S+))/gi, '')
-        .replace(/has:attachment/gi, '')
-        .replace(/(?:label:|in:)\S+/gi, '')
-        .replace(/(larger|smaller):\S+/gi, '')
-        .replace(/-\S+/g, '') // Remove negated terms
-        .trim();
-
-      if (remaining) newParams.hasWords = remaining;
-
-      // Parse negated terms
-      const negatedMatch = initialQuery.match(/-(\S+)/g);
-      if (negatedMatch) {
-        newParams.doesntHave = negatedMatch.map(t => t.slice(1)).join(' ');
-      }
-
-      setParams(newParams);
-    }
-  }, [initialQuery]);
-
-  const buildSearchQuery = (): string => {
-    const parts: string[] = [];
-
-    if (params.from.trim()) {
-      parts.push(`from:${params.from.trim()}`);
-    }
-
-    if (params.to.trim()) {
-      parts.push(`to:${params.to.trim()}`);
-    }
-
-    if (params.subject.trim()) {
-      const subject = params.subject.trim();
-      parts.push(subject.includes(' ') ? `subject:"${subject}"` : `subject:${subject}`);
-    }
-
-    if (params.hasWords.trim()) {
-      parts.push(params.hasWords.trim());
-    }
-
-    if (params.doesntHave.trim()) {
-      const words = params.doesntHave.trim().split(/\s+/);
-      words.forEach(word => parts.push(`-${word}`));
-    }
-
-    if (params.sizeValue.trim()) {
-      const operator = params.sizeOperator === 'greater' ? 'larger' : 'smaller';
-      const unitSuffix = params.sizeUnit === 'MB' ? 'm' : params.sizeUnit === 'KB' ? 'k' : '';
-      parts.push(`${operator}:${params.sizeValue}${unitSuffix}`);
-    }
-
-    if (params.dateWithin && params.dateValue) {
-      // Convert to after: date format
-      const date = new Date(params.dateValue);
-      const days = parseInt(params.dateWithin);
-      if (!isNaN(days)) {
-        const afterDate = new Date(date.getTime() - days * 24 * 60 * 60 * 1000);
-        parts.push(`after:${afterDate.toISOString().split('T')[0]}`);
-        parts.push(`before:${date.toISOString().split('T')[0]}`);
-      }
-    }
-
-    if (params.searchIn && params.searchIn !== 'all') {
-      parts.push(`in:${params.searchIn}`);
-    }
-
-    if (params.hasAttachment) {
-      parts.push('has:attachment');
-    }
-
-    return parts.join(' ');
-  };
+  const missingDate = missingDatePart(params);
+  const wrongSize = sizeProblem(params);
 
   const handleSearch = () => {
-    const query = buildSearchQuery();
-    // Pass skipAI=true since this is a structured query
-    onSearch(query, true);
+    // Half a period, or a size that is no number, is no filter: searching without it would list the wrong mail.
+    if (missingDate || wrongSize) return;
+    if (searchIn !== range && !searchIn.startsWith('in:')) store.chooseSearchRange(searchIn === ALL_MAIL ? 'all' : 'folder');
+    onSearch(queryFromParams({ ...params, searchIn }));
     onClose();
   };
 
@@ -321,51 +220,34 @@ export function AdvancedSearchPanel({ isOpen, onClose, onSearch, initialQuery = 
   };
 
   const handleClear = () => {
-    setParams({
-      from: '',
-      to: '',
-      subject: '',
-      hasWords: '',
-      doesntHave: '',
-      sizeOperator: 'greater',
-      sizeValue: '',
-      sizeUnit: 'MB',
-      dateWithin: '',
-      dateValue: '',
-      searchIn: 'all',
-      hasAttachment: false,
-    });
+    setParams(EMPTY_SEARCH);
   };
 
   if (!isOpen) return null;
 
-  // Build folder options for the Search dropdown
+  const thisFolder = searchRangeOptions({ ...store, searchQuery: '' }).options[0].label;
   const folderOptions = [
-    { value: 'all', label: 'All Mail' },
-    { value: 'inbox', label: 'Inbox' },
-    { value: 'sent', label: 'Sent' },
-    { value: 'drafts', label: 'Drafts' },
-    { value: 'trash', label: 'Trash' },
-    { value: 'spam', label: 'Spam' },
-    { value: 'starred', label: 'Starred' },
-    { value: 'unread', label: 'Unread' },
-    { value: 'read', label: 'Read' },
-    ...folders
-      .filter(f => !['INBOX', 'Sent', 'Drafts', 'Trash', 'Spam'].includes(f.path))
-      .map(f => ({ value: f.path.toLowerCase().replace(/\s+/g, '-'), label: f.name }))
+    { value: THIS_FOLDER, label: thisFolder },
+    { value: ALL_MAIL, label: 'All mail' },
+    // The open folder is the first choice already.
+    ...searchPlaceOptions(store.folders, searchIn)
+      .filter(({ value, label }) => value === searchIn || `In ${label}` !== thisFolder),
   ];
 
   return (
-    <div className="absolute left-0 top-full mt-1 bg-popover border border-border rounded-lg shadow-xl z-[100] overflow-hidden w-[560px]">
+    <div role="dialog" aria-label="Advanced search" className="absolute left-0 top-full mt-1 bg-popover border border-border rounded-lg shadow-xl z-[100] overflow-hidden w-[560px]">
       {/* Header with close button */}
       <div className="flex items-center justify-between px-4 py-2 border-b border-border bg-muted/30">
         <span className="text-sm font-medium">Advanced Search</span>
-        <button
-          onClick={onClose}
-          className="p-1 hover:bg-accent rounded-md text-muted-foreground hover:text-foreground"
-        >
-          <X className="h-4 w-4" />
-        </button>
+        <Tooltip content="Close" delayMs={40}>
+          <button
+            onClick={onClose}
+            aria-label="Close"
+            className="p-1 hover:bg-accent rounded-md text-muted-foreground hover:text-foreground"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </Tooltip>
       </div>
 
       {/* Form Content */}
@@ -373,8 +255,11 @@ export function AdvancedSearchPanel({ isOpen, onClose, onSearch, initialQuery = 
         {/* From - with autocomplete */}
         <ContactAutocomplete
           label="From"
+          autoFocus
           value={params.from}
           onChange={(value) => setParams({ ...params, from: value })}
+          showSuggestions={suggesting === 'from'}
+          setShowSuggestions={(show) => setSuggesting(show ? 'from' : null)}
         />
 
         {/* To - with autocomplete */}
@@ -382,6 +267,8 @@ export function AdvancedSearchPanel({ isOpen, onClose, onSearch, initialQuery = 
           label="To"
           value={params.to}
           onChange={(value) => setParams({ ...params, to: value })}
+          showSuggestions={suggesting === 'to'}
+          setShowSuggestions={(show) => setSuggesting(show ? 'to' : null)}
         />
 
         {/* Subject */}
@@ -389,6 +276,7 @@ export function AdvancedSearchPanel({ isOpen, onClose, onSearch, initialQuery = 
           <label className="w-28 text-sm text-muted-foreground flex-shrink-0">Subject</label>
           <input
             type="text"
+            aria-label="Subject"
             value={params.subject}
             onChange={(e) => setParams({ ...params, subject: e.target.value })}
             placeholder=""
@@ -401,6 +289,7 @@ export function AdvancedSearchPanel({ isOpen, onClose, onSearch, initialQuery = 
           <label className="w-28 text-sm text-muted-foreground flex-shrink-0">Has the words</label>
           <input
             type="text"
+            aria-label="Has the words"
             value={params.hasWords}
             onChange={(e) => setParams({ ...params, hasWords: e.target.value })}
             placeholder=""
@@ -413,6 +302,7 @@ export function AdvancedSearchPanel({ isOpen, onClose, onSearch, initialQuery = 
           <label className="w-28 text-sm text-muted-foreground flex-shrink-0">Doesn't have</label>
           <input
             type="text"
+            aria-label="Doesn't have"
             value={params.doesntHave}
             onChange={(e) => setParams({ ...params, doesntHave: e.target.value })}
             placeholder=""
@@ -423,7 +313,7 @@ export function AdvancedSearchPanel({ isOpen, onClose, onSearch, initialQuery = 
         {/* Size */}
         <div className="flex items-center gap-4">
           <label className="w-28 text-sm text-muted-foreground flex-shrink-0">Size</label>
-          <div className="flex-1 flex items-center gap-2">
+          <div className="flex-1 flex items-center gap-2 flex-wrap">
             <select
               value={params.sizeOperator}
               onChange={(e) => setParams({ ...params, sizeOperator: e.target.value as 'greater' | 'less' })}
@@ -433,10 +323,11 @@ export function AdvancedSearchPanel({ isOpen, onClose, onSearch, initialQuery = 
               <option value="less">less than</option>
             </select>
             <input
-              type="number"
+              type="text"
+              inputMode="decimal"
+              aria-label="Size"
               value={params.sizeValue}
               onChange={(e) => setParams({ ...params, sizeValue: e.target.value })}
-              placeholder=""
               className="w-16 px-2 py-1.5 bg-background border-b border-input focus:border-primary focus:outline-none text-sm"
             />
             <select
@@ -448,34 +339,34 @@ export function AdvancedSearchPanel({ isOpen, onClose, onSearch, initialQuery = 
               <option value="KB">KB</option>
               <option value="bytes">bytes</option>
             </select>
+            {wrongSize && <p role="alert" className="w-full text-xs text-amber-600 dark:text-amber-400">{wrongSize}</p>}
           </div>
         </div>
 
         {/* Date within */}
         <div className="flex items-center gap-4">
           <label className="w-28 text-sm text-muted-foreground flex-shrink-0">Date within</label>
-          <div className="flex-1 flex items-center gap-2">
-            <select
-              value={params.dateWithin}
-              onChange={(e) => setParams({ ...params, dateWithin: e.target.value })}
-              className="px-2 py-1.5 bg-background border-b border-input focus:border-primary focus:outline-none text-sm cursor-pointer min-w-[90px]"
-            >
-              <option value="">Select...</option>
-              <option value="1">1 day</option>
-              <option value="3">3 days</option>
-              <option value="7">1 week</option>
-              <option value="14">2 weeks</option>
-              <option value="30">1 month</option>
-              <option value="60">2 months</option>
-              <option value="180">6 months</option>
-              <option value="365">1 year</option>
-            </select>
-            <input
-              type="date"
-              value={params.dateValue}
-              onChange={(e) => setParams({ ...params, dateValue: e.target.value })}
-              className="flex-1 px-2 py-1.5 bg-background border-b border-input focus:border-primary focus:outline-none text-sm min-w-0"
-            />
+          <div className="flex-1 min-w-0">
+            <div className="flex items-center gap-2">
+              <select
+                value={params.dateWithin}
+                onChange={(e) => setParams({ ...params, dateWithin: e.target.value })}
+                aria-label="Period"
+                className="px-2 py-1.5 bg-background border-b border-input focus:border-primary focus:outline-none text-sm cursor-pointer min-w-[90px]"
+              >
+                <option value="">Select...</option>
+                {DATE_PERIODS.map((period) => <option key={period.value} value={period.value}>{period.label}</option>)}
+              </select>
+              <span className="text-sm text-muted-foreground flex-shrink-0">up to</span>
+              <input
+                type="date"
+                value={params.dateValue}
+                onChange={(e) => setParams({ ...params, dateValue: e.target.value })}
+                aria-label="Last day"
+                className="flex-1 px-2 py-1.5 bg-background border-b border-input focus:border-primary focus:outline-none text-sm min-w-0"
+              />
+            </div>
+            {missingDate && <p role="alert" className="mt-1.5 text-xs text-amber-600 dark:text-amber-400">{missingDate}</p>}
           </div>
         </div>
 
@@ -483,7 +374,8 @@ export function AdvancedSearchPanel({ isOpen, onClose, onSearch, initialQuery = 
         <div className="flex items-center gap-4">
           <label className="w-28 text-sm text-muted-foreground flex-shrink-0">Search</label>
           <select
-            value={params.searchIn}
+            value={searchIn}
+            aria-label="Folder to search"
             onChange={(e) => setParams({ ...params, searchIn: e.target.value })}
             className="flex-1 px-3 py-1.5 bg-background border-b border-input focus:border-primary focus:outline-none text-sm cursor-pointer"
           >

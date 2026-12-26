@@ -6,7 +6,8 @@ import {
   type FakeConnectOutcome,
   type FakeImapServerOptions,
 } from '../../../src/test-support/fake-imap-server';
-
+import { captureLogs } from '../../../src/test-support/log-capture';
+import { getLogLevel, setLogLevel, setLogSink } from '../../../src/utils/logger';
 
 // The ConnectionManager owns the reconnect ladder, so its bugs are always the
 // same shape: MORE connections than intended (parallel ladders, stacked
@@ -349,8 +350,8 @@ describe('ConnectionManager — backoff ladder', () => {
     expect(countOf(events, 'max-attempts-reached')).toBe(1);
     expect(manager.state).toBe('error');
 
-    // The ladder must not resume on its own.
-    await vi.advanceTimersByTimeAsync(120_000);
+    // The ladder must not resume during its cooldown.
+    await vi.advanceTimersByTimeAsync(59_000);
     expect(clients).toHaveLength(4);
   });
 
@@ -418,6 +419,333 @@ describe('ConnectionManager — backoff ladder', () => {
 
     expect(countOf(events, 'reconnected')).toBe(1);
     expect(argsOf(events, 'reconnecting')).toEqual([[1, 1], [1, 1]]);
+  });
+});
+
+// A server that is down for longer than one ladder (about two and a half
+// minutes) used to leave the account on screen disconnected until the user
+// focused the window: no new mail and no notifications, all night.
+describe('ConnectionManager — starting the ladder again after it gave up', () => {
+  /** A manager whose connection dropped and whose first ladder has failed. */
+  async function afterFailedLadder(errors: FakeConnectOutcome[] = [socketError()]) {
+    const setup = makeManager({ maxReconnectAttempts: 1, reconnectDelay: 1000 });
+    await setup.manager.connect(CONFIG);
+    connectScript.push(...errors);
+    clients[0].emitSocketEvent('end');
+    await vi.advanceTimersByTimeAsync(1000);
+    return setup;
+  }
+
+  // Pinned jitter (0.5 of +25%) makes every pause exactly 1.125 times its step.
+  it('reconnects by itself once the server is back', async () => {
+    const { manager, events } = await afterFailedLadder();
+    expect(manager.state).toBe('error');
+
+    await vi.advanceTimersByTimeAsync(67_499);
+    expect(clients).toHaveLength(2);
+    await vi.advanceTimersByTimeAsync(1 + 1000);
+
+    expect(clients).toHaveLength(3);
+    expect(countOf(events, 'reconnected')).toBe(1);
+    expect(manager.isConnected()).toBe(true);
+    // Up again, so nothing may tear it down or dial a second socket later.
+    await vi.advanceTimersByTimeAsync(60 * 60_000);
+    expect(clients).toHaveLength(3);
+  });
+
+  // Too often would hammer a server that is down for hours; never again is the bug.
+  it('doubles the pause each time, up to about a quarter of an hour, and never stops', async () => {
+    const { manager } = await afterFailedLadder(Array.from({ length: 12 }, socketError));
+
+    const pauses: number[] = [];
+    let last = Date.now();
+    for (let i = 0; i < 7; i++) {
+      const before = clients.length;
+      while (clients.length === before) await vi.advanceTimersByTimeAsync(500);
+      pauses.push(Math.round((Date.now() - last - 1000) / 1000));
+      last = Date.now();
+    }
+
+    expect(pauses).toEqual([68, 135, 270, 540, 1013, 1013, 1013]);
+    expect(manager.state).toBe('error');
+  });
+
+  it('starts from the short pause again after a success', async () => {
+    const { manager } = await afterFailedLadder([socketError(), socketError()]);
+    await vi.advanceTimersByTimeAsync(67_500 + 1000); // second ladder fails too
+    await vi.advanceTimersByTimeAsync(135_000 + 1000); // third one connects
+    expect(manager.isConnected()).toBe(true);
+
+    connectScript.push(socketError());
+    lastClient().emitSocketEvent('end');
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(manager.state).toBe('error');
+    await vi.advanceTimersByTimeAsync(67_500 + 1000);
+    expect(manager.isConnected()).toBe(true);
+  });
+
+  // Asking "are you connected?" during the pause must not stack up timers, each
+  // of which would open its own ladder.
+  it('keeps one timer, however often something asks for the connection meanwhile', async () => {
+    const { manager, events } = await afterFailedLadder([socketError(), socketError()]);
+    for (let i = 0; i < 5; i++) {
+      expect(await manager.ensureConnection()).toBe(false);
+      await vi.advanceTimersByTimeAsync(5_000);
+    }
+    expect(clients).toHaveLength(2);
+
+    await vi.advanceTimersByTimeAsync(67_500 - 25_000 + 1000);
+    expect(clients).toHaveLength(3);
+    expect(countOf(events, 'reconnecting')).toBe(2);
+
+    // That one failed as well: the next is one doubled pause away, not sooner.
+    await vi.advanceTimersByTimeAsync(134_000);
+    expect(clients).toHaveLength(3);
+    await vi.advanceTimersByTimeAsync(2_500);
+    expect(clients).toHaveLength(4);
+  });
+
+  // The user (or the network coming back) was faster than the timer.
+  it('stands down when something else reconnected first', async () => {
+    const { manager } = await afterFailedLadder();
+    manager.resetReconnectAttempts();
+    await manager.forceReconnect();
+    expect(manager.isConnected()).toBe(true);
+    const dialled = clients.length;
+
+    await vi.advanceTimersByTimeAsync(60 * 60_000);
+    expect(clients).toHaveLength(dialled);
+
+    const again = await afterFailedLadder();
+    (again.manager as any)._state = 'connecting'; // a dial of its own is under way
+    const before = clients.length;
+    await vi.advanceTimersByTimeAsync(70_000);
+    expect(clients).toHaveLength(before);
+  });
+
+  // An account that was switched away from or removed must stay closed.
+  it('is cancelled by disconnect()', async () => {
+    const { manager } = await afterFailedLadder();
+    await manager.disconnect();
+    expect((manager as any)._restartTimer).toBeNull();
+    await vi.advanceTimersByTimeAsync(60 * 60_000);
+    expect(clients).toHaveLength(2);
+    expect(manager.state).toBe('disconnected');
+  });
+
+  // Retrying a refused password keeps the server's lockout alive, and a server
+  // that will not encrypt must not be dialled again on its own.
+  it('never restarts after a refused sign-in or a security refusal', async () => {
+    for (const refusal of [authError(), starttlsError()]) {
+      const { manager } = await afterFailedLadder([refusal]);
+      const dialled = clients.length;
+      await vi.advanceTimersByTimeAsync(60 * 60_000);
+      expect(clients).toHaveLength(dialled);
+      expect(manager.state).toBe('error');
+      clients.length = 0;
+    }
+  });
+
+  it('stands down when the account was refused while it waited', async () => {
+    const { manager } = await afterFailedLadder();
+    (manager as any)._authFailed = true;
+    await vi.advanceTimersByTimeAsync(60 * 60_000);
+    expect(clients).toHaveLength(2);
+  });
+});
+
+// A connect somebody asked for (Cmd/Ctrl+R, an account switch, the background
+// cycle) stops the ladder and dials once. Breaks: when that dial fails, nothing
+// is tried for up to two minutes although the server is back within seconds.
+describe('ConnectionManager — going on after a connect that failed', () => {
+  it('starts the ladder again after a forced reconnect that failed', async () => {
+    const { manager, events } = makeManager();
+    await manager.connect(CONFIG);
+    connectScript.push(socketError(), socketError());
+    clients[0].emitSocketEvent('end'); // the outage begins, the ladder runs
+    await vi.advanceTimersByTimeAsync(500);
+    await expect(manager.forceReconnect()).rejects.toThrow('ECONNREFUSED');
+    await vi.advanceTimersByTimeAsync(60 * 60_000);
+    const alone = clients.length;
+    expect(manager.isConnected()).toBe(false); // on its own it stays down
+
+    expect(manager.keepReconnecting({ fresh: true })).toBe(true);
+    expect(manager.isReconnecting()).toBe(true);
+    await vi.advanceTimersByTimeAsync(1000 + 2000); // first try fails, the second gets in
+    expect(clients.length).toBe(alone + 2);
+    expect(manager.isConnected()).toBe(true);
+    expect(countOf(events, 'reconnected')).toBe(1);
+  });
+
+  // The very first connect of a run: settings are held, no connection ever stood.
+  it('goes on after a first connect that failed, and runs one ladder only', async () => {
+    const { manager } = makeManager();
+    connectScript.push(socketError());
+    await expect(manager.connect(CONFIG)).rejects.toThrow('ECONNREFUSED');
+
+    expect(manager.keepReconnecting()).toBe(true);
+    expect(manager.keepReconnecting({ fresh: true })).toBe(true);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(manager.isConnected()).toBe(true);
+    expect(clients).toHaveLength(2);
+    // Up: there is nothing to go on with.
+    expect(manager.keepReconnecting({ fresh: true })).toBe(false);
+  });
+
+  // The app asks by itself every two minutes. Breaks: each of those checks
+  // starts a new ladder, and a server that is down for hours is dialled every
+  // half minute instead of after ever longer pauses.
+  it('leaves the pause a failed ladder has earned as it was, unless the user asked', async () => {
+    const pausedManager = async () => {
+      const { manager } = makeManager({ maxReconnectAttempts: 1 });
+      await manager.connect(CONFIG);
+      connectScript.push(...Array.from({ length: 9 }, socketError));
+      lastClient().emitSocketEvent('end');
+      await vi.advanceTimersByTimeAsync(1000); // the ladder has given up
+      await vi.advanceTimersByTimeAsync(30_000); // ... 37.5 s of its pause left
+      await expect(manager.forceReconnect()).rejects.toThrow('ECONNREFUSED');
+      return manager;
+    };
+
+    const checked = await pausedManager();
+    let before = clients.length;
+    expect(checked.keepReconnecting()).toBe(true);
+    expect(checked.isReconnecting()).toBe(false);
+    await vi.advanceTimersByTimeAsync(37_400);
+    expect(clients).toHaveLength(before);
+    await vi.advanceTimersByTimeAsync(100 + 1000);
+    expect(clients).toHaveLength(before + 1);
+    // ... and the next pause is the doubled one, as if nobody had asked.
+    await vi.advanceTimersByTimeAsync(134_000);
+    expect(clients).toHaveLength(before + 1);
+    await checked.disconnect();
+
+    connectScript.length = 0;
+    const asked = await pausedManager();
+    before = clients.length;
+    expect(asked.keepReconnecting({ fresh: true })).toBe(true);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(clients).toHaveLength(before + 1);
+    await asked.disconnect();
+  });
+
+  // Each of these waits for the user or for the server. Breaks: a refused
+  // password is sent again and again (a locked mailbox), or an account that was
+  // removed connects once more.
+  it('does not go on after a refusal, a connection limit, or a disconnect', async () => {
+    for (const refusal of [authError(), starttlsError()]) {
+      const { manager } = makeManager();
+      connectScript.push(refusal);
+      await expect(manager.connect(CONFIG)).rejects.toThrow();
+      expect(manager.keepReconnecting({ fresh: true })).toBe(false);
+    }
+
+    const capped = makeManager();
+    await capped.manager.connect(CONFIG);
+    connectScript.push(quotaError());
+    lastClient().emitSocketEvent('end');
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(capped.manager.isInQuotaCooldown()).toBe(true);
+    expect(capped.manager.keepReconnecting({ fresh: true })).toBe(false);
+    await capped.manager.disconnect();
+
+    const closed = makeManager();
+    expect(closed.manager.keepReconnecting()).toBe(false); // nothing to dial yet
+    await closed.manager.connect(CONFIG);
+    await closed.manager.disconnect();
+    expect(closed.manager.keepReconnecting({ fresh: true })).toBe(false);
+  });
+});
+
+// Settings → Accounts: a changed port, security or password that does not work.
+// Breaks: every later reconnect dials the rejected settings, so the account stays
+// disconnected and receives no mail although its saved settings still work.
+describe('ConnectionManager — a failed change of settings', () => {
+  const wrongPort = { ...CONFIG, port: 10199 };
+
+  it('goes back to the settings that worked, and reconnects with them', async () => {
+    for (const [changed, error] of [
+      [wrongPort, socketError()],
+      [{ ...CONFIG, security: 'starttls' }, starttlsError()],
+      [{ ...CONFIG, password: 'mistyped' }, authError()],
+    ] as const) {
+      const { manager } = makeManager();
+      await manager.connect(CONFIG);
+      connectScript.push(error);
+      await expect(manager.forceReconnect(undefined, changed)).rejects.toThrow();
+
+      expect(manager.imapConfig).toBe(CONFIG);
+      // The refusal was of the dropped settings: it must not hold back these.
+      expect(manager.authFailed).toBe(false);
+      expect(manager.securityFailed).toBe(false);
+      await manager.forceReconnect();
+      expect(connectedWith[connectedWith.length - 1]).toBe(CONFIG);
+      expect(manager.isConnected()).toBe(true);
+      await manager.disconnect();
+    }
+  });
+
+  // The old password had been refused already: a mistyped new one must not make
+  // the app send the old one again by itself.
+  it('keeps the refusal the old settings had earned', async () => {
+    const { manager } = makeManager();
+    await manager.connect(CONFIG);
+    connectScript.push(authError());
+    lastClient().emitSocketEvent('end');
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(manager.isInAuthCooldown()).toBe(true);
+
+    connectScript.push(authError());
+    await expect(manager.forceReconnect(undefined, { ...CONFIG, password: 'mistyped' })).rejects.toThrow();
+    expect(manager.isInAuthCooldown()).toBe(true);
+    const dialled = clients.length;
+    await manager.forceReconnect();
+    expect(clients).toHaveLength(dialled);
+  });
+
+  // What main asks before it lets changed settings replace a connection. Breaks:
+  // a reconnect with the saved settings is taken for a change (a second sign-in
+  // each time), or a new password for none.
+  it('tells a change from the settings that worked', async () => {
+    const { manager } = makeManager();
+    expect(manager.hasWorkedWith(CONFIG)).toBeNull();
+    await manager.connect(CONFIG);
+    expect(manager.hasWorkedWith({ ...CONFIG })).toBe(true);
+    expect(manager.hasWorkedWith(wrongPort)).toBe(false);
+    expect(manager.hasWorkedWith({ ...CONFIG, password: 'another' })).toBe(false);
+    expect(manager.hasWorkedWith({ ...CONFIG, password: undefined })).toBe(false);
+  });
+
+  // Settings that work are the ones to go back to from then on; and an outage
+  // with unchanged settings, or a first connect, has nothing to go back to.
+  it('follows a change that worked, and leaves a plain outage alone', async () => {
+    const { manager } = makeManager();
+    connectScript.push(socketError());
+    await expect(manager.connect(wrongPort)).rejects.toThrow();
+    expect(manager.imapConfig).toBe(wrongPort);
+
+    const moved = { ...CONFIG, port: 1993 };
+    await manager.connect(moved);
+    connectScript.push(socketError());
+    const same = { ...moved };
+    await expect(manager.forceReconnect(undefined, same)).rejects.toThrow();
+    expect(manager.imapConfig).toBe(same);
+    connectScript.push(socketError());
+    await expect(manager.connect(wrongPort)).rejects.toThrow();
+    expect(manager.imapConfig).toBe(moved);
+  });
+
+  // The ladder is a connection that stood as well.
+  it('counts settings the ladder reconnected with as working', async () => {
+    const { manager } = makeManager();
+    connectScript.push(socketError());
+    await expect(manager.connect(CONFIG)).rejects.toThrow();
+    manager.keepReconnecting();
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(manager.isConnected()).toBe(true);
+    connectScript.push(socketError());
+    await expect(manager.forceReconnect(undefined, wrongPort)).rejects.toThrow();
+    expect(manager.imapConfig).toBe(CONFIG);
   });
 });
 
@@ -591,6 +919,49 @@ describe('ConnectionManager — terminal failures', () => {
 
     // …but it does expire by itself.
     await vi.advanceTimersByTimeAsync(5 * 60_000);
+    expect(manager.isInQuotaCooldown()).toBe(false);
+  });
+
+  // Without the error state and the event the window kept showing
+  // "Reconnecting…" for the whole pause, with nothing going on and no button.
+  it('says it gave up on a quota error, and comes back after the pause, not before', async () => {
+    const { manager, events } = makeManager({ maxReconnectAttempts: 3, reconnectDelay: 1000 });
+    await manager.connect(CONFIG);
+    connectScript.push(quotaError());
+    clients[0].emitSocketEvent('end');
+    await vi.advanceTimersByTimeAsync(2000);
+
+    expect(manager.state).toBe('error');
+    expect(manager.isReconnecting()).toBe(false);
+    expect(countOf(events, 'max-attempts-reached')).toBe(1);
+
+    await vi.advanceTimersByTimeAsync(5 * 60_000);
+    expect(clients).toHaveLength(2);
+    await vi.advanceTimersByTimeAsync(40_000);
+    expect(clients).toHaveLength(3);
+    expect(manager.isConnected()).toBe(true);
+    expect(manager.isInQuotaCooldown()).toBe(false);
+  });
+});
+
+describe('ConnectionManager — a connect that gets in during a quota pause', () => {
+  // The user pressed Reconnect and the server let them in: it has a free slot.
+  // Breaks: the pause outlives it, so a laptop that sleeps and wakes a minute
+  // later stays disconnected until the five minutes are over.
+  it('ends the pause; one that is refused again does not', async () => {
+    const { manager } = makeManager();
+    await manager.connect(CONFIG);
+    connectScript.push(quotaError());
+    clients[0].emitSocketEvent('end');
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(manager.isInQuotaCooldown()).toBe(true);
+
+    connectScript.push(quotaError());
+    await expect(manager.connect(CONFIG)).rejects.toThrow();
+    expect(manager.isInQuotaCooldown()).toBe(true);
+
+    await manager.connect(CONFIG);
+    expect(manager.isConnected()).toBe(true);
     expect(manager.isInQuotaCooldown()).toBe(false);
   });
 });
@@ -1332,5 +1703,40 @@ describe('ConnectionManager — forceReconnect', () => {
     expect(manager.state).toBe('connected');
     expect(countOf(events, 'reconnected')).toBe(1);
     expect(clients).toHaveLength(2); // ladder never got to build its own client
+  });
+});
+
+// app.log is attached to bug reports. Breaks: every dropped connection, failed
+// reconnect, health check or teardown writes the server's own words there, which
+// can name the account, the host or a folder the user made.
+describe('ConnectionManager — what a failure writes to the log', () => {
+  const worded = (code: string) => Object.assign(new Error(`NO SELECT "Clients/Sentinel" for me@test.local (${code})`), { code });
+
+  it('names a failure by its class and code only', async () => {
+    const logs = captureLogs({ setLogSink, setLogLevel, getLogLevel });
+    const { manager } = makeManager({ healthCheckInterval: 1000, reconnectDelay: 100 });
+    try {
+      await manager.connect(CONFIG);
+      // Health checks that fail until the connection is given up...
+      Object.assign(lastClient(), { noop: async () => { throw worded('EHEALTH'); } });
+      connectScript.push(worded('ERECONNECT'));
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(manager.isConnected()).toBe(true); // ...and the second reconnect got in.
+      // A forced reconnect whose teardown fails, a socket error, a failed goodbye.
+      Object.assign(lastClient(), { disconnect: async () => { throw worded('EZOMBIE'); } });
+      await manager.forceReconnect();
+      lastClient().emitSocketEvent('error', worded('ESOCKET'));
+      Object.assign(lastClient(), { disconnect: async () => { throw worded('ECLOSE'); } });
+      await manager.disconnect();
+    } finally {
+      logs.stop();
+    }
+    expect(logs.containing('Sentinel')).toEqual([]);
+    expect(logs.containing('me@test.local')).toEqual([]);
+    // Not vacuous: each line is there, with the code.
+    for (const [line, code] of [
+      ['Health check probe failed', 'EHEALTH'], ['Reconnect failed:', 'ERECONNECT'], ['Connection error:', 'ESOCKET'],
+      ['forceReconnect: disconnect error', 'EZOMBIE'], ['Disconnect error (ignored)', 'ECLOSE'],
+    ]) expect(logs.containing(line).some((written) => written.includes(code)), line).toBe(true);
   });
 });

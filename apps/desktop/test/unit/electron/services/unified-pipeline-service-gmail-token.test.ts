@@ -1,4 +1,4 @@
-import { accountLogLabel, addTag, GMAIL_CLASSIFICATION_CATEGORY_SLUGS, LogAggregator, SARV_LABEL_PARENT } from '@sarvinbox/core';
+import { accountLogLabel, addTag, GMAIL_CLASSIFICATION_CATEGORY_SLUGS, LogAggregator, SARV_LABEL_PARENT, type LabelCleanupReport } from '@sarvinbox/core';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 /**
@@ -8,7 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
  * over OAuth, calls the Gmail REST API with a token. That token must be THIS
  * account's own grant. The passes used to ask for a token with no address, and
  * got the FIRST Gmail grant on file, so with two Gmail accounts A and B:
- *   - provisioning and backfill created and coloured B's labels in A's mailbox,
+ *   - the colouring pass and backfill wrote B's labels in A's mailbox,
  *   - renaming a category renamed A's label twice and B's never,
  *   - "Delete all Sarv Inbox labels" cleaned A and silently left B,
  *   - a background account's categorization used the ACTIVE account's grant.
@@ -28,6 +28,8 @@ const h = vi.hoisted(() => ({
   /** The OAuth token store itself can't be read (e.g. no keyring on Linux). */
   grantStoreThrows: false,
   trace: false,
+  /** What main told the window, as [channel, payload]. */
+  sent: [] as Array<[string, unknown]>,
   log: { warn: [] as string[], trace: [] as string[] },
 }));
 
@@ -68,6 +70,7 @@ vi.mock('../../../../electron/shared', () => {
     getMainWindow: () => null,
     getSmtpClient: () => null,
     findStorageForEmail: () => null,
+    sendToWindow: (channel: string, payload: unknown) => { h.sent.push([channel, payload]); return true; },
   };
 });
 
@@ -116,7 +119,7 @@ vi.mock('../../../../electron/services/pipeline-ai-config-store', () => ({
 }));
 
 import { resetFakeCoreDb } from '../../../../electron/services/__testing__/fake-core-db';
-import { upsertRegistryAccount } from '../../../../electron/services/accounts-registry';
+import * as registry from '../../../../electron/services/accounts-registry';
 import { changeEmailCategory } from '../../../../electron/services/classification-actions';
 import * as oauthService from '../../../../electron/services/oauth-service';
 import {
@@ -215,7 +218,7 @@ function addAccount(opts: AccountOptions) {
   stores.set(email, (opts.seed ?? []).map((name) => newLabel(name)));
   if (opts.auth === 'oauth') h.grants.push({ provider: 'gmail', email });
   if (opts.inRegistry !== false) {
-    upsertRegistryAccount({
+    registry.upsertRegistryAccount({
       id: opts.id,
       email: opts.email,
       imapConfig: {
@@ -241,8 +244,8 @@ function addAccount(opts: AccountOptions) {
   // The account's OWN IMAP connection: plain (uncoloured) labels in its own store.
   const queue = {
     isGmailCapable: () => gmail,
-    ensureCategoryLabelsExist: vi.fn(async (cats: Array<{ name: string }>) =>
-      cats.reduce((n, c) => n + ensure(label(c.name)), ensure(PARENT))),
+    existingLabelPaths: vi.fn(async () => store().map((l) => l.name).filter((name) => name === PARENT || name.startsWith(`${PARENT}/`))),
+    migrateOldCategoryLabels: vi.fn(async () => undefined),
     applyCategoryLabels: vi.fn(async (_folder: string, uid: number, op: { categories: Array<{ slug?: string; name: string }> }) => {
       const mirrorCategories = op.categories.filter((category) => !gmail || (category.slug !== 'important' && !(GMAIL_CLASSIFICATION_CATEGORY_SLUGS as readonly string[]).includes(category.slug ?? '')));
       if (mirrorCategories.length) ensure(PARENT);
@@ -259,11 +262,11 @@ function addAccount(opts: AccountOptions) {
       const target = store().find((l) => l.name === label(from.name));
       if (target && !has(label(to.name))) target.name = label(to.name);
     }),
-    removeSarvInboxLabels: vi.fn(async () => {
+    removeSarvInboxLabels: vi.fn(async (): Promise<LabelCleanupReport> => {
       const keep = store().filter((l) => l.name !== PARENT && !l.name.startsWith(`${PARENT}/`));
       const removed = store().length - keep.length;
       store().splice(0, store().length, ...keep);
-      return removed;
+      return { kind: gmail ? 'gmail' : 'folder', removed, movedToInbox: 0, kept: [] };
     }),
   };
   const engine = {
@@ -307,6 +310,7 @@ beforeEach(() => {
   h.refreshFailing.clear();
   h.grantStoreThrows = false;
   h.trace = false;
+  h.sent = [];
   h.log.warn = [];
   h.log.trace = [];
   stores.clear();
@@ -335,11 +339,12 @@ interface Pass {
 
 const PASSES: Pass[] = [
   {
+    // Colours the labels that exist and creates none: 'Travel' stays missing.
     name: 'provisionCategoryLabels',
-    seed: [],
+    seed: [PARENT, label('Invoices'), 'Work'],
     run: () => provisionCategoryLabels(),
-    expected: () => [PARENT, label('Invoices'), label('Travel')],
-    colouredViaApi: () => [label('Invoices'), label('Travel')],
+    expected: () => [PARENT, label('Invoices'), 'Work'],
+    colouredViaApi: () => [label('Invoices')],
   },
   {
     name: 'backfillCategoryLabels',
@@ -383,7 +388,7 @@ describe.each(PASSES)('$name with two Gmail accounts', (pass) => {
     expect(coloured(b)).toEqual(sorted(pass.colouredViaApi(b)));
   });
 
-  // The 20 s / 60 s provisioning retries and a second "Apply to recent mail"
+  // The 20 s / 60 s colouring retries and a second "Apply to recent mail"
   // re-run every pass: a re-run must not duplicate, recreate or re-delete.
   it('is idempotent: a re-run changes nothing and makes no Gmail API writes', async () => {
     const { a, b } = twoGmailAccounts(pass);
@@ -468,20 +473,19 @@ describe.each(PASSES)('$name with two Gmail accounts', (pass) => {
 });
 
 describe('what the passes report', () => {
-  // The provisioning log and the Settings result count what was created; with
-  // the shared token B's pass found A's labels already there and reported 0.
+  // The log counts what was coloured; with the shared token B's pass found A's
+  // labels already coloured and reported 0.
   it('provisionCategoryLabels counts both mailboxes', async () => {
     twoGmailAccounts(PASSES[0]);
-    // Per account: the parent plus two categories.
-    expect(await provisionCategoryLabels()).toEqual({ accounts: 2, created: 6 });
+    expect(await provisionCategoryLabels()).toEqual({ accounts: 2, updated: 2 });
   });
 
-  // The Settings "Delete all Sarv Inbox labels" result: with the shared token it
-  // reported only A's removals while B's labels stayed on the server.
+  // The Settings "Remove labels and stop mirroring" result: with the shared token
+  // it reported only A's removals while B's labels stayed on the server.
   it('removeAllCategoryLabels counts what it removed from each mailbox', async () => {
     twoGmailAccounts(PASSES[3]);
     // Per account: the parent plus two category labels; 'Work' is not ours.
-    expect(await removeAllCategoryLabels()).toEqual({ accounts: 2, removed: 6 });
+    expect(await removeAllCategoryLabels()).toEqual({ accounts: 2, removed: 6, movedToInbox: 0, kept: [], notReached: [], failed: [] });
   });
 
   // One label per mail across both accounts, each on its own server.
@@ -493,37 +497,171 @@ describe('what the passes report', () => {
   });
 });
 
+// "Remove labels and stop mirroring". What breaks if this block goes red: the
+// button leaves labels behind without saying so, or a label it removed comes back.
+describe('removeAllCategoryLabels', () => {
+  const nothing = { accounts: 0, removed: 0, movedToInbox: 0, kept: [], notReached: [], failed: [] };
+
+  // Breaks if a mail categorized while the labels go away creates one again.
+  it('turns mirroring off before anything is removed, also for a mirror already on its way', async () => {
+    const b = addAccount({ id: 'acct-b', email: 'b@gmail.com', auth: 'oauth', seed: [PARENT], mail: [[201, 'travel'], [202, 'travel']] });
+    const entered = classificationDeferred();
+    const release = classificationDeferred();
+    const token = vi.spyOn(oauthService, 'getValidAccessToken').mockImplementationOnce(async () => {
+      entered.resolve();
+      await release.promise;
+      throw new Error('ETIMEDOUT');
+    });
+    const onItsWay = mirrorCategoryLabels(b.storage, b.emails[0], ['travel']);
+    await entered.promise;
+    b.queue.removeSarvInboxLabels.mockImplementationOnce(async () => {
+      await mirrorCategoryLabels(b.storage, b.emails[1], ['travel']);
+      release.resolve();
+      await onItsWay;
+      return { kind: 'gmail', removed: 1, movedToInbox: 0, kept: [] };
+    });
+    await removeAllCategoryLabels();
+    token.mockRestore();
+    expect(b.queue.applyCategoryLabels).not.toHaveBeenCalled();
+  });
+
+  // Breaks if an account that was offline is passed over in silence: its labels
+  // stay, and the user believes they are gone. Or if an account that failed while
+  // connected is called "not connected": the user waits for what is there already.
+  it('names the accounts that were not connected, and apart from them the ones that failed', async () => {
+    addAccount({ id: 'acct-ok', email: 'ok@example.com', auth: 'password', gmail: false, seed: [PARENT] });
+    addAccount({ id: 'acct-off', email: 'offline@example.com', auth: 'password', gmail: false, connected: false });
+    addAccount({ id: 'acct-closed', email: 'closed@example.com', auth: 'password', gmail: false });
+    h.runtimes.delete('acct-closed');
+    const failing = addAccount({ id: 'acct-fail', email: 'fails@example.com', auth: 'password', gmail: false });
+    failing.queue.removeSarvInboxLabels.mockRejectedValue(new Error('NO "Sarv Inbox/Divorce" for fails@example.com'));
+    const dropped = addAccount({ id: 'acct-drop', email: 'dropped@example.com', auth: 'password', gmail: false });
+    dropped.queue.removeSarvInboxLabels.mockImplementation(async () => {
+      dropped.engine.isConnected = () => false;
+      throw new Error('Connection not available');
+    });
+    const cannot = addAccount({ id: 'acct-cannot', email: 'cannot@example.com', auth: 'password', gmail: false });
+    cannot.queue.removeSarvInboxLabels.mockResolvedValue({ kind: 'unavailable', removed: 0, movedToInbox: 0, kept: [] });
+
+    const result = await removeAllCategoryLabels();
+    expect(result).toMatchObject({ accounts: 1, removed: 1 });
+    expect([...result.notReached].sort()).toEqual(['closed@example.com', 'dropped@example.com', 'offline@example.com']);
+    expect([...result.failed].sort()).toEqual(['cannot@example.com', 'fails@example.com']);
+    // The log says which kind of failure, never the folder or the address.
+    expect(h.log.warn.filter((l) => l.includes(accountLogLabel('acct-fail')))).toHaveLength(1);
+    expect(h.log.warn.join('\n')).not.toMatch(/Divorce|@example\.com/);
+  });
+
+  // Breaks if a folder that was kept is not named, or if the message list and
+  // the folder list go on showing what is no longer on the server.
+  it('reports what a folder account kept and moved, and refreshes the window', async () => {
+    const other = addAccount({ id: 'acct-x', email: 'x@example.com', auth: 'password', gmail: false });
+    other.queue.removeSarvInboxLabels.mockResolvedValue({ kind: 'folder', removed: 2, movedToInbox: 5, kept: [label('Travel')] });
+    expect(await removeAllCategoryLabels()).toEqual({
+      accounts: 1, removed: 2, movedToInbox: 5, kept: [{ account: 'x@example.com', folders: [label('Travel')] }], notReached: [], failed: [],
+    });
+    expect(h.sent).toEqual([['folders:updated', { accountId: 'acct-x', folderPath: 'INBOX' }]]);
+  });
+
+  // Breaks if our own server's accounts are counted as unreachable or touched.
+  it('has nothing to remove on a server that uses keywords', async () => {
+    const own = addAccount({ id: 'acct-own', email: 'me@example.com', auth: 'password', gmail: false });
+    own.queue.removeSarvInboxLabels.mockResolvedValue({ kind: 'keyword', removed: 0, movedToInbox: 0, kept: [] });
+    expect(await removeAllCategoryLabels()).toEqual({ ...nothing, accounts: 1 });
+    expect(h.sent).toEqual([]);
+  });
+
+  // Breaks if a label hidden from IMAP survives, or one that Gmail's API could
+  // remove is still reported as kept.
+  it('removes through the Gmail API what IMAP could not, and names it only when neither could', async () => {
+    const seed = [PARENT, label('Travel')];
+    const refused = async (): Promise<LabelCleanupReport> => ({ kind: 'gmail', removed: 0, movedToInbox: 0, kept: [label('Travel'), PARENT] });
+    const a = addAccount({ id: 'acct-a', email: 'a@gmail.com', auth: 'oauth', seed });
+    const b = addAccount({ id: 'acct-b', email: 'b@gmail.com', auth: 'password', seed });
+    a.queue.removeSarvInboxLabels.mockImplementation(refused);
+    b.queue.removeSarvInboxLabels.mockImplementation(refused);
+    expect(await removeAllCategoryLabels()).toEqual({
+      ...nothing, accounts: 2, removed: 2, kept: [{ account: 'b@gmail.com', folders: [label('Travel'), PARENT] }],
+    });
+    expect([names(a), names(b)]).toEqual([[], seed]);
+  });
+
+  // Breaks if a second click starts a second clean-up over the first.
+  it('runs once at a time', async () => {
+    const b = addAccount({ id: 'acct-b', email: 'b@gmail.com', auth: 'password', seed: [PARENT] });
+    const [first, second] = await Promise.all([removeAllCategoryLabels(), removeAllCategoryLabels()]);
+    expect(second).toBe(first);
+    expect(b.queue.removeSarvInboxLabels).toHaveBeenCalledTimes(1);
+    await removeAllCategoryLabels();
+    expect(b.queue.removeSarvInboxLabels).toHaveBeenCalledTimes(2);
+  });
+
+  // Breaks if an account list that cannot be read passes for "no other accounts".
+  it('removes nothing when the account list cannot be read', async () => {
+    const b = addAccount({ id: 'acct-b', email: 'b@gmail.com', auth: 'password', seed: [PARENT] });
+    const read = vi.spyOn(registry, 'readRegistryAccounts').mockImplementation(() => { throw new Error('database is locked'); });
+    await expect(removeAllCategoryLabels()).rejects.toThrow('database is locked');
+    read.mockRestore();
+    expect(b.queue.removeSarvInboxLabels).not.toHaveBeenCalled();
+    expect((await removeAllCategoryLabels()).accounts).toBe(1); // and the next click works
+  });
+});
+
 describe('provisionCategoryLabelsOnConnect', () => {
   // The connect trigger provisions ONE account; with the shared token a
   // background account's connect provisioned the first mailbox instead.
   it("provisions the connecting account's own mailbox and leaves the other alone", async () => {
-    const a = addAccount({ id: 'acct-a-connect', email: 'a@gmail.com', auth: 'oauth' });
-    const b = addAccount({ id: 'acct-b-connect', email: 'b@gmail.com', auth: 'oauth' });
+    const seed = [PARENT, label('Invoices')];
+    const a = addAccount({ id: 'acct-a-connect', email: 'a@gmail.com', auth: 'oauth', seed });
+    const b = addAccount({ id: 'acct-b-connect', email: 'b@gmail.com', auth: 'oauth', seed });
     provisionCategoryLabelsOnConnect(b.id);
-    await vi.waitFor(() => expect(coloured(b)).toEqual([label('Invoices'), label('Travel')]));
-    expect(names(b)).toEqual([PARENT, label('Invoices'), label('Travel')]);
-    expect(names(a)).toEqual([]);
+    await vi.waitFor(() => expect(coloured(b)).toEqual([label('Invoices')]));
+    expect(names(b)).toEqual(seed);
+    expect(coloured(a)).toEqual([]);
     expect(writesTo(a)).toBe(0);
+  });
+
+  // Breaks if connecting an account puts labels or folders on its mail server
+  // before any mail is filed: the reported bug, a new account with a "Sarv
+  // Inbox" folder per category nobody asked for.
+  it('creates nothing on a new account, on any kind of server', async () => {
+    const google = addAccount({ id: 'acct-new-google', email: 'new@gmail.com', auth: 'oauth' });
+    const plain = addAccount({ id: 'acct-new-plain', email: 'new@example.com', auth: 'password', gmail: false });
+    for (const account of [google, plain]) provisionCategoryLabelsOnConnect(account.id);
+    await vi.waitFor(() => expect(plain.queue.migrateOldCategoryLabels).toHaveBeenCalled());
+    await vi.waitFor(() => expect(google.queue.existingLabelPaths).toHaveBeenCalled());
+    await provisionCategoryLabels();
+    expect([names(google), names(plain)]).toEqual([[], []]);
+    expect(writesTo(google)).toBe(0);
+  });
+
+  // Breaks if mirroring runs before main was told that this profile wants it.
+  it('does nothing while mirroring is off', async () => {
+    setCategoryLabelConfig({ enabled: false, folderMode: 'copy' });
+    const b = addAccount({ id: 'acct-off', email: 'b@gmail.com', auth: 'oauth', seed: [PARENT, label('Invoices')], mail: [[1, 'invoices']] });
+    provisionCategoryLabelsOnConnect(b.id);
+    await mirrorCategoryLabels(b.storage, b.emails[0], ['invoices']);
+    expect(b.queue.existingLabelPaths).not.toHaveBeenCalled();
+    expect(b.queue.applyCategoryLabels).not.toHaveBeenCalled();
   });
 });
 
 describe('single Gmail account (behaviour unchanged)', () => {
   // The common one-account setup must still get coloured labels through the
   // Gmail API with its own grant, not plain IMAP labels.
-  it('provisions coloured labels through the Gmail API', async () => {
-    const only = addAccount({ id: 'acct-only', email: 'only@gmail.com', auth: 'oauth' });
-    expect(await provisionCategoryLabels()).toEqual({ accounts: 1, created: 3 });
-    expect(names(only)).toEqual([PARENT, label('Invoices'), label('Travel')]);
-    expect(coloured(only)).toEqual([label('Invoices'), label('Travel')]);
-    expect(only.queue.ensureCategoryLabelsExist).not.toHaveBeenCalled();
+  it('creates a coloured label through the Gmail API with the first mail for it', async () => {
+    const only = addAccount({ id: 'acct-only', email: 'only@gmail.com', auth: 'oauth', mail: [[101, 'invoices']] });
+    await mirrorCategoryLabels(only.storage, only.emails[0], ['invoices']);
+    expect(names(only)).toEqual([PARENT, label('Invoices')]);
+    expect(coloured(only)).toEqual([label('Invoices')]);
   });
 
   // A grant stored under a differently-cased address is still that account's.
   it('matches its grant case-insensitively', async () => {
-    const only = addAccount({ id: 'acct-only', email: 'Only@Gmail.com', auth: 'oauth' }); // registry keeps this casing
+    const only = addAccount({ id: 'acct-only', email: 'Only@Gmail.com', auth: 'oauth', seed: [label('Invoices')] }); // registry keeps this casing
     h.grants = [{ provider: 'gmail', email: 'ONLY@gmail.com' }];
     await provisionCategoryLabels();
-    expect(coloured(only)).toEqual([label('Invoices'), label('Travel')]);
+    expect(coloured(only)).toEqual([label('Invoices')]);
   });
 });
 
@@ -531,11 +669,11 @@ describe('when the grant store cannot be read', () => {
   // An unreadable OAuth store (e.g. Linux with no keyring) must not throw into
   // the pass: every account falls back to plain labels on its own connection.
   it('falls back to plain IMAP labels on every account', async () => {
-    const { a, b } = twoGmailAccounts(PASSES[0]);
+    const { a, b } = twoGmailAccounts(PASSES[1]);
     h.grantStoreThrows = true;
-    expect(await provisionCategoryLabels()).toEqual({ accounts: 2, created: 6 });
-    expect(names(a)).toEqual([PARENT, label('Invoices'), label('Travel')]);
-    expect(names(b)).toEqual([PARENT, label('Invoices'), label('Travel')]);
+    expect(await backfillCategoryLabels(50)).toEqual({ accounts: 2, labeled: 2 });
+    expect(names(a)).toEqual([PARENT, label('Invoices')]);
+    expect(names(b)).toEqual([PARENT, label('Travel')]);
     expect(coloured(a)).toEqual([]);
     expect(coloured(b)).toEqual([]);
     expect(h.log.warn.some((l) => l.includes('resolveGmailToken error'))).toBe(true);
@@ -547,10 +685,11 @@ describe('token trace logging', () => {
   // or why it got none, so a wrong-mailbox report can be diagnosed from app.log.
   it("names each account's own grant, or why there is none", async () => {
     h.trace = true;
-    addAccount({ id: 'acct-a', email: 'a@gmail.com', auth: 'oauth' });
-    addAccount({ id: 'acct-b', email: 'b@gmail.com', auth: 'password' });
-    addAccount({ id: 'acct-c', email: 'c@gmail.com', auth: 'oauth', inRegistry: false });
-    addAccount({ id: 'acct-d', email: 'd@gmail.com', auth: 'oauth' });
+    const seed = [label('Invoices')];
+    addAccount({ id: 'acct-a', email: 'a@gmail.com', auth: 'oauth', seed });
+    addAccount({ id: 'acct-b', email: 'b@gmail.com', auth: 'password', seed });
+    addAccount({ id: 'acct-c', email: 'c@gmail.com', auth: 'oauth', inRegistry: false, seed });
+    addAccount({ id: 'acct-d', email: 'd@gmail.com', auth: 'oauth', seed });
     h.refreshFailing.set('d@gmail.com', new Error('token refresh failed: ETIMEDOUT'));
     const legacy = addAccount({
       id: '__default__', email: 'legacy@gmail.com', auth: 'oauth', inRegistry: false, mail: [[301, 'invoices']],

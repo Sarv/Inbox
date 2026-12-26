@@ -1,4 +1,6 @@
-import { addTag, GMAIL_CLASSIFICATION_CATEGORY_SLUGS, parseTags, removeTag } from '@sarvinbox/core';
+import { addTag, GMAIL_CLASSIFICATION_CATEGORY_SLUGS, parseTags, removeTag, type SavedMailServer } from '@sarvinbox/core';
+
+import { categoryLabelConfig } from './category-label-config';
 
 type SyncStatus = 'success' | 'queued' | 'local-only';
 type QueueResult = 'success' | 'queued' | 'failed';
@@ -15,12 +17,14 @@ export interface ClassificationStorage {
 }
 
 export interface ClassificationEngine {
-  assertManualCategorySync(slug: string): void;
+  /** False: this server cannot keep a category on a message (an ordinary IMAP account). */
+  serverKeepsCategories?(saved?: SavedMailServer | null): boolean;
+  assertManualCategorySync(slug: string, saved?: SavedMailServer | null): void;
   markImportant(path: string, uid: number, on: boolean): Promise<QueueResult>;
-  setCategorySelection(path: string, uid: number, data: CategoryOp): Promise<QueueResult>;
+  setCategorySelection(path: string, uid: number, data: CategoryOp, saved?: SavedMailServer | null): Promise<QueueResult>;
 }
 
-type CategoryOp = { apply: Array<{ slug: string; name: string }>; remove: Array<{ slug: string; name: string }>; host: string; mode: 'copy' };
+type CategoryOp = { apply: Array<{ slug: string; name: string }>; remove: Array<{ slug: string; name: string }>; host: string; mode: 'copy' | 'none' };
 
 const mutationTails = new WeakMap<object, Map<string, Promise<unknown>>>();
 
@@ -34,12 +38,16 @@ export function runClassificationMutation<T>(storage: object, emailId: string, r
   return job.finally(() => { if (tails.get(emailId) === job) tails.delete(emailId); });
 }
 
-/** Serialize this message's choices without blocking other accounts/messages. */
+/**
+ * Serialize this message's choices without blocking other accounts/messages.
+ * `saved` is the account's server (`savedImapServer`): what decides where a
+ * category is kept while the account is not connected.
+ */
 export function changeEmailCategory(
   storage: ClassificationStorage, engine: ClassificationEngine | null,
-  emailId: string, slug: string, on: boolean,
+  emailId: string, slug: string, on: boolean, saved?: SavedMailServer | null,
 ): Promise<{ categories: string[]; syncStatus: SyncStatus }> {
-  return runClassificationMutation(storage, emailId, () => performCategoryChange(storage, engine, emailId, slug, on));
+  return runClassificationMutation(storage, emailId, () => performCategoryChange(storage, engine, emailId, slug, on, saved));
 }
 
 /** Persist the server operation before reporting a manual choice as saved. */
@@ -49,6 +57,7 @@ async function performCategoryChange(
   emailId: string,
   slug: string,
   on: boolean,
+  saved?: SavedMailServer | null,
 ): Promise<{ categories: string[]; syncStatus: SyncStatus }> {
   if (typeof on !== 'boolean') throw new Error('Category selection must be true or false');
   const definitions = [...storage.getCategoryDefinitions()];
@@ -68,11 +77,14 @@ async function performCategoryChange(
   let categories = parseTags(nextTags).filter((tag) => known.has(tag));
   let syncStatus: SyncStatus = 'local-only';
 
-  if (email.uid) {
+  // An ordinary IMAP server has no place for a category, so the choice is saved
+  // on this computer only. Important is a flag, which every server has.
+  const keptHere = slug !== 'important' && engine?.serverKeepsCategories?.(saved) === false;
+  if (email.uid && !keptHere) {
     if (!engine) throw new Error('This account is not ready to queue label changes. Try again.');
     const folder = await storage.getFolder(email.folderId);
     if (!folder) throw new Error('The message folder is unavailable. Sync the mailbox and try again.');
-    engine.assertManualCategorySync(slug);
+    engine.assertManualCategorySync(slug, saved);
     if (slug === 'important') {
       const result = await engine.markImportant(folder.path, email.uid, on);
       if (result === 'failed') throw new Error('Could not save the importance change for server sync.');
@@ -82,12 +94,14 @@ async function performCategoryChange(
       // removed sets so multiple selections made offline cannot lose a label.
       const desired = new Set(categories);
       const label = (category: Category) => ({ slug: category.slug, name: category.name || category.slug });
-      const data = { host: '', mode: 'copy' as const };
+      // Mirroring off is also off for a choice made here: on a server with folders
+      // it would make a `Sarv Inbox` folder and a second copy of the message.
+      const data = { host: '', mode: categoryLabelConfig.enabled ? 'copy' as const : 'none' as const };
       const apply = definitions.filter((category) => category.slug !== 'important' && desired.has(category.slug)).map(label);
       const remove = definitions.filter((category) => category.slug !== 'important' && !desired.has(category.slug)).map(label);
       // One durable operation stores the entire intent before either server
       // step runs. A failed second enqueue must never leave a removal behind.
-      const result = await engine.setCategorySelection(folder.path, email.uid, { ...data, apply, remove });
+      const result = await engine.setCategorySelection(folder.path, email.uid, { ...data, apply, remove }, ...(saved ? [saved] as const : []));
       if (result === 'failed') throw new Error('Could not save the category change for server sync.');
       syncStatus = result;
     }

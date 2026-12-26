@@ -1,11 +1,14 @@
 import { errorDiagnostic } from '@sarvinbox/core/error-diagnostic';
 import { createLogger } from '@sarvinbox/core/logger';
 import { X, Loader2, Check, RefreshCw, Sparkles } from 'lucide-react';
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useId, useRef } from 'react';
 
+import { useEscapeToClose } from '../hooks/useEscapeToClose';
 import { polishText, getDefaultProvider, PolishContext, PolishResponse } from '../services/ai-service';
+import { trapDialogTab } from '../utils/modal-focus';
 
 import { SandboxedEmailBody } from './SandboxedEmailBody';
+import { IconButton } from './Tooltip';
 
 const log = createLogger('PolishModal');
 
@@ -27,6 +30,22 @@ export function PolishModal({ originalText, originalSubject, context, onAccept, 
   const provider = getDefaultProvider();
   const isNewEmail = context.mode === 'new' || context.mode === 'forward';
   const isSelectionMode = context.polishMode === 'selection';
+  const panel = useRef<HTMLDivElement>(null);
+  const titleId = useId();
+  useEscapeToClose(true, onClose);
+
+  // Back to where the user was, unless the accepted text has taken the cursor.
+  useEffect(() => {
+    const before = document.activeElement;
+    return () => {
+      if (document.activeElement === document.body && before instanceof HTMLElement) before.focus();
+    };
+  }, []);
+  // The button that was pressed goes away with each step (Try Again, Regenerate), and the
+  // keyboard would then be with nothing: the dialog takes it, unless a control in it has it.
+  useEffect(() => {
+    if (!panel.current?.contains(document.activeElement)) panel.current?.focus();
+  }, [loading, showInstructions]);
 
   // Initial polish on mount
   useEffect(() => {
@@ -75,12 +94,20 @@ export function PolishModal({ originalText, originalSubject, context, onAccept, 
 
   return (
     <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-[100]">
-      <div className="bg-card border border-border rounded-lg shadow-xl w-full max-w-2xl max-h-[80vh] flex flex-col m-4">
+      <div
+        ref={panel}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby={titleId}
+        tabIndex={-1}
+        onKeyDown={(event) => trapDialogTab(event, panel.current)}
+        className="bg-card border border-border rounded-lg shadow-xl w-full max-w-2xl max-h-[80vh] flex flex-col m-4 outline-none"
+      >
         {/* Header */}
         <div className="flex items-center justify-between px-4 py-3 border-b border-border">
           <div className="flex items-center gap-2">
             <Sparkles className="h-5 w-5 text-primary" />
-            <h2 className="font-semibold">
+            <h2 id={titleId} className="font-semibold">
               {isSelectionMode ? 'Polish Selected Text' : 'Polish with AI'}
             </h2>
             {provider && (
@@ -89,12 +116,7 @@ export function PolishModal({ originalText, originalSubject, context, onAccept, 
               </span>
             )}
           </div>
-          <button
-            onClick={onClose}
-            className="p-1.5 hover:bg-accent rounded-md transition-colors"
-          >
-            <X className="h-4 w-4" />
-          </button>
+          <IconButton icon={<X className="h-4 w-4" />} tooltip="Close" onClick={onClose} />
         </div>
 
         {/* Content */}
@@ -159,7 +181,7 @@ export function PolishModal({ originalText, originalSubject, context, onAccept, 
                   ) : (
                     // Full mode - HTML display
                     <div className="p-3 bg-primary/5 border border-primary/20 rounded-lg text-sm max-h-48 overflow-y-auto">
-                      <SandboxedEmailBody html={polishedResult.body} blockRemoteImages={false} />
+                      <SandboxedEmailBody html={polishedResult.body} />
                     </div>
                   )}
                 </div>

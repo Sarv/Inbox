@@ -26,7 +26,7 @@ vi.mock('../../../../electron/shared', () => ({
 }));
 vi.mock('../../../../electron/services/outbox-service', () => ({
   openOutboxes: () => [{ accountId: 'acct-1', storage: h.storage }],
-  getOutboxQueueForAccount: () => ({ isInitialized: () => true }),
+  getOutboxQueueForAccount: () => ({ isInitialized: () => true, discard: broken }),
   isSendingConnected: () => false,
   notifyOutboxChanged: vi.fn(),
   retryOutboxOf: vi.fn(),
@@ -52,11 +52,11 @@ const broken = async () => { throw Object.assign(new Error(SENTINEL), { code: 'S
 
 /** A database whose every outbox and op-queue method fails like a broken one. */
 const brokenStorage = Object.fromEntries([
-  'getAllSends', 'getPendingSendCounts', 'resetPendingSend', 'deletePendingSend', 'deleteFailedSends',
-  'getFailedOperations', 'deleteFailedOperations', 'deleteFailedOperation',
+  'getFolders', 'getAllSends', 'getPendingSendCounts', 'resetPendingSend', 'deletePendingSend', 'deleteFailedSends',
+  'getFailedOperations', 'getPendingOperationCounts', 'deleteFailedOperations', 'deleteFailedOperation',
 ].map((name) => [name, broken]));
-/** An engine whose retries fail the same way. */
-const brokenEngine = { retryFailedOperations: broken, retryFailedOperation: broken };
+/** An engine whose retries and discards fail the same way. */
+const brokenEngine = { retryFailedOperations: broken, retryFailedOperation: broken, discardFailedOperations: broken };
 
 const invoke = (channel: string, ...args: unknown[]) =>
   h.handlers.get(channel)!({}, ...args) as Promise<Record<string, unknown>>;

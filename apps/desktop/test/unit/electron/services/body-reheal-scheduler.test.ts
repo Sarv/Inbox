@@ -27,6 +27,8 @@ interface Row {
   folderId: string;
   threadId: string | null;
   body: string;
+  /** The message was read and has no text (`emails.body_empty`). */
+  bodyEmpty?: boolean;
   /** raw_body — present for the LOCAL repair path (empty clean_body, HTML on disk). */
   raw?: string;
 }
@@ -35,7 +37,11 @@ const h = vi.hoisted(() => ({
   runtimes: [] as Array<[string, unknown]>,
   /** Every logger.info line — the per-account tick summary carries the repaired/failed counts. */
   logs: [] as string[],
+  /** One tick's second look at older mail (its own file tests it); records whose turn it was. */
+  recheck: vi.fn(),
 }));
+
+vi.mock('../../../../electron/services/stored-body-recheck', () => ({ recheckStoredBodies: h.recheck }));
 
 vi.mock('../../../../electron/shared', () => ({ getAllAccountRuntimes: () => h.runtimes }));
 
@@ -208,6 +214,7 @@ const makeAccount = (rows: Row[], over: Partial<FakeAccount> = {}): FakeAccount 
                 threadId: r.threadId,
                 bad: r.body.includes(FFFD) || (r.raw ?? '').includes(FFFD) ? 1 : 0,
                 cleanLen: r.body.length,
+                bodyEmpty: r.bodyEmpty ? 1 : 0,
               })),
         };
       },
@@ -263,6 +270,7 @@ beforeEach(() => {
   });
   h.runtimes = [];
   h.logs = [];
+  h.recheck.mockReset().mockResolvedValue({ cleared: 0, reread: 0, failed: 0, threadIds: [] });
 });
 
 afterEach(() => { vi.useRealTimers(); });
@@ -940,5 +948,70 @@ describe('local rebuild of an empty clean_body', () => {
     expect(acct.fetched).toEqual(['e1']);
     expect(acct.updated).toEqual([]);
     svc.stopBodyRehealScheduler();
+  });
+});
+
+describe('the second look at mail an older version stored', () => {
+  const start = async () => {
+    const svc = await load();
+    svc.startBodyRehealScheduler();
+    await advance(FIRST_TICK_MS);
+    return svc;
+  };
+
+  // Breaks: a scan with no text is read whole on every launch and reported as
+  // "unrepairable" for ever.
+  it('leaves a message that was read and has no text out of the local repair', async () => {
+    const acct = makeAccount([row('e1', { body: '', raw: '\n', bodyEmpty: true }), row('e2', { body: '', raw: '<p>Hi</p>' })]);
+    h.runtimes = [['acct-a', acct.runtime]];
+    const svc = await start();
+    expect(acct.probed).toEqual(['e2']);
+    svc.stopBodyRehealScheduler();
+  });
+
+  // Breaks: an offline account loses bodies it cannot download again, or a
+  // flapping connection gets this work on top.
+  it('runs for each connected account on a steady connection only', async () => {
+    const online = makeAccount([]);
+    const offline = makeAccount([], { connected: false });
+    const flapping = makeAccount([]);
+    h.runtimes = [['acct-off', offline.runtime], ['acct-flap', flapping.runtime], ['acct-on', online.runtime]];
+    const svc = await load();
+    const { markConnectionUnstable } = await import('../../../../electron/services/connection-health');
+    vi.setSystemTime(Date.now() + FIRST_TICK_MS);
+    for (let i = 0; i < 2; i += 1) markConnectionUnstable(flapping.runtime.syncEngine as object, Date.now() + FIRST_TICK_MS);
+    svc.startBodyRehealScheduler();
+    await advance(FIRST_TICK_MS);
+    expect(h.recheck.mock.calls.map(([storage]) => storage)).toEqual([online.runtime.storage]);
+    svc.stopBodyRehealScheduler();
+  });
+
+  // Breaks: the AI's split of the old body stays beside the new one, the log
+  // does not say that anything happened, or it names the account's owner.
+  it('drops the outdated split and writes one line without naming the account', async () => {
+    const acct = makeAccount([row('e1', { body: 'fine' })]);
+    acct.healed.add('e1');
+    h.runtimes = [['acct-ann-example.org--imap.example.org', acct.runtime]];
+    h.recheck.mockResolvedValue({ cleared: 2, reread: 1, failed: 0, threadIds: ['thread-e1'] });
+    const svc = await start();
+    expect(acct.deletedSplits).toEqual(['thread-e1']);
+    const lines = h.logs.filter((line) => line.startsWith('Body re-check'));
+    expect(lines).toEqual([`Body re-check ${accountLogLabel('acct-ann-example.org--imap.example.org')}: 2 stored sources cleared, 1 read again for their files, 0 failed`]);
+    svc.stopBodyRehealScheduler();
+  });
+
+  // Breaks: one unreadable mailbox stops every account after it, and quitting
+  // does not reach a walk that is under way.
+  it('isolates a failure to its account, and tells a running walk to stop', async () => {
+    const a = makeAccount([]);
+    const b = makeAccount([]);
+    h.runtimes = [['acct-a', a.runtime], ['acct-b', b.runtime]];
+    h.recheck.mockRejectedValueOnce(new Error('database is locked'));
+    const svc = await start();
+    expect(h.recheck).toHaveBeenCalledTimes(2);
+    const stopped = h.recheck.mock.calls[1]![2] as () => boolean;
+    expect(stopped()).toBe(false);
+    svc.stopBodyRehealScheduler();
+    expect(stopped()).toBe(true);
   });
 });

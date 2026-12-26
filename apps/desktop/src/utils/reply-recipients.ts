@@ -1,16 +1,29 @@
-import { parseAddresses } from './email-address';
+import { otherAddresses, replyAddresses, senderAddressOf, type AnsweredMessage } from '@sarvinbox/core/reply-address';
 
-export interface ReplySource {
-  fromAddress: string;
-  toAddress?: string | null;
-  ccAddress?: string | null;
+import { parseAddresses, parseAddressList } from './email-address';
+import { formatRecipient, withStoredNames } from './recipient-text';
+
+/** The address fields of the message being answered. */
+export type ReplySource = AnsweredMessage & { fromName?: string | null; toNames?: string | null; ccNames?: string | null };
+
+/** `addresses` as the To/Cc field keeps them, each with the name the message itself gives it. */
+function named(source: ReplySource, addresses: string[]): string {
+  const names = new Map<string, string>();
+  const fields = [source.fromAddress, source.replyTo, withStoredNames(source.toAddress, source.toNames), withStoredNames(source.ccAddress, source.ccNames)]
+    .flatMap(parseAddressList);
+  for (const { name, address } of [...fields, { name: source.fromName, address: senderAddressOf(source) }]) {
+    if (name && !names.has(address.toLowerCase())) names.set(address.toLowerCase(), name);
+  }
+  return addresses.map((address) => formatRecipient(names.get(address.toLowerCase()), address)).join(', ');
 }
 
 /**
- * Who a reply goes to. Replying to someone else's message answers its sender
- * (plus, for Reply All, everyone else on it but us). Replying to a message WE
- * sent — the "Follow up" on an unanswered reminder — must go back to the
- * people we wrote to; answering the sender would mail ourselves.
+ * Who a reply goes to. Replying to someone else's message answers its Reply-To,
+ * else its sender (plus, for Reply All, everyone else on it but us). Replying to
+ * a message WE sent — the "Follow up" on an unanswered reminder — must go back
+ * to the people we wrote to; answering the sender would mail ourselves. The rule
+ * for the first line lives in core (`replyAddresses`), shared with the AI drafts.
+ * Names stay beside their addresses, as every other mail app sends them.
  */
 export function replyRecipients(
   source: ReplySource,
@@ -20,28 +33,11 @@ export function replyRecipients(
 ): { to: string; cc: string } {
   // Only this sending account's identities are self. Another configured
   // account can be an intentional recipient and must not disappear here.
-  const own = new Set([myEmail, ...identities].flatMap(parseAddresses).map(address => address.toLowerCase()));
-  const from = parseAddresses(source.fromAddress)[0] || source.fromAddress.trim();
-  const seen = new Set<string>();
-  const external = (addresses: string[]) => addresses.filter(address => {
-    const key = address.toLowerCase();
-    if (own.has(key) || seen.has(key)) return false;
-    seen.add(key);
-    return true;
-  });
-
-  if (own.has(from.toLowerCase())) {
-    const to = external(parseAddresses(source.toAddress));
-    const cc = external(parseAddresses(source.ccAddress));
-    // A sent message can have only self in To and an external Cc. Promote
-    // those recipients when needed so the reply never addresses ourselves.
-    return {
-      to: (to.length ? to : cc).join(', '),
-      cc: mode === 'replyAll' && to.length ? cc.join(', ') : '',
-    };
-  }
-  if (mode === 'reply') return { to: from, cc: '' };
-  seen.add(from.toLowerCase());
-  const others = external([...parseAddresses(source.toAddress), ...parseAddresses(source.ccAddress)]);
-  return { to: from, cc: others.join(', ') };
+  const own = [myEmail, ...identities].flatMap(parseAddresses).map(address => address.toLowerCase());
+  const to = replyAddresses(source, own);
+  if (mode === 'reply') return { to: named(source, to), cc: '' };
+  // The sender is answered through the To line, at the address they asked for.
+  const answered = [...own, ...to, senderAddressOf(source)].map(address => address.toLowerCase());
+  const others = otherAddresses([...parseAddresses(source.toAddress), ...parseAddresses(source.ccAddress)], answered);
+  return { to: named(source, to), cc: named(source, others) };
 }

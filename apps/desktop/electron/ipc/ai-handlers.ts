@@ -10,11 +10,16 @@ import {
   accountLogLabel,
   conversationSenders,
   createLogger,
+  errorDiagnostic,
+  messageIdForLog,
   setFieldNamesForLog,
   type FirstSplitClearAllResult,
   type FirstSplitClearCounts,
   type FirstSplitGetResult,
   type FirstSplitSaveRequest,
+  type FolderRecord,
+  type SearchRange,
+  UserFacingError,
 } from '@sarvinbox/core';
 import { processingBreakdown, type SQLiteStorage } from '@sarvinbox/storage-node';
 import { ipcMain } from 'electron';
@@ -25,7 +30,9 @@ import { getAutoBacklogCap, setAutoBacklogCap } from '../services/ai-backlog-cap
 import { abortAiProviderFetch, proxyAiProviderFetch, type AiProviderFetchRequest } from '../services/ai-provider-proxy';
 import { listAiSecretIds, setAiSecret, deleteAiSecret, revertAiSecret, isSecureStorageAvailable } from '../services/ai-secret-store';
 import { setAIProviderConfigured, setBackgroundSplitEnabled } from '../services/conversation-extraction-scheduler';
+import { storedAiVerdicts } from '../services/filter-ai-skip';
 import { clearPipelineAIConfig } from '../services/pipeline-ai-config-store';
+import { resolveSearchPlace, serverSearchFolders, type SearchPlace } from '../services/search-place';
 import { onCategoryDefinitionUpserted } from '../services/unified-pipeline-service';
 import { requireStorage } from '../shared';
 import { ipcFailure, ipcFailureAnswer } from '../utils/ipc-failure';
@@ -74,6 +81,17 @@ export function readFirstSplit(storage: SQLiteStorage, threadId: string, withSou
     result.roster = roster;
   }
   return result;
+}
+
+/** Whether a filter keeps the AI away from the email a split would send, or may do so (unreadable filters). */
+async function firstMemberIsKeptFromAI(storage: SQLiteStorage, { current }: FirstSplitGetResult): Promise<boolean> {
+  if (!current) return false;
+  try {
+    return (await storedAiVerdicts(storage))(current.firstEmailId) !== 'run';
+  } catch (error) {
+    logger.warn('[FirstSplit] could not read the filters; nothing is split by itself', errorDiagnostic(error));
+    return true;
+  }
 }
 
 /**
@@ -144,57 +162,68 @@ interface AISearchQuery {
   textQuery?: string;
   labels?: string[];
   tags?: string[];
-  /** Typed as a string, but it crosses IPC: `searchFolderScope` checks it. */
+  /** The user's own choice beside the search box: the open folder, or all mail. */
+  range?: 'folder' | 'all';
+  /** Typed as a string, but it crosses IPC: `openSearchFolder` checks it. */
   folderId?: string;
   aiCategory?: string;
+  /** A category tab's page, not a search: see core `SearchQuery.listed`. */
+  listed?: boolean;
   noCategory?: boolean;
   doesntHave?: string;
   sizeMin?: number;
   sizeMax?: number;
   cc?: string;
+  /** Emails the mail server matched for this query (`emails:searchServer`). */
+  serverMatchIds?: string[];
   limit?: number;
   offset?: number;
 }
 
 /**
- * The folder path a search is limited to, or `null` when the query names a
- * folder this mailbox does not have. A null answer means the search matches
- * nothing, as the category routes do for an unknown folder: dropping the
- * filter instead would search the whole mailbox for a query the caller meant
- * for one folder. No folder named: `{}` (the whole mailbox).
+ * The folder on screen, `{ folder: null }` when the view has none, or `null`
+ * when the id is of a folder this mailbox does not have. A null answer means
+ * the search matches nothing, as the category routes do for an unknown folder:
+ * dropping the filter instead would search the whole mailbox for a query the
+ * caller meant for one folder.
  */
-async function searchFolderScope(storage: SQLiteStorage, folderId: unknown): Promise<{ folderPath?: string } | null> {
-  if (folderId === undefined || folderId === null || folderId === '') return {};
+async function openSearchFolder(storage: SQLiteStorage, folderId: unknown): Promise<{ folder: FolderRecord | null } | null> {
+  if (folderId === undefined || folderId === null || folderId === '') return { folder: null };
   if (typeof folderId !== 'string') return null;
   const folder = await storage.getFolder(folderId);
-  return folder?.path ? { folderPath: folder.path } : null;
+  return folder?.path ? { folder } : null;
+}
+
+/**
+ * Where `searchQuery` looks, or null when it names an open folder this mailbox
+ * does not have. One rule for a page of results and for their total.
+ */
+async function searchPlace(storage: SQLiteStorage, searchQuery: AISearchQuery): Promise<SearchPlace | null> {
+  const open = await openSearchFolder(storage, searchQuery.folderId);
+  return open && resolveSearchPlace(storage, searchQuery, open.folder);
 }
 
 /** The filters `ai:search` and `ai:searchCount` share, so a page and its total use one predicate. */
-function searchFilters(searchQuery: AISearchQuery, folderPath: string | undefined) {
+function searchFilters(searchQuery: AISearchQuery, place: NonNullable<SearchPlace['filter']>) {
   return {
     query: searchQuery.textQuery || '',
     collapseThreads: true,
-    folderPath,
-    scope: folderPath ? 'folder' : 'all',
+    // The folder, the labels and `tag:` names, and who `me` is.
+    ...place,
     aiCategory: searchQuery.aiCategory,
+    listed: searchQuery.listed === true ? true : undefined,
     noCategory: searchQuery.noCategory,
-    from: searchQuery.from,
-    to: searchQuery.to,
     subject: searchQuery.subject,
     hasAttachments: searchQuery.hasAttachments,
     isUnread: searchQuery.isUnread,
     isFlagged: searchQuery.isFlagged,
     dateFrom: searchQuery.dateFrom,
     dateTo: searchQuery.dateTo,
-    labels: searchQuery.labels,
-    // `tag:` — the only route to a tag an extension applied; dropping it
-    // here would silently widen the search back to the whole mailbox.
-    tags: searchQuery.tags,
     doesntHave: searchQuery.doesntHave,
     sizeMin: searchQuery.sizeMin,
     sizeMax: searchQuery.sizeMax,
     cc: searchQuery.cc,
+    serverMatchIds: Array.isArray(searchQuery.serverMatchIds) ? searchQuery.serverMatchIds.filter((id) => typeof id === 'string') : undefined,
   } as const;
 }
 
@@ -252,13 +281,14 @@ export function registerAIHandlers(): void {
    */
   ipcMain.handle(
     'ai:getByCategory',
-    async (_event, category: string, limit = 50, offset = 0, folderId?: string) => {
+    async (_event, category: string, limit = 50, offset = 0, folderId?: string, withTotal = false) => {
       try {
         // This route and its category counts belong to the active account.
         // All Inboxes explicitly uses accounts:unifiedInbox instead.
         const storage = requireStorage();
         const emails = await storage.getEmailsByDynamicCategory(category, { limit, offset, folderId });
-        return { success: true, data: emails };
+        // A label's list asks for its "of N" here; a category tab has its own counts.
+        return { success: true, data: emails, ...(withTotal ? { total: storage.countEmailsByDynamicCategory(category) } : {}) };
       } catch (error) {
         return ipcFailure('ai:getByCategory', error, 'Could not load the emails in this category.');
       }
@@ -319,14 +349,52 @@ export function registerAIHandlers(): void {
   });
 
   /**
-   * Upsert a category definition
+   * Add a category of the user's own. Main chooses its tag; a name that is taken changes
+   * nothing.
+   */
+  ipcMain.handle('ai:createCategoryDefinition', async (_event, def: any) => {
+    try {
+      const { name, description, prompt, icon, color } = (def ?? {}) as Record<string, unknown>;
+      if (typeof name !== 'string' || !name.trim() || typeof prompt !== 'string' || !prompt.trim()) {
+        throw new UserFacingError('A category needs a name and instructions for the AI.');
+      }
+      const text = (value: unknown) => (typeof value === 'string' && value ? value : undefined);
+      const result = requireStorage().createCategoryDefinition({ name, prompt, description: text(description) ?? null, icon: text(icon), color: text(color) });
+      if ('takenBy' in result) {
+        throw new UserFacingError(`This name is already used by the category "${result.takenBy}". Choose another name.`);
+      }
+      void onCategoryDefinitionUpserted(undefined, result.created.name);
+      return { success: true, data: result.created };
+    } catch (error) {
+      return ipcFailure('ai:createCategoryDefinition', error, 'Could not add the category.');
+    }
+  });
+
+  /** Put a built-in category back as this version ships it. */
+  ipcMain.handle('ai:restoreCategoryDefinition', async (_event, slug: string) => {
+    try {
+      const storage = requireStorage();
+      const oldName = storage.getCategoryDefinitions().find((d) => d.slug === slug)?.name;
+      const restored = storage.restoreCategoryDefinition(slug);
+      if (!restored) throw new UserFacingError('Only a built-in category can be restored.');
+      void onCategoryDefinitionUpserted(oldName, restored.name);
+      return { success: true, data: restored };
+    } catch (error) {
+      return ipcFailure('ai:restoreCategoryDefinition', error, 'Could not restore the category.');
+    }
+  });
+
+  /**
+   * Change a category that exists. Adding one is ai:createCategoryDefinition: a new one
+   * could overwrite another here.
    */
   ipcMain.handle('ai:upsertCategoryDefinition', async (_event, def: any) => {
     try {
       const storage = requireStorage();
       // Capture the old display name BEFORE the write so we can rename the
       // server label in place if it changed (rather than orphaning it).
-      const oldName = storage.getCategoryDefinitions?.()?.find((d: any) => d.slug === def?.slug)?.name;
+      const oldName = storage.getCategoryDefinitions().find((d) => d.slug === def?.slug)?.name;
+      if (oldName === undefined) throw new UserFacingError('This category no longer exists.');
       storage.upsertCategoryDefinition(def);
       // Rename-in-place if the name changed, else (re)provision the label across
       // all connected accounts. Idempotent; no-op when mirroring is off.
@@ -403,9 +471,11 @@ export function registerAIHandlers(): void {
     async (_event, accountId: string, threadId: string, options?: { withSource?: boolean }) => {
       try {
         const storage = await requireAccountStorage(accountId);
-        return { success: true, data: readFirstSplit(storage, threadId, !!options?.withSource) };
+        const data = readFirstSplit(storage, threadId, !!options?.withSource);
+        if (await firstMemberIsKeptFromAI(storage, data)) data.keptFromAI = true;
+        return { success: true, data };
       } catch (error) {
-        logger.warn(`firstSplit:get failed acct=${accountLogLabel(accountId)} thread=${threadId}: ${failureCause(error)}`);
+        logger.warn(`firstSplit:get failed acct=${accountLogLabel(accountId)} thread=${messageIdForLog(threadId)}: ${failureCause(error)}`);
         return ipcFailureAnswer(error, 'Could not load the saved split for this conversation.');
       }
     },
@@ -417,11 +487,11 @@ export function registerAIHandlers(): void {
       const storage = await requireAccountStorage(accountId);
       const result = storage.saveFirstSplit(request);
       if (result.reason === 'invalid') {
-        logger.warn(`firstSplit:save refused an invalid payload acct=${accountLogLabel(accountId)} thread=${request?.key?.threadId ?? '?'} status=${request?.status ?? '?'}`);
+        logger.warn(`firstSplit:save refused an invalid payload acct=${accountLogLabel(accountId)} thread=${messageIdForLog(request?.key?.threadId)} status=${request?.status ?? '?'}`);
       }
       return { success: true, data: result };
     } catch (error) {
-      logger.warn(`firstSplit:save failed acct=${accountLogLabel(accountId)} thread=${request?.key?.threadId ?? '?'}: ${failureCause(error)}`);
+      logger.warn(`firstSplit:save failed acct=${accountLogLabel(accountId)} thread=${messageIdForLog(request?.key?.threadId)}: ${failureCause(error)}`);
       return ipcFailureAnswer(error, 'Could not save the split for this conversation.');
     }
   });
@@ -602,29 +672,36 @@ export function registerAIHandlers(): void {
             `limit=${Number.isFinite(searchQuery.limit) ? searchQuery.limit : 'default'} offset=${Number.isFinite(searchQuery.offset) ? searchQuery.offset : 0}`,
         );
 
-        // The folder the query is limited to. One this mailbox does not have
-        // matches nothing; it never widens the search to every folder.
-        const scope = await searchFolderScope(storage, searchQuery.folderId);
-        if (!scope) {
+        // Where the query looks. An open folder this mailbox does not have, or
+        // a name that is no folder and no label, matches nothing; it never
+        // widens the search to every folder.
+        const place = await searchPlace(storage, searchQuery);
+        if (!place) {
           logger.info('[AI Search] Found 0 results (folder=not in this mailbox)');
           return { success: true, data: [] };
         }
-        const { folderPath } = scope;
+        if (!place.filter) {
+          logger.info(`[AI Search] Found 0 results (unknown folders or labels=${place.range.unknown?.length ?? 0})`);
+          return { success: true, data: [], range: place.range };
+        }
+        const { folderPath } = place.filter;
+        const range: SearchRange = { ...place.range, servers: await serverSearchFolders(storage, searchQuery, place.range) };
 
         // Single DB query with all filters combined
         const emails = await storage.searchEmails({
-          ...searchFilters(searchQuery, folderPath),
+          ...searchFilters(searchQuery, place.filter),
           // Paginated: the renderer requests one page (offset = page * pageSize)
           // so a filter matching thousands of mails pages through them all rather
           // than being capped. Defaults keep non-paginated callers working.
           limit: searchQuery.limit ?? 100,
           offset: searchQuery.offset ?? 0,
-          sortBy: searchQuery.textQuery ? 'relevance' : 'date',
+          // Always newest first: a result list is read by date.
+          sortBy: 'date',
           sortOrder: 'desc',
         });
 
         logger.info(`[AI Search] Found ${emails.length} results (folder=${folderPath ? folderLogLabel(folderPath) : 'all'}, aiCategory=${searchQuery.aiCategory ? 'set' : 'none'})`);
-        return { success: true, data: emails };
+        return { success: true, data: emails, range };
       } catch (error) {
         // A full-text search error names the query's tokens: class and code only.
         return ipcFailure('ai:search', error, 'Could not search your mail.');
@@ -639,10 +716,10 @@ export function registerAIHandlers(): void {
     async (_event, searchQuery: AISearchQuery) => {
       try {
         const storage = requireStorage();
-        // The same rule as ai:search: an unknown folder counts nothing.
-        const scope = await searchFolderScope(storage, searchQuery.folderId);
-        if (!scope) return { success: true, data: 0 };
-        const total = await (storage as any).searchEmailsCount(searchFilters(searchQuery, scope.folderPath));
+        // The same rule as ai:search: an unknown folder or label counts nothing.
+        const place = await searchPlace(storage, searchQuery);
+        if (!place?.filter) return { success: true, data: 0 };
+        const total = await (storage as any).searchEmailsCount(searchFilters(searchQuery, place.filter));
         return { success: true, data: total };
       } catch (error) {
         // The same query as ai:search, so the same rule: class and code only.

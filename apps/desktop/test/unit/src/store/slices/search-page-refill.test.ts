@@ -3,6 +3,7 @@ import { createStore } from 'zustand/vanilla';
 
 import { createEmailActionsSlice } from '../../../../../src/store/slices/email-actions-slice';
 import { createSearchAISlice } from '../../../../../src/store/slices/search-ai-slice';
+import { toldInNotices } from '../../../../helpers/action-notices';
 
 const confirm = vi.hoisted(() => vi.fn());
 vi.mock('../../../../../src/store/confirm-service', () => ({ requestConfirm: confirm }));
@@ -13,12 +14,7 @@ vi.mock('../../../../../src/components/email-list/CategoryBadges', () => ({
   warmCategoryDefs: vi.fn(),
 }));
 vi.mock('../../../../../src/services/ai-service', () => ({
-  isAISearchEnabled: () => false,
   getDefaultProvider: () => null,
-  parseSearchQuery: async (query: string) => ({
-    query: query === 'is:starred' ? { isFlagged: true } : { isUnread: true },
-    interpretation: query,
-  }),
   isSignatureDetectionEnabled: () => false,
   detectSignature: vi.fn(),
   getAIHealth: vi.fn(),
@@ -73,7 +69,6 @@ async function loadSlices() {
     return { success: true, data: { processedIds: changed, failedIds: [] } };
   });
   vi.stubGlobal('window', {
-    alert: vi.fn(),
     electronAPI: { ai: { search: searchPage, searchCount }, emails: { bulkAction } },
   });
   const store = createStore<any>((...a) => ({
@@ -106,7 +101,7 @@ afterEach(() => {
 describe('search pagination after bulk removal', () => {
   it('replaces all 25 deleted results with the next matches and refreshes the total', async () => {
     const { get, unread, searchPage, searchCount, bulkAction } = await loadSlices();
-    await get().search('is:unread', { folderId: 'inbox', aiCategory: 'promotions', skipAI: true });
+    await get().search('is:unread', { folderId: 'inbox', aiCategory: 'promotions' });
     expect(ids(get().searchResults)).toEqual(ids(unread.slice(0, 25)));
     expect(get().searchTotal).toBe(53);
 
@@ -271,7 +266,7 @@ describe('unread search pagination after bulk mark as read', () => {
   it('refills all 25 Finance results from the remaining unread matches and refreshes their total', async () => {
     const { get, set, unread, searchPage, searchCount, bulkAction } = await loadSlices();
     set({ viewingAICategory: 'finance' });
-    await get().search('is:unread', { folderId: 'inbox', aiCategory: 'finance', skipAI: true });
+    await get().search('is:unread', { folderId: 'inbox', aiCategory: 'finance' });
     const selected = ids(get().searchResults);
     expect(selected).toEqual(ids(unread.slice(0, 25)));
     expect(get().searchTotal).toBe(53);
@@ -303,6 +298,7 @@ describe('unread search pagination after bulk mark as read', () => {
 
   it('keeps a failed mark-read result unread while filling the other slots with remaining matches', async () => {
     const { get, set, unread, bulkAction, persistRead } = await loadSlices();
+    const told = await toldInNotices();
     set({ viewingAICategory: 'finance' });
     await get().search('is:unread', { folderId: 'inbox', aiCategory: 'finance' });
     const selected = ids(get().searchResults);
@@ -317,7 +313,7 @@ describe('unread search pagination after bulk mark as read', () => {
 
     expect(ids(get().searchResults)).toEqual(['unread-0', ...ids(unread.slice(25, 49))]);
     expect(get().searchResults[0].tags).not.toContain('|read|');
-    expect(window.alert).toHaveBeenCalledWith('Could not mark as read 1 message. Check your connection and try again.');
+    expect(told).toHaveBeenCalledWith('Could not mark as read 1 message. Try again.');
   });
 
   it('does not refill the old Finance view after navigation while the read mutation is pending', async () => {

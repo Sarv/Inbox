@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
 
-import { extractEmailAddress, hasReplyPrefix, isValidEmail, normalizeSubject } from '../../../src/utils/validators';
+import { extractEmailAddress, hasReplyPrefix, isForwardSubject, isValidEmail, normalizeSubject } from '../../../src/utils/validators';
 
 describe('extractEmailAddress', () => {
   it('returns a bare address unchanged', () => {
@@ -22,6 +22,18 @@ describe('extractEmailAddress', () => {
   it('falls back to the raw token when unparseable, so isValidEmail can reject it', () => {
     expect(extractEmailAddress('not-an-email')).toBe('not-an-email');
     expect(isValidEmail(extractEmailAddress('not-an-email'))).toBe(false);
+  });
+
+  // The parser stops at these names: the sender's own name was then left out of From.
+  it.each(['J. Doe', 'Acme Pvt. Ltd.', 'Jane [Acme]', 'Acme: Sales', 'Jane @ Acme'])('takes the address beside the unquoted name %j', (name) => {
+    expect(extractEmailAddress(`${name} <j@x.com>`)).toBe('j@x.com');
+  });
+
+  // Half an address in the brackets is not an address, and nothing may throw on it.
+  it('leaves text without an address as it is', () => {
+    expect(extractEmailAddress('Jane <jane>')).not.toBe('jane');
+    expect(isValidEmail(extractEmailAddress('J. Doe <>'))).toBe(false);
+    expect(extractEmailAddress(undefined as unknown as string)).toBe('');
   });
 
   it('makes a display-name recipient pass validation (the reported bug)', () => {
@@ -112,5 +124,18 @@ describe('hasReplyPrefix', () => {
     // what a marker is, threading becomes non-deterministic.
     expect(hasReplyPrefix('  re:  Budget  ')).toBe(true);
     expect(hasReplyPrefix('  Budget  ')).toBe(false);
+  });
+});
+
+// Breaks: Auto-send answers somebody the user only passed a mail on to, or never answers
+// somebody they do write with because a subject merely looks like a forward.
+describe('isForwardSubject', () => {
+  it.each(['Fwd: Offer', ' FW: Offer', 'WG: Angebot', 'fwd : Offer', 'Fwd: Re: Offer'])('says so of %j', (subject) => {
+    expect(isForwardSubject(subject)).toBe(true);
+    expect(hasReplyPrefix(subject)).toBe(true); // the two lists of prefixes agree
+  });
+
+  it.each(['Re: Fwd: Offer', 'Offer', 'Fwd offer', 'Forward: march', '', null, undefined])('does not of %j', (subject) => {
+    expect(isForwardSubject(subject)).toBe(false);
   });
 });

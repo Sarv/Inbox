@@ -5,6 +5,7 @@ import {
   format,
   isAfter,
   isBefore,
+  isWeekend,
   nextMonday,
   nextSaturday,
   setHours,
@@ -13,6 +14,8 @@ import {
   setSeconds,
   startOfDay,
 } from 'date-fns';
+
+import { clockPattern, formatDateTime } from './clock';
 
 /**
  * The "pick a time" presets, in ONE place.
@@ -59,30 +62,36 @@ const preset = (label: string, time: Date, pattern: string): TimePreset => ({
   sublabel: format(time, pattern),
 });
 
+/**
+ * "Later today", or nothing in the evening: offering 01:30 because it is 22:30
+ * is not a choice anybody means to make.
+ */
+function laterTodayPreset(now: Date): TimePreset[] {
+  const laterToday = roundUpToHalfHour(addHours(now, LATER_TODAY_HOURS));
+  return isBefore(laterToday, atHour(now, LATEST_TODAY_HOUR)) ? [preset('Later today', laterToday, clockPattern())] : [];
+}
+
 /** When a snoozed message should come back. */
 export function snoozePresets(now: Date = new Date()): TimePreset[] {
   return [
-    preset('Tomorrow', atHour(addDays(now, 1), MORNING_HOUR), 'EEE, h:mm a'),
-    preset('This weekend', atHour(nextSaturday(now), WEEKEND_HOUR), 'EEE, h:mm a'),
-    preset('Next week', atHour(addDays(now, 7), MORNING_HOUR), 'EEE, MMM d'),
+    ...laterTodayPreset(now),
+    preset('Tomorrow', atHour(addDays(now, 1), MORNING_HOUR), `EEE, ${clockPattern()}`),
+    // On a weekend the Saturday to come is not "this" one.
+    isWeekend(now)
+      ? preset('Next weekend', atHour(nextSaturday(now), WEEKEND_HOUR), `EEE, MMM d, ${clockPattern()}`)
+      : preset('This weekend', atHour(nextSaturday(now), WEEKEND_HOUR), `EEE, ${clockPattern()}`),
+    // With the day of the month: on a Monday it is not today's.
+    preset('Next week', atHour(nextMonday(now), MORNING_HOUR), `EEE, MMM d, ${clockPattern()}`),
   ];
 }
 
-/**
- * When a composed message should go out. "Later today" is dropped in the
- * evening: offering to send at 01:30 because it is 22:30 is not a choice
- * anybody means to make.
- */
+/** When a composed message should go out. */
 export function sendLaterPresets(now: Date = new Date()): TimePreset[] {
-  const laterToday = roundUpToHalfHour(addHours(now, LATER_TODAY_HOURS));
-  const presets: TimePreset[] = [];
-  if (isBefore(laterToday, atHour(now, LATEST_TODAY_HOUR))) {
-    presets.push(preset('Later today', laterToday, 'h:mm a'));
-  }
+  const presets = laterTodayPreset(now);
   presets.push(
-    preset('Tomorrow morning', atHour(addDays(now, 1), MORNING_HOUR), 'EEE, h:mm a'),
-    preset('Tomorrow afternoon', atHour(addDays(now, 1), AFTERNOON_HOUR), 'EEE, h:mm a'),
-    preset('Monday morning', atHour(nextMonday(now), MORNING_HOUR), 'EEE, h:mm a'),
+    preset('Tomorrow morning', atHour(addDays(now, 1), MORNING_HOUR), `EEE, ${clockPattern()}`),
+    preset('Tomorrow afternoon', atHour(addDays(now, 1), AFTERNOON_HOUR), `EEE, ${clockPattern()}`),
+    preset('Monday morning', atHour(nextMonday(now), MORNING_HOUR), `EEE, ${clockPattern()}`),
   );
   return presets;
 }
@@ -99,16 +108,21 @@ const TONIGHT_MIN_LEAD_HOURS = 1;
  */
 export function updateReminderPresets(now: Date = new Date()): TimePreset[] {
   const tonight = atHour(now, TONIGHT_HOUR);
-  const presets: TimePreset[] = [preset('In 1 hour', addHours(now, 1), 'h:mm a')];
+  const presets: TimePreset[] = [preset('In 1 hour', addHours(now, 1), clockPattern())];
   if (isBefore(addHours(now, TONIGHT_MIN_LEAD_HOURS), tonight)) {
-    presets.push(preset('Tonight', tonight, 'h:mm a'));
+    presets.push(preset('Tonight', tonight, clockPattern()));
   }
-  presets.push(preset('Tomorrow morning', atHour(addDays(now, 1), MORNING_HOUR), 'EEE, h:mm a'));
+  presets.push(preset('Tomorrow morning', atHour(addDays(now, 1), MORNING_HOUR), `EEE, ${clockPattern()}`));
   return presets;
 }
 
 /** UTC epoch SECONDS — what every storage and IPC boundary here takes. */
 export const toEpochSeconds = (date: Date): number => Math.floor(date.getTime() / 1000);
+
+/** When a message goes out, as a person says it: "Fri, 25 Dec, 8:00 AM". `at` is UTC epoch seconds. */
+export const formatSendTime = (at: number): string => formatDateTime(at * 1000, {
+  weekday: 'short', day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit',
+});
 
 /**
  * The `<input type="date">` + `<input type="time">` pair as one local Date.

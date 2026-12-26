@@ -17,7 +17,8 @@
  *     quotes two or more messages, AI is available), the chat view SHOWING
  *     (`chatActive` — the List view spends no AI), AI healthy, a state that
  *     wants a run (`miss`, `skipped`, `due`, `failed-retryable`), nothing in
- *     flight, and the store's session guard. It never runs for `on_demand`
+ *     flight, no filter that keeps the AI away from the email (`keptFromAI`),
+ *     and the store's session guard. It never runs for `on_demand`
  *     (one quoted message: the reader asks), nor because a later mail arrived
  *     (a later mail does not change the first email's key). A transient
  *     failure still backing off is re-read at its retry time, and each newly
@@ -37,6 +38,7 @@ import {
   type FirstSplitState,
 } from '@sarvinbox/core/first-split';
 import { accountLogLabel } from '@sarvinbox/core/log-labels';
+import { messageIdForLog } from '@sarvinbox/core/log-text';
 import { createLogger } from '@sarvinbox/core/logger';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
@@ -112,7 +114,7 @@ export interface FirstEmailSplit {
   running: boolean;
   /** The provider's status text for that run ("retrying in 8s"). */
   status: string | null;
-  /** The session guard still lets an automatic run start for this key. */
+  /** The session guard still lets an automatic run start for this key, and no filter keeps the AI away from it. */
   automaticRunAllowed: boolean;
   /**
    * What the reader's last click did, for the email on screen — so a click
@@ -161,7 +163,7 @@ export function useFirstEmailSplit(input: FirstEmailSplitInput, deps: FirstEmail
     bridge.get(accountId, threadId).then(
       (result) => {
         if (!result.success || !result.data) {
-          if (live) log.warn(`get acct=${accountLogLabel(accountId)} thread=${threadId} failed: ${result.error ? 'error' : 'no data'}`);
+          if (live) log.warn(`get acct=${accountLogLabel(accountId)} thread=${messageIdForLog(threadId)} failed: ${result.error ? 'error' : 'no data'}`);
           land(null);
           return;
         }
@@ -172,7 +174,7 @@ export function useFirstEmailSplit(input: FirstEmailSplitInput, deps: FirstEmail
           // it caches belongs to this email. Once per email, not per read.
           if (live && warnedRef.current !== identity) {
             warnedRef.current = identity;
-            log.warn(`acct=${accountLogLabel(accountId)} thread=${threadId} main's first member is not the one on screen — no AI split for it`);
+            log.warn(`acct=${accountLogLabel(accountId)} thread=${messageIdForLog(threadId)} main's first member is not the one on screen — no AI split for it`);
           }
           land(null);
           return;
@@ -180,7 +182,7 @@ export function useFirstEmailSplit(input: FirstEmailSplitInput, deps: FirstEmail
         land(result.data);
       },
       (error: unknown) => {
-        if (live) log.warn(`get acct=${accountLogLabel(accountId)} thread=${threadId} threw: ${failureCause(error)}`);
+        if (live) log.warn(`get acct=${accountLogLabel(accountId)} thread=${messageIdForLog(threadId)} threw: ${failureCause(error)}`);
         land(null);
       },
     );
@@ -243,7 +245,8 @@ export function useFirstEmailSplit(input: FirstEmailSplitInput, deps: FirstEmail
     () => (state === 'usable' ? parseFirstSplitParts(row?.parts) : null),
     [state, row],
   );
-  const guardAllows = !!accountId && !!current && automaticRunAllowed(accountId, current);
+  const keptFromAI = got?.keptFromAI === true;
+  const guardAllows = !!accountId && !!current && !keptFromAI && automaticRunAllowed(accountId, current);
 
   // A transient failure backing off becomes `due` at its retry time, but only
   // a render notices: re-read then (and after every read, so a clamped wait
@@ -266,7 +269,7 @@ export function useFirstEmailSplit(input: FirstEmailSplitInput, deps: FirstEmail
   const autoStartedRef = useRef<string | null>(null);
   useEffect(() => {
     if (!identity || !accountId || !threadId || !current) return;
-    if (!autoRunAI || !chatActive || running) return;
+    if (!autoRunAI || !chatActive || running || keptFromAI) return;
     if (!isAIAssistEnabled()) return;
     if (!AUTO_RUN_STATES.has(state)) return;
     if (!(depsRef.current.healthy ?? (() => getAIHealth().healthy))()) return;
@@ -278,7 +281,7 @@ export function useFirstEmailSplit(input: FirstEmailSplitInput, deps: FirstEmail
     // `runFirstSplit` never rejects; the second handler is for anything else.
     const done = () => { if (identityRef.current === startedFor) refresh(); };
     void (depsRef.current.run ?? runFirstSplit)({ accountId, threadId }, { trigger: 'open' }).then(done, done);
-  }, [identity, accountId, threadId, current, row, state, autoRunAI, chatActive, running, refresh]);
+  }, [identity, accountId, threadId, current, row, state, autoRunAI, chatActive, running, keptFromAI, refresh]);
 
   const run = useCallback(async () => {
     if (!identity || !accountId || !threadId) return;

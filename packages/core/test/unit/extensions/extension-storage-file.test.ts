@@ -10,8 +10,10 @@ import { join } from 'path';
 
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
-import type { ExtensionStorageBackend } from '../../../src/extensions/extension-api';
+import type { ExtensionSettingsBackend, ExtensionStorageBackend } from '../../../src/extensions/extension-api';
 import { ExtensionManager } from '../../../src/extensions/extension-manager';
+import { captureLogs } from '../../../src/test-support/log-capture';
+import { getLogLevel, setLogLevel, setLogSink } from '../../../src/utils/logger';
 
 const posixOnly = process.platform === 'win32' ? it.skip : it;
 
@@ -91,5 +93,52 @@ describe('extension storage on disk', () => {
 
     await store.clear('ext');
     expect(readFileSync(file(), 'utf8')).toBe('{}');
+  });
+
+  // Breaks: a damaged store, settings or list of extensions puts the text it holds (mail an
+  // extension kept, a key it was given) into the log a user attaches to a bug report: a JSON
+  // error quotes it.
+  it('never quotes what it could not read or write in the log', async () => {
+    const damaged = '{"note": SENTINEL';
+    mkdirSync(folder(), { recursive: true });
+    writeFileSync(file(), damaged);
+    writeFileSync(join(base, 'extension-settings.json'), damaged);
+    writeFileSync(join(base, 'extensions-state.json'), damaged);
+    const logs = captureLogs({ setLogSink, setLogLevel, getLogLevel });
+    try {
+      const manager = new ExtensionManager({ extensionsBaseDir: base });
+      await manager.initialize();
+      await store.get('ext', 'k');
+      await store.set('ext', 'k', 1);
+      await store.delete('ext', 'k');
+      await store.keys('ext');
+      await manager.shutdown();
+    } finally { logs.stop(); }
+
+    for (const failed of ['storage get error', 'storage set error', 'storage delete error', 'storage keys error', 'load extension settings', 'load registry state']) {
+      const [line] = logs.containing(failed);
+      expect(line, failed).toContain("{ name: 'SyntaxError' }");
+    }
+    expect(logs.containing('SENTINEL')).toEqual([]);
+  });
+
+  // Breaks: a store, settings or list that cannot be written puts its path, and so the
+  // user's own name in the home folder, into the log; or the failure is not logged at all.
+  it('never names the path it could not write to in the log', async () => {
+    // A folder stands where each file belongs, which nothing can read or write.
+    for (const place of [file(), join(base, 'extension-settings.json'), join(base, 'extensions-state.json')]) mkdirSync(place, { recursive: true });
+    const logs = captureLogs({ setLogSink, setLogLevel, getLogLevel });
+    try {
+      const manager = new ExtensionManager({ extensionsBaseDir: base });
+      const { settingsBackend } = (manager as unknown as { host: { settingsBackend: ExtensionSettingsBackend } }).host;
+      await settingsBackend.update('ext', 'k', 1);
+      await (manager.getRegistry() as unknown as { saveState(): Promise<void> }).saveState();
+      await store.clear('ext');
+    } finally { logs.stop(); }
+
+    for (const failed of ['save extension settings', 'save registry state', 'storage clear error']) {
+      expect(logs.containing(failed)[0], failed).toMatch(/\{ name: '\w+'/);
+    }
+    expect(logs.lines.filter((line) => line.includes(base))).toEqual([]);
   });
 });

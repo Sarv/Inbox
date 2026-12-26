@@ -1,12 +1,20 @@
 // Folder Repository - All folder-related database operations
 
 import type { FolderRecord } from '@sarvinbox/core';
-import { addTag, removeTag, parseTags, buildTags, tagsToImapFlags, imapFlagsToTags, FLAG_TAG_NAMES, createLogger, folderLogLabel } from '@sarvinbox/core';
+import {
+  addTag, removeTag, parseTags, buildTags, tagsToImapFlags, imapFlagsToTags, FLAG_TAG_NAMES, createLogger, folderLogLabel,
+  isSnoozedCopy, listingExcludedPaths, snoozeHidesIn,
+} from '@sarvinbox/core';
 import type { Statement } from 'better-sqlite3';
 
+import { enqueueThreadsInFolder } from '../read-model-dirty';
+
 import { BaseRepository, type DatabaseAccessor } from './base-repository';
-import { EMAIL_TAGS_TABLE } from './tag-membership';
+import { forgetLongDeparted, rememberDeparted } from './departed-mail';
+import { renameFolder } from './rename-folder';
+import { EMAIL_TAGS_TABLE, labelTagsIn } from './tag-membership';
 import {
+  conversationFoldersIn,
   isShadowedInFolder,
   READ_MODEL_UNREAD_COUNT_CORRELATED_SQL,
   READ_MODEL_UNREAD_COUNT_SQL,
@@ -40,6 +48,17 @@ export const FOLDER_UPDATE_FIELDS: ReadonlySet<string> = new Set<
 ]);
 
 /**
+ * What a row's UID becomes when its primary folder changes and the new folder's
+ * number is not known: NULL ("the server has it, number unknown") for mail that
+ * was on the server, 0 for a row that never was (a local draft, a sent copy
+ * mirrored before IMAP had it), which must stay recognisable as such.
+ */
+export const UID_AFTER_MOVE_SQL = 'CASE WHEN uid = 0 THEN 0 ELSE NULL END';
+
+/** Set while a folder's rows wait for the numbers of a new UIDVALIDITY. */
+const folderRekeyKey = (folderId: string): string => `folder_rekey:${folderId}`;
+
+/**
  * Repository for folder operations
  */
 export class FolderRepository extends BaseRepository {
@@ -51,9 +70,14 @@ export class FolderRepository extends BaseRepository {
    * Sync folders (insert or update). The folder-list sync passes null
    * sync-state fields — COALESCE keeps the existing uid_validity /
    * last_sync_uid / last_sync_time so incremental sync isn't reset.
+   *
+   * Returns how many conversations have to be derived again, because a folder
+   * of theirs became (or stopped being) Trash, Spam or Drafts: that decides
+   * which lists their mail is in, and writes no `emails` row by itself.
    */
-  async sync(folders: FolderRecord[]): Promise<void> {
-    const upsert = this.db.transaction((folders: FolderRecord[]) => {
+  async sync(folders: FolderRecord[]): Promise<number> {
+    const upsert = this.db.transaction((folders: FolderRecord[]): number => {
+      const hidingBefore = listingExcludedPaths(conversationFoldersIn(this.db));
       const stmt = this.db.prepare(`
         INSERT INTO folders (
           id, name, path, parent_id,
@@ -120,9 +144,16 @@ export class FolderRepository extends BaseRepository {
           logger.info(`Pruned ${info.changes} folder(s) deleted server-side (empty — no mail affected)`);
         }
       }
+
+      const hidingNow = listingExcludedPaths(conversationFoldersIn(this.db));
+      const changed = [
+        ...hidingNow.filter((path) => !hidingBefore.includes(path)),
+        ...hidingBefore.filter((path) => !hidingNow.includes(path)),
+      ];
+      return changed.reduce((queued, path) => queued + enqueueThreadsInFolder(this.db, path), 0);
     });
 
-    upsert(folders);
+    return upsert(folders);
   }
 
   /**
@@ -158,6 +189,11 @@ export class FolderRepository extends BaseRepository {
     return row ? this.rowToRecord(row) : null;
   }
 
+  /** The highest server UID among the mail filed in a folder, read from the end of its (folder_id, uid) index. */
+  highestUid(folderId: string): number | null {
+    return (this.db.prepare('SELECT MAX(uid) AS uid FROM emails WHERE folder_id = ? AND uid > 0').get(folderId) as { uid: number | null }).uid;
+  }
+
   /**
    * Update folder
    */
@@ -175,6 +211,11 @@ export class FolderRepository extends BaseRepository {
       SET ${setClauses.join(', ')}
       WHERE id = @id
     `).run(params);
+  }
+
+  /** See IEmailStorage.renameFolder. */
+  async rename(id: string, to: { path: string; name: string }): Promise<boolean> {
+    return renameFolder(this.db, id, to);
   }
 
   /**
@@ -271,8 +312,17 @@ export class FolderRepository extends BaseRepository {
    * This is the fix for a webmail move (e.g. Trash → Inbox) making a message
    * disappear from BOTH folders: the destination sync relinks the row (adds the
    * new folder tag) and the source expunge then unlinks instead of deleting, so
-   * the message survives in its new home. Processes a bounded id list in one
+   * the message survives in its new home. When the destination has not been read
+   * yet the row does go, and what only the app knew about it is kept for the
+   * moment it turns up there (`departed-mail.ts`). Processes a bounded id list in one
    * transaction. Returns how many rows were unlinked vs hard-deleted.
+   *
+   * A tag can be a label's as well ("Show in webmail"), and then it need not say
+   * more than that the user put the label there. So such a folder is the last
+   * choice for the primary, and its next sync removes the row again if the mail
+   * is not there ({@link rowsAwaitingUid}). And its own "gone" takes the tag only
+   * off mail that was known to lie in it: a sync never takes off a label the user
+   * put on. Mail filed in another folder is that folder's to delete, never this one's.
    */
   async unlinkOrDeleteFromFolder(emailIds: string[], folderId: string): Promise<{ unlinked: number; deleted: number }> {
     const result = { unlinked: 0, deleted: 0 };
@@ -285,30 +335,44 @@ export class FolderRepository extends BaseRepository {
     // label/flag tag (read/starred/AI category) when scanning an email's tags.
     const allFolders = this.db.prepare('SELECT id, path FROM folders').all() as { id: string; path: string }[];
     const folderIdByPath = new Map(allFolders.map((f) => [f.path, f.id]));
+    const labels = labelTagsIn(this.db);
+    const isLabel = labels.has(folder.path);
 
+    const now = this.now();
     const run = this.db.transaction((ids: string[]) => {
-      const selectStmt = this.db.prepare('SELECT tags, folder_id FROM emails WHERE id = ?');
+      forgetLongDeparted(this.db, now);
+      const selectStmt = this.db.prepare('SELECT tags, folder_id, uid FROM emails WHERE id = ?');
       const deleteStmt = this.db.prepare('DELETE FROM emails WHERE id = ?');
       const unlinkStmt = this.db.prepare('UPDATE emails SET tags = ? WHERE id = ?');
-      const repointStmt = this.db.prepare('UPDATE emails SET tags = ?, folder_id = ?, uid = NULL WHERE id = ?');
+      const repointStmt = this.db.prepare(
+        `UPDATE emails SET tags = ?, folder_id = ?, uid = ${UID_AFTER_MOVE_SQL} WHERE id = ?`,
+      );
 
       for (const id of ids) {
-        const email = selectStmt.get(id) as { tags: string; folder_id: string } | undefined;
+        const email = selectStmt.get(id) as { tags: string; folder_id: string; uid: number | null } | undefined;
         if (!email) continue;
+        const isFiledHere = email.folder_id === folderId;
+        const keepsLabel = isLabel && !(isFiledHere && (email.uid ?? 0) > 0);
+        if (keepsLabel && !isFiledHere) continue;
 
-        // Which OTHER real folders does this message still belong to?
-        const otherFolderPaths = parseTags(email.tags).filter(
-          (t: string) => t !== folder.path && folderIdByPath.has(t),
-        );
+        // Which OTHER real folders does this message still belong to? Labels' folders
+        // last, and one that did not have it passes it on to the next by name only:
+        // a mail with two labels would go from one to the other for ever.
+        const others = parseTags(email.tags).filter((t: string) => t !== folder.path && folderIdByPath.has(t));
+        const otherFolderPaths = [
+          ...others.filter((t) => !labels.has(t)),
+          ...others.filter((t) => labels.has(t) && !(keepsLabel && t < folder.path)).sort(),
+        ];
 
-        if (otherFolderPaths.length === 0) {
-          deleteStmt.run(id); // last folder — the message is truly gone
+        if (isFiledHere && otherFolderPaths.length === 0) {
+          rememberDeparted(this.db, id, folder, (tag) => (tag === folder.path ? !keepsLabel : folderIdByPath.has(tag) && !labels.has(tag)), now);
+          deleteStmt.run(id); // last folder — gone, or on its way to one not read yet
           result.deleted++;
           continue;
         }
 
-        const newTags = removeTag(email.tags, folder.path);
-        if (email.folder_id === folderId) {
+        const newTags = keepsLabel ? email.tags : removeTag(email.tags, folder.path);
+        if (isFiledHere) {
           // The primary pointer left with this folder — move it to a surviving
           // one; uid cleared so that folder's next sync sets the right value.
           const newPrimary = folderIdByPath.get(otherFolderPaths[0])!;
@@ -351,6 +415,62 @@ export class FolderRepository extends BaseRepository {
     const kept = rows.length - ids.length;
     if (ids.length === 0) return { unlinked: 0, deleted: 0, kept };
     return { ...(await this.unlinkOrDeleteFromFolder(ids, folderId)), kept };
+  }
+
+  /**
+   * The server numbered this folder anew (UIDVALIDITY changed): every UID stored
+   * for it names nothing any more. Forget the numbers and keep the rows, with
+   * their folder, labels, snooze time and verdicts, which live on the row alone;
+   * the folder's re-sync gives each row its new number by Message-ID. (Deleting
+   * the rows instead left the folder empty until the re-fetch was through, lost
+   * everything that existed only here, and put mail with a waiting archive back.)
+   *
+   * A row whose number was forgotten is marked by `uid IS NULL`, so rows that had
+   * none before are first set to 0 ("never had one"): those may exist only on
+   * this disk and are never up for removal. That happens once per re-key: while
+   * the folder is still {@link rowsAwaitingUid | waiting}, a second change of
+   * numbering must not turn the waiting rows into local-only ones.
+   */
+  async releaseFolderUids(folderId: string): Promise<{ released: number }> {
+    const key = folderRekeyKey(folderId);
+    return this.db.transaction(() => {
+      const waiting = this.db.prepare('SELECT 1 FROM read_model_state WHERE key = ?').get(key);
+      if (!waiting) {
+        this.db.prepare('UPDATE emails SET uid = 0 WHERE folder_id = ? AND uid IS NULL').run(folderId);
+        this.db.prepare('INSERT INTO read_model_state(key, value) VALUES (?, ?)').run(key, '1');
+      }
+      const { changes } = this.db.prepare('UPDATE emails SET uid = NULL WHERE folder_id = ? AND uid > 0').run(folderId);
+      return { released: changes };
+    })();
+  }
+
+  /**
+   * Rows of a re-keyed folder that have not been given their new UID yet: the
+   * server either has not named them so far or no longer holds them. Once none are
+   * left the re-key is over, and a row without a UID there is an ordinary local
+   * move again.
+   *
+   * In a folder that is not being re-keyed: only rows without a UID that are in a
+   * further folder too. The server may never have made such a move (another
+   * device moved the message first), and the row can go to the other folder
+   * without being lost. One that is here alone may exist only on this disk,
+   * except in a label's folder: there it is mail that left its own folder and was
+   * put here because it has the label ({@link unlinkOrDeleteFromFolder}).
+   */
+  async rowsAwaitingUid(folderId: string): Promise<Array<{ id: string; messageId: string }>> {
+    const key = folderRekeyKey(folderId);
+    if (!this.db.prepare('SELECT 1 FROM read_model_state WHERE key = ?').get(key)) {
+      const folder = this.db.prepare('SELECT path FROM folders WHERE id = ?').get(folderId) as { path: string } | undefined;
+      const isLabel = !!folder && labelTagsIn(this.db).has(folder.path);
+      return this.db.prepare(`SELECT id, message_id AS messageId FROM emails WHERE folder_id = ? AND uid IS NULL
+        ${isLabel ? '' : "AND EXISTS (SELECT 1 FROM folders WHERE folders.id <> emails.folder_id AND instr(emails.tags, '|' || folders.path || '|') > 0)"}`)
+        .all(folderId) as Array<{ id: string; messageId: string }>;
+    }
+    const rows = this.db
+      .prepare('SELECT id, message_id AS messageId FROM emails WHERE folder_id = ? AND uid IS NULL')
+      .all(folderId) as Array<{ id: string; messageId: string }>;
+    if (rows.length === 0) this.db.prepare('DELETE FROM read_model_state WHERE key = ?').run(key);
+    return rows;
   }
 
   /**
@@ -574,10 +694,11 @@ export class FolderRepository extends BaseRepository {
   private unreadThreadsByFolderPath(folders: Array<{ path: string }>): Map<string, number> {
     const counts = new Map<string, number>();
     const paths = [...new Set(folders.map((folder) => folder.path))];
+    const roles = conversationFoldersIn(this.db);
     for (let i = 0; i < paths.length; i += FolderRepository.RECOUNT_CHUNK) {
       const chunk = paths.slice(i, i + FolderRepository.RECOUNT_CHUNK);
-      const rows = this.db.prepare(unreadByTagSql(chunk.length))
-        .all(...unreadByTagParams(chunk)) as Array<{ tag: string; c: number }>;
+      const rows = this.db.prepare(unreadByTagSql(chunk.length, roles))
+        .all(...unreadByTagParams(chunk, roles)) as Array<{ tag: string; c: number }>;
       for (const row of rows) counts.set(row.tag, row.c);
     }
     return counts;
@@ -616,10 +737,16 @@ export class FolderRepository extends BaseRepository {
    *   delta      = (liveUnread>0 ? 1 : 0) − (before>0 ? 1 : 0)
    * This matches `recalculateFolderCounts`' unread definition exactly (distinct
    * thread_ids with a copy satisfying unreadInFolderPredicate for the folder —
-   * not read, not \Deleted, not shadowed by another special folder; NULL
+   * not read, not \Deleted, not snoozed, not shadowed by another special folder; NULL
    * thread_id never counts), so the cheap delta and the periodic full recount
    * can't disagree — the full recount stays the self-healing backstop.
    * Above UNREAD_DELTA_MAX_BATCH flips one full recount is cheaper, so defer.
+   *
+   * The caller may have waited for the mail server since it wrote the flags. By
+   * then the read model has taken them in and its drain has restated the badges:
+   * a delta would count the same flip twice. So the badges are restated from the
+   * read model whenever it is up to date, and the delta is for when it is not
+   * (its next drain restates them then).
    */
   async applyReadFlagDeltaBatch(flips: Array<{ emailId: string; nowRead: boolean }>): Promise<void> {
     if (flips.length === 0) return;
@@ -627,12 +754,14 @@ export class FolderRepository extends BaseRepository {
       await this.recalculateFolderCounts();
       return;
     }
+    if (this.refreshUnreadFromReadModel().refreshed) return;
 
     const dirById = new Map(flips.map((f) => [f.emailId, f.nowRead]));
     const ids = [...dirById.keys()];
     const rows = this.db.prepare(
-      `SELECT id, thread_id, tags FROM emails WHERE id IN (${ids.map(() => '?').join(',')})`,
-    ).all(...ids) as Array<{ id: string; thread_id: string | null; tags: string | null }>;
+      `SELECT id, thread_id, tags, snooze_until FROM emails WHERE id IN (${ids.map(() => '?').join(',')})`,
+    ).all(...ids) as Array<{ id: string; thread_id: string | null; tags: string | null; snooze_until: number | null }>;
+    const roles = conversationFoldersIn(this.db);
 
     const folderPaths = new Set(
       (this.db.prepare('SELECT path FROM folders').all() as { path: string }[]).map((f) => f.path),
@@ -649,11 +778,12 @@ export class FolderRepository extends BaseRepository {
       // A \Deleted copy never counts as unread anywhere (unreadInFolderPredicate),
       // so its read flip can't move a badge.
       if (toks.includes('deleted')) continue;
+      const snoozed = isSnoozedCopy({ tags: r.tags, snoozeUntil: r.snooze_until });
       for (const tok of toks) {
         if (!tok || !folderPaths.has(tok)) continue;
         // Shadowed here (e.g. an INBOX copy that also sits in Trash) → it was
         // never in this folder's unread set, so the flip contributes nothing.
-        if (isShadowedInFolder(toks, tok)) continue;
+        if (isShadowedInFolder(toks, tok, roles) || (snoozed && snoozeHidesIn(tok, roles))) continue;
         const key = `${r.thread_id}\u0000${tok}`;
         const a = acc.get(key) ?? { threadId: r.thread_id, folder: tok, toRead: 0, toUnread: 0 };
         if (nowRead) a.toRead++; else a.toUnread++;
@@ -670,7 +800,7 @@ export class FolderRepository extends BaseRepository {
         if (!stmt) {
           stmt = this.db.prepare(
             `SELECT COUNT(*) AS c FROM emails
-             WHERE thread_id = ? AND instr(tags, '|' || ? || '|') > 0 AND ${unreadInFolderPredicate(path)}`,
+             WHERE thread_id = ? AND instr(tags, '|' || ? || '|') > 0 AND ${unreadInFolderPredicate(path, 'tags', roles)}`,
           );
           countUnreadByFolder.set(path, stmt);
         }

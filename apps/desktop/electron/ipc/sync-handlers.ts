@@ -4,23 +4,27 @@
  * Handles IMAP connection, sync operations, and real-time updates.
  */
 
-import type { IMAPConfig, SyncEngineOptions } from '@sarvinbox/core';
-import { errorDiagnostic, failureCause, FAILURE_CODES, folderLogLabel, accountLogLabel, hostForLog, withTimeout, isTimeoutError, limitTransport, ImapFlowClient, isQuotaError, isStartTlsUnavailableError, isCertificateUntrustedError, isTerminalOAuthError, createLogger, LogAggregator, planFolderDrift, applyFolderDrift, resolveConnectionSecurity, STARTTLS_UNAVAILABLE, CERTIFICATE_UNTRUSTED, isPlaintextNotAllowedError, PLAINTEXT_NOT_ALLOWED, isSecurityRefusalError, UserFacingError } from '@sarvinbox/core';
+import type { IMAPConfig, SyncEngine, SyncEngineOptions } from '@sarvinbox/core';
+import { errorDiagnostic, failureCause, FAILURE_CODES, folderLogLabel, accountLogLabel, hostForLog, withStallTimeout, withTimeout, isTimeoutError, limitTransport, ImapFlowClient, isQuotaError, isStartTlsUnavailableError, isCertificateUntrustedError, isTerminalOAuthError, createLogger, LogAggregator, planFolderDrift, applyFolderDrift, firstUidToAsk, isLabelTag, resolveConnectionSecurity, STARTTLS_UNAVAILABLE, CERTIFICATE_UNTRUSTED, isPlaintextNotAllowedError, PLAINTEXT_NOT_ALLOWED, isAuthError, isSecurityRefusalError, sameConnectionSettings, UserFacingError } from '@sarvinbox/core';
 import { ipcMain } from 'electron';
 
+import { isAccountInbox } from '../../src/config/account-inbox';
 import { identifyClient } from '../sentry';
 import { noteVerifiedAccount } from '../services/account-add-proof';
+import { isRegisteredAccountId } from '../services/accounts-registry';
 import { ensureAccountRuntime, accountInboxUnread, accountDbExists } from '../services/accounts-runtime';
 // Static import (not require()): the bundled main.js has no on-disk services
 // file, so a runtime require() throws "Cannot find module".
-import { kickBackfillScheduler } from '../services/backfill-scheduler';
+import { foldersKeptComplete, kickBackfillScheduler, wakeBackfillIfBehind } from '../services/backfill-scheduler';
 import { kickBodyPrefetchScheduler } from '../services/body-prefetch-scheduler';
 import { applyCertificatePin, requestingWindow, withCertificateApproval, type CertificateTrustRequest } from '../services/certificate-trust';
 import { activeConnectOwnerId, connectOwner, isOwnMailbox, ownMailboxRefusal, resolveConnectOwner, typedPasswordRefusal, type ConnectOwner } from '../services/connect-owner';
 import { markConnectionUnstable } from '../services/connection-health';
 import { saveImapAccount, loadImapAccount, clearImapAccount, forgetImapAccountFor } from '../services/imap-account-store';
 import { getAccessTokenForMailHost, attachImapBearer } from '../services/oauth-service';
+import { notifyOutboxChanged, wakeOutboxOf } from '../services/outbox-service';
 import { createQuotaBackoff } from '../services/quota-backoff';
+import { createSignInHold, signInOf } from '../services/sign-in-hold';
 import {
   getPipelineUserEmail,
   setPipelineUserProfile,
@@ -28,8 +32,9 @@ import {
   retryPipelineInitOnConnect,
 } from '../services/unified-pipeline-service';
 import { narrowSavedTransport, ownerVaultIds, resolveVaultPassword, vaultIdCandidates, vaultRefusalMessage, withSavedPassword, type VaultPasswordFound, type VaultPasswordResult } from '../services/vault-credentials';
-import { getStorage, getSyncEngine, getMainWindow, requireSyncEngine, sendToWindow, getCurrentAccountId, getStorageFor, getSyncEngineFor, getIsQuitting, getSystemSuspended, setCurrentAccount } from '../shared';
-import { ipcFailure, ipcFailureAnswer, publicErrorMessage, publicFailure } from '../utils/ipc-failure';
+import { getStorage, getSyncEngine, requireSyncEngine, sendToWindow, getCurrentAccountId, getStorageFor, getSyncEngineFor, getIsQuitting, getSystemSuspended, setCurrentAccount } from '../shared';
+import { accountFormFailureAnswer, FAILURE_MESSAGES, ipcFailure, ipcFailureAnswer, publicErrorMessage, publicFailure } from '../utils/ipc-failure';
+import { looksOffline } from '../utils/looks-offline';
 const logger = createLogger('sync-handlers');
 
 // What a failed connect, probe or sync tells the window (CASA 6.2.1): never
@@ -59,6 +64,11 @@ export const BACKGROUND_SYNC_FAILED_MESSAGE = 'Could not check this account for 
 // path was already waiting out (the reconnect storm). See quota-backoff.ts.
 const quotaBackoff = createQuotaBackoff();
 
+// Automatic attempts with a sign-in the server already refused wait, longer each
+// time, until the saved password (or browser sign-in) changes. Shared by every
+// connect path like the back-off above. See sign-in-hold.ts.
+const signInHold = createSignInHold();
+
 // IDLE event logging is aggregated, never per-event. The server emits one
 // event PER MESSAGE, so a flag reconcile produces hundreds of them in a burst;
 // a console.log each meant hundreds of synchronous writes on the main thread
@@ -72,16 +82,185 @@ const idleEvents = new LogAggregator({
 
 const noteIdleEvent = (key: string): void => idleEvents.note(key);
 
-// Engines whose 'disconnected' event is already bridged to the renderer.
+// Engines whose connection events are already bridged to the window.
 // imap:connect runs on startup AND on every reconnect (focus/online); each
 // call used to stack another raw listener (onDisconnect is a plain
 // EventEmitter.on, never removed), so one real disconnect fanned out K
 // events → reconnect amplification. WeakSet keys on the engine instance.
-const disconnectBridged = new WeakSet<object>();
+const connectionBridged = new WeakSet<object>();
 
-// The account each engine last connected as. Its event bridges are set up once,
-// on its first connect, so they read this rather than that first config.
-const lastConnectConfig = new WeakMap<object, IMAPConfig>();
+// What each engine last dialled with (and `signIn`, that sign-in as one value to
+// compare). Its event bridges are set up once, before its first connect, so they
+// read this rather than that first config.
+const lastDial = new WeakMap<object, { config: IMAPConfig; signIn: string }>();
+
+// What a connect that failed still has to do once its engine gets in by itself
+// (keepTrying): the pool, the saved sign-in, a background account's catch-up.
+// The next connect of that engine takes it over.
+const afterLateConnect = new WeakMap<object, () => Promise<void>>();
+
+/**
+ * A connect of `engine` failed: let it go on trying by itself, when the reason is
+ * one that passes. A connect takes the reconnect ladder's place, and with nobody
+ * starting the ladder again an account opened, refreshed or checked during a
+ * short outage stayed down for up to two minutes after the server was back.
+ *
+ * Not for a refused sign-in or a security refusal (only the user can fix those),
+ * nor for the server's connection limit (it needs quiet). Not for an account that
+ * is not in the registry: one being added is rolled back when its connect fails,
+ * and must not come back on its own. A registry that cannot be read is no yes.
+ *
+ * `fresh`: from the short waits on. For a try the user asked for, or a network
+ * that has changed; the app's regular checks leave a pause the ladder has earned.
+ * `finish`: what is left to do once it is in.
+ */
+function keepTrying(
+  engine: SyncEngine,
+  accountId: string | null | undefined,
+  { error, fresh, finish }: { error?: unknown; fresh: boolean; finish?: () => Promise<void> },
+): boolean {
+  if (!accountId || getIsQuitting() || getSystemSuspended()) return false;
+  if (isAuthError(error) || isSecurityRefusalError(error) || isQuotaError(error)) return false;
+  try {
+    if (!isRegisteredAccountId(accountId)) return false;
+  } catch {
+    return false; // the next regular check asks again
+  }
+  const going = engine.keepReconnecting?.({
+    fresh,
+    connectGate: () => quotaBackoff.remainingMs(accountId),
+    onConnectError: (failure) => { quotaBackoff.parkOnError(accountId, failure); },
+  }) === true;
+  if (going && finish) afterLateConnect.set(engine, finish);
+  return going;
+}
+
+/**
+ * Tell the window what happens to `engine`'s connection: drops, retries,
+ * recoveries and refusals. The ONE place this is wired, once per engine, and
+ * called BEFORE the engine dials, for the account on screen and for background
+ * accounts alike. It used to be set up only after a successful `imap:connect`,
+ * so an account first connected in the background never reported anything once
+ * the user switched to it: a drop left it on "Live", a recovery left it on
+ * "Disconnected", and a changed password raised no prompt.
+ *
+ * The window has a single connection status, so `imap:*` events go out only for
+ * the engine active at that moment: a background account's retries must not
+ * flicker the status of the one on screen. A background account's REFUSAL
+ * (password or connection security) goes out as `accounts:connectionRefused`
+ * with its id, and so does its recovery (code null): nothing else on screen
+ * speaks for that account.
+ */
+function bridgeConnectionEvents(engine: SyncEngine, accountId: string | null): void {
+  if (connectionBridged.has(engine)) return;
+  connectionBridged.add(engine);
+  const isActiveEngine = () => getSyncEngine() === engine;
+  // An action the server refused for good is among the failed ones of the Outbox now.
+  engine.on('action-failed', notifyOutboxChanged);
+  const tellRefusal = (code: string | null): void => {
+    if (accountId) sendToWindow('accounts:connectionRefused', { accountId, code });
+  };
+
+  // One outage is one incident, however many tries it takes to end: a drop and
+  // the first try to recover from it used to count as two, which is "churning",
+  // so a single short drop held the history download for 90 seconds.
+  let outageCounted = false;
+  engine.onDisconnect(() => {
+    // Record for EVERY engine (not just the active one) so a background
+    // account's churn backs its OWN bulk work off.
+    outageCounted = true;
+    markConnectionUnstable(engine);
+    if (isActiveEngine()) sendToWindow('imap:disconnected');
+  });
+  // The reconnect ladder self-heals in main — without this positive
+  // signal the renderer stays on "Server Disconnected" forever.
+  engine.onReconnect(() => {
+    outageCounted = false;
+    // The ladder self-healed — a slot is genuinely free again. Clear the
+    // shared park + escalation ladders so the account isn't held down by
+    // earlier piled-up timeout/quota failures and the next hiccup starts at
+    // rung 1 instead of a stale high rung. Runs for EVERY engine (not just
+    // the active one) so a background account resets its own back-off too.
+    quotaBackoff.clear(accountId);
+    signInHold.clear(accountId);
+    const finish = afterLateConnect.get(engine);
+    if (finish) {
+      afterLateConnect.delete(engine);
+      finish().catch((error) => logger.warn(`[Main] setting up a late connection failed for ${accountLogLabel(accountId)}: ${failureCause(error)}`));
+    }
+    if (accountId) void wakeOutboxOf(accountId);
+    if (!isActiveEngine()) {
+      tellRefusal(null);
+      wakeBackfillFor(accountId ? getStorageFor(accountId) : null);
+      return;
+    }
+    sendToWindow('imap:reconnected');
+    // Connection is back → RESUME downloading immediately instead of waiting
+    // out the backfill/prefetch idle interval (up to 30 min). This is what
+    // makes the app "start downloading the moment the link returns" rather
+    // than appearing stuck. Both kicks are no-ops if a tick is already running.
+    try { kickBackfillScheduler(); } catch { /* best-effort */ }
+    try { kickBodyPrefetchScheduler({ resetBackoff: true }); } catch { /* best-effort */ }
+  });
+  // Fired on every backoff attempt WHILE the ladder is retrying, so the
+  // renderer can show a distinct "Reconnecting…" (retry) state instead
+  // of red "Disconnected" for the whole self-healing window.
+  engine.onReconnecting(() => {
+    // Counted only when no drop was: a connection lost while it was being
+    // made may never fire onDisconnect.
+    if (!outageCounted) {
+      outageCounted = true;
+      markConnectionUnstable(engine);
+    }
+    if (isActiveEngine()) sendToWindow('imap:reconnecting');
+  });
+  // Ladder gave up (hit max attempts, now in cooldown). Fall the UI back
+  // to a definitive disconnected state until the ladder resumes.
+  engine.onReconnectFailed(() => {
+    if (isActiveEngine()) sendToWindow('imap:disconnected');
+  });
+  // Credentials rejected (terminal). Forget this account's saved config so
+  // startup recovery can't re-supply it, and tell the renderer to prompt
+  // re-authentication (the account on screen) or to mark the account (any
+  // other). The saved slot holds whichever account connected last, and the
+  // prompt speaks for the active account, so a background account's rejection
+  // must not delete the one or raise the other.
+  engine.onAuthError(() => {
+    const dialled = lastDial.get(engine);
+    if (dialled) {
+      forgetImapAccountFor(dialled.config).catch(() => {});
+      const { holdMs, attempt } = signInHold.refused(accountId, dialled.signIn);
+      if (holdMs > 0) logger.warn(`[Main] sign-in refused for ${accountLogLabel(accountId)} — not tried again by itself for ${Math.round(holdMs / 60000)}m, or until its password changes (attempt ${attempt})`);
+    }
+    if (isActiveEngine()) sendToWindow('imap:auth-error');
+    else tellRefusal(FAILURE_CODES.AUTH_REFUSED);
+  });
+  // The server stopped encrypting a STARTTLS account mid-session (CASA
+  // M-5), or now presents a certificate the account does not trust (CASA
+  // 4.1.2): reconnects have stopped. Tell the renderer what to change. The
+  // saved config is KEPT — the credentials were never rejected.
+  engine.onSecurityError((error) => {
+    // A fixed sentence for the refusal (it IS one of the three, so the
+    // classifier's sentence), never the error's text.
+    if (isActiveEngine()) sendToWindow('imap:security-error', publicErrorMessage(error, IMAP_CONNECT_FAILED_MESSAGE), securityRefusalCode(error));
+    else tellRefusal(securityRefusalCode(error));
+  });
+}
+
+/** Older mail that is missing in this mailbox is fetched from now on, not at the next look in up to 30 minutes. */
+function wakeBackfillFor(storage: ReturnType<typeof getStorage>): void {
+  try { void wakeBackfillIfBehind(storage); } catch { /* best-effort */ }
+}
+
+/**
+ * The answer for an automatic attempt that was held back (sign-in-hold.ts): the
+ * refusal the server gave, so the account keeps saying "Password rejected". A
+ * debug line only: a background account asks every two minutes.
+ */
+function signInHeld(accountId: string | null) {
+  logger.debug(`[Main] connect held for ${accountLogLabel(accountId)} — the server refused this sign-in`);
+  return { success: false as const, error: FAILURE_MESSAGES.AUTH_REFUSED, code: FAILURE_CODES.AUTH_REFUSED, retryable: false };
+}
 
 /**
  * Resolve the IMAP password of the account a connect fills (its OWNER, see
@@ -192,7 +371,11 @@ async function probeImapCredentials(config: IMAPConfig): Promise<{ success: bool
     // What it was, as a fixed sentence and code: a refused sign-in is
     // AUTH_REFUSED (the OAuth self-heal below keys on it), an untrusted
     // certificate CERTIFICATE_UNTRUSTED (the caller offers it for review).
-    return ipcFailureAnswer(error, IMAP_PROBE_FAILED_MESSAGE);
+    // Typed settings also hear which of them to check; a browser sign-in has
+    // none to check (its addresses are the provider's).
+    return config.authMethod === 'oauth2'
+      ? ipcFailureAnswer(error, IMAP_PROBE_FAILED_MESSAGE)
+      : accountFormFailureAnswer(error, IMAP_PROBE_FAILED_MESSAGE, looksOffline());
   } finally {
     // Never leave the probe socket open, even when connect() threw midway.
     try { await client.disconnect(); } catch { /* nothing to tear down */ }
@@ -203,6 +386,8 @@ async function probeImapCredentials(config: IMAPConfig): Promise<{ success: bool
 // real multi-folder first sync, short enough that a hung connection can't
 // hold the IPC reply open indefinitely (→ "reply was never sent").
 const SYNC_HANDLER_TIMEOUT_MS = 120_000;
+// ...and for one that keeps storing mail.
+const SYNC_HANDLER_MAX_MS = 30 * 60_000;
 // A BACKGROUND account's catch-up sync runs with its IDLE paused, so this bounds
 // how long real-time push is offline per cycle. Kept short: IDLE resumes right
 // after and detects any mail the capped catch-up didn't reach.
@@ -241,6 +426,13 @@ const ACTIVE_RECONCILE_INTERVAL_MS = 5 * 60_000;
  */
 const lastServerUnseen = new Map<string, number>();
 
+/**
+ * The first UID of a folder's new mail not asked for yet, by folder and UIDVALIDITY
+ * (new numbering, new UIDs). In-memory on purpose: after a restart the first look
+ * begins at what is stored (firstUidToAsk).
+ */
+const nextUidToAsk = new Map<string, number>();
+
 /** Bound for one folder's flag reconcile. Generous (a big folder's FETCH FLAGS
  *  is slow) but far below the sweep's own cadence so it can never pile up. */
 const FLAG_RECONCILE_TIMEOUT_MS = 60_000;
@@ -249,7 +441,8 @@ const FLAG_RECONCILE_TIMEOUT_MS = 60_000;
  * STATUS-then-reconcile sweep across an engine's folders: STATUS each (a
  * cheap count query — NO download), then reconcile what the counts say drifted —
  * flags when the server's unread moved, content when the server holds FEWER
- * messages than we do (which runs the safety-guarded deletion detection).
+ * messages than we do (which runs the safety-guarded deletion detection), and
+ * new mail when the server's next UID moved.
  *
  * This is the ONLY way non-INBOX folders learn about ANY server-side change: IMAP
  * IDLE watches INBOX only, and CONDSTORE is a pull-efficiency tool, not a push — so
@@ -279,16 +472,23 @@ async function reconcileFolderDrift(
   accountId?: string,
 ): Promise<void> {
   const folders = await storage.getFolders();
+  const keptComplete = new Set(foldersKeptComplete(folders).map((f) => f.path));
   for (const f of folders) {
-    const isInbox = f.specialUse === '\\Inbox' || (f.path || '').toLowerCase() === 'inbox';
+    const isInbox = isAccountInbox(f);
     try {
       const st = await withTimeout(engine.getFolderStatus(f.path), 15_000, 'STATUS timed out');
       const seenKey = `${accountId ?? '__active__'}:${f.id}`;
+      const uidKey = `${seenKey}:${st.uidValidity}`;
+      const nextUid = isInbox || !keptComplete.has(f.path) || !st.uidNext ? undefined
+        : nextUidToAsk.get(uidKey) ?? firstUidToAsk(st.uidNext, await storage.getHighestUidInFolder(f.id));
+      if (nextUid !== undefined) nextUidToAsk.set(uidKey, nextUid);
       const polled = planFolderDrift({
         previousUnseen: lastServerUnseen.get(seenKey),
         currentUnseen: st.unseen ?? 0,
         serverMessages: st.messages ?? 0,
-        localTotal: f.totalCount ?? 0,
+        // The number of a label's folder counts the mail that has the label, most of
+        // it in other folders. By that number the folder is short at every check.
+        localTotal: await isLabelTag(storage, f.path) ? await storage.countEmailsFiledIn(f.id) : f.totalCount ?? 0,
         localUnread: f.unreadCount ?? 0,
         // CONDSTORE baselines come from the FOLDER RECORD, not this sweep's
         // memory: `syncFlags` advances `highestModseq` once it has applied every
@@ -299,6 +499,8 @@ async function reconcileFolderDrift(
         syncedModseq: f.highestModseq,
         serverUidValidity: st.uidValidity,
         localUidValidity: f.uidValidity,
+        serverUidNext: st.uidNext,
+        nextUid,
       });
       lastServerUnseen.set(seenKey, st.unseen ?? 0);
       // INBOX: keep only the local recount (see the header) — IDLE owns its rows.
@@ -339,6 +541,13 @@ async function reconcileFolderDrift(
             'folder deletion-reconcile timed out',
           );
         },
+        fetchNewMail: async (path, fromUid) => {
+          const fetched = await withTimeout(engine.fetchNewMail(path, fromUid, st.uidNext), SYNC_HANDLER_TIMEOUT_MS, 'fetch of new folder mail timed out');
+          // It could not run: the next check asks for the same mail.
+          if (!fetched) return 0;
+          nextUidToAsk.set(uidKey, fetched.nextUid);
+          return fetched.stored;
+        },
         recount: (path) => storage.recalculateFolderCounts([path]),
         readCounts: (path) => storage.getFolderByPath(path),
         // refreshFolderFlags emits no per-email events, so name the folder: the
@@ -378,12 +587,17 @@ export function registerSyncHandlers(): void {
     engine.on('new-email', onNewEmail);
     engine.on('email-updated', onEmailUpdated);
     engine.on('email-deleted', onEmailDeleted);
+    // Mail that arrived in a folder without a per-message event (a gap that was
+    // filled, a message another client moved back): the open list reads it again.
+    const onFolderChanged = (folderPath: string) => sendToWindow('folders:updated', { accountId: tag, folderPath });
+    engine.on('folder-changed', onFolderChanged);
     idleBridgesByAccount.set(key, {
       engine,
       listeners: [
         { event: 'new-email', handler: onNewEmail },
         { event: 'email-updated', handler: onEmailUpdated },
         { event: 'email-deleted', handler: onEmailDeleted },
+        { event: 'folder-changed', handler: onFolderChanged },
       ],
     });
   };
@@ -426,13 +640,112 @@ export function registerSyncHandlers(): void {
   // its own dialog and, on approval, connects once more with the new pin — for
   // the account still on screen, or not at all. Focus/online reconnects are not
   // armed: they get the refusal at once, and the window points to the settings.
-  ipcMain.handle('imap:connect', (event, config: IMAPConfig, accountId?: string) => withCertificateApproval(
-    () => connectImap(config, accountId),
+  ipcMain.handle('imap:connect', async (event, config: IMAPConfig, accountId?: string, options?: { automatic?: boolean }) => withCertificateApproval(
+    () => connectImap(config, accountId, options?.automatic === true),
     () => imapCertificateRequest(event, config, accountId),
     { sameTarget: () => getCurrentAccountId() },
   ));
 
-  async function connectImap(config: IMAPConfig, accountId?: string) {
+  /**
+   * Whether `config`, which the user connects with, changes how the account signs
+   * in: against the settings that last worked in this run, else the saved ones
+   * (and, for a password typed in, the saved password). False when there is
+   * nothing to compare with: a new account, or one with no server on record.
+   */
+  async function changesSettings(engine: SyncEngine, owner: ConnectOwner | null, config: IMAPConfig, passwordTyped: boolean): Promise<boolean> {
+    const worked = engine.hasWorkedWith?.(config) ?? null;
+    if (worked !== null) return !worked;
+    const recorded = owner?.account?.imapConfig;
+    if (!owner || !recorded?.port) return false;
+    if (!sameConnectionSettings(recorded, config)) return true;
+    if (!passwordTyped) return false;
+    const vaulted = await resolveVaultImapPassword(owner, config.host).catch((): VaultPasswordResult => ({ status: 'none' }));
+    return vaulted.status === 'found' && vaulted.password !== config.password;
+  }
+
+  /**
+   * What is left once the active account's incoming connection stands: `config`
+   * is what it signed in with, `connectConfig` the same object it was dialled
+   * with. Also run when that connection comes up later, after its own connect
+   * had failed (keepTrying): without `poolConfig` then, because the engine opens
+   * the pool planned for it (planPool) by itself, and a second one would only
+   * close and replace it.
+   */
+  async function setUpConnection({ engine, storage, config, connectConfig, saved, quotaKey, ownerId, poolConfig }: {
+    engine: SyncEngine;
+    storage: ReturnType<typeof getStorage>;
+    config: IMAPConfig;
+    connectConfig: IMAPConfig;
+    saved: VaultPasswordFound | undefined;
+    quotaKey: string | null;
+    ownerId: string | null;
+    poolConfig?: Parameters<SyncEngine['initializePool']>[1];
+  }): Promise<void> {
+    // Only once THIS config is the one connected: a connect() that met one
+    // already in flight returns without dialling, which proves nothing.
+    // No sign-in proof is recorded here (account-add-proof): a connect fills
+    // an account that is already configured, or one the add flow activated on
+    // its probe's proof. It never changes an account's server, so it never
+    // needs a new id registered.
+    if (saved && engine.isConnectedWith(connectConfig)) await narrowSavedTransport('imap', saved, config);
+
+    if (poolConfig) await engine.initializePool(connectConfig, poolConfig);
+
+    // Process any pending operations from previous session
+    engine.processPendingOps().catch(() => {});
+
+    // Fix any sent emails showing as unread
+    if (storage) {
+      storage.markSentEmailsAsRead().catch((err) => {
+        logger.error('Failed to mark sent emails as read:', errorDiagnostic(err));
+      });
+    }
+
+    // Ensure the unified pipeline knows who "we" are, so auto-drafts get a
+    // valid From address even before the Sent folder has ever synced and
+    // before the renderer pushes Settings → Profile.
+    if (!getPipelineUserEmail() && config.username) {
+      setPipelineUserProfile({ userEmail: config.username });
+      logger.info('[Main] Pipeline userEmail set from the IMAP sign-in');
+    }
+
+    // Persist the last-good config (main-process, encrypted) so the
+    // session survives renderer-localStorage loss. Strip the volatile
+    // accessToken (OAuth re-fetches it on each connect); keep only the
+    // reconnect-able shape.
+    // Persist last-good ONLY when we actually have a usable credential. A
+    // password-auth config with an empty password used to POISON this store
+    // (startup recovery then connected with no password → "No password
+    // configured"); skip it so a good copy is never overwritten by a blank one.
+    const hasUsableCred = config.authMethod === 'oauth2' || !!(config as any).password;
+    if (hasUsableCred) {
+      saveImapAccount({
+        host: config.host,
+        port: config.port,
+        secure: (config as any).secure,
+        username: config.username,
+        password: (config as any).password ?? '',
+        authMethod: config.authMethod,
+        oauthProvider: config.oauthProvider,
+        // Connection security is part of the account: dropping it here made
+        // a recovered 'none' account dial as STARTTLS-required. What was
+        // actually used, not what the request asked for. An approved
+        // certificate is not kept here: it lives with the saved credentials
+        // and is applied by main on every connect.
+        security: config.security,
+      }).catch((e) => logger.error('[Main] saveImapAccount failed:', errorDiagnostic(e)));
+    }
+
+    // Connected — a slot was free, so clear any escalating quota/timeout
+    // back-off for this account (shared with the background path).
+    quotaBackoff.clear(quotaKey);
+    signInHold.clear(ownerId);
+  }
+
+  // `automatic`: the app is trying by itself (a wake, a timer, a switch). It then
+  // waits out a refused sign-in like every other automatic path; the user's own
+  // Reconnect or Save never does.
+  async function connectImap(config: IMAPConfig, accountId?: string, automatic = false) {
     // App is shutting down — refuse to (re)establish connections. The renderer's
     // periodic timers keep firing during teardown; without this they resurrect
     // the IMAP connection AFTER we disconnected it, so the process can't settle.
@@ -443,6 +756,10 @@ export function registerSyncHandlers(): void {
     // The vault hit when main injected the saved password, so a connection
     // that works more strictly than it was saved for can narrow it.
     let saved: VaultPasswordFound | undefined;
+    // The engine this connect dialled: by the time it fails, the user may have
+    // another account on screen.
+    let dialled: { engine: SyncEngine; ownerId: string | null; finish: () => Promise<void> } | undefined;
+    const typedPassword = config.password;
     try {
       // Self-activate the account if storage/engine isn't up yet. Main defers
       // storage to accounts:setActive, but if the renderer boots without its
@@ -468,10 +785,17 @@ export function registerSyncHandlers(): void {
       // a multi-connection pool. Retrying now just re-hammers the saturated cap
       // and PROLONGS the lockout (the reconnect storm). Skip WITHOUT connecting
       // until the shared window elapses; the next focus/timer tick retries.
+      // The user's own Reconnect or refresh is a real attempt: only the server's
+      // connection limit holds it back, not an earlier timeout.
       const quotaKey = accountId ?? getCurrentAccountId();
+      if (!automatic) quotaBackoff.forgetTimeout(quotaKey);
       const parkedMs = quotaBackoff.remainingMs(quotaKey);
-      if (parkedMs > 0) {
-        logger.info(`[Main] connect skipped for ${accountLogLabel(quotaKey)} — quota back-off active (server connection cap); ${Math.round(parkedMs / 1000)}s left`);
+      // The engine rests longer than that after the same answer: five minutes, so
+      // the server can free the slots. The window's regular check asks here right
+      // after imap:resetAndReconnect kept that rest, and must not end it.
+      const engineRests = automatic && !syncEngine.isConnected() && syncEngine.isInQuotaCooldown();
+      if (parkedMs > 0 || engineRests) {
+        logger.info(`[Main] connect skipped for ${accountLogLabel(quotaKey)} — quota back-off active (server connection cap); ${parkedMs > 0 ? `${Math.round(parkedMs / 1000)}s left` : 'the engine is waiting it out'}`);
         return { success: false, error: 'Connection paused (server connection cap) — retrying shortly', retryable: true };
       }
 
@@ -621,6 +945,23 @@ export function registerSyncHandlers(): void {
         return { success: false, error: 'Credentials not ready — will retry', retryable: true };
       }
 
+      const ownerId = activeConnectOwnerId(accountId);
+      // Settings the user changed are tried on a connection of their own first.
+      // Dialled at once, they took the place of the ones that work: the live
+      // connection was closed, and after a wrong port or a security setting the
+      // server does not offer, every later reconnect used those again, so the
+      // account stayed off although its saved settings were still right.
+      if (!automatic && !healedAuthMethod
+        && await changesSettings(syncEngine, connectOwner(ownerId), config, !!typedPassword)) {
+        const probe = await probeImapCredentials(config);
+        if (!probe.success) {
+          logger.info(`[Main] connect: the changed settings of ${accountLogLabel(ownerId)} did not work (${probe.code ?? 'no code'}) — it keeps the ones it has`);
+          // Down anyway (an outage, a wrong guess at what is wrong): go on with those.
+          if (!syncEngine.isConnected()) keepTrying(syncEngine, ownerId, { fresh: true });
+          return { success: false as const, error: probe.error ?? IMAP_CONNECT_FAILED_MESSAGE, ...(probe.code ? { code: probe.code } : {}), retryable: false, settingsKept: true };
+        }
+      }
+
       // Certificate checks are decided in core (resolveTlsOptions): always on,
       // and a pinned password account accepts exactly its approved certificate
       // (above). attachImapBearer wires a fresh-token resolver for
@@ -629,6 +970,51 @@ export function registerSyncHandlers(): void {
       // flows into both connect() and initializePool(), and is what
       // connection-manager stores for reconnects.
       const connectConfig = attachImapBearer(config);
+
+      // Before dialling, so a refusal of this very attempt is told to the
+      // window too, not only what happens after a first success.
+      const signIn = await signInOf(config);
+      bridgeConnectionEvents(syncEngine, ownerId);
+
+      // Something else is dialling this engine right now: the background check of
+      // an account the user has just opened, a wake check. connect() then returns
+      // without dialling, and answering "connected" from that said so of an account
+      // with no connection. Its outcome decides, so wait for it.
+      const joined = syncEngine.isConnecting() && !syncEngine.isForceReconnecting();
+      if (joined) {
+        const connected = await syncEngine.waitUntilConnected(CONNECT_IN_FLIGHT_WAIT_MS);
+        logger.info(`[Main] connect waited for one already in flight for ${accountLogLabel(ownerId)} (connected=${connected})`);
+      }
+      if (automatic && !syncEngine.isConnected()) {
+        if (signInHold.remainingMs(ownerId, signIn) > 0) return signInHeld(ownerId);
+        // The app has just tried this account and failed. A second dial in the same
+        // second is what the back-off is there to prevent; the next check tries again.
+        if (joined) return { success: false, error: IMAP_CONNECT_FAILED_MESSAGE, retryable: true };
+      }
+      lastDial.set(syncEngine, { config, signIn });
+      afterLateConnect.delete(syncEngine);
+      // The pool for parallel sync. Gmail-aware sizing: the per-account
+      // connection budget (see connection-budget.ts) caps the TOTAL sockets, so
+      // keep the pool small enough that primary(1) + pool + IDLE stays UNDER that
+      // budget with headroom for a transient reconnect — otherwise the pool alone
+      // could consume the whole budget and starve the primary/IDLE.
+      const poolConfig = {
+        maxConnections: /gmail|googlemail/i.test(connectConfig.host || '') ? 3 : 4,
+        connectionTimeout: 60000,
+        idleTimeout: 120000,
+        // Share the SAME back-off this account's active/background connect paths
+        // use, so the pool stops hammering a saturated cap during backfill/drain.
+        // The pool was the one connect path with no back-off awareness — the
+        // source of the "Failed to establish connection in required time" storm
+        // on [Gmail]/All Mail. Gate reads the remaining park; onConnectError parks
+        // on a quota/timeout connect failure (quotaBackoff classifies the error).
+        connectGate: () => quotaBackoff.remainingMs(quotaKey),
+        onConnectError: (error: unknown) => { quotaBackoff.parkOnError(quotaKey, error); },
+      };
+
+      const setUp = { engine: syncEngine, storage, config, connectConfig, saved, quotaKey, ownerId };
+      // Late, it may have become a background account, which needs none of this.
+      dialled = { engine: syncEngine, ownerId, finish: async () => { if (getSyncEngine() === syncEngine) await setUpConnection(setUp); } };
 
       // If we already think we're connected, that may be a ZOMBIE
       // (TCP socket open but server dropped) — the user clicking
@@ -640,7 +1026,9 @@ export function registerSyncHandlers(): void {
       // Also while a forceReconnect is already running (a focus/online reset, a
       // sync timeout): a plain connect() would meet its 'connecting' state and
       // return without dialling these settings at all.
-      if (syncEngine.isConnected() || syncEngine.isForceReconnecting()) {
+      // Not for a connection the app's own attempt finds: it is asked for only
+      // when there was none a moment ago, so this one is new, and no zombie.
+      if (syncEngine.isForceReconnecting() || (syncEngine.isConnected() && !automatic)) {
         logger.info('[Main] connect: already connected — forcing fresh socket via forceReconnect');
         try {
           // 35s outer > forceReconnect's own ~30s budget (resolveBearer ≤10s +
@@ -664,182 +1052,14 @@ export function registerSyncHandlers(): void {
       // app start). Timeout-wrap so the IPC doesn't hang the
       // renderer's reconnect spinner forever on a flaky network.
       if (!syncEngine.isConnected()) {
+        // Should this one fail, the reconnect that gets through opens the pool.
+        syncEngine.planPool?.(poolConfig);
         await withTimeout(syncEngine.connect(connectConfig), 25000, 'IMAP connect timed out (25s)');
+        // Still connecting: it met another dial and returned without one of its own.
+        // "Success" below is read as "there is a connection", and there is none.
+        if (syncEngine.isConnecting()) throw new Error('Another connect is still in flight');
       }
-      // Only once THIS config is the one connected: a connect() that met one
-      // already in flight returns without dialling, which proves nothing.
-      // No sign-in proof is recorded here (account-add-proof): a connect fills
-      // an account that is already configured, or one the add flow activated on
-      // its probe's proof. It never changes an account's server, so it never
-      // needs a new id registered.
-      if (saved && syncEngine.isConnectedWith(connectConfig)) await narrowSavedTransport('imap', saved, config);
-
-      // Initialize connection pool for parallel sync. Gmail-aware sizing: the
-      // per-account connection budget (see connection-budget.ts) caps the TOTAL
-      // sockets, so keep the pool small enough that primary(1) + pool + IDLE stays
-      // UNDER that budget with headroom for a transient reconnect — otherwise the
-      // pool alone could consume the whole budget and starve the primary/IDLE.
-      await syncEngine.initializePool(connectConfig, {
-        maxConnections: /gmail|googlemail/i.test(connectConfig.host || '') ? 3 : 4,
-        connectionTimeout: 60000,
-        idleTimeout: 120000,
-        // Share the SAME back-off this account's active/background connect paths
-        // use, so the pool stops hammering a saturated cap during backfill/drain.
-        // The pool was the one connect path with no back-off awareness — the
-        // source of the "Failed to establish connection in required time" storm
-        // on [Gmail]/All Mail. Gate reads the remaining park; onConnectError parks
-        // on a quota/timeout connect failure (quotaBackoff classifies the error).
-        connectGate: () => quotaBackoff.remainingMs(quotaKey),
-        onConnectError: (error) => { quotaBackoff.parkOnError(quotaKey, error); },
-      });
-      logger.info('[Main] Connection pool initialized for parallel sync');
-
-      lastConnectConfig.set(syncEngine, config);
-
-      // Set up disconnect handler to notify UI — exactly once per engine
-      // (see disconnectBridged above). Resolve the window at emit time so
-      // the bridge survives window close/reopen.
-      if (!disconnectBridged.has(syncEngine)) {
-        disconnectBridged.add(syncEngine);
-        // Multi-account: every account has its own SyncEngine, but the renderer
-        // has a single shared connection status. Only forward events from the
-        // engine that is CURRENTLY active — otherwise a background/paused
-        // account's health-check ladder flickers the active account's status
-        // (and a paused account's disconnect clobbers the newly-switched one).
-        const isActiveEngine = () => getSyncEngine() === syncEngine;
-        syncEngine.onDisconnect(() => {
-          // Record for EVERY engine (not just the active one) so a background
-          // account's churn backs its OWN bulk work off — the renderer forward
-          // below stays active-only.
-          markConnectionUnstable(syncEngine);
-          if (!isActiveEngine()) return;
-          const win = getMainWindow();
-          if (win && !win.isDestroyed()) {
-            win.webContents.send('imap:disconnected');
-          }
-        });
-        // The reconnect ladder self-heals in main — without this positive
-        // signal the renderer stays on "Server Disconnected" forever.
-        syncEngine.onReconnect(() => {
-          // The ladder self-healed — a slot is genuinely free again. Clear the
-          // shared park + escalation ladders so the account isn't held down by
-          // earlier piled-up timeout/quota failures and the next hiccup starts at
-          // rung 1 instead of a stale high rung. Runs for EVERY engine (not just
-          // the active one) so a background account resets its own back-off too.
-          quotaBackoff.clear(quotaKey);
-          if (!isActiveEngine()) return;
-          const win = getMainWindow();
-          if (win && !win.isDestroyed()) {
-            win.webContents.send('imap:reconnected');
-          }
-          // Connection is back → RESUME downloading immediately instead of waiting
-          // out the backfill/prefetch idle interval (up to 30 min). This is what
-          // makes the app "start downloading the moment the link returns" rather
-          // than appearing stuck. Both kicks are no-ops if a tick is already running.
-          try { kickBackfillScheduler(); } catch { /* best-effort */ }
-          try { kickBodyPrefetchScheduler({ resetBackoff: true }); } catch { /* best-effort */ }
-        });
-        // Fired on every backoff attempt WHILE the ladder is retrying, so the
-        // renderer can show a distinct "Reconnecting…" (retry) state instead
-        // of red "Disconnected" for the whole self-healing window.
-        syncEngine.onReconnecting(() => {
-          // A retry attempt is itself an instability incident — count it so a
-          // connect-time drop (which may not fire onDisconnect) still registers
-          // as churn and throttles bulk work.
-          markConnectionUnstable(syncEngine);
-          if (!isActiveEngine()) return;
-          const win = getMainWindow();
-          if (win && !win.isDestroyed()) {
-            win.webContents.send('imap:reconnecting');
-          }
-        });
-        // Ladder gave up (hit max attempts, now in cooldown). Fall the UI back
-        // to a definitive disconnected state until the ladder resumes.
-        syncEngine.onReconnectFailed(() => {
-          if (!isActiveEngine()) return;
-          const win = getMainWindow();
-          if (win && !win.isDestroyed()) {
-            win.webContents.send('imap:disconnected');
-          }
-        });
-        // Credentials rejected (terminal). Forget this account's saved config so
-        // startup recovery can't re-supply it, and if it is the account on
-        // screen, tell the renderer to prompt re-authentication. The saved slot
-        // holds whichever account connected last, and the prompt speaks for the
-        // active account, so a background account's rejection (a revoked grant
-        // now latches here too) must not delete the one or raise the other.
-        syncEngine.onAuthError(() => {
-          forgetImapAccountFor(lastConnectConfig.get(syncEngine) ?? config).catch(() => {});
-          if (!isActiveEngine()) return;
-          const win = getMainWindow();
-          if (win && !win.isDestroyed()) {
-            win.webContents.send('imap:auth-error');
-          }
-        });
-        // The server stopped encrypting a STARTTLS account mid-session (CASA
-        // M-5), or now presents a certificate the account does not trust (CASA
-        // 4.1.2): reconnects have stopped. Tell the renderer what to change. The
-        // saved config is KEPT — the credentials were never rejected.
-        syncEngine.onSecurityError((error) => {
-          if (!isActiveEngine()) return;
-          const win = getMainWindow();
-          if (win && !win.isDestroyed()) {
-            // A fixed sentence for the refusal (it IS one of the three, so the
-            // classifier's sentence), never the error's text.
-            win.webContents.send('imap:security-error', publicErrorMessage(error, IMAP_CONNECT_FAILED_MESSAGE), securityRefusalCode(error));
-          }
-        });
-      }
-
-      // Process any pending operations from previous session
-      syncEngine.processPendingOps().catch(() => {});
-
-      // Fix any sent emails showing as unread
-      if (storage) {
-        storage.markSentEmailsAsRead().catch((err) => {
-          logger.error('Failed to mark sent emails as read:', errorDiagnostic(err));
-        });
-      }
-
-      // Ensure the unified pipeline knows who "we" are, so auto-drafts get a
-      // valid From address even before the Sent folder has ever synced and
-      // before the renderer pushes Settings → Profile.
-      if (!getPipelineUserEmail() && config.username) {
-        setPipelineUserProfile({ userEmail: config.username });
-        logger.info('[Main] Pipeline userEmail set from the IMAP sign-in');
-      }
-
-      // Persist the last-good config (main-process, encrypted) so the
-      // session survives renderer-localStorage loss. Strip the volatile
-      // accessToken (OAuth re-fetches it on each connect); keep only the
-      // reconnect-able shape.
-      // Persist last-good ONLY when we actually have a usable credential. A
-      // password-auth config with an empty password used to POISON this store
-      // (startup recovery then connected with no password → "No password
-      // configured"); skip it so a good copy is never overwritten by a blank one.
-      const hasUsableCred = config.authMethod === 'oauth2' || !!(config as any).password;
-      if (hasUsableCred) {
-        saveImapAccount({
-          host: config.host,
-          port: config.port,
-          secure: (config as any).secure,
-          username: config.username,
-          password: (config as any).password ?? '',
-          authMethod: config.authMethod,
-          oauthProvider: config.oauthProvider,
-          // Connection security is part of the account: dropping it here made
-          // a recovered 'none' account dial as STARTTLS-required. What was
-          // actually used, not what the request asked for. An approved
-          // certificate is not kept here: it lives with the saved credentials
-          // and is applied by main on every connect.
-          security: config.security,
-        }).catch((e) => logger.error('[Main] saveImapAccount failed:', errorDiagnostic(e)));
-      }
-
-      // Connected — a slot was free, so clear any escalating quota/timeout
-      // back-off for this account (shared with the background path).
-      quotaBackoff.clear(quotaKey);
-
+      await setUpConnection({ ...setUp, poolConfig });
       return { success: true, healedAuthMethod };
     } catch (error) {
       // A revoked/expired OAuth session is a settled fact, not an incident. The
@@ -892,7 +1112,7 @@ export function registerSyncHandlers(): void {
       // the per-account cap while the user retries. Mirrors backgroundSync's
       // quota handling. Best-effort.
       if (isQuotaError(error)) {
-        try { await getSyncEngine()?.disconnect?.(); } catch { /* best effort */ }
+        try { await (dialled?.engine ?? getSyncEngine())?.disconnect?.(); } catch { /* best effort */ }
       }
       // Park this account so the renderer's focus/online/periodic reconnects stop
       // re-hammering a saturated cap (quota escalates 45s→5m; a connect timeout
@@ -901,10 +1121,15 @@ export function registerSyncHandlers(): void {
       if (parked.reason === 'quota') {
         logger.warn(`[Main] connect: quota hit for ${accountLogLabel(quotaKey)} (too many connections) — backing off ${Math.round(parked.backoffMs / 1000)}s (attempt ${parked.attempt})`);
       } else if (parked.reason === 'timeout') {
-        logger.warn(`[Main] connect: timed out for ${accountLogLabel(quotaKey)} — backing off ${Math.round(parked.backoffMs / 60000)}m (attempt ${parked.attempt})`);
+        logger.warn(`[Main] connect: timed out for ${accountLogLabel(quotaKey)} — backing off ${Math.round(parked.backoffMs / 1000)}s (attempt ${parked.attempt})`);
       }
-      // The one line above is this failure's; the answer says what it was.
-      return ipcFailureAnswer(error, IMAP_CONNECT_FAILED_MESSAGE, { retryable: parked.reason !== null });
+      if (dialled) keepTrying(dialled.engine, dialled.ownerId, { error, fresh: true, finish: dialled.finish });
+      // The one line above is this failure's; the answer says what it was, and
+      // for a password typed into a form (a new account) which setting to check.
+      const answer = { retryable: parked.reason !== null };
+      return typedPassword
+        ? accountFormFailureAnswer(error, IMAP_CONNECT_FAILED_MESSAGE, looksOffline(), answer)
+        : ipcFailureAnswer(error, IMAP_CONNECT_FAILED_MESSAGE, answer);
     }
   }
 
@@ -950,7 +1175,7 @@ export function registerSyncHandlers(): void {
     // registry (the add flow). See account-add-proof.
     if (probe.success) noteVerifiedAccount(config.username, config.host);
     return probe;
-  }, () => imapCertificateRequest(event, config, accountId)));
+  }, () => imapCertificateRequest(event, config, accountId), { probe: true }));
 
   /**
    * Disconnect from IMAP server
@@ -999,11 +1224,28 @@ export function registerSyncHandlers(): void {
   /**
    * Reset reconnect attempts and force a new connection attempt
    * Use this when connection is stuck after max reconnect attempts
+   *
+   * `networkChanged`: the first check after a wake or a network change.
+   * `manual`: the user asked. Both only lift a pause a timeout caused.
+   * Neither: the app's own regular check.
+   *
+   * `reconnecting` in the answer: main is trying by itself already.
    */
-  ipcMain.handle('imap:resetAndReconnect', async () => {
+  ipcMain.handle('imap:resetAndReconnect', async (_event, options?: { networkChanged?: boolean; manual?: boolean }) => {
     if (getIsQuitting()) return { success: true, data: { connected: false } };
+    const askedOrChanged = options?.manual === true || options?.networkChanged === true;
+    const askedFor = getCurrentAccountId();
+    let forced: SyncEngine | null = null;
     try {
+      if (options?.networkChanged === true) quotaBackoff.networkChanged();
+      if (options?.manual === true) quotaBackoff.forgetTimeout(getCurrentAccountId());
       const syncEngine = requireSyncEngine();
+
+      // The reconnect ladder is at it, seconds away from its next try. A regular
+      // check has nothing better to do, and would only put one try in its place.
+      if (!askedOrChanged && syncEngine.isReconnecting?.()) {
+        return { success: true, data: { connected: false, reconnecting: true } };
+      }
 
       // Respect an active "too many simultaneous connections" quota back-off. This
       // handler fires on focus / tab-visible / network-online — none of which free
@@ -1023,6 +1265,11 @@ export function registerSyncHandlers(): void {
       if (syncEngine.isInAuthCooldown?.()) {
         logger.info('[Main] resetAndReconnect skipped — auth cooldown active (credentials rejected); re-authentication required');
         return { success: true, data: { connected: syncEngine.isConnected() } };
+      }
+      // The engine's own cooldown is a flat 15 minutes; the hold keeps growing.
+      if (!syncEngine.isConnected() && signInHold.remainingMs(getCurrentAccountId(), lastDial.get(syncEngine)?.signIn) > 0) {
+        logger.info('[Main] resetAndReconnect skipped — the server refused this sign-in; waiting for a new password');
+        return { success: true, data: { connected: false } };
       }
 
       // Also honor the shared quota back-off. The core cooldown above only trips
@@ -1073,6 +1320,7 @@ export function registerSyncHandlers(): void {
 
       // Zombie/dead: hard teardown, fresh client, re-init pool, clear the
       // body-fetch blacklist, then resync.
+      forced = syncEngine;
       await syncEngine.forceReconnect();
 
       // forceReconnect may have no-op'd (wake-from-sleep race: config not yet
@@ -1098,6 +1346,8 @@ export function registerSyncHandlers(): void {
         data: { connected: syncEngine.isConnected() }
       };
     } catch (error) {
+      // That one try took the ladder's place: let it go on.
+      if (forced) keepTrying(forced, askedFor, { error, fresh: askedOrChanged });
       return ipcFailure('imap:resetAndReconnect', error, 'Could not reconnect to the mail server.');
     }
   });
@@ -1145,16 +1395,25 @@ export function registerSyncHandlers(): void {
    * Sync emails
    */
   ipcMain.handle('imap:sync', async (_event, options?: SyncEngineOptions) => {
+    const askedFor = getCurrentAccountId();
+    let syncing: SyncEngine | null = null;
     try {
       const syncEngine = requireSyncEngine();
+      syncing = syncEngine;
+      const storage = getStorage();
 
+      // What the sync has got done so far, as one number that only has to change.
+      let progress = 0;
       const syncOptions: SyncEngineOptions = {
         ...options,
         maxMessages: options?.maxMessages || 100,
         parallelSync: options?.parallelSync !== false,
         skipUnchanged: options?.skipUnchanged !== false,
-        onProgress: (status: any) => {
-          sendToWindow('sync:progress', status);
+        // Not the error of a sync that just failed: its text is the server's own.
+        // Nor of an account the user has left: its count stood under the next one.
+        onProgress: ({ lastError: _lastError, ...status }) => {
+          progress = status.messagesProcessed + status.foldersCompleted;
+          if (getCurrentAccountId() === askedFor) sendToWindow('sync:progress', status);
         },
       };
 
@@ -1162,7 +1421,7 @@ export function registerSyncHandlers(): void {
         maxMessages: syncOptions.maxMessages,
         parallelSync: syncOptions.parallelSync,
         skipUnchanged: syncOptions.skipUnchanged,
-        folders: syncOptions.folders,
+        folders: syncOptions.folders?.map((path) => folderLogLabel(path)),
       });
 
       // Bound the sync so the IPC handler ALWAYS replies. The folder-sync
@@ -1171,10 +1430,17 @@ export function registerSyncHandlers(): void {
       // after a folder switch — can make syncAll hang forever. An
       // unbounded await here never settles the ipcRenderer.invoke, which
       // surfaces in the renderer as "reply was never sent" and a stuck
-      // folder. Race against a generous cap; on timeout, reset the engine
+      // folder. Race against a generous cap that starts again whenever mail was
+      // stored: a first sync of a large mailbox is slow, not hung, and ending it
+      // left the newest mail with holes. On timeout, reset the engine
       // (stopSync clears isSyncing so the NEXT sync isn't blocked for the
       // 5-min stale watchdog) and return a normal error reply.
-      await withTimeout(syncEngine.syncAll(syncOptions), SYNC_HANDLER_TIMEOUT_MS, 'Sync timed out');
+      const outcome = await withStallTimeout(syncEngine.syncAll(syncOptions), {
+        stallMs: SYNC_HANDLER_TIMEOUT_MS,
+        maxMs: SYNC_HANDLER_MAX_MS,
+        progress: () => progress,
+        message: 'Sync timed out',
+      });
       // Sync just delivered fresh headers — wake the body-prefetch
       // scheduler so it doesn't wait the full ACTIVE_INTERVAL_MS /
       // IDLE_INTERVAL_MS before fetching the new bodies. Without this
@@ -1184,6 +1450,9 @@ export function registerSyncHandlers(): void {
       try {
         kickBodyPrefetchScheduler?.();
       } catch { /* best-effort */ }
+      // The first sync stores the newest mail only. Here, not at the connect: until
+      // now the mailbox may not have had its folders, and nothing would look behind.
+      wakeBackfillFor(storage);
 
       // Self-heal rows stored with an empty envelope (blank sender/subject, a
       // synthetic "<missing-...>" id) from an earlier partial fetch — those are
@@ -1191,7 +1460,7 @@ export function registerSyncHandlers(): void {
       // fire-and-forget so it never blocks the reply.
       syncEngine.repairIncompleteEmails().catch(() => {});
 
-      return { success: true };
+      return { success: true, ...(outcome?.complete === false ? { incomplete: true } : {}) };
     } catch (error) {
       if (publicFailure(error, '').code === FAILURE_CODES.ALREADY_IN_PROGRESS) {
         // Benign collision: another sync (startup auto-sync, realtime
@@ -1209,8 +1478,10 @@ export function registerSyncHandlers(): void {
         // engine's sync state so it's not wedged for the 5-min watchdog,
         // and kick a reconnect so the next attempt has a live socket.
         logger.warn('[Main] Sync timed out — resetting sync state and reconnecting');
-        try { requireSyncEngine().stopSync(); } catch { /* ignore */ }
-        try { requireSyncEngine().forceReconnect().catch(() => {}); } catch { /* ignore */ }
+        const hung = syncing;
+        try { hung?.stopSync(); } catch { /* ignore */ }
+        // One try, then on by itself: a server that hangs may do so for a while.
+        try { hung?.forceReconnect().catch((failure) => { keepTrying(hung, askedFor, { error: failure, fresh: true }); }); } catch { /* ignore */ }
         return ipcFailureAnswer(error, 'The sync took too long and was stopped. It will try again.', { timedOut: true });
       }
       return ipcFailure('imap:sync', error, 'Could not sync your mail.');
@@ -1281,6 +1552,9 @@ export function registerSyncHandlers(): void {
       // account (IDLE-for-all). Each engine has its own per-engine sync-state,
       // so bridges never cross accounts.
       registerIdleBridges(getCurrentAccountId(), syncEngine);
+      // The window also starts IDLE when it adopts an engine something else
+      // connected (an account switch), which never goes through imap:connect.
+      bridgeConnectionEvents(syncEngine, getCurrentAccountId());
       provisionCategoryLabelsOnConnect(getCurrentAccountId());
       retryPipelineInitOnConnect();
       const mode = await syncEngine.startRealTime(folderPath);
@@ -1320,6 +1594,61 @@ export function registerSyncHandlers(): void {
   // unanswered dialog can never hold a background cycle either.
   ipcMain.handle('accounts:backgroundSync', (_event, opts: { accountId: string; config: IMAPConfig }) => backgroundSync(opts));
 
+  /**
+   * A background account's connection stands: catch up on what arrived while it
+   * was down, then receive new mail as it comes. Also run when that connection
+   * comes up later, after its own connect had failed (keepTrying).
+   */
+  async function goLive(accountId: string, engine: SyncEngine, storage: NonNullable<ReturnType<typeof getStorage>>): Promise<void> {
+    // Pause any prior IDLE so the INBOX sync + STATUS sweep own the connection
+    // (they run STATUS/SELECT commands); we restart IDLE right after.
+    try { await engine.stopRealTime(); } catch { /* not running */ }
+
+    // INBOX catch-up sync (covers mail that arrived while this account had no
+    // live connection). No progress callback (per-engine state; nothing sent to
+    // the shared UI). BEST-EFFORT: a slow/huge mailbox can time this out, but a
+    // timeout must NOT skip the "go LIVE (IDLE)" step below — otherwise the
+    // account is stranded with no real-time push for up to SYNC_HANDLER_TIMEOUT_MS
+    // + a whole cycle, and new mail (e.g. a background Gmail while Sarv is
+    // active) lags badly. IDLE is the fast path; keeping it alive is what counts.
+    try {
+      // Shorter than SYNC_HANDLER_TIMEOUT_MS (120s): this is the window IDLE is
+      // DOWN while the catch-up runs. On a huge mailbox the deletion/flag
+      // reconcile (UID SEARCH ALL) can take a minute+, so cap it — IDLE picks up
+      // anything the catch-up misses the moment it's back live.
+      await withTimeout(
+        engine.syncAll({ folders: ['INBOX'], maxMessages: 100, parallelSync: false, skipUnchanged: true }),
+        BACKGROUND_CATCHUP_TIMEOUT_MS,
+        'Background sync timed out',
+      );
+    } catch (e) {
+      logger.warn('[Accounts] background INBOX catch-up sync failed (going LIVE anyway) for', accountLogLabel(accountId), failureCause(e));
+    }
+
+    // STATUS-then-reconcile sweep across this account's non-INBOX folders (fresh
+    // unread badges + server-side deletion detection). Shared with the active-
+    // account timer — see reconcileFolderDrift.
+    try {
+      await reconcileFolderDrift(engine, storage, accountId);
+    } catch (e) {
+      logger.warn('[Accounts] STATUS sweep failed for', accountLogLabel(accountId), failureCause(e));
+    }
+
+    // Go LIVE: tagged IDLE bridges + real-time push. Idempotent.
+    registerIdleBridges(accountId, engine);
+    // Now that this account is connected, provision its category labels
+    // (once per session) — reliable regardless of connect timing.
+    provisionCategoryLabelsOnConnect(accountId);
+    retryPipelineInitOnConnect();
+    try {
+      const mode = await engine.startRealTime('INBOX');
+      logger.info('[IDLE] backgroundSync startRealTime for', accountLogLabel(accountId), '→ mode:', mode);
+    } catch (e) {
+      logger.warn('[IDLE] startRealTime FAILED for', accountLogLabel(accountId), failureCause(e));
+    }
+    wakeBackfillFor(storage);
+  }
+
   async function backgroundSync(opts: { accountId: string; config: IMAPConfig }) {
     if (getIsQuitting()) return { success: true, data: { skipped: true } };
     const { accountId, config } = opts ?? ({} as { accountId: string; config: IMAPConfig });
@@ -1329,6 +1658,7 @@ export function registerSyncHandlers(): void {
       if (!storage) return 0;
       return accountInboxUnread(await storage.getFolders());
     };
+    let dialled: { engine: SyncEngine; finish: () => Promise<void> } | undefined;
     try {
       if (!accountId || !config) return { success: false, error: 'accountId + config required' };
 
@@ -1357,6 +1687,9 @@ export function registerSyncHandlers(): void {
       const rt = await ensureAccountRuntime(accountId);
       if (!rt?.storage || !rt.syncEngine) return { success: false, error: 'Runtime unavailable' };
       const engine = rt.syncEngine;
+      // Before it connects (and for one another path connected), so switching
+      // to this account later finds its drops and recoveries already reported.
+      bridgeConnectionEvents(engine, accountId);
 
       // FAST PATH: the account is ALREADY live (connected + IDLE running). The
       // full path below tears IDLE DOWN (stopRealTime → catch-up sync → STATUS
@@ -1389,6 +1722,10 @@ export function registerSyncHandlers(): void {
         }
         return { success: true, data: { unread: await totalUnread(rt.storage), live: true, reidled: true } };
       }
+
+      // Its reconnect ladder is at it, seconds away from its next try: a connect
+      // from here would take the ladder's place with a single try.
+      if (engine.isReconnecting?.()) return { success: true, data: { skipped: true, reconnecting: true } };
 
       // Connect if this account has no live connection yet. We LEAVE it connected
       // afterwards (matches the "background connections stay alive for instant
@@ -1439,69 +1776,47 @@ export function registerSyncHandlers(): void {
           logger.warn(`[Accounts] backgroundSync: no password available yet for ${accountLogLabel(accountId)} — skipping connect this cycle`);
           return { success: false, error: 'Credentials not ready', retryable: true };
         }
+        // The server refused exactly this sign-in: not again until the wait is
+        // over or the saved password changed (read just above, so a new one
+        // connects on this very cycle). Answers the refusal, so the window
+        // keeps the account marked.
+        const signIn = await signInOf(cfg);
+        if (signInHold.remainingMs(accountId, signIn) > 0) return signInHeld(accountId);
         const dialConfig = attachImapBearer(cfg);
+        lastDial.set(engine, { config: cfg, signIn });
+        afterLateConnect.delete(engine);
+        // Late, it may have become the account on screen, which the window sets up.
+        dialled = { engine, finish: async () => { if (getSyncEngine() !== engine) await goLive(accountId, engine, rt.storage!); } };
         await withTimeout(engine.connect(dialConfig), 25_000, 'Background connect timed out');
         if (bgSaved && engine.isConnectedWith(dialConfig)) await narrowSavedTransport('imap', bgSaved, cfg);
         // Connected — a slot was free, so clear any escalating quota backoff.
         quotaBackoff.clear(accountId);
+        signInHold.clear(accountId);
+        // A connect of ours is no reconnect of the engine's, which wakes it itself.
+        void wakeOutboxOf(accountId);
       }
 
-      // Pause any prior IDLE so the INBOX sync + STATUS sweep own the connection
-      // (they run STATUS/SELECT commands); we restart IDLE right after.
-      try { await engine.stopRealTime(); } catch { /* not running */ }
-
-      // INBOX catch-up sync (covers mail that arrived while this account had no
-      // live connection). No progress callback (per-engine state; nothing sent to
-      // the shared UI). BEST-EFFORT: a slow/huge mailbox can time this out, but a
-      // timeout must NOT skip the "go LIVE (IDLE)" step below — otherwise the
-      // account is stranded with no real-time push for up to SYNC_HANDLER_TIMEOUT_MS
-      // + a whole cycle, and new mail (e.g. a background Gmail while Sarv is
-      // active) lags badly. IDLE is the fast path; keeping it alive is what counts.
-      try {
-        // Shorter than SYNC_HANDLER_TIMEOUT_MS (120s): this is the window IDLE is
-        // DOWN while the catch-up runs. On a huge mailbox the deletion/flag
-        // reconcile (UID SEARCH ALL) can take a minute+, so cap it — IDLE picks up
-        // anything the catch-up misses the moment it's back live.
-        await withTimeout(
-          engine.syncAll({ folders: ['INBOX'], maxMessages: 100, parallelSync: false, skipUnchanged: true }),
-          BACKGROUND_CATCHUP_TIMEOUT_MS,
-          'Background sync timed out',
-        );
-      } catch (e) {
-        logger.warn('[Accounts] background INBOX catch-up sync failed (going LIVE anyway) for', accountLogLabel(accountId), failureCause(e));
-      }
-
-      // STATUS-then-reconcile sweep across this account's non-INBOX folders (fresh
-      // unread badges + server-side deletion detection). Shared with the active-
-      // account timer — see reconcileFolderDrift.
-      try {
-        await reconcileFolderDrift(engine, rt.storage, accountId);
-      } catch (e) {
-        logger.warn('[Accounts] STATUS sweep failed for', accountLogLabel(accountId), failureCause(e));
-      }
-
-      // Go LIVE: tagged IDLE bridges + real-time push. Idempotent.
-      registerIdleBridges(accountId, engine);
-      // Now that this account is connected, provision its category labels
-      // (once per session) — reliable regardless of connect timing.
-      provisionCategoryLabelsOnConnect(accountId);
-      retryPipelineInitOnConnect();
-      try {
-        const mode = await engine.startRealTime('INBOX');
-        logger.info('[IDLE] backgroundSync startRealTime for', accountLogLabel(accountId), '→ mode:', mode);
-      } catch (e) {
-        logger.warn('[IDLE] startRealTime FAILED for', accountLogLabel(accountId), failureCause(e));
-      }
+      await goLive(accountId, engine, rt.storage);
 
       return { success: true, data: { unread: await totalUnread(rt.storage) } };
     } catch (error) {
-      // ALWAYS release OUR sockets on any failure. A timed-out connect is the
+      // "Too many simultaneous connections" (or a connect timeout, usually the
+      // same saturated condition) — park this account via the shared back-off so
+      // the next cycles (and the active-account path) don't keep hammering the
+      // saturated cap, which prolongs the lockout and risks a real rate-limit.
+      const parked = quotaBackoff.parkOnError(accountId, error);
+      // A server that is down for a moment: the engine goes on trying by itself
+      // (its failed socket is closed already), after a park if there is one.
+      const goesOn = !!dialled && keepTrying(dialled.engine, accountId, { error, fresh: false, finish: dialled.finish });
+      // Otherwise ALWAYS release OUR sockets on any failure. A timed-out connect is the
       // worst case: withTimeout abandons the await, but ImapFlow keeps completing
       // the connect in the background, so that socket lands against the server's
       // connection cap moments later (the "connection closed / too many
       // connections" that fires seconds after the timeout). Disconnecting
       // aborts/closes it so it releases back to the server instead of leaking.
-      try { await getSyncEngineFor(accountId)?.disconnect?.(); } catch { /* best effort */ }
+      if (!goesOn) {
+        try { await getSyncEngineFor(accountId)?.disconnect?.(); } catch { /* best effort */ }
+      }
 
       // Refused before any credential was sent (CASA M-5 / 4.1.2): an
       // untrusted certificate, a STARTTLS server that would not encrypt, or
@@ -1516,17 +1831,12 @@ export function registerSyncHandlers(): void {
         return ipcFailureAnswer(error, BACKGROUND_SYNC_FAILED_MESSAGE, { retryable: false, code });
       }
 
-      // "Too many simultaneous connections" (or a connect timeout, usually the
-      // same saturated condition) — park this account via the shared back-off so
-      // the next cycles (and the active-account path) don't keep hammering the
-      // saturated cap, which prolongs the lockout and risks a real rate-limit.
-      const parked = quotaBackoff.parkOnError(accountId, error);
       if (parked.reason === 'quota') {
         logger.warn(`[Accounts] backgroundSync: quota hit for ${accountLogLabel(accountId)} (too many connections) — backing off ${Math.round(parked.backoffMs / 1000)}s (attempt ${parked.attempt})`);
         return ipcFailureAnswer(error, BACKGROUND_SYNC_FAILED_MESSAGE, { quotaExceeded: true });
       }
       if (parked.reason === 'timeout') {
-        logger.warn(`[Accounts] backgroundSync: connect timed out for ${accountLogLabel(accountId)} — backing off ${Math.round(parked.backoffMs / 60000)}m`);
+        logger.warn(`[Accounts] backgroundSync: connect timed out for ${accountLogLabel(accountId)} — backing off ${Math.round(parked.backoffMs / 1000)}s`);
         return ipcFailureAnswer(error, BACKGROUND_SYNC_FAILED_MESSAGE);
       }
       logger.warn('[Accounts] backgroundSync failed for', accountLogLabel(accountId), failureCause(error));

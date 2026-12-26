@@ -2,6 +2,7 @@ import { describe, it, expect } from 'vitest';
 
 import { mapEnvelopeFields } from '../../../src/imap/envelope-mapper';
 import type { IMAPMessage } from '../../../src/types/imap';
+import { namesBeside } from '../../../src/utils/address-tokens';
 
 
 // mapEnvelopeFields is the SINGLE source of truth for turning an IMAP ENVELOPE
@@ -97,6 +98,21 @@ describe('mapEnvelopeFields', () => {
     expect(f.bccNames).toBe('BCC');
   });
 
+  // Breaks (LT-064): Reply All to this mail goes to three bare addresses, for nobody can
+  // tell the comma of "Singh, Neha" from the one between two people.
+  it('puts a name that holds a comma in quotes, so that the list can be read back', () => {
+    const to = [
+      { address: 'neha@test.local', name: 'Singh, Neha' },
+      { address: 'bob@test.local', name: 'Bob "Bo" Lee' },
+      { address: 'pat@test.local', name: '"Doe, Pat' },
+      { address: 'x@test.local', name: '' },
+    ];
+    const f = mapEnvelopeFields(env({ to, cc: [to[0]!], bcc: [to[0]!] }));
+    expect(f.toNames).toBe('"Singh, Neha", Bob "Bo" Lee, "\'Doe, Pat", x@test.local');
+    expect(namesBeside(4, f.toNames)).toEqual(['Singh, Neha', 'Bob "Bo" Lee', "'Doe, Pat", 'x@test.local']);
+    expect([f.ccNames, f.bccNames]).toEqual(['"Singh, Neha"', '"Singh, Neha"']);
+  });
+
   it('keeps cc/bcc NULL when the lists are empty or absent (not an empty string)', () => {
     // '' and null are different in the DB and in the "has recipients" checks the
     // compose/reply path makes; an empty list must stay null.
@@ -110,10 +126,13 @@ describe('mapEnvelopeFields', () => {
     expect(absent.bccNames).toBeNull();
   });
 
-  it('takes only the FIRST Reply-To address, and null when there is none', () => {
+  // Breaks if a reply reaches only the first of the people the sender asked
+  // to be answered at.
+  it('keeps EVERY Reply-To address, and null when there is none', () => {
     expect(mapEnvelopeFields(env({
-      replyTo: [{ address: 'first@test.local', name: '' }, { address: 'second@test.local', name: '' }],
-    })).replyTo).toBe('first@test.local');
+      replyTo: [{ address: 'first@test.local', name: '' }, { address: '', name: 'Group' }, { address: 'second@test.local', name: 'Two' }],
+    })).replyTo).toBe('first@test.local, second@test.local');
+    expect(mapEnvelopeFields(env({ replyTo: [{ address: '', name: 'Undisclosed' }] })).replyTo).toBeNull();
     expect(mapEnvelopeFields(env({ replyTo: [] })).replyTo).toBeNull();
     expect(mapEnvelopeFields(env({ replyTo: undefined })).replyTo).toBeNull();
   });

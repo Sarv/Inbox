@@ -1,14 +1,17 @@
-import type { ContactType, UserActionType } from '@sarvinbox/core';
+import { conversationFoldersOf, type ContactType, type UserActionType } from '@sarvinbox/core';
 import type Database from 'better-sqlite3';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import {
   AgentRepository,
+  labelPendingExplicitSql,
+  labelPendingLegacySql,
   mergeNewestFirst,
-  SQL_LABEL_PENDING_EXPLICIT,
-  SQL_LABEL_PENDING_LEGACY,
+  REPLY_HANDED_OVER_FEEDBACK,
   SQL_LABEL_RECENT_CUTOFF,
+  type WrittenMailByPerson,
 } from '../../../src/repositories/agent-repository';
+import { AIRepository } from '../../../src/repositories/ai-repository';
 import { newMigratedDb } from '../../../src/test-support/test-db';
 
 
@@ -500,6 +503,64 @@ describe('AgentRepository — pipeline work queues', () => {
     expect(repo.requeueRecentInboxForAgent(500)).toBe(0); // idempotent afterwards
   });
 
+  // Breaks: after an outage of the AI provider the mail it cost a verdict stays unsorted for
+  // good; or mail that has a verdict, was closed while AI was off, was read since, or is
+  // older than what the pipeline sorts is sent to the provider again.
+  it('re-queues only recent Inbox mail given up on after failed calls, with fresh tries', () => {
+    const failed = (id: string, over: Parameters<typeof seedEmail>[1] | object = {}) => {
+      seedEmail(db, { id, date: FIXED_NOW_SEC, agentStatus: 'done', ...over } as Parameters<typeof seedEmail>[1]);
+      db.prepare('UPDATE emails SET ai_agent_failure_count = 10 WHERE id = ?').run(id);
+    };
+    failed('g-new');
+    failed('g-sorted');
+    db.prepare("UPDATE emails SET ai_categories = '||' WHERE id = 'g-sorted'").run();
+    failed('g-read', { tags: '|INBOX|read|' });
+    failed('g-archived', { tags: '|Archive|' });
+    failed('g-empty', { cleanBody: '', rawBody: '' });
+    seedEmail(db, { id: 'g-off', date: FIXED_NOW_SEC, agentStatus: 'done' });
+    failed('g-old', { date: FIXED_NOW_SEC - 10 * DAY });
+
+    expect(repo.requeueGivenUpForAgent(6)).toBe(1);
+    expect(db.prepare("SELECT id, ai_agent_failure_count AS strikes, ai_processed_at AS closed FROM emails WHERE agent_status = 'pending'").all()).toEqual([{ id: 'g-new', strikes: 0, closed: null }]);
+    expect(repo.requeueGivenUpForAgent(6)).toBe(0); // a second run finds nothing
+    expect(repo.requeueGivenUpForAgent(500)).toBe(1); // g-old, once the window reaches it
+  });
+
+  // Breaks: mail that came while AI Assist was off stays unsorted for good once it is on
+  // again; or mail that has a verdict, a category of the user's own or used-up tries, or was
+  // read, archived or is older than what the AI sorts, is sent to the provider as well.
+  it('opens again only recent Inbox mail that was closed without asking the AI', () => {
+    const closed = (id: string, over: Parameters<typeof seedEmail>[1] | object = {}, set?: string) => {
+      seedEmail(db, { id, date: FIXED_NOW_SEC, agentStatus: 'done', ...over } as Parameters<typeof seedEmail>[1]);
+      db.prepare(`UPDATE emails SET ai_processed_at = 5${set ? `, ${set}` : ''} WHERE id = ?`).run(id);
+    };
+    closed('c-off');
+    closed('c-sorted', {}, "ai_categories = '||'");
+    closed('c-own', {}, "manual_categories = '[\"invoice\"]'");
+    closed('c-gave-up', {}, 'ai_agent_failure_count = 3');
+    closed('c-no-answer', {}, 'ai_parse_failure_count = 3');
+    closed('c-read', { tags: '|INBOX|read|' });
+    closed('c-archived', { tags: '|Archive|' });
+    closed('c-old', { date: FIXED_NOW_SEC - 10 * DAY });
+
+    expect(repo.listClosedUnasked(7)).toEqual(['c-off']);
+    // The verdict that came meanwhile wins, and a second run finds nothing.
+    expect(repo.queueClosedUnasked(['c-off', 'c-sorted', 'c-gone'])).toBe(1);
+    expect(db.prepare("SELECT id, ai_processed_at AS closed FROM emails WHERE agent_status = 'pending'").all()).toEqual([{ id: 'c-off', closed: null }]);
+    expect(repo.queueClosedUnasked(['c-off'])).toBe(0);
+    expect(repo.listClosedUnasked(500)).toEqual(['c-old']);
+  });
+
+  // Breaks: mail the user sorted with "Process More" after it had been given up on is sent
+  // to the provider once more when the provider next works, and can lose its categories.
+  it('does not re-queue given-up mail that a bulk run has sorted since', () => {
+    seedEmail(db, { id: 'bulk', date: FIXED_NOW_SEC, agentStatus: 'done' });
+    db.prepare("UPDATE emails SET ai_agent_failure_count = 1, ai_parse_failure_count = 2 WHERE id = 'bulk'").run();
+    new AIRepository(() => db).saveEmailCategoriesBatch([{ emailId: 'bulk', categories: [{ slug: 'invoice', confidence: 0.9 }], isSpam: false, reasoning: '', processedAt: FIXED_NOW_SEC, confidence: 0.9 }]);
+    expect(repo.requeueGivenUpForAgent(6)).toBe(0);
+    expect(db.prepare("SELECT ai_agent_failure_count AS a, ai_parse_failure_count AS p FROM emails WHERE id = 'bulk'").get()).toEqual({ a: 0, p: 0 });
+  });
+
   // markAgentDone must not blank fields the caller omitted (COALESCE): a
   // re-run that only produced a tier must keep the earlier score/reasoning.
   it('stamps agent completion and preserves omitted result fields', () => {
@@ -661,10 +722,12 @@ describe('AgentRepository — pipeline work queues', () => {
       (db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...params) as Array<{ detail: string }>)
         .map((r) => r.detail)
         .join(' | ');
+    // With an account's own Trash and Spam in it, as the drain runs it.
+    const own = conversationFoldersOf([{ path: 'Papierkorb', specialUse: '\\Trash' }, { path: 'INBOX.Junk' }]);
 
     // Deferred applies: seeks the partial index, so "nothing pending" — the
     // steady state — costs one empty seek rather than 26k record reads.
-    const explicitPlan = planOf(SQL_LABEL_PENDING_EXPLICIT, 12);
+    const explicitPlan = planOf(labelPendingExplicitSql(own), 12);
     expect(explicitPlan).toContain('idx_emails_label_status');
     expect(explicitPlan).not.toMatch(/SCAN emails/);
     // v72 widened that partial index to (label_status, agent_status, date) so it
@@ -680,7 +743,7 @@ describe('AgentRepository — pipeline work queues', () => {
     // date, …), so the bound now arrives as `agent_status=? AND date>?`: the
     // same date range, pre-filtered by status, and still ordered by the index.
     // What must never regress is the SHAPE: a range on date, and no sort.
-    const legacyPlan = planOf(SQL_LABEL_PENDING_LEGACY, 0, 12);
+    const legacyPlan = planOf(labelPendingLegacySql(own), 0, 12);
     expect(legacyPlan).toMatch(/date[>≥]/); // a range bound, not a post-filter
     expect(legacyPlan).toMatch(/SEARCH e /); // `e` is the emails alias — SEARCH, not SCAN
     expect(legacyPlan).not.toMatch(/SCAN emails/);
@@ -942,6 +1005,32 @@ describe('AgentRepository — behaviour analysis', () => {
     expect(hours).toHaveLength(5); // 7 distinct hours seeded, top 5 returned
     expect(new Set(hours).size).toBe(5); // no duplicate buckets
     expect(repo.getPeakActivityHours().every((h) => h >= 0 && h <= 23)).toBe(true);
+  });
+
+  // What the AI did on its own is not something the user did: without this an untouched
+  // mailbox says "Learned from 8 actions", names busy hours and calls people VIPs or noise.
+  it('describes only what the user did, not what the background AI did', async () => {
+    const base = dayStart(FIXED_NOW_SEC);
+    const [night, noon] = [base + 3 * 3600, base + 12 * 3600];
+    for (let index = 0; index < 6; index += 1) {
+      seedAction(db, { id: `ai-d${index}`, actionType: 'archive', source: 'agent_auto', sender: 'ai@x.example', timestamp: night });
+      seedAction(db, { id: `ai-r${index}`, actionType: 'reply', source: 'agent_auto', sender: 'drafted@x.example', timestamp: night });
+    }
+    const none = { totalActions: 0, fromHistory: 0, fromLive: 0, uniqueSenders: 0, topActions: [] };
+    expect(repo.getLearningSummary()).toEqual(none);
+    expect(repo.getPeakActivityHours()).toEqual([]);
+    expect(repo.getSenderTiers()).toEqual({ vip: [], noise: [], regular: [] });
+    expect((await repo.getActionStats()).topSenders).toEqual([]);
+
+    seedAction(db, { id: 'mine', actionType: 'star', sender: 'me@x.example', timestamp: noon });
+    seedAction(db, { id: 'approved', actionType: 'archive', source: 'agent_approved', sender: 'me@x.example', timestamp: noon });
+    seedAction(db, { id: 'before', actionType: 'reply', source: 'history', sender: 'old@x.example', timestamp: noon });
+    expect(repo.getLearningSummary()).toMatchObject({ totalActions: 3, fromHistory: 1, fromLive: 2, uniqueSenders: 2 });
+    expect(repo.getPeakActivityHours()).toEqual([localHour(db, noon)]);
+    const stats = await repo.getActionStats();
+    expect(stats.topSenders).toEqual([{ email: 'me@x.example', actionCount: 2 }, { email: 'old@x.example', actionCount: 1 }]);
+    expect(stats.mostActiveHour).toBe(localHour(db, noon));
+    expect(stats.totalActions).toBe(15); // the activity list shows the AI's as well
   });
 
   it('returns no peak hours when nothing has been logged', () => {
@@ -1278,6 +1367,15 @@ describe('AgentRepository — sender memory (writing style)', () => {
     });
   });
 
+  // Breaks: a line of the message is learned as the sign-off, cut in the middle, though an
+  // older mail to the same person has a real one.
+  it('passes over a sentence that only starts like a greeting or a sign-off', () => {
+    const mail = { from: user, to: 'bob@corp.example', tags: '|Sent|' };
+    seedEmail(db, { ...mail, id: 'sm-new', date: FIXED_NOW_SEC, cleanBody: 'Hello I read the contract you sent me on Monday\nThanks, I will check and come back to you' });
+    seedEmail(db, { ...mail, id: 'sm-old', date: FIXED_NOW_SEC - 60, cleanBody: 'Hi Bob, thanks for the draft\nIt looks good.\nBest regards,\nMe' });
+    expect(repo.buildSenderMemory('bob@corp.example', user)).toMatchObject({ greeting: 'Hi Bob,', closing: 'Best regards,' });
+  });
+
   // Breaks: an Outlook-shaped body's stylesheet text became the "first line"
   // and the greeting was lost — the old tag regex removed the tags around the
   // CSS but kept the CSS itself.
@@ -1301,19 +1399,15 @@ describe('AgentRepository — sender memory (writing style)', () => {
   // Breaks: the user's greeting is learned with raw entities ("Hi Bob &amp;
   // Ann,") and the drafter copies them into a reply. The regex never decoded.
   it('decodes the entities of an HTML body once', () => {
-    seedEmail(db, {
-      id: 'sm-entity',
-      from: user,
-      to: 'bob@corp.example',
-      tags: '|Sent|',
-      date: FIXED_NOW_SEC,
-      cleanBody: '<p>Hi Bob &amp; Ann,</p>\nPlease review.\n<p>Thanks &amp;amp; regards,</p>',
-    });
+    const written = (to: string, cleanBody: string) => seedEmail(db, { id: `sm-${to}`, from: user, to, tags: '|Sent|', date: FIXED_NOW_SEC, cleanBody });
+    written('bob@corp.example', '<p>Hi Bob &amp; Ann,</p>\nPlease review.\n<p>Thanks &amp; regards,</p>');
+    written('eve@corp.example', '<p>Hi Bob &amp;amp; Ann,</p>');
 
     expect(repo.buildSenderMemory('bob@corp.example', user)).toMatchObject({
       greeting: 'Hi Bob & Ann,',
-      closing: 'Thanks &amp; regards,',
+      closing: 'Thanks & regards,',
     });
+    expect(repo.buildSenderMemory('eve@corp.example', user).greeting).toBe('Hi Bob &amp; Ann,');
   });
 
   // Breaks: plain-text sent mail — the normal case — loses every word between
@@ -1325,11 +1419,11 @@ describe('AgentRepository — sender memory (writing style)', () => {
       to: 'bob@corp.example',
       tags: '|Sent|',
       date: FIXED_NOW_SEC,
-      cleanBody: 'Hi Bob, under < 5 days and > 2 is fine\nThanks,\nMe',
+      cleanBody: 'Hi Bob <3 > Ann, how are you\nThanks,\nMe',
     });
 
     expect(repo.buildSenderMemory('bob@corp.example', user).greeting)
-      .toBe('Hi Bob, under < 5 days and > 2 is fine');
+      .toBe('Hi Bob <3 > Ann,');
   });
 
   // Mixed registers cancel out to 'brief' — pinned because a "Hi <name>," open
@@ -1542,11 +1636,11 @@ describe('AgentRepository — category/action correlation', () => {
     vi.useRealTimers();
   });
 
-  // "80% of needs_response mail gets a reply" is what unlocks auto-actions.
-  // Passive actions (open/unread/unstar/unimportant) must be excluded from the
-  // learned actions — they are not decisions — while the denominator stays the
-  // full action count for that category.
-  it('rates each real action against all actions on the category', () => {
+  // "80% of needs_response mail gets a reply" is what unlocks auto-actions. The rate
+  // is of EMAILS, not of log rows: starring and replying to one email is one email.
+  // Passive actions (open/unread/unstar/unimportant) are not decisions, so they are
+  // never reported, but the email they were taken on still counts.
+  it('rates each real action against all the emails acted on in the category', () => {
     seedCategory(db, { slug: 'needs_response', name: 'Needs response' });
     seedEmail(db, { id: 'cc1', tags: '|INBOX|needs_response|' });
     seedEmail(db, { id: 'cc2', tags: '|INBOX|needs_response|' });
@@ -1558,10 +1652,9 @@ describe('AgentRepository — category/action correlation', () => {
     seedAction(db, { id: 'ca4', emailId: 'cc2', actionType: 'open', timestamp: FIXED_NOW_SEC });
     seedAction(db, { id: 'ca5', emailId: 'cc3', actionType: 'delete', timestamp: FIXED_NOW_SEC });
 
-    // 4 actions carry the tag; 'open' is not reported but still counts in the rate.
     expect(repo.getCategoryActionCorrelation('needs_response')).toEqual([
-      { action: 'reply', count: 2, rate: 0.5 },
-      { action: 'archive', count: 1, rate: 0.25 },
+      { action: 'reply', count: 2, rate: 1 },
+      { action: 'archive', count: 1, rate: 0.5 },
     ]);
     expect(repo.getCategoryActionCorrelation('unknown_category')).toEqual([]);
   });
@@ -1575,6 +1668,7 @@ describe('AgentRepository — category/action correlation', () => {
     expect(repo.getCategoryActionCorrelation('newsletter')).toEqual([]);
     expect(repo.getCategoryActionCorrelation('newsletter_promo')).toEqual([
       { action: 'delete', count: 1, rate: 1 },
+      { action: 'read', count: 1, rate: 1 }, // deleted unopened
     ]);
   });
 
@@ -1602,47 +1696,206 @@ describe('AgentRepository — category/action correlation', () => {
     seedAction(db, { id: 'gs1', emailId: 'gc1', actionType: 'reply', timestamp: FIXED_NOW_SEC });
     seedAction(db, { id: 'gs2', emailId: 'gc1', actionType: 'reply', timestamp: FIXED_NOW_SEC + 1 });
 
-    seedEmail(db, { id: 'gc2', tags: '|INBOX|weak|' });
-    seedAction(db, { id: 'gw1', emailId: 'gc2', actionType: 'archive', timestamp: FIXED_NOW_SEC });
-    for (let index = 0; index < 4; index += 1) {
-      seedAction(db, { id: `gw-o${index}`, emailId: 'gc2', actionType: 'open', timestamp: FIXED_NOW_SEC });
+    for (let index = 0; index < 5; index += 1) {
+      seedEmail(db, { id: `gw${index}`, tags: '|INBOX|weak|' });
+      seedAction(db, { id: `gw-o${index}`, emailId: `gw${index}`, actionType: index === 0 ? 'archive' : 'open', timestamp: FIXED_NOW_SEC });
     }
 
     seedEmail(db, { id: 'gc3', tags: '|INBOX|disabled|' });
     seedAction(db, { id: 'gd1', emailId: 'gc3', actionType: 'delete', timestamp: FIXED_NOW_SEC });
 
     expect(repo.getAllCategoryCorrelations()).toEqual({
-      strong: { action: 'reply', rate: 1 },
+      strong: [{ action: 'reply', rate: 1, samples: 1 }],
     });
+  });
+
+  // Breaks: reading a newsletter every day teaches the agent to mark newsletters read,
+  // so the mail the user reads most stops showing as unread (1.5.4 and before).
+  it('never learns "read" from mail the user read, only from mail cleared unopened', () => {
+    seedCategory(db, { slug: 'read_daily' });
+    seedCategory(db, { slug: 'cleared' });
+    for (let index = 0; index < 6; index += 1) {
+      seedEmail(db, { id: `rd${index}`, tags: '|INBOX|read|read_daily|' });
+      seedAction(db, { id: `rd-r${index}`, emailId: `rd${index}`, actionType: 'read', timestamp: FIXED_NOW_SEC });
+      seedEmail(db, { id: `cl${index}`, tags: '|Archive|cleared|' });
+      seedAction(db, { id: `cl-a${index}`, emailId: `cl${index}`, actionType: index < 3 ? 'archive' : 'delete', timestamp: FIXED_NOW_SEC });
+      // One of them was opened first: that one was not cleared unopened.
+      if (index === 0) seedAction(db, { id: 'cl-o', emailId: 'cl0', actionType: 'open', timestamp: FIXED_NOW_SEC - 5 });
+    }
+    const habits = repo.getAllCategoryCorrelations();
+    expect(habits.read_daily).toBeUndefined();
+    expect(habits.cleared[0]).toEqual({ action: 'read', rate: 0.83, samples: 5 });
+  });
+
+  // Breaks: the agent takes its own archiving for the user's wish and does more of it.
+  it('never learns from what the agent did by itself', () => {
+    seedCategory(db, { slug: 'own' });
+    seedEmail(db, { id: 'own1', tags: '|Archive|own|' });
+    db.prepare(`INSERT INTO user_action_log (id, email_id, thread_id, action_type, source, sender_address, timestamp)
+      VALUES ('own-a', 'own1', 't', 'archive', 'agent_auto', 'a@x.example', ?), ('own-b', 'own1', 't', 'archive', 'agent_approved', 'a@x.example', ?)`).run(FIXED_NOW_SEC, FIXED_NOW_SEC);
+    expect(repo.getCategoryActionCorrelation('own')).toEqual([]);
+    expect(repo.getAllCategoryCorrelations()).toEqual({});
+  });
+
+  // Breaks: the learning run at the next launch finds the mail the agent marked read or
+  // archived and takes it for the user's doing: a habit the user taught fades after each
+  // automatic mark (they get marked no more), or automatic archiving feeds itself.
+  it('does not take what the agent left behind for the user, after the history is read', () => {
+    seedCategory(db, { slug: 'promo' });
+    seedCategory(db, { slug: 'agent_only' });
+    const byAgent = (emailId: string, actionType: string) =>
+      seedAction(db, { id: `auto-${actionType}-${emailId}`, emailId, actionType, source: 'agent_auto', timestamp: FIXED_NOW_SEC - 5 });
+    for (let index = 0; index < 8; index += 1) {
+      const marked = index >= 5; // the agent marked three of them read before the user archived them
+      seedEmail(db, { id: `pr${index}`, tags: marked ? '|Archive|read|promo|' : '|Archive|promo|' });
+      if (marked) byAgent(`pr${index}`, 'read');
+      seedAction(db, { id: `pr-a${index}`, emailId: `pr${index}`, actionType: 'archive', timestamp: FIXED_NOW_SEC });
+      seedEmail(db, { id: `ag${index}`, tags: '|Archive|read|agent_only|' });
+      byAgent(`ag${index}`, 'archive');
+      byAgent(`ag${index}`, 'read');
+    }
+    const taught = [{ action: 'archive', rate: 1, samples: 8 }, { action: 'read', rate: 1, samples: 5 }];
+    expect(repo.getAllCategoryCorrelations()).toEqual({ promo: taught });
+    expect(repo.backfillFromHistory().actionsCreated).toBeGreaterThan(0);
+    expect(repo.getAllCategoryCorrelations()).toEqual({ promo: taught });
+    // The user took the mark back on one of them: they do want to see such mail.
+    seedAction(db, { id: 'pr-u', emailId: 'pr5', actionType: 'unread', timestamp: FIXED_NOW_SEC + 9 });
+    expect(repo.getCategoryActionCorrelation('promo').find((row) => row.action === 'read')).toEqual({ action: 'read', count: 5, rate: 0.83 });
+  });
+
+  // Breaks: mail read on the phone and archived here counts as "archived unopened", and
+  // the next one is marked read although the user reads them all.
+  it('takes mail that was read on another device for opened', () => {
+    seedCategory(db, { slug: 'phone' });
+    for (let index = 0; index < 6; index += 1) {
+      seedEmail(db, { id: `ph${index}`, tags: '|Archive|read|phone|' });
+      seedAction(db, { id: `ph-a${index}`, emailId: `ph${index}`, actionType: 'archive', timestamp: FIXED_NOW_SEC });
+    }
+    expect(repo.getAllCategoryCorrelations()).toEqual({ phone: [{ action: 'archive', rate: 1, samples: 6 }] });
   });
 
   it('returns no correlations when no categories are defined', () => {
     expect(repo.getAllCategoryCorrelations()).toEqual({});
   });
 
-  // Readiness is what the UI explains to the user ("Newsletters: 3 actions, too
-  // few to lock in"). A category must NOT be ready on a tiny sample even at a
-  // perfect rate, and the reported totals must match the seeded actions.
+  /** What the one statement must answer, worked out email by email in plain code. */
+  const byHand = (slug: string): Array<{ action: string; count: number; rate: number }> => {
+    const rows = db.prepare(`SELECT a.email_id AS id, a.action_type AS action FROM user_action_log a JOIN emails e ON a.email_id = e.id
+      WHERE instr(e.tags, '|' || ? || '|') > 0`).all(slug) as Array<{ id: string; action: string }>;
+    const mail = new Map<string, Set<string>>();
+    for (const { id, action } of rows) mail.set(id, (mail.get(id) ?? new Set()).add(action));
+    const counts = new Map<string, number>();
+    const add = (action: string) => counts.set(action, (counts.get(action) ?? 0) + 1);
+    for (const actions of mail.values()) {
+      for (const action of actions) if (!['read', 'open', 'unread'].includes(action)) add(action);
+      if ((actions.has('archive') || actions.has('delete')) && !['read', 'open', 'unread', 'reply', 'star'].some((action) => actions.has(action))) add('read');
+    }
+    return [...counts].map(([action, count]) => ({ action, count, rate: Math.round((count / mail.size) * 100) / 100 }));
+  };
+  const byAction = (rows: Array<{ action: string }>) => [...rows].sort((x, y) => x.action.localeCompare(y.action));
+
+  /** A mailbox with overlapping categories, equal counts, re-tagged and deleted mail. */
+  const seedMixedMailbox = (categories: number): string[] => {
+    const slugs = Array.from({ length: categories }, (_, index) => `cat_${index}`);
+    const actions: UserActionType[] = ['read', 'archive', 'delete', 'reply', 'open', 'star', 'unread'];
+    for (const slug of slugs) seedCategory(db, { slug });
+    for (let index = 0; index < 120; index += 1) {
+      const tags = ['INBOX', slugs[index % categories], ...(index % 3 === 0 ? [slugs[(index * 7) % categories]] : [])];
+      seedEmail(db, { id: `mx${index}`, tags: `|${[...new Set(tags)].join('|')}|` });
+      for (let n = 0; n <= index % 4; n += 1) {
+        seedAction(db, { id: `mx${index}-${n}`, emailId: `mx${index}`, actionType: actions[(index * 3 + n * n) % actions.length], timestamp: FIXED_NOW_SEC + n });
+      }
+    }
+    // Tags change after the action was logged, and mail goes away.
+    db.prepare("UPDATE emails SET tags = '|INBOX|' WHERE id IN ('mx4', 'mx8')").run();
+    db.prepare(`UPDATE emails SET tags = '|Trash|${slugs[1]}|' WHERE id = 'mx12'`).run();
+    db.prepare("DELETE FROM emails WHERE id IN ('mx5', 'mx9')").run();
+    return slugs;
+  };
+
+  // Breaks: the single grouped query miscounts a mailbox with overlapping categories,
+  // and mail starts (or stops) being archived automatically.
+  it('counts each email once per category, whatever else carries the tag', () => {
+    for (const slug of seedMixedMailbox(5)) {
+      const expected = byHand(slug);
+      expect(expected.length).toBeGreaterThan(1); // a real comparison, never [] against []
+      const learned = repo.getCategoryActionCorrelation(slug);
+      expect(byAction(learned)).toEqual(byAction(expected));
+      expect(learned.map((row) => row.count)).toEqual(learned.map((row) => row.count).sort((x, y) => y - x));
+      expect(repo.getAllCategoryCorrelations()[slug]).toEqual(
+        learned.filter((row) => row.rate >= 0.3).map(({ action, rate, count }) => ({ action, rate, samples: count })));
+    }
+  });
+
+  // Breaks: the pipeline, which asks only about the categories of the email it
+  // just sorted, acts on another category's habit or on a disabled category's.
+  it('answers only for the categories asked about, and only enabled ones', () => {
+    for (const slug of ['asked', 'other']) {
+      seedCategory(db, { slug });
+      seedEmail(db, { id: `on-${slug}`, tags: `|INBOX|${slug}|` });
+      seedAction(db, { id: `oa-${slug}`, emailId: `on-${slug}`, actionType: 'archive', timestamp: FIXED_NOW_SEC });
+    }
+    seedCategory(db, { slug: 'off', enabled: 0 });
+    seedEmail(db, { id: 'on-off', tags: '|INBOX|off|' });
+    seedAction(db, { id: 'oa-off', emailId: 'on-off', actionType: 'archive', timestamp: FIXED_NOW_SEC });
+
+    expect(repo.getAllCategoryCorrelations(['asked', 'off', 'never_defined'])).toEqual({ asked: [{ action: 'archive', rate: 1, samples: 1 }, { action: 'read', rate: 1, samples: 1 }] });
+    expect(repo.getAllCategoryCorrelations([])).toEqual({});
+    expect(Object.keys(repo.getAllCategoryCorrelations()).sort()).toEqual(['asked', 'other']);
+  });
+
+  // THE freeze in 1.5.4: this ran twice per category over every row of `emails`
+  // for each email the AI sorted, blocking the main process for 0.4-1.0 s. Work
+  // is counted, not timed: one statement however many categories there are, and
+  // a plan that seeks the tag index and never touches the `emails` table.
+  it.each([
+    ['the pipeline', (r: AgentRepository) => r.getAllCategoryCorrelations()],
+    ['the AI dashboard', (r: AgentRepository) => r.getCategoryReadiness()],
+  ])('reads the action log once for %s, without reading the mailbox', (_caller, call) => {
+    seedMixedMailbox(12);
+    const spy = vi.spyOn(db, 'prepare');
+    call(repo);
+    const learned = spy.mock.calls.map(([sql]) => sql).filter((sql) => sql.includes('user_action_log'));
+    spy.mockRestore();
+
+    expect(learned).toHaveLength(1);
+    const slots = (learned[0].match(/\?/g) ?? []).map((_, index) => `cat_${index}`);
+    expect(slots).toHaveLength(12);
+    const plan = (db.prepare(`EXPLAIN QUERY PLAN ${learned[0]}`).all(...slots) as Array<{ detail: string }>).map((row) => row.detail);
+    expect(plan.join(' | ')).toContain('idx_email_tags_tag');
+    // The outer step reads the grouped rows, never a table.
+    expect(plan.filter((step) => step.startsWith('SCAN') && !step.includes('subquery'))).toEqual([]);
+    expect(learned[0]).not.toMatch(/\bemails\b/);
+  });
+
+  // Readiness is what the UI explains to the user ("Newsletters: 3 emails, too
+  // few to lock in"). A category must NOT be ready on fewer than five different
+  // emails even at a perfect rate (five actions on one email are one email), nor
+  // for an action the agent never does by itself.
   it('reports per-category readiness with the minimum-sample guard', () => {
     seedCategory(db, { slug: 'ready', name: 'Ready' });
     seedCategory(db, { slug: 'tiny', name: '' });
     seedCategory(db, { slug: 'quiet', name: 'Quiet' });
     seedCategory(db, { slug: 'off', enabled: 0 });
 
-    seedEmail(db, { id: 'rc1', tags: '|INBOX|ready|' });
+    seedCategory(db, { slug: 'junk', name: 'Junk' });
     for (let index = 0; index < 5; index += 1) {
-      seedAction(db, { id: `rr${index}`, emailId: 'rc1', actionType: 'archive', timestamp: FIXED_NOW_SEC + index });
+      seedEmail(db, { id: `rc${index}`, tags: '|INBOX|ready|' });
+      seedAction(db, { id: `rr${index}`, emailId: `rc${index}`, actionType: 'archive', timestamp: FIXED_NOW_SEC + index });
+      seedEmail(db, { id: `rj${index}`, tags: '|Spam|junk|' });
+      seedAction(db, { id: `rjs${index}`, emailId: `rj${index}`, actionType: 'spam', timestamp: FIXED_NOW_SEC + index });
     }
-    seedEmail(db, { id: 'rc2', tags: '|INBOX|tiny|' });
-    for (let index = 0; index < 3; index += 1) {
-      seedAction(db, { id: `rt${index}`, emailId: 'rc2', actionType: 'delete', timestamp: FIXED_NOW_SEC + index });
+    seedEmail(db, { id: 'rt', tags: '|INBOX|tiny|' });
+    for (let index = 0; index < 5; index += 1) {
+      seedAction(db, { id: `rt${index}`, emailId: 'rt', actionType: 'archive', timestamp: FIXED_NOW_SEC + index });
     }
 
     expect(repo.getCategoryReadiness()).toEqual([
+      { slug: 'junk', name: 'Junk', totalActions: 5, dominantAction: 'spam', rate: 1, ready: false },
       { slug: 'quiet', name: 'Quiet', totalActions: 0, dominantAction: null, rate: 0, ready: false },
       { slug: 'ready', name: 'Ready', totalActions: 5, dominantAction: 'archive', rate: 1, ready: true },
       // Empty names fall back to the slug so the UI never renders a blank row.
-      { slug: 'tiny', name: 'tiny', totalActions: 3, dominantAction: 'delete', rate: 1, ready: false },
+      { slug: 'tiny', name: 'tiny', totalActions: 1, dominantAction: 'archive', rate: 1, ready: false },
     ]);
 
     // A stricter threshold than the observed rate keeps the category unready.
@@ -1715,6 +1968,62 @@ describe('AgentRepository — historical backfill', () => {
     expect(
       (db.prepare('SELECT COUNT(*) AS c FROM user_action_log').get() as { c: number }).c,
     ).toBe(7);
+  });
+
+  // Breaks: after three answers the agent sent by itself, their recipient is a VIP: treated as somebody the
+  // user writes to, with mail that is protected and answered ahead of others, and the AI's words are taken
+  // for the user's way of writing.
+  it('does not learn the answers the agent sent by itself as the user\'s own', async () => {
+    const autoSent = (n: number, timestamp: number, over: { threadId?: string } = {}) => repo.logAction({
+      id: `auto-${n}`, emailId: `in-${n}`, threadId: over.threadId ?? `t-in-${n}`, actionType: 'reply', actionValue: 'auto-sent', source: 'agent_auto', senderAddress: 'shop@corp.example', timestamp,
+    });
+    const at = (n: number) => FIXED_NOW_SEC - n * 86_400;
+    const answer = (id: string, n: number, date: number, over: Partial<EmailSeed> = {}) => seedEmail(db, {
+      id, threadId: `t-in-${n}`, tags: '|Sent|', from: 'me@mine.example', to: 'shop@corp.example', inReplyTo: `<in-${n}>`, date, cleanBody: `Hello shop,\n\nanswer ${id}\n\nCheers`, ...over,
+    });
+    for (const n of [1, 2, 3]) {
+      seedEmail(db, { id: `in-${n}`, tags: '|INBOX|', from: 'shop@corp.example', date: at(n) - 3600 });
+      answer(`out-${n}`, n, at(n) - 20);
+      await autoSent(n, at(n));
+    }
+    // Learned as the user's by the version before this one.
+    db.prepare(`INSERT INTO user_action_log (id, email_id, thread_id, action_type, source, sender_address, timestamp) VALUES ('hist-rp-out-1', 'out-1', 't-in-1', 'reply', 'history', 'shop@corp.example', ?)`).run(at(1));
+    // The conversations were joined since, or the server kept no In-Reply-To: one of the two still tells.
+    seedEmail(db, { id: 'in-4', tags: '|INBOX|', from: 'shop@corp.example', date: at(4) - 3600 });
+    answer('out-4', 4, at(4), { threadId: 't-joined' });
+    await autoSent(4, at(4) + 30);
+    seedEmail(db, { id: 'in-5', tags: '|INBOX|', from: 'shop@corp.example', date: at(5) - 3600 });
+    answer('out-5', 5, at(5), { inReplyTo: null });
+    await autoSent(5, at(5) + 30);
+
+    const written: WrittenMailByPerson = new Map();
+    for (const _step of repo.historySteps('me@mine.example', written)) { /* to its end */ }
+    const learned = () => db.prepare("SELECT id FROM user_action_log WHERE id LIKE 'hist-rp-%' ORDER BY id").pluck().all();
+    expect(learned()).toEqual([]);
+    expect(repo.getSenderTiers().vip).toEqual([]);
+    expect(written.size).toBe(0);
+
+    // The user's own answers count, one to the same mail an hour later too.
+    for (const n of [1, 2, 3]) answer(`own-${n}`, n, at(n) + 3600);
+    for (const _step of repo.historySteps('me@mine.example', written)) { /* to its end */ }
+    expect(learned()).toEqual(['hist-rp-own-1', 'hist-rp-own-2', 'hist-rp-own-3']);
+    expect(repo.getSenderTiers().vip).toEqual(['shop@corp.example']);
+    expect(written.get('shop@corp.example')!.map((mail) => mail.id).sort()).toEqual(['own-1', 'own-2', 'own-3']);
+  });
+
+  // Breaks: every draft, the AI's too, is listed under Activity as a mail the user read, from their own address.
+  it('learns nothing from a draft, and forgets what it once learned from one', () => {
+    ensureFolder(db, 'f-drafts', 'Entwürfe', '\\Drafts');
+    seedEmail(db, { id: 'dr-1', folderId: 'f-drafts', folderPath: 'Entwürfe', specialUse: '\\Drafts', tags: '|Entwürfe|read|starred|', from: 'me@mine.example', to: 'a@corp.example' });
+    seedEmail(db, { id: 'dr-2', tags: '|draft|Trash|read|', from: 'me@mine.example', to: 'a@corp.example' });
+    seedEmail(db, { id: 'dr-sent', tags: '|draft|Sent|read|', from: 'me@mine.example', to: 'a@corp.example', inReplyTo: '<x>' });
+    const row = db.prepare(`INSERT INTO user_action_log (id, email_id, action_type, source, sender_address, timestamp) VALUES (?, 'dr-1', 'read', ?, 'me@mine.example', 1)`);
+    row.run('hist-r-dr-1', 'history');
+    row.run('own', 'user');
+
+    repo.backfillFromHistory();
+    // One that was sent since is a message, whatever its marks still say.
+    expect(db.prepare('SELECT id FROM user_action_log ORDER BY id').pluck().all()).toEqual(['hist-r-dr-sent', 'hist-rp-dr-sent', 'own']);
   });
 
   // Re-running after MORE folders have synced must backfill the newly visible
@@ -2145,5 +2454,110 @@ describe('AgentRepository — refreshNeedsResponse (SQL wall-clock window)', () 
 
   it('changes nothing when there are no contacts or actions', () => {
     expect(repo.refreshNeedsResponse()).toBe(0);
+  });
+});
+
+// What breaks if this block fails: a reply the AI sent by itself goes out a second time
+// because the app ended in between, or one that never left is not offered any more.
+describe('a reply Auto-send hands to the mail server', () => {
+  let db: Database.Database;
+  let repo: AgentRepository;
+
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ['Date'], now: FIXED_NOW_SEC * 1000 });
+    ({ db, repo } = newRepo());
+    seedEmail(db, { id: 'ask', threadId: 't-ask', from: 'Rahul@Partner.example' });
+    db.prepare(`INSERT INTO agent_decisions (id, email_id, thread_id, sender_address, proposed_action, confidence, reasoning, status, proposed_at, draft_body)
+                VALUES ('dec', 'ask', 't-ask', 'rahul@partner.example', 'reply', 0.9, '', 'pending', ?, 'Yes.')`).run(FIXED_NOW_SEC);
+  });
+
+  afterEach(() => {
+    db.close();
+    vi.useRealTimers();
+  });
+
+  const decision = () => db.prepare('SELECT status, actual_action AS action, user_feedback AS feedback, draft_message_id AS key, resolved_at AS resolved FROM agent_decisions WHERE id = ?').get('dec');
+  const noted = () => db.prepare('SELECT email_id AS email, thread_id AS thread, action_type AS type, action_value AS value, source, sender_address AS sender, timestamp FROM user_action_log').all();
+  const waiting = { status: 'pending', action: null, feedback: null, key: null, resolved: null };
+
+  // Breaks: after a crash the reply is still "waiting": the next start drafts or sends it again, and Activity says nothing.
+  it('does not wait any more from before it leaves, and Activity says it may have been sent', async () => {
+    expect(repo.markReplyHandedOver('dec', '<Auto-1@Mine.example>')).toBe(true);
+    expect(await repo.getPendingDecisions()).toEqual([]);
+    expect(decision()).toEqual({ status: 'auto', action: 'reply', feedback: REPLY_HANDED_OVER_FEEDBACK, key: 'auto-1@mine.example', resolved: FIXED_NOW_SEC });
+    expect(noted()).toEqual([{ email: 'ask', thread: 't-ask', type: 'reply', value: 'auto-maybe-sent', source: 'agent_auto', sender: 'rahul@partner.example', timestamp: FIXED_NOW_SEC }]);
+  });
+
+  // Breaks: a proposal the user dismissed, or that went out already, is sent all the same.
+  it('is refused when the proposal does not wait any more, and nothing is written', async () => {
+    expect(repo.markReplyHandedOver('dec', '<a@b>')).toBe(true);
+    expect(repo.markReplyHandedOver('dec', '<c@d>')).toBe(false);
+    expect(repo.markReplyHandedOver('unknown', '<c@d>')).toBe(false);
+    expect(noted()).toHaveLength(1);
+    expect(decision()).toMatchObject({ key: 'a@b' });
+  });
+
+  // Breaks: the mark is half written: the reply is sent, and neither the proposal nor Activity shows it.
+  it('is marked whole or not at all', () => {
+    db.exec('ALTER TABLE user_action_log RENAME TO moved_away');
+    expect(() => repo.markReplyHandedOver('dec', '<a@b>')).toThrow();
+    expect(decision()).toEqual(waiting);
+  });
+
+  // Breaks: a reply the server refused is lost: neither sent nor offered as a draft.
+  it('waits again, as before, when it was not sent', () => {
+    repo.markReplyHandedOver('dec', '<a@b>');
+    repo.settleHandedOverReply('dec', false);
+    expect(decision()).toEqual(waiting);
+    expect(noted()).toEqual([]);
+  });
+
+  // Breaks: a sent reply stays "may have been sent" beside "sent", or is offered again.
+  it('keeps the proposal settled when it was sent, and leaves the entry to the caller', () => {
+    repo.markReplyHandedOver('dec', '<a@b>');
+    repo.settleHandedOverReply('dec', true);
+    expect(decision()).toMatchObject({ status: 'auto', key: 'a@b' });
+    expect(noted()).toEqual([]);
+  });
+
+  // Breaks: settling a reply late takes back what the user did with the proposal meanwhile.
+  it('takes back only its own mark', async () => {
+    repo.markReplyHandedOver('dec', '<a@b>');
+    await repo.updateDecisionStatus('dec', 'rejected', null, 'dismissed by hand');
+    repo.settleHandedOverReply('dec', false);
+    expect(decision()).toMatchObject({ status: 'rejected', feedback: 'dismissed by hand' });
+  });
+
+  // Breaks: two programs answer each other for ever, or a conversation the user has taken up again never gets an automatic answer.
+  it('is the last answer of the conversation until the user writes in it', async () => {
+    const at = (n: number) => FIXED_NOW_SEC + n;
+    const log = (id: string, timestamp: number, over: Partial<ActionSeed> & { value?: string } = {}) => {
+      seedAction(db, { id, emailId: 'ask', threadId: 't-ask', actionType: 'reply', timestamp, ...over });
+      if (over.value) db.prepare('UPDATE user_action_log SET action_value = ? WHERE id = ?').run(over.value, id);
+    };
+    expect(repo.lastAutomaticAnswerAt('t-ask')).toBeNull();
+    log('drafted', at(1), { source: 'agent_auto' }); // drafted only
+    log('elsewhere', at(2), { source: 'agent_auto', value: 'auto-sent', emailId: 'other', threadId: 't-other' });
+    expect(repo.lastAutomaticAnswerAt('t-ask')).toBeNull();
+    log('sent', at(10), { source: 'agent_auto', value: 'auto-sent' });
+    expect(repo.lastAutomaticAnswerAt('t-ask')).toBe(at(10));
+    log('read', at(20), { actionType: 'read' }); // reading is not writing
+    expect(repo.lastAutomaticAnswerAt('t-ask')).toBe(at(10));
+    log('own', at(30), { actionType: 'reply_all' });
+    expect(repo.lastAutomaticAnswerAt('t-ask')).toBeNull();
+    log('unsure', at(40), { source: 'agent_auto', value: 'auto-maybe-sent' });
+    expect(repo.lastAutomaticAnswerAt('t-ask')).toBe(at(40));
+    // Joined with another conversation since: the entry still names the old one.
+    db.prepare("INSERT INTO threads (id, subject, first_message_id, last_message_id, last_message_date) VALUES ('t-new', 's', 'a', 'a', 1)").run();
+    db.prepare("UPDATE emails SET thread_id = 't-new' WHERE id = 'ask'").run();
+    expect(repo.lastAutomaticAnswerAt('t-new')).toBe(at(40));
+  });
+
+  // Breaks: a reply that may have been sent is learned as the user's own way of writing.
+  it('does not count one that may have been sent as the user writing', () => {
+    seedEmail(db, { id: 'out', threadId: 't-ask', tags: '|Sent|', from: 'me@mine.example', to: 'rahul@partner.example', inReplyTo: '<ask>', date: FIXED_NOW_SEC + 5 });
+    repo.markReplyHandedOver('dec', '<out@mine.example>');
+    repo.backfillFromHistory();
+    expect((noted() as Array<{ source: string; type: string }>).filter((row) => row.source === 'history' && row.type === 'reply')).toEqual([]);
   });
 });

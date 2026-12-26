@@ -46,8 +46,13 @@ export class CircuitBreakers {
     this.keys.delete(key);
   }
 
-  /** A failure. True when this one opened the breaker. */
+  /**
+   * A failure. True when this one opened the breaker. One that comes while it is
+   * open is a lookup that was already on its way: it tells nothing new, and
+   * neither opens the breaker again nor keeps it open longer.
+   */
   failed(key: string): boolean {
+    if (!this.isClosed(key)) return false;
     const entry = this.keys.get(key) ?? { failures: 0, openUntil: 0 };
     entry.failures += 1;
     const opened = entry.failures >= this.failureThreshold;

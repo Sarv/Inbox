@@ -78,9 +78,10 @@ export {
   mineLinkedIn,
   mineContactSignals,
   classifyDomainPhones,
+  withoutInsideNumbers,
   classifyDomainUrls,
   domainOf as phoneDomainOf,
-  PUBLIC_DOMAINS,
+  isPublicMailDomain,
   type SenderPhones,
   type ClassifiedPhones,
   type MinedLinkedIn,
@@ -89,6 +90,21 @@ export {
   type ClassifiedUrls,
   type DomainOrgUrls,
 } from './contact-enrichment/phone-classifier';
+
+// Whose details a signature holds. Pure; the storage layer and the contact scan
+// hold what they write to the same rules as the extractor.
+export { normalizePhoneToE164 } from './contact-enrichment/phone-normalizer';
+export { extractSignals } from './contact-enrichment/signal-extractor';
+export { extractDeterministicProfile, type DeterministicProfile } from './contact-enrichment/deterministic-profile';
+export {
+  claimsOwnCompany,
+  companyDomainsOf,
+  holdsSender,
+  holdsWords,
+  isSomeoneElsesSignature,
+  withoutForeignFacts,
+  type SignatureContext,
+} from './contact-enrichment/attribution';
 
 // Weighted phone scoring. Pure (no imapflow/nodemailer), so it is safe in the
 // root barrel alongside the classifier and reachable from the node-side scan.

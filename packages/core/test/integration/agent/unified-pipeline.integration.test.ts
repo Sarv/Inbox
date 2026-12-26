@@ -1,8 +1,11 @@
 import { describe, it, expect, vi } from 'vitest';
 
-import type { CategoryDef } from '../../../src/agent/categorization-utils';
+import type { CategoryDef, SenderSignals } from '../../../src/agent/categorization-utils';
 import { UnifiedPipeline, type UnifiedPipelineDeps } from '../../../src/agent/unified-pipeline';
+import { captureLogs } from '../../../src/test-support/log-capture';
 import type { EmailRecord } from '../../../src/types/models';
+import { getLogLevel, setLogLevel, setLogSink } from '../../../src/utils/logger';
+import { SarvApiError } from '../../../src/utils/sarv-api-error';
 
 // INTEGRATION test for the "a mail is received → the AI pipeline runs" flow.
 //
@@ -49,7 +52,7 @@ function makePipeline(over: Partial<UnifiedPipelineDeps> = {}, config: Record<st
     getSenderRepetitionStats: () => ({ sameSubject: {}, totalEmails: 0 }),
     getEnabledCategoryDefinitions: () => CATEGORY_DEFS,
     saveEmailCategoriesBatch: (batch) => { saved.categories.push(...batch); return batch.length; },
-    executeAction: async (id, action, value) => { saved.actions.push({ id, action, value }); },
+    executeAction: async (id, action, value) => { saved.actions.push({ id, action, value }); return true; },
     getContactType: () => 'unknown',
     getImportanceScore: () => 0,
     getCategoryCorrelations: () => ({}),
@@ -79,7 +82,7 @@ describe('UnifiedPipeline — received-email → AI flow (integration)', () => {
     { serverCategories: ['important'] },
     { serverCategories: ['important'], manualCategories: [] },
   ])('keeps existing classification %j without an AI verdict', async (metadata) => {
-    const { pipeline, callAI, saved } = makePipeline({ getCategoryCorrelations: () => ({ promotions: { action: 'archive', rate: 0.99 } }) }, { autoTriage: true });
+    const { pipeline, callAI, saved } = makePipeline({ getCategoryCorrelations: () => ({ promotions: [{ action: 'archive', rate: 0.99, samples: 40 }] }) }, { autoTriage: true });
     const result = await pipeline.processEmail(mkEmail(metadata));
     expect(callAI).not.toHaveBeenCalled();
     expect(saved.categories).toEqual([]);
@@ -163,6 +166,20 @@ describe('UnifiedPipeline — received-email → AI flow (integration)', () => {
     expect(result!.categorizationFailed).toBeFalsy();
   });
 
+  // Breaks: an unsure reply counts as half sure, so "Suggestion confidence" below 50% holds
+  // nothing back, and above it hides nothing. A provider that gives no number, or one
+  // outside 0 to 1, is still read sensibly.
+  it.each([[0.2, 0.2], [0, 0], [0.5, 0.5], [undefined, 0.5], [7, 1], [-1, 0]])('passes on how sure the AI was of a reply (%s)', async (given, taken) => {
+    const at = async (suggestThreshold: number) => {
+      const { pipeline, callAI, saved } = makePipeline({}, { suggestThreshold });
+      callAI.mockResolvedValue(aiResponse([{ emailId: 'e1', categories: ['needs_response'], is_spam: false, ...(given === undefined ? {} : { confidence: given }) }]));
+      await pipeline.processEmail(mkEmail());
+      return saved.decisions.map(decision => decision.confidence);
+    };
+    expect(await at(taken)).toEqual([taken]);
+    expect(await at(taken + 0.01)).toEqual([]);
+  });
+
   it('flags spam and predicts the spam action (no reply proposed)', async () => {
     const { pipeline, saved, callAI } = makePipeline();
     callAI.mockResolvedValue(aiResponse([{
@@ -176,25 +193,14 @@ describe('UnifiedPipeline — received-email → AI flow (integration)', () => {
     expect(saved.decisions).toHaveLength(0); // spam isn't a reply proposal
   });
 
-  // Regression: with auto-triage on, the model's own "spam" on a message the
-  // user cleared ("Not spam", or a trusted sender — stored as `ham`) must not
-  // be acted on. Without the guard a trusted bank alert the filter let through
-  // would be moved to Spam by the AI instead.
-  it('does not auto-file a message the user cleared, even when the AI calls it spam', async () => {
-    const spamCall = aiResponse([{ emailId: 'e1', categories: [], is_spam: true, confidence: 0.99, reasoning: 'Looks like a scam' }]);
-
-    const cleared = makePipeline({}, { enabled: true, autoTriage: true });
-    cleared.callAI.mockResolvedValue(spamCall);
-    const kept = await cleared.pipeline.processEmail(mkEmail({ spamUserVerdict: 'ham' }));
-    expect(kept!.executed).toBe(false);
-    expect(cleared.saved.actions).toEqual([]);
-
-    // The control: the same call on a message nobody cleared IS acted on.
-    const plain = makePipeline({}, { enabled: true, autoTriage: true });
-    plain.callAI.mockResolvedValue(spamCall);
-    const filed = await plain.pipeline.processEmail(mkEmail());
-    expect(filed!.executed).toBe(true);
-    expect(plain.saved.actions).toEqual([{ id: 'e1', action: 'spam', value: undefined }]);
+  // Breaks: the model's opinion alone files mail as Spam, on this device only, where
+  // the user does not look. It used to with Auto-triage on. The opinion is a hint.
+  it.each([null, 'ham'] as const)('never files mail as spam by itself, user verdict %s', async (spamUserVerdict) => {
+    const { pipeline, callAI, saved } = makePipeline({}, { enabled: true, autoTriage: true, autoRead: true });
+    callAI.mockResolvedValue(aiResponse([{ emailId: 'e1', categories: [], is_spam: true, confidence: 0.99, reasoning: 'Looks like a scam' }]));
+    expect(await pipeline.processEmail(mkEmail({ spamUserVerdict }))).toMatchObject({ isSpam: true, executed: false, proposed: false });
+    expect(saved.actions).toEqual([]);
+    expect(saved.decisions).toEqual([]);
   });
 
   it('keeps a TRANSIENT AI failure pending (does not save categories, marks categorizationFailed)', async () => {
@@ -209,6 +215,23 @@ describe('UnifiedPipeline — received-email → AI flow (integration)', () => {
     expect(result!.categories).toEqual([]);
     expect(saved.categories).toHaveLength(0);
     expect(saved.notes).toHaveLength(0);
+  });
+
+  // Breaks: an AI server's own reply (it can quote the prompt, which is the
+  // user's mail) is written to app.log, the file attached to bug reports; or
+  // the line no longer says which HTTP status the request failed with.
+  it('logs a refused AI request by its class and status, never the server\'s reply', async () => {
+    const logs = captureLogs({ setLogSink, setLogLevel, getLogLevel });
+    try {
+      const { pipeline, callAI } = makePipeline();
+      callAI.mockImplementation(async () => { throw new SarvApiError('AI API 502: <html>SENTINEL prompt "Can you review"</html>', { status: 502, code: 'upstream_error', provider: 'custom' }); });
+      await pipeline.processEmail(mkEmail());
+      await pipeline.processBatch([mkEmail({ id: 'e2' })]);
+      expect(logs.containing('SENTINEL')).toEqual([]);
+      const lines = logs.containing('ategorize failed');
+      expect(lines).toHaveLength(2);
+      for (const line of lines) expect(line).toContain("{ name: 'AIProviderApiError', code: 'upstream_error', status: 502 }");
+    } finally { logs.stop(); }
   });
 
   it('marks a PARSE failure distinctly (LLM answered but this email was unparseable)', async () => {
@@ -309,21 +332,6 @@ describe('UnifiedPipeline — received-email → AI flow (integration)', () => {
 
 
 describe('known provider/filter Spam bypasses core intelligence', () => {
-  // Real storage adds the current verdict's local spam tag before prediction.
-  // That self-write must allow only its original Spam move, not lose auto-triage.
-  it.each([false, true])('files its own successfully saved Spam verdict, batch=%s', async (batch) => {
-    let row = mkEmail();
-    const { pipeline, callAI, saved } = makePipeline({
-      getEmail: async () => row,
-      saveEmailCategoriesBatch: (rows) => { row = mkEmail({ tags: '|INBOX|spam|' }); return rows.length; },
-    }, { autoTriage: true });
-    callAI.mockResolvedValue(aiResponse([{ emailId: 'e1', categories: [], is_spam: true, confidence: 0.99 }]));
-    const result = batch ? (await pipeline.processBatch([mkEmail()]))[0] : await pipeline.processEmail(mkEmail());
-    expect(result).toMatchObject({ isSpam: true, predictedAction: 'spam', executed: true });
-    expect(result?.classificationSource).toBeUndefined();
-    expect(saved.actions).toEqual([{ id: 'e1', action: 'spam', value: undefined }]);
-  });
-
   // Even a current saved model verdict cannot bypass a new provider membership
   // or explicit Spam choice. Linked localized Junk is included in that authority.
   it.each(['provider', 'linked', 'user'] as const)('protects %s Spam arriving after the current verdict save', async (source) => {
@@ -444,6 +452,123 @@ describe('known provider/filter Spam bypasses core intelligence', () => {
   });
 });
 
+// What the user usually does with a category is read from their action history on
+// the main thread, for every sorted email. In 1.5.4 every category was read each
+// time and the app froze for up to a second per email.
+describe('UnifiedPipeline — learned habits', () => {
+  const habits = () => vi.fn((_slugs: readonly string[]) => ({
+    invoice: [{ action: 'archive', rate: 0.9, samples: 12 }],
+    important: [{ action: 'delete', rate: 0.95, samples: 12 }],
+  }));
+  const from = (receivedCount: number) => () => ({ 'alice@partner.com': { receivedCount } as SenderSignals });
+  const learned = (over: Partial<UnifiedPipelineDeps>, config: Record<string, unknown>, slug = 'invoice') => {
+    const made = makePipeline({ getSenderContextBatch: from(6), ...over }, { enabled: true, ...config });
+    made.callAI.mockResolvedValue(aiResponse([{ emailId: 'e1', categories: [slug], confidence: 0.9 }]));
+    return made;
+  };
+
+  // Breaks: a category this email does not have is read (or acted on) too, or the
+  // habit of the category it does have no longer reaches the auto-action.
+  it('reads the habits of the verdict\'s own categories once, and still acts on them', async () => {
+    const getCategoryCorrelations = habits();
+    const { pipeline, saved } = learned({ getCategoryCorrelations }, { autoTriage: true });
+    const result = await pipeline.processEmail(mkEmail());
+    expect(getCategoryCorrelations.mock.calls).toEqual([[['invoice']]]);
+    expect(saved.actions).toEqual([{ id: 'e1', action: 'archive', value: undefined }]);
+    expect(result).toMatchObject({ categories: ['invoice'], predictedAction: 'archive', executed: true });
+  });
+
+  // Breaks: mail the AI put in no category, or could not sort, pays for a read
+  // whose answer cannot be used.
+  it.each([
+    ['no category', [{ emailId: 'e1', categories: [], confidence: 0.9 }]],
+    ['no verdict', []],
+  ])('reads no habits for mail with %s', async (_what, rows) => {
+    const getCategoryCorrelations = habits();
+    const { pipeline, callAI, saved } = makePipeline({ getCategoryCorrelations }, { enabled: true, autoTriage: true });
+    callAI.mockResolvedValue(aiResponse(rows));
+    expect(await pipeline.processEmail(mkEmail())).toMatchObject({ predictedAction: null, executed: false });
+    expect(getCategoryCorrelations).not.toHaveBeenCalled();
+    expect(saved.actions).toEqual([]);
+  });
+
+  // Breaks: an install that never said anything about it has its mail marked as read.
+  it('marks nothing as read unless the user switched that on', async () => {
+    const readHabit = { getCategoryCorrelations: () => ({ invoice: [{ action: 'read', rate: 1, samples: 40 }] }) };
+    for (const [config, times] of [[{}, 0], [{ autoRead: true }, 1]] as const) {
+      const { pipeline, saved } = learned(readHabit, config);
+      await pipeline.processEmail(mkEmail());
+      expect(saved.actions).toHaveLength(times);
+    }
+  });
+
+  // Breaks: two or three archived mails are enough for the app to start hiding the
+  // user's mail by itself.
+  it.each([[4, 0], [5, 1]])('acts on a habit seen in %i different emails: %i time(s)', async (samples, times) => {
+    const { pipeline, saved } = learned({ getCategoryCorrelations: () => ({ invoice: [{ action: 'archive', rate: 1, samples }] }) }, { autoTriage: true });
+    await pipeline.processEmail(mkEmail());
+    expect(saved.actions).toHaveLength(times);
+  });
+
+  // Breaks: the agent deletes mail or files it as spam by itself because the user did so before.
+  it.each(['delete', 'spam', 'move', 'star', 'forward'])('never does "%s" by itself, however clear the habit', async (action) => {
+    const { pipeline, saved } = learned({ getCategoryCorrelations: () => ({ invoice: [{ action, rate: 1, samples: 50 }] }) }, { autoTriage: true, autoRead: true });
+    expect(await pipeline.processEmail(mkEmail())).toMatchObject({ predictedAction: null, executed: false });
+    expect(saved.actions).toEqual([]);
+  });
+
+  // Breaks: important mail is marked read or archived because other mail in the category was.
+  it.each(['important', 'reminders'])('never acts by habit on mail that is also "%s"', async (slug) => {
+    const { pipeline, callAI, saved } = learned({ getCategoryCorrelations: habits(), getEnabledCategoryDefinitions: () => [...CATEGORY_DEFS, { slug: 'reminders', name: 'Reminders', prompt: 'dates' }] }, { autoTriage: true, autoRead: true });
+    callAI.mockResolvedValue(aiResponse([{ emailId: 'e1', categories: ['invoice', slug], confidence: 0.9 }]));
+    await pipeline.processEmail(mkEmail());
+    expect(saved.actions).toEqual([]);
+  });
+
+  // Breaks: a user who allowed only mark-as-read gets nothing, because the same mail is
+  // also always archived; or gets the archiving they did not allow.
+  it('does the learned action the user switched on, not the first one', async () => {
+    const both = () => ({ invoice: [{ action: 'archive', rate: 1, samples: 9 }, { action: 'read', rate: 0.95, samples: 8 }] });
+    const { pipeline, saved } = learned({ getCategoryCorrelations: both }, { autoRead: true, autoTriage: false });
+    await pipeline.processEmail(mkEmail());
+    expect(saved.actions).toEqual([{ id: 'e1', action: 'read', value: undefined }]);
+  });
+
+  // Breaks: "archived for you" is shown for mail that is still in the Inbox (gone,
+  // protected, or never queued), and it uses up the hourly limit.
+  it('records nothing when the action did not happen', async () => {
+    const executeAction = vi.fn(async () => false);
+    const { pipeline, saved } = learned({ getCategoryCorrelations: habits(), executeAction }, { autoTriage: true, maxAutoActionsPerHour: 1 });
+    for (const id of ['e1', 'e1']) expect(await pipeline.processEmail(mkEmail({ id }))).toMatchObject({ executed: false, proposed: false });
+    expect(executeAction).toHaveBeenCalledTimes(2); // the limit of one was not spent on nothing
+    expect(saved.decisions).toEqual([]);
+  });
+
+  // Breaks: "Ask before acting on new senders" is a switch that does nothing. A sender
+  // nobody knows anything about is new.
+  it.each([
+    ['the first mail of a sender', { getSenderContextBatch: from(1) }, true, 0],
+    ['an unknown sender', { getSenderContextBatch: () => ({}) }, true, 0],
+    ['a known sender', { getSenderContextBatch: from(6) }, true, 1],
+    ['a new sender, with the switch off', { getSenderContextBatch: from(1) }, false, 1],
+  ])('asks before acting on new senders: %s', async (_what, over, requireApprovalForNew, times) => {
+    const { pipeline, saved } = learned({ getCategoryCorrelations: habits(), ...over }, { autoTriage: true, requireApprovalForNew });
+    await pipeline.processEmail(mkEmail());
+    expect(saved.actions).toHaveLength(times);
+  });
+
+  // Breaks: mail from a sender on the user's "never" list is archived anyway.
+  it('leaves mail from a listed sender alone, and an empty line in the list matches nobody', async () => {
+    const run = async (neverAutoDeleteFrom: string[]) => {
+      const { pipeline, saved } = learned({ getCategoryCorrelations: habits() }, { autoTriage: true, neverAutoDeleteFrom });
+      await pipeline.processEmail(mkEmail());
+      return saved.actions.length;
+    };
+    expect(await run(['Partner.com'])).toBe(0);
+    expect(await run([' '])).toBe(1);
+  });
+});
+
 // The prompt tells the AI whether the user is a direct (To) or Cc recipient —
 // "CC: just looped in" changes what it files as needs-response. To and Cc are a
 // stranger's headers; the addresses were pulled out with
@@ -474,5 +599,73 @@ describe('UnifiedPipeline — recipient role in the prompt', () => {
   it('handles a To and Cc of 150 K "+" with no "@" at once', async () => {
     const header = '+'.repeat(150_000);
     expect(await promptFor({ toAddress: header, ccAddress: header })).toContain('TO (direct recipient)');
+  });
+});
+
+describe('UnifiedPipeline — one pipeline, several accounts', () => {
+  const asks = (id: string) => aiResponse([{ emailId: id, categories: ['needs_response'], is_spam: false, confidence: 0.9, should_auto_draft: true }]);
+
+  // Breaks: the model is told every email belongs to the account that was open at launch.
+  it('reads who the user is for each email, by name, address and aliases', async () => {
+    let user = { userEmail: 'asha@first.test', userName: 'Asha', userAliases: [] as string[] };
+    const { pipeline, callAI } = makePipeline({
+      get userEmail() { return user.userEmail; }, get userName() { return user.userName; }, get userAliases() { return user.userAliases; },
+    } as Partial<UnifiedPipelineDeps>);
+    // Object spread reads a getter once, so the deps are defined on the pipeline's own object.
+    Object.defineProperties((pipeline as unknown as { deps: object }).deps, {
+      userEmail: { get: () => user.userEmail }, userName: { get: () => user.userName }, userAliases: { get: () => user.userAliases },
+    });
+    callAI.mockResolvedValue(asks('e1'));
+    await pipeline.processEmail(mkEmail());
+    user = { userEmail: 'ben@second.test', userName: 'Bennett Roy', userAliases: ['Sales@second.test'] };
+    await pipeline.processEmail(mkEmail({ toAddress: 'x@else.test', ccAddress: 'sales@second.test' }));
+    const [first, second] = callAI.mock.calls as unknown as Array<[string, string]>;
+    expect(first![1]).toContain('asha@first.test');
+    expect(second![1]).toContain('ben@second.test or sales@second.test');
+    expect(second![1]).toMatch(/CC/);
+    expect(second!.join(' ')).toContain('Bennett Roy');
+    expect(second!.join(' ')).not.toMatch(/asha/i);
+  });
+
+  // Breaks: a client at info@ whom the user writes with is dropped from Needs Response.
+  it.each([[{ repliedCount: 1, sentToCount: 0 }, true], [{ repliedCount: 0, sentToCount: 2 }, true], [{ repliedCount: 0, sentToCount: 0 }, false]])(
+    'keeps "Needs response" of an info@ mailbox with history %j: %s', async (history, kept) => {
+      const { pipeline, callAI } = makePipeline({ getSenderContextBatch: () => ({ 'info@studio.test': { ...history } as unknown as SenderSignals }) });
+      callAI.mockResolvedValue(asks('e1'));
+      const result = await pipeline.processEmail(mkEmail({ fromAddress: 'info@studio.test' }));
+      expect(result!.categories).toEqual(kept ? ['needs_response'] : []);
+    });
+});
+
+describe('UnifiedPipeline — spam: the filter files, the model only thinks', () => {
+  const spam = aiResponse([{ emailId: 'e1', categories: [], is_spam: true, confidence: 0.9, reasoning: 'odd' }]);
+
+  // Breaks: Inbox mail is tagged as spam because the model said so, or the security filter's
+  // verdict stops being filed.
+  it.each([[null, false], [9, true]])('with a filter score of %s it is tagged: %s', async (spamScore, tagged) => {
+    const { pipeline, callAI, saved } = makePipeline();
+    callAI.mockResolvedValue(spam);
+    const result = await pipeline.processEmail(mkEmail({ spamScore } as Partial<EmailRecord>));
+    expect(result!.isSpam).toBe(true);
+    expect(result!.spamByFilter === true).toBe(tagged);
+    expect(saved.categories.map((row) => row.isSpam)).toEqual([tagged]);
+  });
+});
+
+describe('UnifiedPipeline — a failed call', () => {
+  // Breaks: the caller cannot tell a dead provider from one bad email, or the provider's
+  // answer (it can quote the prompt, so the mail) is written to app.log.
+  it('hands the error to the caller and writes only what kind it was', async () => {
+    const logs = captureLogs({ setLogSink, setLogLevel, getLogLevel });
+    try {
+      const { pipeline, callAI } = makePipeline();
+      const failure = Object.assign(new Error('SENTINEL-prompt-echo'), { status: 400 });
+      callAI.mockRejectedValue(failure);
+      expect((await pipeline.processEmail(mkEmail()))!.categorizationError).toBe(failure);
+      await pipeline.processBatch([mkEmail()]);
+      expect(logs.containing('SENTINEL')).toEqual([]);
+      expect(logs.containing('Categorize failed for e1')).toHaveLength(1);
+      expect(logs.containing('Batch categorize failed')).toHaveLength(1);
+    } finally { logs.stop(); }
   });
 });

@@ -19,10 +19,14 @@ const h = vi.hoisted(() => ({
     getFolders: vi.fn(),
     getEmailsByIds: vi.fn(),
     updateEmail: vi.fn(),
+    getPendingOperations: vi.fn(async () => []),
     bulkUpdateTags: vi.fn(),
     recalculateFolderCounts: vi.fn(),
     searchEmails: vi.fn(),
     getEmailsByFolder: vi.fn(),
+    getFolderConversations: vi.fn(),
+    getStarredEmails: vi.fn(),
+    getStarredCount: vi.fn(),
     upsertSenderStats: vi.fn(),
     deleteEmails: vi.fn(),
     deleteEmail: vi.fn(),
@@ -44,7 +48,7 @@ const h = vi.hoisted(() => ({
     markAsRead: vi.fn(),
     markAsUnread: vi.fn(),
     markAsStarred: vi.fn(),
-    operationQueue: { moveToTrash: vi.fn(), archive: vi.fn(), delete: vi.fn() },
+    operationQueue: { hold: vi.fn(), cancelHeld: vi.fn(), archive: vi.fn() },
   },
   activeStorage: null as unknown,
   namedStorage: null as unknown,
@@ -65,13 +69,19 @@ vi.mock('../../../../electron/shared', () => ({
   getStorageFor: () => h.namedStorage,
   getSyncEngineFor: () => h.syncEngine,
   getCurrentAccountId: () => 'active-account',
+  sendToWindow: vi.fn(() => true),
 }));
 vi.mock('../../../../electron/services/body-prefetch-scheduler', () => ({ deferBodyPrefetch: vi.fn() }));
 vi.mock('../../../../electron/services/accounts-runtime', () => ({ ensureAccountRuntime: vi.fn() }));
 vi.mock('../../../../electron/ipc/agent-handlers', () => ({ logUserAction: h.logUserAction }));
 vi.mock('../../../../electron/services/accounts-registry', () => {
   const readRegistryAccounts = () => [{ id: 'active-account' }, { id: 'other-account' }];
-  return { readRegistryAccounts, isRegisteredAccountId: (id: string) => readRegistryAccounts().some((a) => a.id === id) };
+  return {
+    readRegistryAccounts, isRegisteredAccountId: (id: string) => readRegistryAccounts().some((a) => a.id === id),
+    readOwnAddresses: () => new Set(['me@company.test']),
+    resolveAccountEmail: () => 'me@work.example',
+    resolveAccountIdentity: () => ({ email: 'me@work.example', name: '', aliases: [], sendAs: [] }),
+  };
 });
 
 import { captureLogs } from '../../../../../../packages/core/src/test-support/log-capture';
@@ -86,11 +96,17 @@ import {
   PERMANENT_DELETE_UNCONFIRMED_MESSAGE,
   registerEmailHandlers,
   SEARCH_FOLDER_UNAVAILABLE_MESSAGE,
+  SERVER_SEARCH_OFFLINE_MESSAGE,
   restoreEmailsFromTrash,
 } from '../../../../electron/ipc/email-handlers';
 import { ACCOUNT_UNAVAILABLE_MESSAGE } from '../../../../electron/services/account-target';
 import { ensureAccountRuntime } from '../../../../electron/services/accounts-runtime';
+import { UNDO_WINDOW_MS } from '../../../../electron/services/held-mail-change';
 import { isRetryableBodyFetchAnswer, mayBeGoneFromServer } from '../../../../src/store/body-fetch-failures';
+import { queueAnswers } from '../../../helpers/queue-answers';
+
+/** What goes with an action the caller takes back itself when the server refuses it. */
+const TAKES_BACK = { file: expect.any(Function), takesBack: true };
 
 const fetchBodiesBatch = () => h.handlers.get('emails:fetchBodiesBatch')!;
 const fetchBody = () => h.handlers.get('emails:fetchBody')!;
@@ -113,21 +129,26 @@ beforeEach(() => {
   h.storage.recalculateFolderCounts.mockReset().mockResolvedValue(undefined);
   h.storage.searchEmails.mockReset().mockResolvedValue([]);
   h.storage.getEmailsByFolder.mockReset().mockResolvedValue([]);
+  h.storage.getFolderConversations.mockReset().mockResolvedValue({ emails: [], total: 0 });
+  h.storage.getStarredEmails.mockReset().mockResolvedValue([]);
+  h.storage.getStarredCount.mockReset().mockResolvedValue(0);
   h.storage.upsertSenderStats.mockReset().mockResolvedValue(undefined);
   h.storage.deleteEmails.mockReset().mockResolvedValue(undefined);
   h.storage.deleteEmail.mockReset().mockResolvedValue(undefined);
   h.syncEngine.isConnected.mockReset().mockReturnValue(true);
   h.syncEngine.fetchBody.mockReset();
   h.syncEngine.fetchUidByMessageId.mockReset().mockResolvedValue(null);
-  h.syncEngine.move.mockReset().mockResolvedValue('success');
-  h.syncEngine.bulkMoveToTrash.mockReset().mockResolvedValue('success');
-  h.syncEngine.bulkDelete.mockReset().mockResolvedValue('success');
-  h.syncEngine.bulkMoveToSpam.mockReset().mockResolvedValue('success');
-  h.syncEngine.bulkMove.mockReset().mockResolvedValue('success');
+  h.syncEngine.move.mockReset().mockImplementation(queueAnswers());
+  h.syncEngine.bulkMoveToTrash.mockReset().mockImplementation(queueAnswers());
+  h.syncEngine.bulkDelete.mockReset().mockImplementation(queueAnswers());
+  h.syncEngine.bulkMoveToSpam.mockReset().mockImplementation(queueAnswers());
+  h.syncEngine.bulkMove.mockReset().mockImplementation(queueAnswers());
   for (const method of ['bulkMarkAsRead', 'bulkMarkAsUnread', 'bulkStar', 'bulkUnstar', 'bulkArchive', 'markAsRead', 'markAsUnread', 'markAsStarred'] as const) {
     h.syncEngine[method].mockReset().mockResolvedValue(undefined);
   }
-  for (const method of ['moveToTrash', 'archive', 'delete'] as const) h.syncEngine.operationQueue[method].mockReset().mockResolvedValue('success');
+  h.syncEngine.operationQueue.archive.mockReset().mockImplementation(queueAnswers());
+  h.syncEngine.operationQueue.hold.mockReset().mockResolvedValue([1]);
+  h.syncEngine.operationQueue.cancelHeld.mockReset().mockResolvedValue([1]);
   h.engineAvailable = true;
   h.mainWindow.webContents.send.mockReset();
   warnSpy = spyConsoleWarn();
@@ -138,16 +159,27 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-describe('emails:list — which folders open as Starred', () => {
-  const list = (folderId: string) => h.handlers.get('emails:list')!({}, folderId, 50, 0);
+describe('emails:list — one page of a folder, by conversation', () => {
+  const list = (folderId: string, limit = 50, offset = 0) => h.handlers.get('emails:list')!({}, folderId, limit, offset);
   const OWN = [{ id: 'own-mail' }];
   const FLAGGED = [{ id: 'flagged-mail' }];
 
   beforeEach(() => {
     // The background star pass in this branch is not what is being tested.
     h.syncEngine.isConnected.mockReturnValue(false);
-    h.storage.getEmailsByFolder.mockResolvedValue(OWN);
-    h.storage.searchEmails.mockResolvedValue(FLAGGED);
+    h.storage.getFolderConversations.mockResolvedValue({ emails: OWN, total: 37 });
+    h.storage.getStarredEmails.mockResolvedValue(FLAGGED);
+    h.storage.getStarredCount.mockResolvedValue(12);
+  });
+
+  // Breaks: SET-D15. The pages and the number above a folder count messages, and
+  // the rows are conversations: "1-25 of 5", and Older off with mail behind it.
+  it('answers a page of conversations and how many there are', async () => {
+    h.storage.getFolder.mockResolvedValue({ id: 'f1', path: 'Projects', specialUse: null });
+
+    expect(await list('f1', 25, 50)).toEqual({ success: true, data: OWN, total: 37 });
+    expect(h.storage.getFolderConversations).toHaveBeenCalledWith('Projects', { limit: 25, offset: 50 });
+    expect(h.storage.getEmailsByFolder).not.toHaveBeenCalled();
   });
 
   // Breaks: a folder whose name merely contains "star" opens as the Starred list,
@@ -157,13 +189,14 @@ describe('emails:list — which folders open as Starred', () => {
     async (path) => {
       h.storage.getFolder.mockResolvedValue({ id: 'f1', path, specialUse: null });
 
-      expect(await list('f1')).toEqual({ success: true, data: OWN });
-      expect(h.storage.getEmailsByFolder).toHaveBeenCalledWith('f1', { limit: 50, offset: 0 });
-      expect(h.storage.searchEmails).not.toHaveBeenCalled();
+      expect(await list('f1')).toEqual({ success: true, data: OWN, total: 37 });
+      expect(h.storage.getFolderConversations).toHaveBeenCalledWith(path, { limit: 50, offset: 0 });
+      expect(h.storage.getStarredEmails).not.toHaveBeenCalled();
     }
   );
 
-  // Breaks: the provider's own Starred mailbox stops listing the starred mail.
+  // Breaks: the provider's own Starred mailbox stops listing the starred mail, or
+  // counts other mail than the Starred view does.
   it.each([
     { path: '[Gmail]/Starred', specialUse: null },
     { path: 'Starred', specialUse: null },
@@ -172,27 +205,30 @@ describe('emails:list — which folders open as Starred', () => {
   ])('lists the starred mail for a Starred mailbox ($path)', async (folder) => {
     h.storage.getFolder.mockResolvedValue({ id: 'f2', ...folder });
 
-    expect(await list('f2')).toEqual({ success: true, data: FLAGGED });
-    expect(h.storage.searchEmails).toHaveBeenCalledWith(expect.objectContaining({ isFlagged: true, limit: 50, offset: 0 }));
-    expect(h.storage.getEmailsByFolder).not.toHaveBeenCalled();
+    expect(await list('f2')).toEqual({ success: true, data: FLAGGED, total: 12 });
+    expect(h.storage.getStarredEmails).toHaveBeenCalledWith({ limit: 50, offset: 0 });
+    expect(h.storage.getFolderConversations).not.toHaveBeenCalled();
   });
 
   // Breaks: a folder id the store no longer knows is treated as a Starred view.
-  it('lists an unknown folder as itself', async () => {
+  it('lists nothing for a folder that is gone', async () => {
     h.storage.getFolder.mockResolvedValue(null);
 
-    expect(await list('gone')).toEqual({ success: true, data: OWN });
-    expect(h.storage.searchEmails).not.toHaveBeenCalled();
+    expect(await list('gone')).toEqual({ success: true, data: [], total: 0 });
+    expect(h.storage.getStarredEmails).not.toHaveBeenCalled();
   });
 
   // Breaks: with several accounts, a folder is judged by another account's record,
   // or its mail is read from another account's store.
   it('decides from, and reads, the active account\'s own store', async () => {
-    const other = { ...h.storage, getFolder: vi.fn().mockResolvedValue({ id: 'f3', path: 'Startups', specialUse: null }), getEmailsByFolder: vi.fn().mockResolvedValue([{ id: 'other-account-mail' }]), searchEmails: vi.fn() };
+    const other = {
+      ...h.storage, getFolder: vi.fn().mockResolvedValue({ id: 'f3', path: 'Startups', specialUse: null }),
+      getFolderConversations: vi.fn().mockResolvedValue({ emails: [{ id: 'other-account-mail' }], total: 1 }), getStarredEmails: vi.fn(),
+    };
     h.activeStorage = other;
 
-    expect(await list('f3')).toEqual({ success: true, data: [{ id: 'other-account-mail' }] });
-    expect(other.searchEmails).not.toHaveBeenCalled();
+    expect(await list('f3')).toEqual({ success: true, data: [{ id: 'other-account-mail' }], total: 1 });
+    expect(other.getStarredEmails).not.toHaveBeenCalled();
     expect(h.storage.getFolder).not.toHaveBeenCalled();
   });
 });
@@ -215,8 +251,8 @@ describe('restoreEmailsFromTrash', () => {
     const result = await restoreEmailsFromTrash(h.storage as never, h.syncEngine as never, ['e1']);
 
     expect(result).toEqual({ restoredIds: ['e1'], failedIds: [] });
-    expect(h.syncEngine.fetchUidByMessageId).toHaveBeenCalledWith('[Gmail]/Trash', 'e1@example.com');
-    expect(h.syncEngine.move).toHaveBeenCalledWith('[Gmail]/Trash', 55, 'INBOX', 'e1');
+    expect(h.syncEngine.fetchUidByMessageId).toHaveBeenCalledWith('[Gmail]/Trash', '<e1@example.com>');
+    expect(h.syncEngine.move).toHaveBeenCalledWith('[Gmail]/Trash', 55, 'INBOX', 'e1', TAKES_BACK);
     expect(h.storage.updateEmail).toHaveBeenCalledWith('e1', {
       folderId: 'inbox', tags: '|[Gmail]/All Mail|promotions|INBOX|', uid: null,
     });
@@ -235,10 +271,10 @@ describe('restoreEmailsFromTrash', () => {
       Object.assign(row, patch);
     });
     h.syncEngine.fetchUidByMessageId.mockResolvedValue(55);
-    h.syncEngine.move.mockImplementation(async (_src: string, _sourceUid: number, _dest: string, emailId: string) => {
+    h.syncEngine.move.mockImplementation(queueAnswers((_src: string, _sourceUid: number, _dest: string, emailId: string) => {
       if (row.folderId === 'inbox' && row.id === emailId) row.uid = 900;
       return 'success';
-    });
+    }));
 
     expect(await restoreEmailsFromTrash(h.storage as never, h.syncEngine as never, ['e1']))
       .toEqual({ restoredIds: ['e1'], failedIds: [] });
@@ -270,7 +306,7 @@ describe('restoreEmailsFromTrash', () => {
     expect(await restoreEmailsFromTrash(h.storage as never, h.syncEngine as never, ['trash-mail', 'live-mail']))
       .toEqual({ restoredIds: ['trash-mail'], failedIds: ['live-mail'] });
     expect(h.syncEngine.move).toHaveBeenCalledTimes(1);
-    expect(h.syncEngine.move).toHaveBeenCalledWith('[Gmail]/Trash', 9, 'INBOX', 'trash-mail');
+    expect(h.syncEngine.move).toHaveBeenCalledWith('[Gmail]/Trash', 9, 'INBOX', 'trash-mail', TAKES_BACK);
     expect(h.storage.updateEmail).toHaveBeenCalledTimes(1);
   });
 
@@ -279,7 +315,7 @@ describe('restoreEmailsFromTrash', () => {
     const row = { id: 'e1', folderId: 'trash', uid: 9, tags: '|[Gmail]/Trash|' };
     h.storage.getEmail.mockImplementation(async () => ({ ...row }));
     h.storage.updateEmail.mockImplementation(async (_id: string, patch: any) => { Object.assign(row, patch); });
-    h.syncEngine.move.mockRejectedValue(new Error('NO permission'));
+    h.syncEngine.move.mockImplementation(queueAnswers(() => { throw new Error('NO permission'); }));
 
     expect(await restoreEmailsFromTrash(h.storage as never, h.syncEngine as never, ['e1']))
       .toEqual({ restoredIds: [], failedIds: ['e1'] });
@@ -293,11 +329,11 @@ describe('restoreEmailsFromTrash', () => {
     h.storage.getEmail.mockImplementation(async () => ({ ...row }));
     h.storage.updateEmail.mockImplementation(async (_id: string, patch: any) => { Object.assign(row, patch); });
     h.syncEngine.isConnected.mockReturnValue(false);
-    h.syncEngine.move.mockResolvedValue('queued');
+    h.syncEngine.move.mockImplementation(queueAnswers('queued'));
 
     expect(await restoreEmailsFromTrash(h.storage as never, h.syncEngine as never, ['e1']))
       .toEqual({ restoredIds: ['e1'], failedIds: [] });
-    expect(h.syncEngine.move).toHaveBeenCalledWith('[Gmail]/Trash', 9, 'INBOX', 'e1');
+    expect(h.syncEngine.move).toHaveBeenCalledWith('[Gmail]/Trash', 9, 'INBOX', 'e1', TAKES_BACK);
     expect(row).toEqual({ id: 'e1', folderId: 'inbox', uid: null, tags: '|INBOX|' });
   });
 
@@ -335,11 +371,51 @@ describe('emails:fetchBodiesBatch', () => {
     expect(h.mainWindow.webContents.send).toHaveBeenCalledWith('body:fetched', expect.objectContaining({ id: 'a' }));
   });
 
+  // Breaks: the window keeps the sync's guess ("no file"), and the paperclip of a mail with a
+  // file in it is missing until the list is read again.
+  it.each([
+    ['emails:fetchBodiesBatch', ['a']],
+    ['emails:downloadBodies', 10],
+  ])('%s tells the window which files the body had', async (channel, argument) => {
+    const files = { hasAttachments: true, attachmentCount: 1, attachmentNames: '["Report.pdf"]', attachmentSizes: '[9]' };
+    h.storage.getEmail.mockResolvedValue({ id: 'a', rawBody: null, folderId: 'f', uid: 1, hasAttachments: false, attachmentCount: 0, attachmentNames: null, attachmentSizes: null });
+    Object.assign(h.storage, { getEmailIdsWithoutBody: () => ['a'] });
+    Object.assign(h.mainWindow, { isDestroyed: () => false });
+    h.syncEngine.fetchBody.mockResolvedValue({ rawBody: 'r', cleanBody: 'c', contentType: 'html', source: 's', files });
+    await h.handlers.get(channel)!(null, argument);
+    expect(h.mainWindow.webContents.send).toHaveBeenCalledWith('body:fetched', { id: 'a', folderId: 'f', uid: 1, rawBody: 'r', cleanBody: 'c', contentType: 'html', bodyEmpty: false, ...files });
+  });
+
+  // Breaks: a mail that is only a scan, downloaded with the list or by the
+  // background download, opens as a blank page until the app is started again.
+  it.each([
+    ['emails:fetchBodiesBatch', [['a']]],
+    ['emails:downloadBodies', [10]],
+  ])('%s tells the window that a message has no text', async (channel, args) => {
+    Object.assign(h.storage, { getEmailIdsWithoutBody: () => ['a'] });
+    Object.assign(h.mainWindow, { isDestroyed: () => false });
+    h.storage.getEmail.mockResolvedValue({ id: 'a', rawBody: null, folderId: 'f', uid: 1 });
+    h.syncEngine.fetchBody.mockResolvedValue({ rawBody: '\n', cleanBody: '', contentType: 'html', bodyEmpty: true });
+
+    expect(await h.handlers.get(channel)!(null, ...args)).toMatchObject({ success: true });
+    expect(h.mainWindow.webContents.send).toHaveBeenCalledWith('body:fetched', expect.objectContaining({ id: 'a', rawBody: '\n', bodyEmpty: true }));
+  });
+
   it('reuses an already-downloaded body without hitting the server', async () => {
     h.storage.getEmail.mockResolvedValue({ id: 'a', rawBody: 'already-here' });
     const res = await fetchBodiesBatch()(null, ['a']);
     expect(res.data).toEqual(['a']);
     expect(h.syncEngine.fetchBody).not.toHaveBeenCalled();
+  });
+
+  // Breaks (LT-039): the background download was faster than the list, whose rows then stay
+  // without a preview line: the answer names ids only, and the text is never sent.
+  it('sends the window a text that is stored already', async () => {
+    h.storage.getEmail.mockResolvedValue({ id: 'a', rawBody: '<p>here</p>', cleanBody: 'here', contentType: 'html', subject: 'not needed', hasAttachments: true, attachmentNames: '["a.pdf"]' });
+    await fetchBodiesBatch()(null, ['a']);
+    expect(h.mainWindow.webContents.send.mock.calls).toEqual([
+      ['body:fetched', { id: 'a', rawBody: '<p>here</p>', cleanBody: 'here', contentType: 'html', bodyEmpty: false, hasAttachments: true, attachmentNames: '["a.pdf"]' }],
+    ]);
   });
 
   it('on a mid-batch connection drop: no bodies returned, ONE aggregated warn naming the cause', async () => {
@@ -386,9 +462,14 @@ describe('emails:bulkAction — deletion acknowledgements', () => {
     { id: 'promotions', path: 'Sarv Inbox/Promotions' },
     { id: 'trash', path: '[Gmail]/Trash', specialUse: '\\Trash' },
   ];
+  /** Answers the stored rows, as the writes of the action leave them: a refused one is taken back from what stands there. */
   const seed = (rows: any[]) => {
+    const stored = new Map(rows.map((row) => [row.id, { ...row }]));
     h.storage.getFolders.mockResolvedValue(folders);
     h.storage.getEmailsByIds.mockResolvedValue(rows);
+    h.storage.getEmail.mockImplementation(async (id: string) => stored.get(id));
+    h.storage.updateEmail.mockImplementation(async (id: string, patch: any) => { Object.assign(stored.get(id)!, patch); });
+    return stored;
   };
 
   it('acknowledges all 25 across immediate and queued source groups', async () => {
@@ -398,7 +479,7 @@ describe('emails:bulkAction — deletion acknowledgements', () => {
       ...Array.from({ length: 12 }, (_, i) => ({ id: `c${i}`, folderId: 'promotions', uid: i + 1, tags: '|Sarv Inbox/Promotions|' })),
     ];
     seed(rows);
-    h.syncEngine.bulkMoveToTrash.mockImplementation(async (path: string) => path === '[Gmail]/All Mail' ? 'success' : 'queued');
+    h.syncEngine.bulkMoveToTrash.mockImplementation(queueAnswers((path: string) => path === '[Gmail]/All Mail' ? 'success' : 'queued'));
 
     const result = await bulkAction()(null, rows.map((e) => e.id), 'delete');
 
@@ -424,17 +505,17 @@ describe('emails:bulkAction — deletion acknowledgements', () => {
     expect(result.data.processedIds).toEqual(['ok']);
     expect(result.data.failedIds).toEqual(expect.arrayContaining(['missing', 'no-folder', 'no-uid']));
     expect(result.data.failedIds).toHaveLength(3);
-    expect(h.syncEngine.bulkMoveToTrash).toHaveBeenCalledWith('INBOX', [1], ['ok']);
+    expect(h.syncEngine.bulkMoveToTrash).toHaveBeenCalledWith('INBOX', [1], ['ok'], TAKES_BACK);
     expect(h.storage.updateEmail).toHaveBeenCalledTimes(1);
   });
 
   it('rolls back only the failed source group and continues the remaining group', async () => {
     const row = { id: 'failed', folderId: 'inbox', uid: 9, tags: '|INBOX|promotions|' };
     seed([row, { id: 'ok', folderId: 'all', uid: 10, tags: '|[Gmail]/All Mail|' }]);
-    h.syncEngine.bulkMoveToTrash.mockImplementation(async (path: string) => {
-      if (path === 'INBOX') throw new Error('queue write failed');
+    h.syncEngine.bulkMoveToTrash.mockImplementation(queueAnswers((path: string) => {
+      if (path === 'INBOX') throw new Error('NO refused');
       return 'success';
-    });
+    }));
 
     const result = await bulkAction()(null, ['failed', 'ok'], 'delete');
 
@@ -444,14 +525,26 @@ describe('emails:bulkAction — deletion acknowledgements', () => {
     });
   });
 
+  // Breaks: a delete that could not be written down moves the mail here alone,
+  // and the next sync brings it back; or the server is blamed for a full disk.
+  it('changes nothing when the move could not be stored', async () => {
+    seed([{ id: 'e1', folderId: 'inbox', uid: 9, tags: '|INBOX|' }]);
+    h.syncEngine.bulkMoveToTrash.mockRejectedValue(new Error('queue write failed'));
+
+    const result = await bulkAction()(null, ['e1'], 'delete');
+
+    expect(result).toEqual({ success: false, data: { processedIds: [], queuedIds: [], failedIds: ['e1'] } });
+    expect(h.storage.updateEmail).not.toHaveBeenCalled();
+  });
+
   it('keeps the destination UID remapped by the queue', async () => {
     const row = { id: 'e1', folderId: 'inbox', uid: 9 as number | null, tags: '|INBOX|' };
     seed([row]);
     h.storage.updateEmail.mockImplementation(async (_id: string, patch: any) => { Object.assign(row, patch); });
-    h.syncEngine.bulkMoveToTrash.mockImplementation(async (_path: string, _uids: number[], emailIds: string[]) => {
+    h.syncEngine.bulkMoveToTrash.mockImplementation(queueAnswers((_path: string, _uids: number[], emailIds: string[]) => {
       if (row.folderId === 'trash' && row.id === emailIds[0]) row.uid = 500;
       return 'success';
-    });
+    }));
 
     expect((await bulkAction()(null, ['e1'], 'delete')).data.processedIds).toEqual(['e1']);
     expect(row).toEqual({ id: 'e1', folderId: 'trash', uid: 500, tags: '|[Gmail]/Trash|' });
@@ -508,7 +601,7 @@ describe('emails:bulkAction — deletion acknowledgements', () => {
   it('does not acknowledge a delete before its queue operation completes', async () => {
     seed([{ id: 'e1', folderId: 'inbox', uid: 9, tags: '|INBOX|' }]);
     let complete!: (result: string) => void;
-    h.syncEngine.bulkMoveToTrash.mockReturnValue(new Promise((resolve) => { complete = resolve; }));
+    h.syncEngine.bulkMoveToTrash.mockImplementation(queueAnswers(() => new Promise((resolve) => { complete = resolve; })));
     let acknowledged = false;
     const pending = bulkAction()(null, ['e1', 'e1'], 'delete').then((result: any) => {
       acknowledged = true;
@@ -526,12 +619,12 @@ describe('emails:bulkAction — deletion acknowledgements', () => {
     }));
     seed(rows);
     let complete!: (result: string) => void;
-    h.syncEngine.bulkMoveToTrash.mockReturnValue(new Promise((resolve) => { complete = resolve; }));
+    h.syncEngine.bulkMoveToTrash.mockImplementation(queueAnswers(() => new Promise((resolve) => { complete = resolve; })));
     let progressWrites: Array<[string, any]> = [];
-    let serverCallsAtProgress = -1;
+    let answeredAtProgress = false;
     const send = vi.fn(() => {
       progressWrites = h.storage.updateEmail.mock.calls.map(([id, patch]) => [id, { ...patch }]);
-      serverCallsAtProgress = h.syncEngine.bulkMoveToTrash.mock.calls.length;
+      answeredAtProgress = complete !== undefined;
     });
     let acknowledged = false;
     const pending = bulkAction()({ sender: { send } }, rows.map((row) => row.id), 'delete', undefined, false, 'bulk-25')
@@ -547,7 +640,7 @@ describe('emails:bulkAction — deletion acknowledgements', () => {
     expect(progressWrites).toEqual(rows.map((row) => [row.id, {
       folderId: 'trash', uid: null, tags: '|promotions|[Gmail]/Trash|',
     }]));
-    expect(serverCallsAtProgress).toBe(0);
+    expect(answeredAtProgress).toBe(false); // the server had not even been told
     expect(acknowledged).toBe(false);
     complete('queued');
     expect((await pending).data).toEqual({
@@ -560,13 +653,9 @@ describe('emails:bulkAction — deletion acknowledgements', () => {
       { id: 'e1', folderId: 'inbox', uid: 9, tags: '|INBOX|promotions|' },
       { id: 'e2', folderId: 'inbox', uid: 10, tags: '|INBOX|promotions|' },
     ];
-    seed(originals);
-    const localRows = new Map(originals.map((row) => [row.id, { ...row }]));
-    h.storage.updateEmail.mockImplementation(async (id: string, patch: any) => {
-      Object.assign(localRows.get(id)!, patch);
-    });
+    const localRows = seed(originals);
     let complete!: (result: string) => void;
-    h.syncEngine.bulkMoveToTrash.mockReturnValue(new Promise((resolve) => { complete = resolve; }));
+    h.syncEngine.bulkMoveToTrash.mockImplementation(queueAnswers(() => new Promise((resolve) => { complete = resolve; })));
     const send = vi.fn();
     const pending = bulkAction()({ sender: { send } }, ['e1', 'e2'], 'delete', undefined, false, 'bulk-failed');
 
@@ -585,7 +674,7 @@ describe('emails:bulkAction — deletion acknowledgements', () => {
 
     expect(send).toHaveBeenCalledOnce();
     expect(result.data).toEqual({ processedIds: ['e1'], queuedIds: [], failedIds: [] });
-    expect(h.syncEngine.bulkMoveToTrash).toHaveBeenCalledWith('INBOX', [9], ['e1']);
+    expect(h.syncEngine.bulkMoveToTrash).toHaveBeenCalledWith('INBOX', [9], ['e1'], TAKES_BACK);
     expect(h.storage.updateEmail).toHaveBeenCalledTimes(1);
     expect(h.storage.updateEmail).toHaveBeenCalledWith('e1', {
       folderId: 'trash', uid: null, tags: '|promotions|[Gmail]/Trash|',
@@ -628,11 +717,15 @@ describe('emails:bulkAction — flag ops must reach the operation queue', () => 
   const bulkAction = () => h.handlers.get('emails:bulkAction')!;
 
   const seed = (tags: string) => {
-    h.storage.getFolders.mockResolvedValue([{ id: 'f1', path: 'INBOX' }]);
-    h.storage.getEmailsByIds.mockResolvedValue([
+    let rows = [
       { id: 'e1', uid: 11, folderId: 'f1', tags, fromAddress: 'a@x.com' },
       { id: 'e2', uid: 12, folderId: 'f1', tags, fromAddress: 'b@x.com' },
-    ]);
+    ];
+    h.storage.getFolders.mockResolvedValue([{ id: 'f1', path: 'INBOX' }]);
+    h.storage.getEmailsByIds.mockImplementation(async (ids: string[]) => rows.filter((row) => ids.includes(row.id)));
+    h.storage.bulkUpdateTags.mockImplementation(async (updates: Array<{ id: string; tags: string }>) => {
+      rows = rows.map((row) => ({ ...row, tags: updates.find((update) => update.id === row.id)?.tags ?? row.tags }));
+    });
   };
 
   const cases = [
@@ -653,7 +746,7 @@ describe('emails:bulkAction — flag ops must reach the operation queue', () => 
 
       expect(res.success).toBe(true);
       expect(h.storage.bulkUpdateTags).toHaveBeenCalledTimes(1);      // local change applied
-      expect(h.syncEngine[engineMethod]).toHaveBeenCalledWith('INBOX', [11, 12]);
+      expect(h.syncEngine[engineMethod]).toHaveBeenCalledWith('INBOX', [11, 12], ['e1', 'e2'], TAKES_BACK);
     });
 
     // Breaks: the online path regresses while fixing the offline one.
@@ -663,21 +756,31 @@ describe('emails:bulkAction — flag ops must reach the operation queue', () => 
 
       await bulkAction()(null, ['e1', 'e2'], action);
 
-      expect(h.syncEngine[engineMethod]).toHaveBeenCalledWith('INBOX', [11, 12]);
+      expect(h.syncEngine[engineMethod]).toHaveBeenCalledWith('INBOX', [11, 12], ['e1', 'e2'], TAKES_BACK);
     });
   }
 
-  // Breaks: a rejected queue push (a dead-lettered op, a closed DB) becomes an
-  // unhandled rejection and the whole bulk action reports failure, even though
-  // the local rows were already updated and the op is persisted for replay.
-  it('a failing IMAP enqueue does not fail the action', async () => {
+  // CHANGED (mail-list-3): a queue that could not store the flag used to be
+  // answered as success. The server never hears of it and the next sync flips
+  // the rows back days later. Breaks: that silence returns, the rows keep a
+  // state the server does not have, the sender keeps a "read" that was taken
+  // back, or the user's choice is learned from.
+  it.each([
+    ['could not be stored', () => h.syncEngine.bulkMarkAsRead.mockRejectedValue(new Error('queue write failed'))],
+    ['was refused by the server', () => h.syncEngine.bulkMarkAsRead.mockResolvedValue('failed' as never)],
+  ])('a flag change that %s is put back and answered as failed', async (_what, refuse) => {
     seed('|INBOX|');
     h.syncEngine.isConnected.mockReturnValue(false);
-    h.syncEngine.bulkMarkAsRead.mockRejectedValue(new Error('queue write failed'));
+    refuse();
 
     const res = await bulkAction()(null, ['e1', 'e2'], 'markRead');
 
-    expect(res.success).toBe(true);
+    expect(res).toMatchObject({ success: false, data: { processedIds: [], failedIds: ['e1', 'e2'] } });
+    expect(h.storage.bulkUpdateTags).toHaveBeenLastCalledWith([
+      { id: 'e1', tags: '|INBOX|', fromAddress: 'a@x.com', wasRead: true, nowRead: false },
+      { id: 'e2', tags: '|INBOX|', fromAddress: 'b@x.com', wasRead: true, nowRead: false },
+    ]);
+    expect(h.logUserAction).not.toHaveBeenCalled();
   });
 
   // Breaks: with no engine at all (account still initialising) the handler
@@ -712,7 +815,7 @@ describe('manual mail actions teach from the captured mailbox and successful cha
 
   it('logs each accepted bulk trash row once and skips missing, UID-less and failed groups', async () => {
     seed([row('ok'), row('queued', { folderId: 'other', tags: '|Other|' }), row('failed', { folderId: 'archive' }), row('no-uid', { uid: null })]);
-    h.syncEngine.bulkMoveToTrash.mockImplementation(async (folder: string) => folder === 'Archive' ? 'failed' : folder === 'Other' ? 'queued' : 'success');
+    h.syncEngine.bulkMoveToTrash.mockImplementation(queueAnswers((folder: string) => folder === 'Archive' ? 'failed' : folder === 'Other' ? 'queued' : 'success'));
     await bulk()(null, ['ok', 'ok', 'queued', 'failed', 'no-uid', 'missing'], 'delete');
     expect(h.logUserAction.mock.calls.map(call => call.slice(0, 2))).toEqual([['ok', 'delete'], ['queued', 'delete']]);
     for (const call of h.logUserAction.mock.calls) {
@@ -727,7 +830,7 @@ describe('manual mail actions teach from the captured mailbox and successful cha
   it('does not record a bulk delete before the server or durable queue accepts it', async () => {
     seed([row('e1')]);
     let accept!: (outcome: string) => void;
-    h.syncEngine.bulkMoveToTrash.mockReturnValue(new Promise(resolve => { accept = resolve; }));
+    h.syncEngine.bulkMoveToTrash.mockImplementation(queueAnswers(() => new Promise(resolve => { accept = resolve; })));
     const pending = bulk()(null, ['e1'], 'delete');
     await vi.waitFor(() => expect(h.syncEngine.bulkMoveToTrash).toHaveBeenCalled());
     expect(h.logUserAction).not.toHaveBeenCalled();
@@ -756,7 +859,7 @@ describe('manual mail actions teach from the captured mailbox and successful cha
     seed([row('changed'), row('already-archived', { folderId: 'archive', tags: '|Archive|' })]);
     h.namedStorage = h.storage;
     let accept!: (outcome: string) => void;
-    h.syncEngine.bulkArchive.mockReturnValue(new Promise(resolve => { accept = resolve; }));
+    h.syncEngine.bulkArchive.mockImplementation(queueAnswers(() => new Promise(resolve => { accept = resolve; })));
     const pending = bulk()(null, ['changed', 'already-archived'], 'archive', 'other-account');
     await vi.waitFor(() => expect(h.syncEngine.bulkArchive).toHaveBeenCalled());
     h.activeStorage = { wrongMailbox: true };
@@ -784,7 +887,7 @@ describe('manual mail actions teach from the captured mailbox and successful cha
     seed([row('changed', { uid: 12, tags: changed }), row('unchanged', { uid: 13, tags: unchanged })]);
     await bulk()(null, ['changed', 'changed', 'unchanged'], action);
     expect(h.logUserAction).toHaveBeenCalledExactlyOnceWith('changed', type, expect.objectContaining({ source: 'user' }), h.storage);
-    expect(h.syncEngine[queue]).toHaveBeenCalledExactlyOnceWith('INBOX', [12]);
+    expect(h.syncEngine[queue]).toHaveBeenCalledExactlyOnceWith('INBOX', [12], ['changed'], TAKES_BACK);
   });
 
   it.each(['local update', 'queue rejection', 'failed queue receipt'])('does not learn a read action after a failed %s', async cause => {
@@ -818,19 +921,26 @@ describe('manual mail actions teach from the captured mailbox and successful cha
     expect(h.logUserAction).not.toHaveBeenCalled();
   });
 
-  it('logs a direct Trash action once without a separate aggregate increment', async () => {
-    seed([row('e1')]);
+  it('logs a direct Trash action once, when its Undo time is over, without a separate aggregate increment', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const mail = row('e1');
+    seed([mail]);
+    h.storage.updateEmail.mockImplementation(async (_id: string, patch: object) => { Object.assign(mail, patch); });
     await h.handlers.get('emails:moveToTrash')!(null, 'e1');
+    // Not yet: an undone delete must not teach that the sender is unwanted.
+    expect(h.logUserAction).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(UNDO_WINDOW_MS + 1000);
+    vi.useRealTimers();
     expect(h.logUserAction).toHaveBeenCalledExactlyOnceWith('e1', 'delete', expect.objectContaining({ actionValue: JSON.stringify({ destination: 'Trash' }) }), h.storage);
     expect(h.storage.upsertSenderStats).not.toHaveBeenCalled();
   });
 
   it('refuses to teach or remove a directly deleted message when its queue request is rejected', async () => {
     seed([row('e1', { folderId: 'trash', tags: '|Trash|' })]);
-    h.syncEngine.operationQueue.delete.mockResolvedValue('failed');
+    h.syncEngine.operationQueue.hold.mockRejectedValue(new Error('disk full'));
     const result = await h.handlers.get('emails:delete')!(null, 'e1', undefined, true);
     expect(result.success).toBe(false);
-    expect(h.syncEngine.operationQueue.delete).toHaveBeenCalledWith('Trash', 11); // it got as far as the queue
+    expect(h.syncEngine.operationQueue.hold).toHaveBeenCalledOnce(); // it got as far as the queue
     expect(h.logUserAction).not.toHaveBeenCalled();
     expect(h.storage.deleteEmail).not.toHaveBeenCalled();
   });
@@ -855,7 +965,7 @@ describe('emails:delete — only from Trash, only when confirmed', () => {
   };
   const del = (...args: unknown[]) => h.handlers.get('emails:delete')!(null, ...args);
   const expectNothingDeleted = () => {
-    expect(h.syncEngine.operationQueue.delete).not.toHaveBeenCalled();
+    expect(h.syncEngine.operationQueue.hold).not.toHaveBeenCalled();
     expect(h.storage.deleteEmail).not.toHaveBeenCalled();
     expect(h.logUserAction).not.toHaveBeenCalled();
   };
@@ -881,11 +991,11 @@ describe('emails:delete — only from Trash, only when confirmed', () => {
   describe('a confirmed row filed outside Trash is moved to Trash instead', () => {
     const withTrash = () => h.storage.getFolders.mockResolvedValue(folders);
     const expectMovedNotExpunged = (tags: string) => {
-      expect(h.syncEngine.operationQueue.delete).not.toHaveBeenCalled();
       expect(h.storage.deleteEmail).not.toHaveBeenCalled();
       expect(h.storage.updateEmail).toHaveBeenCalledExactlyOnceWith('e1', { folderId: 'trash', tags });
-      expect(h.syncEngine.operationQueue.moveToTrash).toHaveBeenCalledExactlyOnceWith('INBOX', 5, 'e1');
-      expect(h.logUserAction).toHaveBeenCalledExactlyOnceWith('e1', 'delete', expect.objectContaining({ actionValue: JSON.stringify({ destination: 'Trash' }) }), h.storage);
+      expect(h.syncEngine.operationQueue.hold).toHaveBeenCalledExactlyOnceWith(
+        [expect.objectContaining({ type: 'moveToTrash', folderPath: 'INBOX', uid: 5, emailId: 'e1' })], UNDO_WINDOW_MS,
+      );
     };
 
     // Breaks: deleting an Inbox sibling from an open Trash conversation expunges
@@ -893,7 +1003,7 @@ describe('emails:delete — only from Trash, only when confirmed', () => {
     it('a Trash conversation\'s sibling still filed in Inbox', async () => {
       seed({ id: 'e1', uid: 5, folderId: 'inbox', tags: '|INBOX|' });
       withTrash();
-      expect(await del('e1', undefined, true)).toEqual({ success: true, movedToTrash: true });
+      expect(await del('e1', undefined, true)).toEqual({ success: true, movedToTrash: true, undoId: expect.any(String) });
       expectMovedNotExpunged('|Trash|');
     });
 
@@ -902,7 +1012,7 @@ describe('emails:delete — only from Trash, only when confirmed', () => {
     it('a Gmail row tagged Trash before its folder is re-pointed', async () => {
       seed({ id: 'e1', uid: 5, folderId: 'inbox', tags: '|INBOX|Trash|' });
       withTrash();
-      expect(await del('e1', undefined, true)).toEqual({ success: true, movedToTrash: true });
+      expect(await del('e1', undefined, true)).toEqual({ success: true, movedToTrash: true, undoId: expect.any(String) });
       expectMovedNotExpunged('|Trash|');
     });
 
@@ -935,10 +1045,16 @@ describe('emails:delete — only from Trash, only when confirmed', () => {
   });
 
   // Breaks: emptying one message from Trash stops working at all.
-  it('deletes a confirmed row in Trash through the operation queue, then locally', async () => {
+  it('deletes a confirmed row in Trash through the operation queue, and locally when the Undo time is over', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     seed({ id: 'e1', uid: 5, folderId: 'trash', tags: '|Trash|', threadId: 't1', fromAddress: 'a@example.test' });
-    expect(await del('e1', undefined, true)).toEqual({ success: true });
-    expect(h.syncEngine.operationQueue.delete).toHaveBeenCalledWith('Trash', 5);
+    expect(await del('e1', undefined, true)).toEqual({ success: true, undoId: expect.any(String) });
+    expect(h.syncEngine.operationQueue.hold).toHaveBeenCalledExactlyOnceWith(
+      [expect.objectContaining({ type: 'delete', folderPath: 'Trash', uid: 5 })], UNDO_WINDOW_MS,
+    );
+    expect(h.storage.deleteEmail).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(UNDO_WINDOW_MS + 1000);
+    vi.useRealTimers();
     expect(h.storage.deleteEmail).toHaveBeenCalledWith('e1');
     expect(h.logUserAction).toHaveBeenCalledOnce();
   });
@@ -948,7 +1064,7 @@ describe('emails:delete — only from Trash, only when confirmed', () => {
   it('removes a confirmed uid-less Trash row locally without a server request', async () => {
     seed({ id: 'e1', uid: null, folderId: 'trash', tags: '|Trash|' });
     expect(await del('e1', undefined, true)).toEqual({ success: true });
-    expect(h.syncEngine.operationQueue.delete).not.toHaveBeenCalled();
+    expect(h.syncEngine.operationQueue.hold).not.toHaveBeenCalled();
     expect(h.storage.deleteEmail).toHaveBeenCalledWith('e1');
   });
 
@@ -1266,12 +1382,13 @@ describe('Starred folder — server stars are the folder sync\'s job, not an IPC
   // Breaks if the handler stops listing local stars: the Starred folder opens empty.
   it('lists the locally starred mail', async () => {
     const starred = [{ id: 'e1', tags: '|INBOX|starred|' }];
-    h.storage.searchEmails.mockResolvedValue(starred);
+    h.storage.getStarredEmails.mockResolvedValue(starred);
+    h.storage.getStarredCount.mockResolvedValue(1);
 
     const result = await list()(null, 'f-starred', 50, 0);
 
-    expect(result).toEqual({ success: true, data: starred });
-    expect(h.storage.searchEmails).toHaveBeenCalledWith(expect.objectContaining({ isFlagged: true, limit: 50, offset: 0 }));
+    expect(result).toEqual({ success: true, data: starred, total: 1 });
+    expect(h.storage.getStarredEmails).toHaveBeenCalledWith({ limit: 50, offset: 0 });
   });
 
   // Breaks if a second, unguarded star sync comes back into the handler: it would
@@ -1329,6 +1446,16 @@ describe('row actions on a named account that cannot be resolved — an error, n
     vi.mocked(ensureAccountRuntime).mockReset().mockResolvedValue(null); // and it cannot be opened (held)
   });
 
+  // Breaks: the reader asks whether a mail of another account is stored as read, and is
+  // answered from the active account's mailbox.
+  it('emails:get reads the named account, and refuses one it cannot open', async () => {
+    h.storage.getEmail.mockResolvedValue({ id: 'e1', rawBody: 'x', tags: '|INBOX|' });
+    expect(await h.handlers.get('emails:get')!({}, 'e1', 'other-account')).toMatchObject({ success: false, code: 'ACCOUNT_UNAVAILABLE' });
+    vi.mocked(ensureAccountRuntime).mockResolvedValue({ storage: { getEmail: async () => ({ id: 'e1', rawBody: 'y', tags: '|INBOX|read|' }) }, syncEngine: null, smtpClient: null } as never);
+    expect(await h.handlers.get('emails:get')!({}, 'e1', 'other-account')).toMatchObject({ success: true, data: { tags: '|INBOX|read|' } });
+    expect(await h.handlers.get('emails:get')!({}, 'e1')).toMatchObject({ success: true, data: { tags: '|INBOX|' } });
+  });
+
   // Changed deliberately (1.5.3): the refusal is fixed words
   // (ACCOUNT_UNAVAILABLE_MESSAGE, an AccountUnavailableError). It used to be
   // "Account <id> is not available", and an id spells its owner's address —
@@ -1357,6 +1484,7 @@ describe('row actions on a named account that cannot be resolved — an error, n
 
   // Breaks: a mark-read for another account's row reads the active database.
   it.each([
+    ['emails:get', ['e1']],
     ['emails:markRead', ['e1', true]],
     ['emails:markStarred', ['e1', true]],
     ['emails:moveToTrash', ['e1']],
@@ -1368,6 +1496,18 @@ describe('row actions on a named account that cannot be resolved — an error, n
     expect(res).toMatchObject({ success: false, error: ACCOUNT_UNAVAILABLE_MESSAGE });
     expect(h.storage.getEmail).not.toHaveBeenCalled();
     expect(h.storage.updateEmail).not.toHaveBeenCalled();
+  });
+
+  // Breaks: a row of All Inboxes is read again from the active account, which has
+  // no such mail: a change made on the phone is not shown, or the row loses its account.
+  it('emails:get reads the named account, and the active one when none is named', async () => {
+    const getEmail = vi.fn(async (id: string) => ({ id, rawBody: 'x', subject: 'theirs' }));
+    h.namedStorage = { getEmail };
+    expect(await h.handlers.get('emails:get')!({}, 'e1', 'other-account')).toEqual({ success: true, data: { id: 'e1', rawBody: 'x', subject: 'theirs' } });
+    expect(h.storage.getEmail).not.toHaveBeenCalled();
+    h.storage.getEmail.mockResolvedValue({ id: 'e1', rawBody: 'x', subject: 'mine' });
+    expect(await h.handlers.get('emails:get')!({}, 'e1')).toMatchObject({ data: { subject: 'mine' } });
+    expect(getEmail).toHaveBeenCalledOnce();
   });
 
   // Breaks: an account that is not configured at all gets a runtime opened
@@ -1402,27 +1542,27 @@ describe('emails:bulkAction — moves send each row id with its server UID', () 
     h.storage.getEmail.mockImplementation(async (id: string) => rows.find((email) => email.id === id));
     // The spam / not-spam paths also record the verdict and the sender lists.
     Object.assign(h.storage, {
-      setSpamUserVerdict: vi.fn(async () => {}), addSpammer: vi.fn(async () => {}), removeSpammer: vi.fn(async () => {}),
+      setSpamUserVerdict: vi.fn(async () => {}), addSpammer: vi.fn(async () => {}), removeSpammer: vi.fn(async () => {}), untrustSender: vi.fn(async () => {}),
     });
   };
 
   it('archive: the ids line up with the UIDs, and a UID-less row is sent neither', async () => {
     seed([row('a', 21), row('local-only', null), row('b', 22)]);
     await bulk()(null, ['a', 'local-only', 'b'], 'archive');
-    expect(h.syncEngine.bulkArchive).toHaveBeenCalledExactlyOnceWith('INBOX', [21, 22], ['a', 'b']);
+    expect(h.syncEngine.bulkArchive).toHaveBeenCalledExactlyOnceWith('INBOX', [21, 22], ['a', 'b'], TAKES_BACK);
   });
 
   it('spam: the ids line up with the UIDs', async () => {
     seed([row('a', 21), row('b', 22)]);
     await bulk()(null, ['a', 'b'], 'spam');
-    expect(h.syncEngine.bulkMoveToSpam).toHaveBeenCalledExactlyOnceWith('INBOX', [21, 22], ['a', 'b']);
+    expect(h.syncEngine.bulkMoveToSpam).toHaveBeenCalledExactlyOnceWith('INBOX', [21, 22], ['a', 'b'], TAKES_BACK);
   });
 
   it('not spam: the move back to INBOX carries the ids too', async () => {
     seed([row('a', 31, 'spam', '|Spam|spam|'), row('local-only', null, 'spam', '|Spam|spam|'), row('b', 32, 'spam', '|Spam|spam|')]);
     await bulk()(null, ['a', 'local-only', 'b'], 'notspam');
     await vi.waitFor(() => expect(h.syncEngine.bulkMove).toHaveBeenCalled());
-    expect(h.syncEngine.bulkMove).toHaveBeenCalledExactlyOnceWith('Spam', [31, 32], 'INBOX', ['a', 'b']);
+    expect(h.syncEngine.bulkMove).toHaveBeenCalledExactlyOnceWith('Spam', [31, 32], 'INBOX', ['a', 'b'], TAKES_BACK);
   });
 });
 
@@ -1479,8 +1619,12 @@ describe('emails:searchServer — the folder it searches', () => {
   const search = (params: Record<string, unknown>) => h.handlers.get('emails:searchServer')!({}, { query: { textQuery: 'invoice' }, ...params });
   let serverSearch: ReturnType<typeof vi.fn>;
   beforeEach(() => {
-    serverSearch = vi.fn(async () => ({ matched: 1, alreadyLocal: 0, inserted: 1 }));
+    serverSearch = vi.fn(async () => ({ matched: 1, alreadyLocal: 0, inserted: 1, uids: [7] }));
     (h.syncEngine as unknown as { serverSearch: typeof serverSearch }).serverSearch = serverSearch;
+    Object.assign(h.storage, {
+      getFolderByPath: vi.fn(async (path: string) => ({ id: `id-of-${path}`, path })),
+      serverMatchedEmailIds: vi.fn((_folderId: string, uids: number[]) => uids.map((uid) => `e${uid}`)),
+    });
   });
 
   // Breaks: a stale or foreign folder id is searched as INBOX.
@@ -1493,7 +1637,8 @@ describe('emails:searchServer — the folder it searches', () => {
   // Breaks: the documented default (no folder named → INBOX) stops working.
   it('searches INBOX when no folder is named', async () => {
     const res = await search({});
-    expect(serverSearch).toHaveBeenCalledWith('INBOX', { text: 'invoice' }, { maxFetch: undefined });
+    // Changed deliberately: the matches themselves are asked for (`withUids`).
+    expect(serverSearch).toHaveBeenCalledWith('INBOX', { text: 'invoice' }, { maxFetch: undefined, withUids: true });
     expect(res).toMatchObject({ success: true, data: { folderPath: 'INBOX', inserted: 1 } });
   });
 
@@ -1501,15 +1646,55 @@ describe('emails:searchServer — the folder it searches', () => {
   it("searches a known folder at its own path", async () => {
     h.storage.getFolder.mockResolvedValue({ path: 'Receipts' });
     await search({ folderId: 'f-receipts' });
-    expect(serverSearch).toHaveBeenCalledWith('Receipts', { text: 'invoice' }, { maxFetch: undefined });
+    expect(serverSearch).toHaveBeenCalledWith('Receipts', { text: 'invoice' }, { maxFetch: undefined, withUids: true });
+  });
+
+  // Breaks: an email the server found by its text is downloaded without it, and
+  // the list cannot show it because nobody says which email it was.
+  it('names the matches the local search cannot find by itself, looked up in the folder searched', async () => {
+    h.storage.getFolder.mockResolvedValue({ path: 'Receipts' });
+    serverSearch.mockResolvedValue({ matched: 3, alreadyLocal: 1, inserted: 1, uids: [9, 8] });
+    const res = await search({ folderId: 'f-receipts', maxFetch: 2 });
+    expect(serverSearch).toHaveBeenCalledWith('Receipts', { text: 'invoice' }, { maxFetch: 2, withUids: true });
+    expect((h.storage as unknown as { serverMatchedEmailIds: unknown }).serverMatchedEmailIds).toHaveBeenCalledWith('id-of-Receipts', [9, 8], 'invoice');
+    // The third match is older than what was looked at.
+    expect(res).toEqual({ success: true, data: {
+      skipped: false, matched: 3, alreadyLocal: 1, inserted: 1, folderPath: 'Receipts', emailIds: ['e9', 'e8'], more: true,
+    } });
+    serverSearch.mockResolvedValue({ matched: 0, alreadyLocal: 0, inserted: 0, uids: [] });
+    expect(await search({})).toMatchObject({ data: { emailIds: [], more: false } });
   });
 
   // CASA 6.2.1. Breaks: the server's reply (it can quote the query) reaches the window.
   it('answers a failed search with the fixed sentence', async () => {
     serverSearch.mockRejectedValue(new Error('BAD [CLIENTBUG] SEARCH TEXT "sentinel words" too long'));
     const res = await search({});
-    expect(res).toEqual({ success: false, error: 'Could not search the mail server.' });
+    expect(res).toEqual({ success: false, error: 'Could not search the mail server. Try again.' });
     expect(JSON.stringify(res)).not.toContain('sentinel');
+  });
+
+  // Breaks: a server that is offline, or an account that is not connected yet,
+  // answers with words for developers, or with "nothing found".
+  it('says the server could not be searched when there is no connection', async () => {
+    serverSearch.mockResolvedValue(null);
+    expect(await search({})).toEqual({ success: false, error: SERVER_SEARCH_OFFLINE_MESSAGE });
+    (h.syncEngine as unknown as { serverSearch: unknown }).serverSearch = undefined;
+    expect(await search({})).toEqual({ success: false, error: SERVER_SEARCH_OFFLINE_MESSAGE });
+    h.engineAvailable = false;
+    expect(await search({})).toEqual({ success: false, error: SERVER_SEARCH_OFFLINE_MESSAGE });
+    h.engineAvailable = true;
+  });
+
+  // Breaks: "from me" asks the server for the letters "me", which match other people.
+  it("asks for the account's own address when the search says me", async () => {
+    await search({ query: { textQuery: 'invoice', from: 'me' } });
+    expect(serverSearch).toHaveBeenCalledWith('INBOX', { text: 'invoice', from: 'me@work.example' }, { maxFetch: undefined, withUids: true });
+  });
+
+  // Breaks: a search the server cannot do is sent as "everything" and downloads the folder.
+  it('does not ask the server for a search with nothing it can look for', async () => {
+    expect(await search({ query: {} })).toMatchObject({ success: true, data: { skipped: true, inserted: 0, emailIds: [], more: false } });
+    expect(serverSearch).not.toHaveBeenCalled();
   });
 });
 
@@ -1636,7 +1821,7 @@ describe('email handlers answer a fixed sentence, never the error text', () => {
   const SENTINEL = 'SQLITE_ERROR: no such table: sentinel_emails in /Users/sentinel/Library/sarvinbox-1.db';
   const broken = () => Promise.reject(Object.assign(new Error(SENTINEL), { code: 'SQLITE_ERROR' }));
   it.each([
-    ['emails:list', () => { h.storage.getEmailsByFolder.mockImplementation(broken); }, ['f1'], 'Could not load the emails in this folder.'],
+    ['emails:list', () => { h.storage.getFolderConversations.mockImplementation(broken); }, ['f1'], 'Could not load the emails in this folder.'],
     ['emails:get', () => { h.storage.getEmail.mockImplementation(broken); }, ['e1'], 'Could not load this email.'],
     ['emails:markRead', () => { h.storage.getEmail.mockImplementation(broken); }, ['e1', true], 'Could not change the read state of this email.'],
     ['emails:delete', () => { h.storage.getEmail.mockImplementation(broken); }, ['e1', undefined, true], 'Could not delete the email.'],
@@ -1650,7 +1835,9 @@ describe('email handlers answer a fixed sentence, never the error text', () => {
     } finally {
       logs.stop();
     }
-    expect(res).toEqual({ success: false, error: sentence });
+    // A bulk action also names the rows it did not do, so the window puts them back.
+    const data = channel === 'emails:bulkAction' ? { data: { processedIds: [], queuedIds: [], failedIds: ['e1'] } } : {};
+    expect(res).toEqual({ success: false, error: sentence, ...data });
     expect(JSON.stringify(res)).not.toContain('sentinel');
     expect(logs.containing(`[IPC] ${channel} failed`)).toHaveLength(1);
     expect(logs.containing("code: 'SQLITE_ERROR'").length).toBeGreaterThan(0);

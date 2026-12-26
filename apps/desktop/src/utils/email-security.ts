@@ -12,8 +12,11 @@
 //     every caller reads it out of;
 //   - the human COPY for each level ({@link LEVEL_COPY}) — a library cannot
 //     know the product's voice, its language or its reading age;
-//   - the three check details that reference Inbox's own behaviour (mail that
-//     predates the filter, the Sender identity page, the brand-lookup retry);
+//   - the check details that reference Inbox's own behaviour (mail that
+//     predates the filter, the Sender identity page, the brand-lookup retry,
+//     a message the user marked Not spam);
+//   - what counts as PROOF of the sender's domain: DMARC, and nothing less
+//     (see {@link assessEmailSecurity});
 //   - {@link firstFlaggedEmailId}, the thread-level policy "one banner, on the
 //     first message that warrants it", which belongs to this app's thread view.
 //
@@ -25,6 +28,7 @@ import {
   assessEmailSecurity as assessSecurity,
   EMPTY_RULES,
   LEVEL_RANK,
+  parseAuthStatus,
   type BrandIdentity,
   type LinkRuleSets,
   type SecurityAssessment,
@@ -34,6 +38,7 @@ import {
 
 import { createMessageMemo } from './message-memo';
 import { openMessages } from './open-messages';
+import { storedSpamReasons } from './spam-reasons';
 
 export { EMPTY_RULES, LEVEL_RANK, linkRuleKey, parseAuthStatus, worstLevel } from '@sarv-in/mailguard/security';
 
@@ -51,12 +56,31 @@ export type { AuthStatus } from '@sarv-in/mailguard/verdict';
 /** The domain's BIMI standing as the main process cached it (see sender-identity). */
 export type BimiIdentity = BrandIdentity;
 
+/** What the user themselves said about the message (emails.spam_user_verdict). */
+export type SpamUserVerdict = 'spam' | 'ham' | null | undefined;
+
 /**
  * Decide the level for one message.
+ *
+ * Two of the library's readings are narrowed here:
+ *
+ *   - Only a DMARC pass proves the sender's domain. SPF and DKIM each vouch
+ *     for a domain the SENDER chose, which need not be the one in From, and
+ *     the stored verdict does not say which it was. The library takes the two
+ *     together as proof when the server recorded no DMARC result, so anyone
+ *     with a domain of their own could put a firm without a DMARC record in
+ *     From and get the green shield. Without a DMARC pass the level is at most
+ *     `unverified`.
+ *   - A soft SPF result under a DMARC pass is a note. Forwarding causes it on
+ *     genuine mail, and the library, which already forgives a hard SPF failure
+ *     there, put an amber warning on it that nothing could clear.
  *
  * @param input.authStatus the stored emails.auth_status JSON, if any
  * @param input.spamScore the stored emails.spam_score, if the row was scored
  * @param input.spamReasons the stored emails.spam_reasons JSON, if any
+ * @param input.spamUserVerdict what the user said about it. `ham` (Not spam)
+ *   overrules the filter's score and nothing else: they judged the content, not
+ *   the proof of who sent it
  * @param input.bimi the domain's BIMI standing when the caller has looked it
  *   up: null = not known yet, an object = the cached standing. Omit it entirely
  *   when brand identity is not part of this view, and no check line appears.
@@ -77,23 +101,60 @@ export function assessEmailSecurity(input: {
   authStatus?: string | null;
   spamScore?: number | null;
   spamReasons?: string | null;
+  spamUserVerdict?: SpamUserVerdict;
   bimi?: BimiIdentity | null;
   rules?: LinkRuleSets;
   trustedSender?: boolean;
 }): SecurityAssessment {
+  const auth = parseAuthStatus(input.authStatus);
+  const facts: AuthFacts = {
+    proved: auth?.dmarc === 'pass',
+    dmarcRecorded: auth?.dmarc === 'pass' || auth?.dmarc === 'fail',
+    softSpf: auth?.dmarc === 'pass' && (auth.spf === 'softfail' || auth.spf === 'neutral') ? auth.spf : null,
+  };
   const assessment = assessSecurity({
     fromName: input.fromName,
     fromAddress: input.fromAddress,
     html: input.html,
     bodyLoaded: input.bodyLoaded,
-    auth: input.authStatus,
-    spamScore: input.spamScore,
-    spamReasons: input.spamReasons,
+    // As if SPF had said nothing: the row that says what it said is added back below.
+    auth: auth && facts.softSpf ? { ...auth, spf: 'none' } : auth,
+    ...filterFindings(input),
     rules: input.rules,
     trustedSender: input.trustedSender,
     ...('bimi' in input ? { bimi: input.bimi } : {}),
   });
-  return { ...assessment, checks: assessment.checks.map((check) => inboxCopy(check, input.bimi)) };
+  const proofless = !facts.proved && LEVEL_RANK[assessment.level] < LEVEL_RANK.unverified;
+  return {
+    ...assessment,
+    level: proofless ? 'unverified' : assessment.level,
+    checks: assessment.checks.map((check) => inboxCopy(check, input, facts, assessment.trusted)),
+  };
+}
+
+/** What the stored verdict proves, for the wording of the rows. */
+interface AuthFacts {
+  /** DMARC passed: the domain in From is the one that authenticated. */
+  proved: boolean;
+  /** The server recorded a DMARC result at all. */
+  dmarcRecorded: boolean;
+  /** The SPF result that is only a note here, or null. */
+  softSpf: 'softfail' | 'neutral' | null;
+}
+
+/**
+ * The spam filter's stored findings, as a warning may use them: none for a
+ * message the user marked Not spam. The filter keeps its score for the Security
+ * page; a warning built on it told the user, on every open, the very thing they
+ * had overruled.
+ */
+export function filterFindings(email: {
+  spamScore?: number | null;
+  spamReasons?: string | null;
+  spamUserVerdict?: SpamUserVerdict;
+}): { spamScore: number | null; spamReasons: string | null } {
+  if (email.spamUserVerdict === 'ham') return { spamScore: null, spamReasons: null };
+  return { spamScore: email.spamScore ?? null, spamReasons: email.spamReasons ? JSON.stringify(storedSpamReasons(email.spamReasons)) : null };
 }
 
 /** What {@link assessEmailSecurity} is asked with. */
@@ -116,6 +177,7 @@ function sameMessageSecurityInput(a: MessageSecurityInput, b: MessageSecurityInp
     && a.authStatus === b.authStatus
     && Object.is(a.spamScore, b.spamScore)
     && a.spamReasons === b.spamReasons
+    && (a.spamUserVerdict === 'ham') === (b.spamUserVerdict === 'ham')
     && (a.rules ?? EMPTY_RULES) === (b.rules ?? EMPTY_RULES)
     && a.trustedSender === b.trustedSender
     && ('bimi' in a) === ('bimi' in b)
@@ -171,25 +233,49 @@ export function clearSecurityAssessments(): void {
 }
 
 /**
- * Three check lines say something only Inbox can say: why a message has no
- * score (it arrived before the filter existed, or we sent it), where to read
- * more about an unusable BIMI record, and that a failed brand lookup is
- * retried. The library states the same facts generically, because it has no
- * sync history and no Security page. Substituting the copy here keeps the
- * product's voice without a second copy of the logic that chose the status.
+ * The check lines only Inbox can word: why a message has no score (it arrived
+ * before the filter existed, or we sent it, or the user overruled the filter),
+ * where to read more about an unusable BIMI record, that a failed brand lookup
+ * is retried, and what SPF and DKIM did and did not prove about the sender.
+ * The library states the same facts generically, because it has no sync history
+ * and no Security page. Substituting the copy here keeps the product's voice
+ * without a second copy of the logic that chose the status.
  */
-function inboxCopy(check: SecurityCheck, bimi: BimiIdentity | null | undefined): SecurityCheck {
+function inboxCopy(check: SecurityCheck, input: MessageSecurityInput, facts: AuthFacts, trusted: boolean): SecurityCheck {
   const detail = (text: string): SecurityCheck => ({ ...check, detail: text });
-  if (check.id === 'spam' && check.status === 'unknown') {
-    return detail('Not scored — synced before the spam filter existed, or your own outgoing mail');
+  const { bimi } = input;
+  switch (check.id) {
+    case 'spf':
+      if (facts.softSpf) {
+        return detail(`SPF returned ${facts.softSpf}, as it often does for forwarded mail. DMARC still confirmed the sender’s domain`);
+      }
+      if (check.status !== 'pass') return check;
+      // Even under a DMARC pass, the domain SPF vouched for may be a mailing service's.
+      return detail(facts.proved
+        ? 'The sending server is authorised for the domain it sent as'
+        : 'The sending server is authorised for the domain it sent as, which may not be the one in the sender’s address');
+    case 'dkim':
+      return check.status === 'pass' && !facts.proved
+        ? detail('The message signature is valid, but the domain that signed it may not be the one in the sender’s address')
+        : check;
+    case 'sender':
+      return trusted && !facts.proved ? detail('You trust this address. Nothing proves that this message came from it') : check;
+    case 'spam':
+      if (input.spamUserVerdict === 'ham') return { ...check, status: 'pass', detail: 'You marked this Not spam' };
+      return check.status === 'unknown'
+        ? detail('Not scored — synced before the spam filter existed, or your own outgoing mail')
+        : check;
+    case 'brand':
+      if (bimi?.status === 'invalid') {
+        return detail(`BIMI record unusable: ${bimi.detail ?? 'see Security → Sender identity'}`);
+      }
+      if (bimi?.status === 'error') return detail('Brand lookup failed; it will be retried');
+      return check.status === 'warn' && !facts.dmarcRecorded
+        ? detail('The domain publishes a logo. It is not shown, because nothing proves that this message came from the domain')
+        : check;
+    default:
+      return check;
   }
-  if (check.id === 'brand' && bimi) {
-    if (bimi.status === 'invalid') {
-      return detail(`BIMI record unusable: ${bimi.detail ?? 'see Security → Sender identity'}`);
-    }
-    if (bimi.status === 'error') return detail('Brand lookup failed; it will be retried');
-  }
-  return check;
 }
 
 /** Human copy for each level, shared by the tooltip and the Security page. */
@@ -200,18 +286,22 @@ export const LEVEL_COPY: Record<SecurityLevel, { title: string; summary: string 
     // personal mail contains no links at all, and saying so told a reader a
     // check had passed that never ran. The Links row below distinguishes the
     // two cases; this line only has to be true of both.
-    summary: 'Passed SPF, DKIM and DMARC, and nothing in the message points away from the sender’s own domain.',
+    // DMARC alone is what is claimed: it is what proves the domain, and SPF or
+    // DKIM may have failed on the way (a forwarder, a list) under a pass.
+    summary: 'The sending domain is confirmed by DMARC, and nothing in the message points away from the sender’s own domain.',
   },
   authenticated: {
     title: 'Authenticated',
     // "Some links", because one is enough to land here — and a reader looking
     // for the difference between this badge and the green one needs to know
     // it is about the links, not the authentication.
-    summary: 'The sending domain is confirmed by SPF, DKIM and DMARC. Some links point elsewhere, which is normal for newsletters and shared documents.',
+    summary: 'The sending domain is confirmed by DMARC. Some links point elsewhere, which is normal for newsletters and shared documents.',
   },
   unverified: {
     title: 'Unverified',
-    summary: 'No authentication verdict was recorded, so the sender cannot be confirmed — common for small senders, not itself suspicious.',
+    // Names no check: it covers mail with no verdict at all, and mail whose
+    // SPF and DKIM passed for a domain nobody can say is the sender's.
+    summary: 'Nothing proves that this message came from the domain in the sender’s address. This is common for small senders and not itself suspicious.',
   },
   caution: {
     title: 'Caution',
@@ -255,6 +345,7 @@ export function firstFlaggedEmailId(
     authStatus?: string | null;
     spamScore?: number | null;
     spamReasons?: string | null;
+    spamUserVerdict?: SpamUserVerdict;
   }>,
   rules: LinkRuleSets = EMPTY_RULES,
   /** Whether the user trusts a sender — so a trusted sender's mail raises no banner. */
@@ -266,7 +357,7 @@ export function firstFlaggedEmailId(
     // any one of its bodies lands, and only that one has anything new to say.
     const { level } = assessMessageSecurity(e.id, {
       fromName: e.fromName, fromAddress: e.fromAddress, html: e.rawBody, authStatus: e.authStatus,
-      spamScore: e.spamScore, spamReasons: e.spamReasons, rules,
+      ...filterFindings(e), rules,
       trustedSender: isTrusted(e.fromAddress),
     });
     if (LEVEL_RANK[level] >= LEVEL_RANK.caution) return e.id;

@@ -28,6 +28,10 @@ const h = vi.hoisted(() => ({
   unstable: new Set<unknown>(),
   logs: [] as string[],
   repairScheduled: 0,
+  /** The header repair has its own test; here it is a step that wants to run again in `repairIn` ms. */
+  repairIn: null as number | null,
+  repairSteps: [] as Array<{ accounts: unknown[]; stopped: boolean }>,
+  repairNoted: 0,
 }));
 
 vi.mock('../../../../electron/shared', () => ({
@@ -51,7 +55,16 @@ vi.mock('../../../../electron/services/spam-verdict-repair', () => ({
   startSpamVerdictRepair: () => { h.repairScheduled += 1; },
 }));
 
-vi.mock('@sarvinbox/core', () => ({
+vi.mock('../../../../electron/services/header-repair', () => ({
+  noteHeaderRepairStart: () => { h.repairNoted += 1; },
+  runHeaderRepairStep: async (targets: Array<{ storage: unknown }>, isStopped: () => boolean) => {
+    h.repairSteps.push({ accounts: targets.map((t) => t.storage), stopped: isStopped() });
+    return h.repairIn;
+  },
+}));
+
+vi.mock('@sarvinbox/core', async () => ({
+  ...(await import('../../../helpers/core-log-helpers')),
   createLogger: () => ({
     info: (...a: unknown[]) => { h.logs.push(a.join(' ')); },
     warn: (...a: unknown[]) => { h.logs.push(a.join(' ')); },
@@ -200,6 +213,7 @@ beforeEach(() => {
   vi.useFakeTimers();
   h.activeStorage = null; h.activeEngine = null; h.runtimes = [];
   h.window = { destroyed: false, sent: [] }; h.unstable = new Set(); h.logs = []; h.repairScheduled = 0;
+  h.repairIn = null; h.repairSteps = []; h.repairNoted = 0;
 });
 afterEach(() => { vi.useRealTimers(); });
 
@@ -536,6 +550,76 @@ describe('the tick time budget', () => {
     (await load()).startHeaderBackfill();
     await advance(FIRST + 10);
     expect(a.state.fetchCalls).toHaveLength(3);
+  });
+});
+
+describe('the header repair in the same loop', () => {
+  // Breaks if the repair competes with missing verdicts, or runs for an
+  // account whose connection is falling over: one job at a time, politely.
+  it('gets a step for each account whose own backlog is empty, and only those', async () => {
+    const busy = makeAccount([row('a', 1)], { 1: 'MISSING' });
+    const churning = makeAccount([]);
+    const ready = makeAccount([]);
+    h.runtimes = [busy, churning, ready].map((a, i) => [`acct-${i}`, { storage: a.storage, syncEngine: a.engine, smtpClient: null }]);
+    h.unstable.add(churning.engine);
+    const svc = await load();
+    svc.startHeaderBackfill();
+    expect(h.repairNoted).toBe(1);
+    await advance(FIRST);
+    expect(h.repairSteps).toEqual([{ accounts: [ready.storage], stopped: false }]);
+    svc.stopHeaderBackfill();
+  });
+
+  // Breaks if the repair waits for the half-hour idle tick after every step (a
+  // mailbox would take weeks), or if a drained loop writes a line per step.
+  it('is called again when it asks to be, and says "drained" once', async () => {
+    const acct = makeAccount([row('a', 1)], { 1: 'spf=pass' });
+    h.activeStorage = acct.storage; h.activeEngine = acct.engine;
+    h.repairIn = 5_000;
+    const svc = await load();
+    svc.startHeaderBackfill();
+    await advance(FIRST);
+    await advance(4_999);
+    expect(h.repairSteps).toHaveLength(1);
+    await advance(1);
+    await advance(5_000);
+    expect(h.repairSteps).toHaveLength(3);
+    expect(svc.getHeaderBackfillState().drained).toBe(true);
+    expect(h.logs.filter((l) => l.includes('drained'))).toHaveLength(1);
+    h.repairIn = null; // finished: back to the long sleep
+    await advance(5_000);
+    await advance(60_000);
+    expect(h.repairSteps).toHaveLength(4);
+    svc.stopHeaderBackfill();
+  });
+
+  // Breaks if quitting in the middle of a tick starts one more server round trip.
+  it('gets no step after stop()', async () => {
+    const acct = makeAccount([row('a', 1)], { 1: 'spf=pass' });
+    h.activeStorage = acct.storage; h.activeEngine = acct.engine;
+    const svc = await load();
+    const fetch = acct.engine.fetchHeaderMessages;
+    acct.engine.fetchHeaderMessages = async (...args) => { svc.stopHeaderBackfill(); return fetch(...args); };
+    svc.startHeaderBackfill();
+    await advance(FIRST);
+    expect(acct.state.fetchCalls).toHaveLength(1);
+    expect(h.repairSteps).toEqual([]);
+  });
+});
+
+// A failure line ends up in a bug report: it may name neither the account (its
+// id spells the address) nor what the server or the database said.
+describe('failure lines', () => {
+  it('name the account by its label and the error by its cause', async () => {
+    const acct = makeAccount([row('a', 1)]);
+    acct.engine.fetchHeaderMessages = async () => { throw Object.assign(new Error('NO Clients/Acme for owner@example.com'), { code: 'ECONNRESET' }); };
+    h.runtimes = [['acct-owner-example-com--imap', { storage: acct.storage, syncEngine: acct.engine, smtpClient: null }]];
+    const svc = await load();
+    svc.startHeaderBackfill();
+    await advance(FIRST);
+    svc.stopHeaderBackfill();
+    expect(h.logs.filter((l) => l.includes('tick failed (isolated)') && l.includes('acct#') && l.includes('ECONNRESET'))).toHaveLength(1);
+    expect(h.logs.filter((l) => /owner|Acme/.test(l))).toEqual([]);
   });
 });
 

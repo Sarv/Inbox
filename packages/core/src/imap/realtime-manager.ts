@@ -8,6 +8,7 @@ import { errorDiagnostic, failureCause } from '../utils/error-diagnostic';
 import { folderLogLabel } from '../utils/log-labels';
 import { logger } from '../utils/logger';
 import { createMutex, type Mutex } from '../utils/mutex';
+import { usableUidValidity } from '../utils/uid-validity';
 
 import type { AutocryptSink } from './header-stage';
 import { isConnectionError } from './imap-errors';
@@ -56,6 +57,9 @@ export interface RealtimeConfig {
   reconnectDelayMs: number;        // Base reconnect delay
   idleUpgradeIntervalMs: number;   // Retry cadence for polling -> IDLE upgrade
 }
+
+/** The shortest time between two comparisons of a whole folder because mail vanished from it. */
+const VANISHED_CHECK_GAP_MS = 15_000;
 
 const DEFAULT_CONFIG: RealtimeConfig = {
   pollingIntervalMs: 30000,
@@ -158,6 +162,22 @@ export class RealtimeManager extends EventEmitter {
   // timeout. Coalescing runs the proven select+syncFlags path once per burst.
   private flagSyncTimer: NodeJS.Timeout | null = null;
   private flagSyncInProgress = false;
+  /** The server said a mail is gone, without saying which: the next flag sync finds out. */
+  private mailVanished = false;
+  private lastVanishedCheck = 0;
+
+  // The one look for mail that arrived while nobody was listening (see
+  // scheduleMissedMailCheck), and the new-mail pass that is running now.
+  private missedMailTimer: NodeJS.Timeout | null = null;
+  private newMailRun: { epoch: number; again: boolean } | null = null;
+  /** Long enough for a sync started together with IDLE to be seen as running. */
+  private static readonly MISSED_MAIL_DELAY_MS = 500;
+  /** A sync is running and may cover this folder: look again once it is done. */
+  private static readonly MISSED_MAIL_BUSY_RETRY_MS = 5_000;
+  /** A check that failed (timeout, blip) is tried again, a few times only: the
+   *  periodic sync is the backstop after that. */
+  private static readonly MISSED_MAIL_FAILURE_RETRY_MS = 30_000;
+  private static readonly MISSED_MAIL_MAX_FAILURES = 3;
 
   // Per-folder trailing debounce for the folder-count backstop. recalculate-
   // FolderCounts is a FULL emails-table pass (tags membership can't be indexed),
@@ -177,6 +197,7 @@ export class RealtimeManager extends EventEmitter {
   private client: IIMAPClient | null = null;
   private storage: IEmailStorage | null = null;
   private onSyncRequest: ((folders?: string[]) => Promise<void>) | null = null;
+  private isSyncing: () => boolean = () => false;
 
   constructor(config: Partial<RealtimeConfig> = {}) {
     super();
@@ -189,6 +210,16 @@ export class RealtimeManager extends EventEmitter {
    * revert un-synced local flag changes. */
   setPendingUidsProvider(fn: (folderPath: string) => Promise<Set<number>>): void {
     this.messageProcessor.setPendingUidsProvider(fn);
+  }
+
+  /** Forward who hears that a folder's list has to be read again. */
+  setOnFolderChanged(fn: (folderPath: string) => void): void {
+    this.messageProcessor.setOnFolderChanged(fn);
+  }
+
+  /** Forward the same source by Message-ID (see MessageProcessor). */
+  setPendingMessageIdsProvider(fn: (folderPath?: string) => Promise<Set<string>>): void {
+    this.messageProcessor.setPendingMessageIdsProvider(fn);
   }
 
   /** Forward the server-side actions so what ingest decides for mail arriving
@@ -215,6 +246,8 @@ export class RealtimeManager extends EventEmitter {
     client: IIMAPClient;
     storage: IEmailStorage;
     onSyncRequest?: (folders?: string[]) => Promise<void>;
+    /** Whether the engine is syncing now, so a check does not fetch the same mail twice. */
+    isSyncing?: () => boolean;
   }): void {
     // The engine re-initializes components with the NEW client BEFORE calling
     // updateClient(), so by the time updateClient() tears the session down
@@ -229,6 +262,7 @@ export class RealtimeManager extends EventEmitter {
     this.client = deps.client;
     this.storage = deps.storage;
     this.onSyncRequest = deps.onSyncRequest || null;
+    this.isSyncing = deps.isSyncing ?? (() => false);
   }
 
   /**
@@ -302,6 +336,7 @@ export class RealtimeManager extends EventEmitter {
     this.stopPolling();
     this.stopPeriodicSync();
     this.clearFlagSyncTimer();
+    this.clearMissedMailTimer();
     this.clearFolderRecountTimers();
     this.mode = 'none';
     this.monitoredFolder = null;
@@ -344,6 +379,10 @@ export class RealtimeManager extends EventEmitter {
       // this the pre-existing deletions never get noticed — the reported "mail
       // deleted on webmail still shows in the app INBOX".
       this.scheduleFlagSync();
+      // The same for mail that ARRIVED in that time: no event announces it, and
+      // the flag pass above skips what it has never seen. After a sleep it used
+      // to stay on the server until the next message or the periodic sync.
+      this.scheduleMissedMailCheck();
       logger.info(`Realtime: IDLE started for ${folderLogLabel(folderPath)} (rt#${this.instanceId})`);
       return 'idle';
     }
@@ -500,6 +539,7 @@ export class RealtimeManager extends EventEmitter {
       this.stopPolling();
       this.mode = 'idle';
       this.scheduleFlagSync();
+      this.scheduleMissedMailCheck();
       this.clearIdleUpgradeTimer();
       this.idleUpgradeAttempts = 0;
       logger.info(`Realtime: upgraded polling -> IDLE for ${folderLogLabel(folderPath)} (rt#${this.instanceId})`);
@@ -538,7 +578,11 @@ export class RealtimeManager extends EventEmitter {
     try {
       switch (event.type) {
         case 'new':
-          await this.handleNewMessages();
+          // The server tells of a mail once. Without another look a fetch that
+          // failed left it to the periodic sync, up to 5 minutes later.
+          if (!await this.handleNewMessages() && !this.missedMailTimer) {
+            this.scheduleMissedMailCheck(RealtimeManager.MISSED_MAIL_FAILURE_RETRY_MS, 1);
+          }
           break;
 
         case 'update':
@@ -567,6 +611,7 @@ export class RealtimeManager extends EventEmitter {
           if (typeof event.uid === 'number' && event.uid > 0 && this.client?.supportsQresync?.()) {
             await this.handleExpunge(event.uid);
           } else {
+            this.mailVanished = true;
             this.scheduleFlagSync();
             this.emitEvent({
               type: 'deleted',
@@ -704,7 +749,7 @@ export class RealtimeManager extends EventEmitter {
         try {
           await this.storage.recalculateFolderCounts([this.monitoredFolder!]);
         } catch (err) {
-          logger.warn(`Polling: recalculateFolderCounts failed: ${(err as Error).message}`);
+          logger.warn(`Polling: recalculateFolderCounts failed: ${failureCause(err)}`);
         }
       }
       // Record what the SERVER holds. Only that — `totalCount` is the number of
@@ -753,6 +798,7 @@ export class RealtimeManager extends EventEmitter {
     // A debounce armed just before the drop would otherwise fire into the
     // reconnect and log "coalesced flag sync failed: Connection not available".
     this.clearFlagSyncTimer();
+    this.clearMissedMailTimer();
   }
 
   // ========== Periodic Sync ==========
@@ -792,7 +838,7 @@ export class RealtimeManager extends EventEmitter {
           // the in-flight sync (e.g. one still draining a slow 60s FETCH) already
           // covers this folder, so this tick simply has nothing to do. Log it as a
           // quiet skip, not a scary ERROR — only genuine failures are errors.
-          if (error instanceof Error && error.message.includes('Sync already in progress')) {
+          if (this.isAlreadySyncing(error)) {
             logger.debug('Periodic sync: skipped (a sync is already in progress)');
           } else {
             logger.error('Periodic sync: Failed:', errorDiagnostic(error));
@@ -827,12 +873,151 @@ export class RealtimeManager extends EventEmitter {
     }
   }
 
+  // ========== Missed mail ==========
+
+  /**
+   * Look once for mail that arrived while this folder was not being watched.
+   *
+   * IDLE announces only what happens after it starts. Every way back to a live
+   * session goes through here (wake from sleep, a repaired connection, an
+   * account switch, the upgrade from polling), so this one check covers them.
+   * It never holds up the start: the caller already has its answer.
+   */
+  private scheduleMissedMailCheck(delayMs = RealtimeManager.MISSED_MAIL_DELAY_MS, failures = 0): void {
+    if (this.mode === 'none' || !this.monitoredFolder) return;
+    const epoch = this.epoch;
+    this.clearMissedMailTimer();
+    this.missedMailTimer = setTimeout(() => {
+      this.missedMailTimer = null;
+      void this.checkForMissedMail(epoch, failures);
+    }, delayMs);
+    this.missedMailTimer.unref?.();
+  }
+
+  private clearMissedMailTimer(): void {
+    if (this.missedMailTimer) {
+      clearTimeout(this.missedMailTimer);
+      this.missedMailTimer = null;
+    }
+  }
+
+  private async checkForMissedMail(epoch: number, failures: number): Promise<void> {
+    const { client, storage, monitoredFolder: folderPath } = this;
+    if (epoch !== this.epoch || !client || !storage || !folderPath) return;
+    // Down again: the reconnect starts a new session, and with it a new check.
+    if (!client.isConnected()) return;
+    if (this.isSyncing()) {
+      this.scheduleMissedMailCheck(RealtimeManager.MISSED_MAIL_BUSY_RETRY_MS, failures);
+      return;
+    }
+
+    const looked = await this.lookForMissedMail(client, storage, folderPath, epoch);
+    if (looked || epoch !== this.epoch || failures + 1 >= RealtimeManager.MISSED_MAIL_MAX_FAILURES) return;
+    this.scheduleMissedMailCheck(RealtimeManager.MISSED_MAIL_FAILURE_RETRY_MS, failures + 1);
+  }
+
+  /** The check itself. Answers whether the folder was really looked at. */
+  private async lookForMissedMail(
+    client: IIMAPClient,
+    storage: IEmailStorage,
+    folderPath: string,
+    epoch: number,
+  ): Promise<boolean> {
+    try {
+      const folder = await storage.getFolderByPath(folderPath);
+      if (!folder || epoch !== this.epoch) return true;
+      if (!folder.lastSyncUid) {
+        // Nothing fetched here yet (a new folder, or an empty one), so there is
+        // no point to fetch from. Mail in it is for the engine's full pass.
+        const status = await withFolderSelected(client, folderPath, () => client.selectFolder(folderPath));
+        return status.messages === 0 || await this.requestFolderSync(folderPath);
+      }
+    } catch (error) {
+      logger.warn(`Realtime: could not check ${folderLogLabel(folderPath)} for missed mail: ${failureCause(error)}`);
+      return false;
+    }
+    return this.handleNewMessages();
+  }
+
+  /** The next UID the folder had when new mail was last asked for, and in which session. */
+  private askedUpTo = { epoch: -1, uidNext: 0 };
+
+  /** The watched folder's next UID as of the last SELECT, or null when another folder is open. */
+  private selectedUidNext(): number | null {
+    const selected = this.client?.getCurrentMailboxState?.();
+    return selected?.path === this.monitoredFolder && selected?.uidNext ? selected.uidNext : null;
+  }
+
+  /**
+   * Look for mail of the watched folder that its server will never announce. A SELECT of a
+   * folder counts what came since the last command as mail it has always had, so no notice
+   * follows, and such mail waited up to 5 minutes for the periodic sync while the app said
+   * "Live". To be called after every such SELECT on the watching connection.
+   *
+   * Not when new mail was already asked for up to that next UID: mail that came and was moved
+   * away at once leaves the same gap above the last stored UID for good, and a fetch that failed
+   * is tried again by whoever started it (see scheduleMissedMailCheck). Never throws.
+   */
+  async noticeUnannouncedMail(): Promise<void> {
+    const { storage, monitoredFolder: folderPath, epoch } = this;
+    const uidNext = this.selectedUidNext();
+    if (this.mode === 'none' || !storage || !folderPath || uidNext === null || this.missedMailTimer) return;
+    if (this.askedUpTo.epoch === epoch && uidNext <= this.askedUpTo.uidNext) return;
+    try {
+      const folder = await storage.getFolderByPath(folderPath);
+      // Nothing fetched here yet: that is for the full pass (see lookForMissedMail).
+      if (!folder?.lastSyncUid || epoch !== this.epoch || uidNext <= folder.lastSyncUid + 1) return;
+      this.scheduleMissedMailCheck(0);
+    } catch (error) {
+      logger.warn(`Realtime: could not check ${folderLogLabel(folderPath)} for unannounced mail: ${failureCause(error)}`);
+    }
+  }
+
+  /** Ask the engine to sync one folder. True when that ran, or already runs. */
+  private async requestFolderSync(folderPath: string): Promise<boolean> {
+    if (!this.onSyncRequest) return true;
+    try {
+      await this.onSyncRequest([folderPath]);
+      return true;
+    } catch (error) {
+      if (this.isAlreadySyncing(error)) return true;
+      logger.warn(`Realtime: sync of ${folderLogLabel(folderPath)} failed: ${failureCause(error)}`);
+      return false;
+    }
+  }
+
+  /** The engine refused because a sync is already running, which is no failure. */
+  private isAlreadySyncing(error: unknown): boolean {
+    return error instanceof Error && error.message.includes('Sync already in progress');
+  }
+
   // ========== Event Handlers ==========
 
   /**
-   * Handle new messages
+   * Handle new messages. One pass at a time per session: a notice that comes in
+   * while a pass is running makes that pass look once more, so two of them never
+   * fetch and announce the same mail. Answers false when the pass failed.
    */
-  private async handleNewMessages(): Promise<void> {
+  private async handleNewMessages(): Promise<boolean> {
+    if (this.newMailRun && this.newMailRun.epoch === this.epoch) {
+      this.newMailRun.again = true;
+      return true;
+    }
+    const run = { epoch: this.epoch, again: false };
+    this.newMailRun = run;
+    try {
+      let ok: boolean;
+      do {
+        run.again = false;
+        ok = await this.fetchNewMessages();
+      } while (run.again && run.epoch === this.epoch);
+      return ok;
+    } finally {
+      if (this.newMailRun === run) this.newMailRun = null;
+    }
+  }
+
+  private async fetchNewMessages(): Promise<boolean> {
     // Same epoch/binding discipline as syncMonitoredFolderFlags: this runs from
     // an IDLE callback and must not keep driving a client/folder that a
     // reconnect has already replaced.
@@ -840,11 +1025,11 @@ export class RealtimeManager extends EventEmitter {
     const client = this.client;
     const storage = this.storage;
     const folderPath = this.monitoredFolder;
-    if (!client || !storage || !folderPath) return;
+    if (!client || !storage || !folderPath) return true;
 
     try {
       const folder = await storage.getFolderByPath(folderPath);
-      if (!folder || epoch !== this.epoch) return;
+      if (!folder || epoch !== this.epoch) return true;
 
       const lastUid = folder.lastSyncUid || 0;
       // The status drives the fetch window and the fetch consumes it, so both
@@ -859,9 +1044,19 @@ export class RealtimeManager extends EventEmitter {
       // Paced and time-boxed as well: on a server slow enough that even one
       // 500-UID window cannot complete, the pass takes what fits in its budget
       // and the watermark advances over that much instead of over nothing.
+      let numberedAnew = false;
       const messages = await withFolderSelected(client, folderPath, async () => {
         const status = await client.selectFolder(folderPath);
         if (epoch !== this.epoch) return [];
+        this.askedUpTo = { epoch, uidNext: status.uidNext };
+        // The server numbered this mailbox anew, so the stored UID says nothing
+        // about what is new here. Only the full pass can start over.
+        const live = usableUidValidity(status.uidValidity);
+        const stored = usableUidValidity(folder.uidValidity);
+        if (live !== null && stored !== null && live !== stored) {
+          numberedAnew = true;
+          return [];
+        }
         return fetchNewMessagesWindowed(
           client,
           lastUid,
@@ -870,9 +1065,10 @@ export class RealtimeManager extends EventEmitter {
           { maxMessages: this.config.maxNewMessagesBatch * 100, pace: fetchPaceFor(this.newMailPaces, folderPath), budgetMs: NEW_MAIL_FETCH_BUDGET_MS },
         );
       });
-      if (epoch !== this.epoch) return;
+      if (epoch !== this.epoch) return true;
 
-      if (messages.length === 0) return;
+      if (numberedAnew) return await this.requestFolderSync(folderPath);
+      if (messages.length === 0) return true;
 
       // Process ALL fetched messages (header-level — cheap). Truncating
       // to the newest N while still advancing lastSyncUid past the
@@ -886,7 +1082,9 @@ export class RealtimeManager extends EventEmitter {
       const result = await this.messageProcessor.processBatch(
         messages,
         folder,
-        storage
+        storage,
+        undefined,
+        { client },
       );
 
       // Always update lastSyncUid to the highest UID we've seen,
@@ -901,6 +1099,8 @@ export class RealtimeManager extends EventEmitter {
           lastSyncUid: maxSeenUid,
         });
       }
+      // The fetch may have stopped half-way: what lies above is still to be asked for.
+      if (epoch === this.epoch) this.askedUpTo = { epoch, uidNext: maxSeenUid + 1 };
 
       if (result.inserted > 0) {
         // Emit one event per inserted email so the renderer gets the
@@ -950,9 +1150,11 @@ export class RealtimeManager extends EventEmitter {
           logger.warn(`Realtime: source-folder reconcile after move-back failed: ${failureCause(err)}`),
         );
       }
+      return true;
     } catch (error) {
       logger.error('Realtime: Error handling new messages:', errorDiagnostic(error));
       if (this.listenerCount('error') > 0) this.emit('error', error as Error);
+      return false;
     }
   }
 
@@ -993,7 +1195,7 @@ export class RealtimeManager extends EventEmitter {
       this.emitEvent({ type: 'deleted', folderPath, emailId: email.id, uid });
       logger.info(`Realtime: IDLE expunge — removed uid=${uid} locally (${deleted ? 'deleted' : 'unlinked, kept in another folder'})`);
     } catch (error) {
-      logger.warn(`Realtime: handleExpunge failed for uid ${uid}: ${(error as Error).message}`);
+      logger.warn(`Realtime: handleExpunge failed for uid ${uid}: ${failureCause(error)}`);
     }
   }
 
@@ -1006,7 +1208,7 @@ export class RealtimeManager extends EventEmitter {
    * once the burst settles — instead of a per-event fetch on the IDLE connection
    * that serialized poorly under load and hung (the 60s FETCH timeout).
    */
-  private scheduleFlagSync(): void {
+  private scheduleFlagSync(delayMs = 1500): void {
     // Never arm on a torn-down manager. Two callers (the post-sync backstop in
     // runSync, and the "already in progress" retry in
     // syncMonitoredFolderFlags) fire from async continuations that can outlive
@@ -1019,7 +1221,7 @@ export class RealtimeManager extends EventEmitter {
       this.flagSyncTimer = null;
       if (epoch !== this.epoch) return;
       void this.syncMonitoredFolderFlags(epoch);
-    }, 1500);
+    }, delayMs);
   }
 
   private clearFlagSyncTimer(): void {
@@ -1046,7 +1248,7 @@ export class RealtimeManager extends EventEmitter {
       this.folderRecountTimers.delete(folderPath);
       if (epoch !== this.epoch) return;
       void storage.recalculateFolderCounts([folderPath]).catch((err) =>
-        logger.warn(`Realtime: debounced recount failed for ${folderLogLabel(folderPath)}: ${(err as Error).message}`),
+        logger.warn(`Realtime: debounced recount failed for ${folderLogLabel(folderPath)}: ${failureCause(err)}`),
       );
     }, RealtimeManager.FOLDER_RECOUNT_DEBOUNCE_MS));
   }
@@ -1078,6 +1280,15 @@ export class RealtimeManager extends EventEmitter {
     if (this.flagSyncInProgress) { this.scheduleFlagSync(); return; }
     if (!client.isConnected()) return;
     this.flagSyncInProgress = true;
+    // Comparing the whole folder with the server is what takes a vanished mail
+    // out of the list. Left to its own rhythm it waits up to 5 minutes; on every
+    // expunge it would list the mailbox again and again while somebody tidies up.
+    const waitMs = this.lastVanishedCheck + VANISHED_CHECK_GAP_MS - Date.now();
+    const forceDeletion = this.mailVanished && waitMs <= 0;
+    if (forceDeletion) {
+      this.mailVanished = false;
+      this.lastVanishedCheck = Date.now();
+    }
     try {
       const folder = await storage.getFolderByPath(folderPath);
       if (!folder || epoch !== this.epoch) return;
@@ -1100,7 +1311,7 @@ export class RealtimeManager extends EventEmitter {
           if (epoch !== this.epoch) return;
           this.emitEvent({ type: 'deleted', folderPath, emailId, uid });
         },
-        undefined,
+        forceDeletion ? { forceDeletion } : undefined,
         (emailId, nowRead) => {
           if (epoch !== this.epoch) return;
           readFlips.push({ emailId, nowRead });
@@ -1119,13 +1330,17 @@ export class RealtimeManager extends EventEmitter {
           await storage.recalculateFolderCounts([folderPath]);
         }
       } catch (err) {
-        logger.warn('Realtime: folder unread refresh after flag change failed:', err);
+        logger.warn('Realtime: folder unread refresh after flag change failed:', errorDiagnostic(err));
       }
     } catch (error) {
       logger.warn(`Realtime: coalesced flag sync failed for ${folderLogLabel(folderPath)}: ${failureCause(error)}`);
+      if (forceDeletion) this.mailVanished = true; // the next sync looks again
     } finally {
       this.flagSyncInProgress = false;
     }
+    if (epoch === this.epoch) await this.noticeUnannouncedMail();
+    // Too soon after the last comparison: its turn comes when the wait is over.
+    if (this.mailVanished && !forceDeletion && !this.flagSyncTimer && epoch === this.epoch) this.scheduleFlagSync(Math.max(1500, waitMs));
   }
 
   /**

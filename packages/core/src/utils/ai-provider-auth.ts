@@ -74,7 +74,7 @@ export const AI_ENDPOINT_REFUSALS: Readonly<Record<AIEndpointRefusal, string>> =
  * provider's own published endpoint (`defaultAIEndpointOrigin`).
  */
 export const AI_KEY_REENTRY_MESSAGE =
-  'Your saved API key for this AI provider was stored before keys were tied to one address. Enter it again in Settings → AI.';
+  'Your saved API key for this AI provider was stored before keys were tied to one address. Enter it again in AI → Providers.';
 
 /**
  * What the user is told when main refuses a saved API key at an address other
@@ -82,7 +82,7 @@ export const AI_KEY_REENTRY_MESSAGE =
  * back to the window.
  */
 export const AI_KEY_ORIGIN_MISMATCH_MESSAGE =
-  'Your saved API key for this AI provider was saved for a different address. Enter it again in Settings → AI to use this address.';
+  'Your saved API key for this AI provider was saved for a different address. Enter it again in AI → Providers to use this address.';
 
 /**
  * What the user is told when the saved API keys cannot be read right now (the
@@ -121,6 +121,24 @@ export function checkAIEndpoint(url: string | undefined | null): AIEndpointCheck
   if (parsed.username || parsed.password) return refuse('credentials');
   return { ok: true, url: parsed, origin: parsed.origin };
 }
+
+/**
+ * A model server on this computer reached over plain HTTP (Ollama, LM Studio). The page's
+ * content security policy keeps the window off every http address, so these requests are
+ * made by main (`proxyAiProviderFetch`), a typed key or no key included.
+ */
+export function isLocalAIEndpoint(url: string | undefined | null): boolean {
+  const check = checkAIEndpoint(url);
+  return check.ok && check.url.protocol === 'http:';
+}
+
+/** A model server on this computer, over http or https: when it does not answer, the internet connection is not why. */
+export function isAIOnThisComputer(url: string | undefined | null): boolean {
+  const check = checkAIEndpoint(url);
+  return check.ok && isLoopbackHost(check.url.hostname);
+}
+
+export const AI_ON_THIS_COMPUTER_UNREACHABLE = 'Could not reach the AI provider on this computer. Check that it is running, then try again.';
 
 /**
  * `host[:port]` of an AI provider address, whether or not it may be called —

@@ -72,12 +72,27 @@ describe('local Inbox Agent overview', () => {
 
   it('keeps mail data when the local calendar fails and reports incomplete sync', async () => {
     const { deps, stores, calendar } = fixture();
-    stores.a.getFolders.mockResolvedValue([{ id: 'inbox', backfillComplete: false } as FolderRecord]);
+    stores.a.getFolders.mockResolvedValue([{ id: 'inbox', path: 'INBOX', name: 'INBOX', backfillComplete: false } as FolderRecord]);
     calendar.snapshot.mockRejectedValue(new Error('Calendar failed'));
     const result = await buildInboxAssistantDashboard({ accountIds: ['a'] }, deps);
     expect(result.counts.unreadConversations).toBe(7);
     expect(result.meetings.status).toBe('unavailable');
     expect(result.warnings).toEqual(expect.arrayContaining([expect.stringContaining('synchronizing'), expect.stringContaining('calendar could not be loaded')]));
+  });
+
+  // Breaks: "Older mail is still synchronizing" for ever, because Trash and Spam (whose old
+  // mail the app never fetches) and unsubscribed folders are never complete.
+  it('waits only for the folders whose older mail is fetched', async () => {
+    const { deps, stores } = fixture();
+    const folder = (path: string, over: Partial<FolderRecord> = {}) => ({ id: path, path, name: path, totalCount: 3, serverMessageCount: 3, backfillComplete: true, ...over } as FolderRecord);
+    const others = [folder('Papierkorb', { specialUse: '\\Trash', backfillComplete: false, serverMessageCount: 90 }), folder('Junk', { backfillComplete: false }), folder('Lists', { subscribed: false, backfillComplete: false }), folder('Old', { syncEnabled: false, backfillComplete: false })];
+    const warnings = async (folders: FolderRecord[]) => {
+      stores.a.getFolders.mockResolvedValue(folders);
+      return (await buildInboxAssistantDashboard({ accountIds: ['a'] }, deps)).warnings.filter(warning => warning.includes('synchronizing'));
+    };
+    expect(await warnings([folder('INBOX'), ...others])).toEqual([]);
+    expect(await warnings([folder('INBOX'), folder('Sent', { backfillComplete: false }), ...others])).toHaveLength(1);
+    expect(await warnings([folder('INBOX', { serverMessageCount: 4 }), ...others])).toHaveLength(1);
   });
 
   it.each([null, {}, { accountIds: ['removed'] }, { accountIds: [10] }, { accountIds: ['a'], question: 'Mark everything read' }])('rejects invalid or removed account requests before touching storage: %j', async value => {

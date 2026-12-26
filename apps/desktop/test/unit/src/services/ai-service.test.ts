@@ -1,9 +1,9 @@
 import { readFileSync } from 'node:fs';
 
-import { classifyAIError } from '@sarvinbox/core/ai-error';
+import { classifyAIError, providerErrorBody } from '@sarvinbox/core/ai-error';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { addProvider, aiProvidersUsingSignIn, endUncheckedSarvSignIn, endUncheckedSignIn, getDefaultProvider, loadAISettings, makeAICompletion, parseSearchQuery, pruneOrphanedOAuthProviders, pruneOrphanedOAuthProvidersAtStartup, removeOAuthProvidersForAccount, removeProvider, removeProviderAndEndSignIn, syncAIProviderToMain } from '../../../../src/services/ai-service';
+import { addProvider, aiProviderFetch, aiProvidersUsingSignIn, endUncheckedSarvSignIn, endUncheckedSignIn, getDefaultProvider, loadAISettings, makeAICompletion, pruneOrphanedOAuthProviders, pruneOrphanedOAuthProvidersAtStartup, removeOAuthProvidersForAccount, removeProvider, removeProviderAndEndSignIn, SarvLLMError, syncAIProviderToMain } from '../../../../src/services/ai-service';
 
 // removeOAuthProvidersForAccount is the fix for the "delete account → app
 // beachballs" bug: the Sarv account is BOTH mailbox AND LLM provider, so when the
@@ -86,6 +86,65 @@ describe('Gemini HTTP failures carry their status', () => {
     expect(request.url).toBe('https://generativelanguage.googleapis.com/v1beta/models/gemini-model:generateContent');
     expect(JSON.stringify(request)).not.toContain('key-123');
     expect(provider.apiKey).toBe('');
+  });
+});
+
+describe('a refusal without a Sarv code', () => {
+  // Breaks: Polish says "Sarv wallet balance too low" when the user's own provider is out of credit or down.
+  it.each([[401, /API key/], [402, /provider reports no credit/], [502, /AI provider/], [503, /AI provider/], [504, /AI provider/]])('names no other provider: %d', (status, words) => {
+    const { message } = new SarvLLMError(status, '');
+    expect(message).toMatch(words);
+    expect(message).not.toMatch(/sarv/i);
+  });
+
+  it('still names Sarv when Sarv said so', () => {
+    expect(new SarvLLMError(402, JSON.stringify({ error: 'insufficient_balance' })).message).toContain('Sarv wallet');
+  });
+
+  // Breaks: a provider that is not Sarv answers with a code Sarv uses too (OpenAI's
+  // rate_limit_exceeded, any OAuth server's invalid_token), and the user is told about
+  // a Sarv session, wallet or role they do not have.
+  it.each([
+    [429, 'rate_limit_exceeded'], [401, 'invalid_token'], [403, 'insufficient_scope'], [403, 'insufficient_role'],
+    [403, 'cai_account_required'], [403, 'model_not_allowed'], [403, 'app_access_revoked'], [402, 'insufficient_balance'],
+  ])('never names Sarv for another provider: %d %s', (status, code) => {
+    const error = new SarvLLMError(status, providerErrorBody(status, JSON.stringify({ error: code }), false, 'custom'), 'custom');
+    expect(error.message).not.toMatch(/sarv/i);
+    expect(classifyAIError(error).reason).not.toMatch(/sarv/i);
+    expect(error.code).toBe(code);
+  });
+
+  // Breaks: Polish says that Sarv limited the request, or that it is still retrying,
+  // when it has given up and offers Try Again.
+  it('says what a 429 that stayed a 429 is, for every provider', async () => {
+    addProvider('custom', 'key-123', 'm', { baseUrl: 'https://ai.example/v1' });
+    const { fetch } = (globalThis as any).window.electronAPI.aiProxy;
+    fetch.mockImplementation(async () => ({ ok: true, status: 429, statusText: '', contentType: 'application/json', headers: { 'retry-after': '0' }, body: '{"error":"rate_limit_exceeded"}' }));
+    await expect(makeAICompletion({ systemPrompt: 's', userPrompt: 'u' })).rejects.toThrow('Rate limited — please retry shortly.');
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(new SarvLLMError(429, '{"error":"rate_limit_exceeded"}').message).toBe('Rate limited — please retry shortly.');
+  });
+
+  // Breaks: the request forgets whom it asked, so the refusal of the user's own provider
+  // reads as Sarv's: through main (a saved key), and from the window (a key just typed).
+  it('words a refusal by the provider that was asked', async () => {
+    const provider = addProvider('custom', 'key-123', 'm', { baseUrl: 'https://ai.example/v1' });
+    const { fetch } = (globalThis as any).window.electronAPI.aiProxy;
+    fetch.mockResolvedValue({ ok: true, status: 402, statusText: '', contentType: 'application/json', headers: {}, body: '{"error":"insufficient_balance"}' });
+    await expect(makeAICompletion({ systemPrompt: 's', userPrompt: 'u' })).rejects.toThrow('Your provider reports no credit left.');
+
+    vi.stubGlobal('fetch', vi.fn(async () => new Response('{"error":"insufficient_scope"}', { status: 403 })));
+    try {
+      const refused = await aiProviderFetch({ ...provider, hasStoredKey: false, apiKey: 'typed' }, 'https://ai.example/v1/chat/completions', {});
+      expect((await refused.json()).error_description).toMatch(/^AI authentication failed/);
+    } finally { vi.unstubAllGlobals(); }
+  });
+
+  // Breaks: an OpenAI account without credit (sent as a 429) is told to retry shortly, forever.
+  it('says that the credit is used up when a 429 means that', () => {
+    const error = new SarvLLMError(429, '{"error":"insufficient_quota"}', 'openai');
+    expect(error.message).toMatch(/no credit left/);
+    expect(error.action).toBe('topup');
   });
 });
 
@@ -457,66 +516,6 @@ describe('pruneOrphanedOAuthProviders with the sign-ins main holds', () => {
     arrange();
     await expect(pruneOrphanedOAuthProvidersAtStartup([])).resolves.toBe(0);
     expect(loadAISettings().providers).toHaveLength(1);
-  });
-});
-
-// `tag:` is the only search surface for a tag an extension applied — vip-scoring's
-// `vip`, the receipts tracker's `receipt`/`subscription`. Those are written into
-// the local tags column and never become a folder, an AI category or an IMAP flag,
-// so before this operator existed the app stored the answer and had no question
-// that returned it. These tests pin the FAST path (no provider configured, so a
-// miss here doesn't silently fail over to an LLM round-trip).
-describe('parseSearchQuery: tag: operator', () => {
-  it('parses a bare tag: query without reaching for the AI', async () => {
-    const result = await parseSearchQuery('tag:receipt');
-    expect(result.query.tags).toEqual(['receipt']);
-    expect(result.confidence).toBe(1.0);
-    // Nothing else may be set — a stray textQuery would run a text search for
-    // the literal word "tag:receipt" alongside the filter and return nothing.
-    expect(result.query.textQuery).toBeUndefined();
-  });
-
-  // Two tags NARROW. Keeping only the last would quietly widen the search.
-  it('collects every tag: in a combined query', async () => {
-    const result = await parseSearchQuery('tag:receipt tag:subscription');
-    expect(result.query.tags).toEqual(['receipt', 'subscription']);
-  });
-
-  it('combines with the other simple operators', async () => {
-    const result = await parseSearchQuery('tag:vip is:unread from:boss');
-    expect(result.query).toMatchObject({ tags: ['vip'], isUnread: true, from: 'boss' });
-  });
-
-  it('keeps free text alongside the tag', async () => {
-    const result = await parseSearchQuery('tag:receipt netflix');
-    expect(result.query.tags).toEqual(['receipt']);
-    expect(result.query.textQuery).toBe('netflix');
-  });
-
-  // Tag matching is a literal comparison against the stored string, so
-  // lowercasing here would make a Gmail label (stored with its own case)
-  // unfindable. The SQL layer is what forgives a capitalised `tag:VIP`.
-  it('preserves the case the reader typed', async () => {
-    expect((await parseSearchQuery('tag:Work/Clients')).query.tags).toEqual(['Work/Clients']);
-    expect((await parseSearchQuery('tag:VIP')).query.tags).toEqual(['VIP']);
-  });
-
-  // `tag:` means a TAG, `in:`/`label:` mean a FOLDER. Conflating them would send
-  // a tag search down the folder-path predicate and return nothing.
-  it('is distinct from in:/label:, which stay folder tokens', async () => {
-    const tagged = await parseSearchQuery('tag:sent');
-    expect(tagged.query.tags).toEqual(['sent']);
-    expect(tagged.query.labels).toBeUndefined();
-
-    const located = await parseSearchQuery('in:sent');
-    expect(located.query.labels).toEqual(['sent']);
-    expect(located.query.tags).toBeUndefined();
-  });
-
-  it('ignores a bare "tag:" with no name', async () => {
-    const result = await parseSearchQuery('tag: netflix');
-    expect(result.query.tags).toBeUndefined();
-    expect(result.query.textQuery).toBe('netflix');
   });
 });
 

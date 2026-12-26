@@ -63,6 +63,9 @@ export interface EmailRecord {
   /** True when the DB holds a body for this row. Set on LIST rows (where rawBody
    *  is omitted); on full rows it reflects rawBody presence. */
   hasBody?: boolean;
+  /** The message was read and has no text ("fetched, empty"): not the same as a
+   *  body still to be downloaded. See core utils/empty-body. */
+  bodyEmpty?: boolean;
   contentType: 'text' | 'html' | 'multipart';
   contentHash: string; // SHA-256 hash for deduplication
 
@@ -118,6 +121,10 @@ export interface EmailRecord {
   // and never written anywhere. NULL for everything else (and for mail whose
   // body has not been downloaded yet).
   pgpStatus?: PgpStatus | null;
+  // Sent by a program: a vacation notice, a bounce, a notification. Read from
+  // the headers when the mail arrives. NULL when nothing said either way, and
+  // on mail synced before v109.
+  autoReply?: boolean | null;
   // The user's own verdict, which outranks every score: 'ham' = never file it
   // again, 'spam' = spam whatever the score. NULL when they have not said.
   spamUserVerdict?: 'spam' | 'ham' | null;
@@ -133,8 +140,11 @@ export interface EmailRecord {
   priorityScore?: number;
 
   // Snooze
+  /** While the mail is snoozed: when it comes back (Unix seconds). Null once it is back. */
   snoozeUntil?: number | null;
   snoozeOriginalTags?: string | null;
+  /** When it came back from its last snooze (Unix seconds): its place in the list (`listDateOf`). */
+  returnedAt?: number | null;
 
   // Computed/joined fields (optional)
   threadMessageCount?: number; // Total messages in thread, Trash/Spam excluded (from subquery)
@@ -330,6 +340,8 @@ export interface SearchQuery {
    * here too, but each already has its own dedicated field above.
    */
   tags?: string[];
+  /** Each group narrows as one tag does: the mail has at least one tag of it. */
+  tagGroups?: string[][];
   threadIds?: string[];
   from?: string;
   to?: string;
@@ -345,14 +357,46 @@ export interface SearchQuery {
   /** Page matching conversations, returning all matched members of each page.
    * Omitted keeps message-based search for background and programmatic callers. */
   collapseThreads?: boolean;
+  /** This is the page (or the count) of a LIST that is read through search, a
+   *  category tab for example: mail that is snoozed is not in it. A search
+   *  somebody typed finds snoozed mail. */
+  listed?: boolean;
   /** Local overview rows need headers only; do not hydrate stored bodies or calendar payloads. */
   headersOnly?: boolean;
   doesntHave?: string;    // NOT text match (exclude emails containing these words)
-  sizeMin?: number;       // Minimum size in bytes (uses length of raw_body as proxy)
+  sizeMin?: number;       // Minimum size in bytes (stored text plus attachments)
   sizeMax?: number;       // Maximum size in bytes
   cc?: string;            // cc_address LIKE match
+  /** Sent from exactly one of these addresses (`from:me`). An empty list matches nothing. */
+  fromAddresses?: string[];
+  /** To or Cc names one of these addresses (`to:me`). An empty list matches nothing. */
+  toAddresses?: string[];
+  /**
+   * Emails the mail server itself matched for the words of this query (its text,
+   * people, subject and size). They match here too, wherever the rest of the
+   * query (place, tags, state, dates) holds: often only their headers are on
+   * this computer, so the words cannot be found in them.
+   */
+  serverMatchIds?: string[];
   sortBy?: 'date' | 'from' | 'subject' | 'relevance';
   sortOrder?: 'asc' | 'desc';
+}
+
+/**
+ * Where a search really looked, for the text beside the search box. A word in
+ * the query (`in:sent`) can replace the folder that is open.
+ */
+export interface SearchRange {
+  /** 'folder': one folder. 'mailbox': all mail, Sent included. 'view': all mail as the All Email list shows it, without Sent. */
+  kind: 'folder' | 'mailbox' | 'view';
+  /** The folder searched. `id` is absent when several accounts were searched, each in its own folder of this kind. */
+  folder?: { id?: string; path: string; name: string; specialUse?: string | null };
+  /** Names after in: or label: that chose this range: a folder, or all mail. */
+  named?: string[];
+  /** Names after in: or label: that are no folder and no label. Nothing was searched for them. */
+  unknown?: string[];
+  /** The folders a search of the mail server covers for this query, in the order it is asked (it searches one at a time). */
+  servers?: NonNullable<SearchRange['folder']>[];
 }
 
 /**
@@ -365,6 +409,12 @@ export interface ViewFilter {
   isFlagged?: boolean;     // true = only starred/flagged
   hasAttachments?: boolean; // true = only with attachments
   noCategory?: boolean;    // true = only mail with NO AI category (unlabelled)
+  /** Page the inbox by AI score, then date ("Sort by: Priority"), every section
+   *  of it (compareThreadRank). Omitted = newest first. Orders, never narrows. */
+  priorityFirst?: boolean;
+  /** The filters of every section the inbox shows, in their order, so a section
+   *  leaves out what an earlier one already shows (sectionMembership). */
+  sections?: string[];
 }
 
 export interface PaginationOptions {

@@ -1,7 +1,9 @@
 import { parseAttachmentNames } from '@sarvinbox/core/attachment-kind';
+import { hasNothingToRead } from '@sarvinbox/core/empty-body';
 import { errorDiagnostic } from '@sarvinbox/core/error-diagnostic';
 import { createLogger } from '@sarvinbox/core/logger';
-import { format, differenceInCalendarDays, differenceInHours, differenceInMinutes, isToday } from 'date-fns';
+import { hasVisibleContent, hideSignatures, signatureElements } from '@sarvinbox/core/signature-hiding';
+import { format, differenceInCalendarDays, differenceInMinutes, isToday } from 'date-fns';
 import {
   FileText,
   FileImage,
@@ -14,10 +16,24 @@ import {
 } from 'lucide-react';
 import * as React from 'react';
 
+import { clockPattern } from '../../utils/clock';
 import { createMessageMemo } from '../../utils/message-memo';
 import { openMessages } from '../../utils/open-messages';
 
+import { withoutQuotedText, withoutTextSignature } from './plain-text-quotes';
+
 const log = createLogger('EmailDetail');
+
+/**
+ * Whether a message is known to carry an invitation: its calendar part was
+ * stored with its body, or was never looked for while the message names a
+ * calendar file. For the messages behind the first one, where asking the server
+ * about every message of a long conversation would be one download each.
+ */
+export function carriesInvitation(email: { calendarIcs?: string | null; attachmentNames?: string | null }): boolean {
+  if (email.calendarIcs != null) return email.calendarIcs !== '';
+  return parseAttachmentNames(email.attachmentNames).some((name) => /\.ics$/i.test(name));
+}
 
 // Get file icon based on extension
 export function getFileIcon(filename: string) {
@@ -123,6 +139,60 @@ function removeFromNodeOnward(node: Node, root: Node): void {
   node.parentNode?.removeChild(node);
 }
 
+/** Elements that hold one quote and nothing after it. */
+const QUOTE_CONTAINERS =
+  '.gmail_quote, blockquote[type="cite" i], #mail-editor-reference-message-container, [name="messageReplySection"]';
+
+/** Quotes taken out one by one; past this many, everything from the next one on goes. */
+const MAX_QUOTES = 200;
+/** Blank text nodes to step over between an introduction and its quote. */
+const MAX_BLANKS = 20;
+
+/** The "On … wrote:" standing right before `quote`, as the largest element that holds nothing else. */
+function attributionBefore(quote: Element, doc: Document): Element | null {
+  const texts = doc.createTreeWalker(doc.body, NodeFilter.SHOW_TEXT);
+  texts.currentNode = quote;
+  let before = texts.previousNode();
+  for (let blanks = 0; before && !before.textContent?.trim(); blanks += 1) {
+    if (blanks === MAX_BLANKS) return null;
+    before = texts.previousNode();
+  }
+  let found: Element | null = null;
+  for (let el = before?.parentElement ?? null; el && el !== doc.body && !el.contains(quote); el = el.parentElement) {
+    const text = (el.textContent || '').trim();
+    if (text.length > 420) break;
+    if (REPLY_ATTRIBUTION_RE.test(text)) found = el;
+  }
+  return found;
+}
+
+/**
+ * Take one quote out, with the line that introduces it. Gmail keeps answers
+ * written between the quoted parts INSIDE its `gmail_quote` box, beside the
+ * blockquotes: then only the blockquotes go and the answers stay.
+ */
+function removeQuote(quote: Element, doc: Document): void {
+  if (!doc.body.contains(quote)) return; // stood inside one already taken out
+  // A forwarded message sits in the same box, but there all of it is the quote.
+  if (quote.tagName !== 'BLOCKQUOTE' && !/^\s*-{3,}/.test(quote.textContent || '')) {
+    const quoted = Array.from(quote.children).filter((child) => child.tagName === 'BLOCKQUOTE');
+    if (quoted.length > 0) {
+      quote.querySelector(':scope > .gmail_attr')?.remove();
+      const introduction = attributionBefore(quoted[0]!, doc);
+      if (introduction && introduction !== quote && quote.contains(introduction)) introduction.remove();
+      for (const part of quoted) part.remove();
+      const left = (quote.textContent || '').trim();
+      if (left !== '' && !REPLY_ATTRIBUTION_RE.test(left)) {
+        // What is left is the answer: no longer a quote to whoever looks next.
+        for (const mark of ['class', 'id', 'name']) quote.removeAttribute(mark);
+        return;
+      }
+    }
+  }
+  attributionBefore(quote, doc)?.remove();
+  quote.remove();
+}
+
 /**
  * Locate the FIRST genuine reply/forward quote boundary in the document.
  * Only structural reply markers (Gmail's `.gmail_quote`, Apple's
@@ -189,105 +259,59 @@ export function stripQuotedContent(body: string | null, isHtml: boolean): { newC
     } catch {
       return { newContent: body, hasQuoted: false };
     }
+    if (!findQuoteBoundary(doc)) return { newContent: body, hasQuoted: false };
+    // First the quotes that end somewhere, so that an answer written below or
+    // between them stays; then the marks after which everything is older mail.
+    for (const quote of Array.from(doc.body.querySelectorAll(QUOTE_CONTAINERS)).slice(0, MAX_QUOTES)) removeQuote(quote, doc);
     const boundary = findQuoteBoundary(doc);
-    if (!boundary) return { newContent: body, hasQuoted: false };
-    removeFromNodeOnward(boundary, doc.body);
+    if (boundary) removeFromNodeOnward(boundary, doc.body);
+    // A mail forwarded without a word (or with only a signature) is its quote.
+    if (!hasVisibleContent(doc.body, signatureElements(doc.body))) return { newContent: body, hasQuoted: false };
     return { newContent: doc.body.innerHTML.trim(), hasQuoted: true };
-  } else {
-    // For plain text
-    const lines = body.split('\n');
-    const newLines: string[] = [];
-    let hasQuoted = false;
-    let inQuote = false;
-
-    for (const line of lines) {
-      // Detect start of quoted content
-      if (
-        line.match(/^On .+ wrote:$/i) ||
-        line.match(/^-{3,}\s*Original Message\s*-{3,}$/i) ||
-        line.match(/^From:\s+.+$/i) && newLines.length > 0 ||
-        line.match(/^>{1,}/) ||
-        line.match(/^Sent from my/i)
-      ) {
-        inQuote = true;
-        hasQuoted = true;
-        continue;
-      }
-
-      if (!inQuote) {
-        newLines.push(line);
-      }
-    }
-
-    // Remove trailing empty lines
-    while (newLines.length > 0 && newLines[newLines.length - 1].trim() === '') {
-      newLines.pop();
-    }
-
-    return { newContent: newLines.join('\n'), hasQuoted };
   }
+  return withoutQuotedText(body);
 }
 
-// Common signature selectors to try (synchronous)
-export const SIGNATURE_SELECTORS = [
-  // Gmail signatures
-  'div.gmail_signature[data-smartmail="gmail_signature"]',
-  'div.gmail_signature',
-  // Gmail signatures inside quotes
-  '.gmail_quote div.gmail_signature',
-  'blockquote div.gmail_signature',
-  // Outlook signatures
-  '#Signature',
-  '#signature',
-  'div[id*="signature" i]',
-  // Outlook signatures inside quotes
-  'blockquote #Signature',
-  'blockquote #signature',
-  // Apple Mail
-  'div.AppleMailSignature',
-  'blockquote div.AppleMailSignature',
-  // Generic signatures
-  'div.signature',
-  'div.email-signature',
-  'table.signature',
-  '.sig',
-  // Signatures inside blockquotes
-  'blockquote div.signature',
-  'blockquote .sig',
-];
+/** Whether a saved draft has the message it answers in it, as the drafts of other mail apps do. */
+export function quotesMessage(html: string): boolean {
+  return findQuoteBoundary(new DOMParser().parseFromString(html, 'text/html')) !== null;
+}
 
-// Synchronous helper to strip ALL signatures from HTML body (handles email threads)
+/**
+ * Such a draft, cut where the quoted message begins, for the signature to stand
+ * under the user's own words. Written below or between the quoted lines, or in
+ * one block with them, all of it is `note`, and the signature comes last.
+ */
+export function splitQuotedDraft(html: string): { note: string; quote: string } {
+  const whole = { note: html, quote: '' };
+  const doc = new DOMParser().parseFromString(html, 'text/html');
+  const { body } = doc;
+  let start = findQuoteBoundary(doc);
+  while (start?.parentElement && start.parentElement !== body) start = start.parentElement;
+  if (!start) return whole;
+  // The line that names the sender and the date, in whatever language it is.
+  const named = start.previousElementSibling;
+  if (named && /\d[^\n]*:$/.test(named.textContent.trim())) start = named;
+  const note = body.cloneNode(false) as HTMLElement;
+  while (body.firstChild && body.firstChild !== start) note.append(body.firstChild);
+  const quotes = [...body.children].findIndex((element) => element.tagName === 'BLOCKQUOTE');
+  const answersBelow = quotes >= 0 && [...body.children].slice(quotes).some((element) => element.tagName !== 'BLOCKQUOTE' && element.textContent.trim() !== '');
+  return !note.textContent.trim() || answersBelow ? whole : { note: note.innerHTML, quote: body.innerHTML };
+}
+
+/**
+ * The body without its signatures, for the reader's "Show signature" button.
+ * What counts as one, and when none is hidden, is core's `hideSignatures`: a
+ * mail whose whole text sits in a signature element stays as it is.
+ */
 export function stripSignatureFromHtml(body: string): { newContent: string; hasSignature: boolean } {
   if (!body) return { newContent: '', hasSignature: false };
-
   try {
-    const parser = new DOMParser();
-    const doc = parser.parseFromString(body, 'text/html');
-    let totalRemoved = 0;
-
-    // Remove ALL matching signature elements for each selector
-    for (const selector of SIGNATURE_SELECTORS) {
-      try {
-        const elements = doc.querySelectorAll(selector);
-        if (elements.length > 0) {
-          elements.forEach(el => el.remove());
-          totalRemoved += elements.length;
-        }
-      } catch {
-        // Invalid selector, skip
-      }
-    }
-
-    if (totalRemoved > 0) {
-      return {
-        newContent: doc.body.innerHTML,
-        hasSignature: true,
-      };
-    }
+    const doc = new DOMParser().parseFromString(body, 'text/html');
+    if (hideSignatures(doc.body)) return { newContent: doc.body.innerHTML, hasSignature: true };
   } catch (error) {
     log.error('failed to strip signatures', errorDiagnostic(error));
   }
-
   return { newContent: body, hasSignature: false };
 }
 
@@ -372,44 +396,43 @@ export function stripSignatureFromHtmlOf(
   return readStripMemo(body, signatureStrips.get(emailId, body, (input) => stripMemo(input, stripSignatureFromHtml(input))));
 }
 
+/** A stored message's body without its signature, HTML or plain text ({@link withoutTextSignature}), once per body. */
+export function stripSignatureOf(emailId: string, body: string, isHtml: boolean): ReturnType<typeof stripSignatureFromHtml> {
+  if (isHtml) return stripSignatureFromHtmlOf(emailId, body);
+  return readStripMemo(body, signatureStrips.get(emailId, body, (input) => stripMemo(input, withoutTextSignature(input))));
+}
+
 /**
- * Format date with relative time
- * - Today: "4:05 PM (7 minutes ago)"
- * - Within 30 days: "Jan 5 (3 days ago)"
- * - Older: "Dec 10, 2024"
+ * When a message was sent, for the head of its card.
+ * - Within a day: "4:05 PM (7 min ago)", "10:59 PM yesterday (3 hr ago)"
+ * - Within 30 days: "Jan 5, 4:05 PM (3 days ago)"
+ * - Older, or in the future (a wrong clock): "Dec 10, 2024"
  */
 export function formatRelativeDate(timestamp: number): string {
+  const { when, ago } = relativeDateParts(timestamp);
+  return ago ? `${when} (${ago})` : when;
+}
+
+/** The two halves of {@link formatRelativeDate}: a narrow head shows only `when`. */
+export function relativeDateParts(timestamp: number): { when: string; ago?: string } {
   const date = new Date(timestamp * 1000);
   const now = new Date();
-  const daysDiff = differenceInCalendarDays(now, date);
+  const minutes = differenceInMinutes(now, date);
 
-  if (isToday(date)) {
-    const hoursDiff = differenceInHours(now, date);
-    const minutesDiff = differenceInMinutes(now, date);
-
-    let relativeText: string;
-    if (minutesDiff < 1) {
-      relativeText = 'just now';
-    } else if (minutesDiff < 60) {
-      relativeText = `${minutesDiff} min ago`;
-    } else if (hoursDiff < 24) {
-      const remainingMinutes = minutesDiff % 60;
-      if (remainingMinutes > 0) {
-        relativeText = `${hoursDiff} hr ${remainingMinutes} min ago`;
-      } else {
-        relativeText = `${hoursDiff} hr ago`;
-      }
-    } else {
-      relativeText = 'today';
-    }
-
-    return `${format(date, 'h:mm a')} (${relativeText})`;
-  } else if (daysDiff <= 30) {
-    return `${format(date, 'MMM d')} (${daysDiff} day${daysDiff === 1 ? '' : 's'} ago)`;
-  } else {
-    return format(date, 'MMM d, yyyy');
+  if (minutes < 24 * 60 && (isToday(date) || minutes >= 0)) {
+    const hours = Math.floor(minutes / 60);
+    const ago = minutes < 1 ? 'just now'
+      : [hours > 0 && `${hours} hr`, minutes % 60 > 0 && `${minutes % 60} min`, 'ago'].filter(Boolean).join(' ');
+    return { when: `${format(date, clockPattern())}${isToday(date) ? '' : ' yesterday'}`, ago };
   }
+  const days = differenceInCalendarDays(now, date);
+  if (days > 0 && days <= 30) return { when: format(date, `MMM d, ${clockPattern()}`), ago: `${days} day${days === 1 ? '' : 's'} ago` };
+  return { when: format(date, 'MMM d, yyyy') };
 }
+
+/** The whole date: "Thursday, December 24, 2026 at 4:05 PM". */
+export const formatFullDate = (timestamp: number): string =>
+  format(new Date(timestamp * 1000), `EEEE, MMMM d, yyyy 'at' ${clockPattern()}`);
 
 /**
  * A message as a listener hears it named: who sent it, and when.
@@ -428,7 +451,7 @@ export function messageAccessibleName(message: {
   date: number;
 }): string {
   const sender = message.fromName?.trim() || message.fromAddress || 'unknown sender';
-  return `${sender}, ${format(new Date(message.date * 1000), 'MMM d, h:mm a')}`;
+  return `${sender}, ${format(new Date(message.date * 1000), `MMM d, ${clockPattern()}`)}`;
 }
 
 export interface ParsedAttachment {
@@ -479,7 +502,8 @@ export function getInitials(name: string | null, email: string): string {
     }
     return parts[0].substring(0, 2).toUpperCase();
   }
-  return email.substring(0, 2).toUpperCase();
+  // Mail without a From has neither: a mark, not an empty circle.
+  return email.substring(0, 2).toUpperCase() || '?';
 }
 
 // Generate color from email address
@@ -564,6 +588,17 @@ export function shouldSuppressDraftAutoOpen(
   return threadKeys.some((key) => sending.includes(key));
 }
 
+/** Whether the popup composer is open on a message or a draft of the conversation these rows are. */
+export function popupWritesIn(
+  compose: { isOpen?: boolean; replyToEmail?: ThreadKeyed | null; draft?: { threadId?: string } | null } | null | undefined,
+  rows: readonly ThreadKeyed[],
+): boolean {
+  if (!compose?.isOpen) return false;
+  const keys = threadKeysOf([compose.replyToEmail, compose.draft?.threadId ? { threadId: compose.draft.threadId } : null]);
+  const open = threadKeysOf(rows);
+  return rows.some((row) => !!row.id && row.id === compose.replyToEmail?.id) || keys.some((key) => open.includes(key));
+}
+
 /**
  * Is this message's body in hand?
  *
@@ -577,4 +612,29 @@ export function shouldSuppressDraftAutoOpen(
  */
 export function hasLoadedBody(email: { rawBody?: string | null; cleanBody?: string | null }): boolean {
   return Boolean(email.rawBody || email.cleanBody);
+}
+
+/** The HTML a message was sent as, or null when it was sent as text (or its body is not here). */
+export function htmlBodyOf(email: { contentType?: string | null; rawBody?: string | null }): string | null {
+  return email.rawBody && email.contentType !== 'text' ? email.rawBody : null;
+}
+
+/** What the reader says where such a message's text would be. */
+export const NO_TEXT_NOTICE = 'This message has no text';
+
+/**
+ * Was the message read, and is there nothing to read in it?
+ *
+ * The other half of {@link hasLoadedBody}: a scan or a photo sent without a word
+ * is downloaded and complete. `bodyEmpty` is main's own word for it; a text body
+ * of nothing but blank lines, stored before that existed, is the same thing.
+ */
+export function hasNoText(email: {
+  bodyEmpty?: boolean | null;
+  contentType?: string | null;
+  rawBody?: string | null;
+  cleanBody?: string | null;
+}): boolean {
+  if (email.bodyEmpty) return true;
+  return email.contentType !== 'html' && hasLoadedBody(email) && hasNothingToRead(email.rawBody || email.cleanBody || '');
 }

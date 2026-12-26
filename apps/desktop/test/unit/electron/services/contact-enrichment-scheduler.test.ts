@@ -41,6 +41,10 @@ vi.mock('../../../../electron/shared', () => ({
       : null,
 }));
 
+const numbers = vi.hoisted(() => ({ mine: vi.fn(), updated: vi.fn() }));
+vi.mock('../../../../electron/services/contact-phone-mining', () => ({ mineContactPhones: numbers.mine }));
+vi.mock('../../../../electron/services/contacts-updated', () => ({ notifyContactsUpdated: numbers.updated }));
+
 const logLines = vi.hoisted(() => [] as string[]);
 vi.mock('@sarvinbox/core', async () => ({
   // The real log helpers (see the helper): product log lines go through them.
@@ -80,10 +84,11 @@ interface AccountState {
 const makeAccount = (candidates: string[], over: Partial<AccountState> = {}) => {
   const state: AccountState = { candidates, calls: [], throws: false, ...over };
   const storage = {
+    getContact: async (id: string) => (id.startsWith('gone') ? null : { id, email: `${id}@client.test` }),
     getContactEnrichmentCandidates: async (opts: { minAgeDays: number; limit: number; excludeContactIds?: string[] }) => {
       state.calls.push(opts);
       if (state.throws) throw new Error('query failed');
-      return state.candidates.filter(id => !opts.excludeContactIds?.includes(id)).slice(0, opts.limit).map((id) => ({ id }));
+      return state.candidates.filter(id => !opts.excludeContactIds?.includes(id)).slice(0, opts.limit).map((id) => ({ id, email: `${id}@Client.test` }));
     },
   };
   return { state, storage };
@@ -94,6 +99,8 @@ const advance = (ms: number) => vi.advanceTimersByTimeAsync(ms);
 const dispatched = () => h.window!.sent.filter((s) => s.channel === 'contact-enrichment:run-batch');
 
 beforeEach(() => {
+  numbers.mine.mockReset().mockResolvedValue({ classified: 0, numbersAdded: 0 });
+  numbers.updated.mockReset();
   vi.useFakeTimers();
   vi.setSystemTime(Date.UTC(2026, 5, 15, 12, 0, 0));
   h.activeStorage = null;
@@ -107,6 +114,60 @@ beforeEach(() => {
 });
 
 afterEach(() => { vi.useRealTimers(); });
+
+describe('phone numbers after a batch', () => {
+  const batchOf = async (candidates: string[], accountId?: string) => {
+    const account = makeAccount(candidates);
+    if (accountId) h.runtimes = [['acct-other', runtime(makeAccount([]).storage)], [accountId, runtime(account.storage)]];
+    else h.activeStorage = account.storage;
+    const svc = await load();
+    await svc.runEnrichmentTickForTest();
+    const { batchId } = dispatched().at(-1)!.payload as { batchId: string };
+    return { svc, batchId, storage: account.storage };
+  };
+
+  // Breaks (LT-052): the page promises that phone numbers come by themselves, and only Scan ever finds one.
+  it('are looked for once, among the contacts of the batch and in the account it was for', async () => {
+    numbers.mine.mockResolvedValue({ classified: 1, numbersAdded: 1 });
+    const { svc, batchId, storage } = await batchOf(['c1', 'gone', 'c2'], 'acct-b');
+    expect(numbers.mine).not.toHaveBeenCalled();
+    svc.reportBatchDone({ batchId });
+    svc.reportBatchDone({ batchId });
+    await advance(0);
+    expect(numbers.mine).toHaveBeenCalledExactlyOnceWith(storage, [{ id: 'c1', email: 'c1@client.test' }, { id: 'c2', email: 'c2@client.test' }]);
+    // The open page shows them without a click.
+    expect(numbers.updated).toHaveBeenCalledTimes(1);
+  });
+
+  // Breaks: the page reloads after every batch for nothing; or a failure stops the next batch.
+  it('say nothing when none was found, and cost the next batch nothing when the search fails', async () => {
+    const { svc, batchId } = await batchOf(['c1']);
+    svc.reportBatchDone({ batchId });
+    await advance(0);
+    expect(numbers.mine).toHaveBeenCalledTimes(1);
+    expect(numbers.updated).not.toHaveBeenCalled();
+    numbers.mine.mockRejectedValue(new Error('sentinel'));
+    await advance(FOLLOWUP_DELAY_MS);
+    expect(dispatched()).toHaveLength(2);
+    svc.reportBatchDone();
+    await advance(FOLLOWUP_DELAY_MS);
+    expect(dispatched()).toHaveLength(3);
+    expect(logLines.join('\n')).not.toContain('sentinel');
+  });
+
+  // Breaks: an account that was closed while its batch ran has another account's contacts read in its place.
+  it('are left alone when the account is gone, or everybody in the batch', async () => {
+    const { svc, batchId } = await batchOf(['c1'], 'acct-b');
+    h.runtimes = [];
+    h.activeStorage = makeAccount(['x']).storage;
+    svc.reportBatchDone({ batchId });
+    await advance(0);
+    const empty = await batchOf(['gone-1']);
+    empty.svc.reportBatchDone({ batchId: empty.batchId });
+    await advance(0);
+    expect(numbers.mine).not.toHaveBeenCalled();
+  });
+});
 
 describe('start / stop', () => {
   it('dispatches its first batch a minute after start, then every 6 hours', async () => {
@@ -439,6 +500,115 @@ describe('reportContactEnrichmentProgress', () => {
     expect(() => svc.reportContactEnrichmentProgress({ contactId: 'c1', ok: true })).not.toThrow();
     expect(() => svc.reportContactEnrichmentProgress({ contactId: 'c2', ok: false, reason: 'no signals' })).not.toThrow();
     expect(() => svc.reportContactEnrichmentProgress({ contactId: 'c3', ok: false })).not.toThrow();
+  });
+});
+
+describe('a contact with nothing new to read', () => {
+  const HOURS_6 = 6 * 60 * 60_000;
+  /** Answer the newest batch as the window does: one report per contact, then done. */
+  const answer = (svc: Scheduler, reason: string) => {
+    const batch = dispatched().at(-1)!.payload as { batchId: string; contactIds: string[] };
+    for (const contactId of batch.contactIds) svc.reportContactEnrichmentProgress({ batchId: batch.batchId, contactId, ok: false, reason });
+    svc.reportBatchDone({ batchId: batch.batchId });
+  };
+  const idle = async (reason: string) => {
+    h.activeStorage = makeAccount(['quiet']).storage;
+    const svc = await load();
+    svc.startContactEnrichmentScheduler();
+    await svc.runEnrichmentTickForTest();
+    answer(svc, reason);
+    return svc;
+  };
+
+  // Regression: the window answered "unchanged_signature", the query still
+  // called the contact due, and the same contact was sent every 3 seconds, all
+  // day (live notes 3, 69 and 79).
+  it.each(['unchanged_signature', 'no_signals', 'cadence_not_due', 'own_address', 'unverified_mail', 'kept_from_ai'])('is left alone for six hours after %s', async (reason) => {
+    const svc = await idle(reason);
+    await advance(HOURS_6 - 1_000);
+    expect(dispatched()).toHaveLength(1);
+    await advance(1_000 + FOLLOWUP_DELAY_MS);
+    expect(dispatched()).toHaveLength(2);
+    svc.stopContactEnrichmentScheduler();
+  });
+
+  // Breaks: a new signature is read six hours late, or mail from somebody else
+  // starts the loop again.
+  it('is read again when they write, and once more when that body arrives', async () => {
+    const svc = await idle('unchanged_signature');
+    h.bus.synced[0]({ isNew: true, email: { id: 'e1', fromAddress: 'someone@else.test' } });
+    h.bus.synced[0]({ isNew: true, email: { id: 'e2' } });
+    h.bus.bodyReady[0]({ emailId: 'e1' });
+    h.bus.bodyReady[0](undefined);
+    await advance(NEW_MAIL_DEBOUNCE_MS);
+    expect(dispatched()).toHaveLength(1);
+
+    h.bus.synced[0]({ isNew: true, email: { id: 'e3', fromAddress: 'Quiet@client.test ' } });
+    await advance(NEW_MAIL_DEBOUNCE_MS);
+    expect(dispatched()).toHaveLength(2);
+    answer(svc, 'unchanged_signature'); // the body was not there yet
+    h.bus.bodyReady[0]({ emailId: 'e3' });
+    await advance(NEW_MAIL_DEBOUNCE_MS);
+    expect(dispatched()).toHaveLength(3);
+    answer(svc, 'unchanged_signature');
+    h.bus.bodyReady[0]({ emailId: 'e3' });
+    await advance(HOURS_6 - NEW_MAIL_DEBOUNCE_MS);
+    expect(dispatched()).toHaveLength(3);
+    svc.stopContactEnrichmentScheduler();
+  });
+
+  // Breaks: a first sync of thousands of messages grows this list without bound.
+  it('remembers only the latest mail still waiting for its body', async () => {
+    const svc = await idle('unchanged_signature');
+    h.bus.synced[0]({ isNew: true, email: { id: 'oldest', fromAddress: 'quiet@client.test' } });
+    await advance(NEW_MAIL_DEBOUNCE_MS);
+    answer(svc, 'unchanged_signature');
+    for (let i = 0; i < 500; i += 1) h.bus.synced[0]({ isNew: true, email: { id: `m${i}`, fromAddress: 'other@client.test' } });
+    h.bus.bodyReady[0]({ emailId: 'oldest' });
+    await advance(NEW_MAIL_DEBOUNCE_MS);
+    expect(dispatched()).toHaveLength(2);
+    svc.stopContactEnrichmentScheduler();
+  });
+
+  // Breaks: mail whose body never arrives has its sender looked at every 15
+  // minutes for ever.
+  it('waits longer each time the same thing is missing, and at once when a body arrives', async () => {
+    const svc = await idle('awaiting_body');
+    await advance(15 * 60_000);
+    expect(dispatched()).toHaveLength(2);
+    answer(svc, 'awaiting_body');
+    await advance(59 * 60_000);
+    expect(dispatched()).toHaveLength(2);
+    await advance(60_000);
+    expect(dispatched()).toHaveLength(3);
+    answer(svc, 'awaiting_body');
+    h.bus.bodyReady[0]({ emailId: 'x' });
+    await advance(NEW_MAIL_DEBOUNCE_MS);
+    expect(dispatched()).toHaveLength(4);
+    // Another reason starts its own count.
+    answer(svc, 'llm_failed');
+    await advance(15 * 60_000 + FOLLOWUP_DELAY_MS);
+    expect(dispatched()).toHaveLength(5);
+    svc.stopContactEnrichmentScheduler();
+  });
+
+  // Breaks: app.log fills with one line per contact, or a line quotes text the
+  // window sent.
+  it('writes one line for a whole batch, with counts only', async () => {
+    h.activeStorage = makeAccount(['a', 'b', 'c', 'd']).storage;
+    const svc = await load();
+    await svc.runEnrichmentTickForTest();
+    logLines.length = 0;
+    const { batchId } = dispatched()[0].payload as { batchId: string };
+    const report = (contactId: string, over: { ok?: boolean; reason?: string }) => svc.reportContactEnrichmentProgress({ batchId, contactId, ok: false, ...over });
+    report('a', { ok: true });
+    report('b', { reason: 'no_signals' });
+    report('c', { reason: 'no_signals' });
+    report('d', { reason: 'SENTINEL words from a mail' });
+    report('not-in-batch', { reason: 'no_signals' });
+    svc.reportBatchDone({ batchId });
+    expect(logLines).toEqual(['[EnrichmentScheduler] batch of 4 done (acct=active): updated 1, no_signals 2, other 1']);
+    svc.stopContactEnrichmentScheduler();
   });
 });
 

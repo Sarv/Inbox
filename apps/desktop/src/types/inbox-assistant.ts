@@ -50,6 +50,10 @@ export interface InboxAssistantAccountCoverage {
   attachmentsRead: number;
   attachmentsSkipped: number;
   truncated: boolean;
+  /** Older mail was still being downloaded, so a search could not see all of it. */
+  syncIncomplete?: boolean;
+  /** Files a search left closed because opening them needs the user's approval. For the agent, not shown. */
+  unopenedFiles?: string[];
   warnings: string[];
 }
 
@@ -58,6 +62,8 @@ export interface InboxAssistantAnswer {
   sources: InboxAssistantSource[];
   /** Related originals can be offered without implying a verified AI answer. */
   sourceStatus?: 'verified' | 'related';
+  /** The text is the model's own, with no fact checked against the mail or a tool result: also beside a card, which says what was really done. */
+  unsourced?: boolean;
   coverage: InboxAssistantAccountCoverage[];
   warnings: string[];
 }
@@ -141,7 +147,21 @@ export interface InboxAssistantErrorDiagnostic {
 }
 
 export type InboxAssistantFactRejectionReason =
-  | 'invalid_fact_shape' | 'unknown_source' | 'missing_exact_quote' | 'unsupported_number_or_currency' | 'personal_sent_attribution';
+  | 'invalid_fact_shape' | 'unknown_source' | 'missing_exact_quote' | 'unsupported_number_or_currency' | 'personal_sent_attribution'
+  | 'change_not_made' | 'event_status';
+
+/**
+ * Which part of the number check refused a fact: an amount, a full timestamp,
+ * an ISO date, a clock time, a year, any other number, or a currency. A fixed
+ * name, never the value.
+ */
+export type InboxAssistantNumberCheck = 'amount' | 'timestamp' | 'date' | 'clock' | 'year' | 'number' | 'currency';
+
+/**
+ * Why a cited source had no usable quote: none was given for it, the text is in
+ * a different source the model was shown, or it is in none. Never the text.
+ */
+export type InboxAssistantQuoteCheck = 'no_quote' | 'other_source' | 'not_found';
 
 /** What the verifier did with one model reply. */
 export interface InboxAssistantAnswerPassDiagnostics {
@@ -150,6 +170,10 @@ export interface InboxAssistantAnswerPassDiagnostics {
   factsReturned: number;
   factsVerified: number;
   rejected: Partial<Record<InboxAssistantFactRejectionReason, number>>;
+  /** For `unsupported_number_or_currency`: which check refused, counted. */
+  numberChecks?: Partial<Record<InboxAssistantNumberCheck, number>>;
+  /** For `missing_exact_quote`: what was wrong with the quote, counted. */
+  quoteChecks?: Partial<Record<InboxAssistantQuoteCheck, number>>;
 }
 
 /** The search-plan field a model reply got wrong. A fixed name, never the field's value. */
@@ -171,6 +195,8 @@ export interface InboxAssistantPlanDiagnostics {
   meetingIntent: boolean;
   invitationIntent: boolean;
   timeWindow: boolean;
+  /** Whether the question's date was the mail's or an event's. Absent: no date. */
+  dateSubject?: 'message' | 'event';
   /** Which filters were applied, by name only. */
   filters: string[];
   queryCount: number;
@@ -189,8 +215,20 @@ export interface InboxAssistantPlanDiagnostics {
     participantTerms: string[];
     requiredTopicGroups: string[][];
     timeWindow?: string;
+    eventWindow?: string;
   };
 }
+
+/**
+ * Why deep search turned a returned email away. `filters`: its date, folder or
+ * direction; `invitation`: not an invitation when one was asked for;
+ * `meeting_words`: not about a meeting; `topic_groups`: lacks the question's
+ * subject (an anchor such as a company); `required_topics` / `topics`: lacks
+ * the plan's topic; `customer_product`: only the user's own company matched;
+ * `unanchored`: nothing tied it to the question.
+ */
+export type InboxAssistantTurnAwayReason = 'filters' | 'invitation' | 'meeting_words' | 'topic_groups' | 'required_topics'
+  | 'topics' | 'customer_product' | 'unanchored';
 
 export interface InboxAssistantAccountDiagnostics {
   accountId: string;
@@ -204,6 +242,10 @@ export interface InboxAssistantAccountDiagnostics {
   evidenceChars: number;
   missingBodies: number;
   bodyDownloadFailures: number;
+  /** Rows the account's searches returned, before any check (a row can come back from several searches). */
+  rowsReturned?: number;
+  /** Emails the searches returned that a check then turned away, counted once each by the last check that did. */
+  turnedAway?: Partial<Record<InboxAssistantTurnAwayReason, number>>;
   attachmentsRead: number;
   attachmentsSkipped: number;
   /** Attachments that were opened and could not be read, counted by reason. */
@@ -248,9 +290,13 @@ export interface InboxAssistantRunDiagnostics {
    * The search was widened after its first pass, which found mail and turned
    * all of it away. `required_topics`: no email mentioned every topic the
    * question named. `model_topics`: no email matched the model's topic in full,
-   * so its entity terms stood in. `accounts` describes the widened search.
+   * so its entity terms stood in. `event_dates`: a question about an event
+   * found nothing in the weeks around its date, so every date was searched.
+   * `meeting_words`: mail named the question's subject but read as no meeting,
+   * call or invitation, so it was shown as the closest matches.
+   * `accounts` describes the widened search.
    */
-  searchBroadened?: Array<'required_topics' | 'model_topics'>;
+  searchBroadened?: Array<'required_topics' | 'model_topics' | 'event_dates' | 'meeting_words'>;
   accounts?: InboxAssistantAccountDiagnostics[];
   answer?: {
     /** No model call was made because the search found nothing to answer from. */
@@ -341,7 +387,12 @@ export interface InboxAssistantChatSummary {
   rewindAvailable?: boolean;
   /** Live metadata only; the persisted summary index does not duplicate runs. */
   activeRun?: InboxAssistantRunRecord;
+  /** Live metadata too: the newest card of this chat that waits for the user's approval. */
+  waitingApproval?: InboxAgentWaitingApproval;
 }
+
+/** A change or setting card the user has not decided yet, and when it expires (milliseconds). */
+export interface InboxAgentWaitingApproval { id: string; until: number }
 
 export interface InboxAssistantChat extends InboxAssistantChatSummary {
   exchanges: InboxAssistantExchange[];

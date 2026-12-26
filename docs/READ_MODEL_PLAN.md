@@ -207,8 +207,12 @@ write path) and serves stored data now. Backs a periodic low-priority verifier.
 
 ## Cross-account (unified "All Inboxes")
 
-No cross-file `JOIN`. Run the per-account keyset query (each an already-sorted
-stream) and k-way merge the top 50 in the main process. Bounded by `50 × N`.
+No cross-file `JOIN`. Each account ranks a section with the query its own Inbox
+uses (`getSectionRanks`: thread id, date, score, no message rows), the main
+process merges those already-sorted lists (`mergeRankedPage`), and only the merged
+page's messages are read (`getConversationRows`). One account at a time, yielding
+in between (`electron/services/unified-inbox.ts`). The order is
+`compareThreadRank` in SQL, in the merge and in the window.
 
 ---
 
@@ -245,8 +249,9 @@ stream) and k-way merge the top 50 in the main process. Bounded by `50 × N`.
   user's own Sent replies), the legacy `GROUP BY` by the newest LISTED message.
   Membership and the "of N" agree exactly; only the order of a thread whose
   latest message is a sent reply can differ.
-- **Cross-account k-way merge** for the unified "All Inboxes" view — per-account
-  fast query, merge top-50 in the main process (scatter-gather).
+- ~~**Cross-account k-way merge**~~ **Done** — the sections of "All Inboxes" are
+  the sections of every account, merged (see "Cross-account" above). An AI category
+  over All Inboxes still pages by date through `accounts:unifiedInbox`.
 - **Keyset pagination.** The cutover kept OFFSET (indexed now, so the beachball is
   gone); switching the folder + section pagers to `(last_message_date, thread_id)`
   keyset — and the flat folder list (Path A) too — removes the residual O(offset).

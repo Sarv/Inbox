@@ -3,11 +3,12 @@ import { useState } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { ProvidersTab } from '../../../../../../src/components/settings/ai/ProvidersTab';
+import { DEFAULT_AGENT_SETTINGS, isAIAssistEnabled, loadAgentSettings, saveAgentSettings } from '../../../../../../src/services/agent-settings';
 import { setAiConsent } from '../../../../../../src/services/ai-consent';
 import { addValidatedProvider, endUncheckedSarvSignIn, loadAISettings, removeProvider, removeProviderAndEndSignIn, setDefaultProvider, syncAIProviderToMain, testProvider, type AIProvider } from '../../../../../../src/services/ai-service';
 import { checkAIConnection, loadSarvAIConnection } from '../../../../../../src/services/onboarding-ai-connection';
 import type { SecureStorageStatus } from '../../../../../../src/types/secure-storage';
-import { cleanup, fire, render, settle, toggle, typeInto, type Mounted } from '../../../../../helpers/render';
+import { act, cleanup, fire, render, settle, toggle, typeInto, type Mounted } from '../../../../../helpers/render';
 
 // Changed deliberately (CASA I-7): the setup flow now builds the non-Sarv
 // disclosure with ai-consent's providerAIDisclosure, so the real one is kept;
@@ -24,6 +25,10 @@ vi.mock('../../../../../../src/services/onboarding-ai-connection', async (import
   const actual = await importOriginal<typeof import('../../../../../../src/services/onboarding-ai-connection')>();
   return { ...actual, checkAIConnection: vi.fn(), loadSarvAIConnection: vi.fn() };
 });
+
+// Removing asks first (it used to remove at once): the answer of the shared dialog.
+const { requestConfirm } = vi.hoisted(() => ({ requestConfirm: vi.fn() }));
+vi.mock('../../../../../../src/store/confirm-service', () => ({ requestConfirm }));
 
 const button = (view: Mounted, label: string) => view.all('button').find((element) => element.textContent?.includes(label)) || null;
 let stored: AIProvider[];
@@ -48,6 +53,7 @@ async function configure(view: Mounted) {
 }
 beforeEach(() => {
   vi.clearAllMocks(); localStorage.clear(); stored = [];
+  requestConfirm.mockReset().mockResolvedValue(true);
   vi.mocked(loadAISettings).mockImplementation(() => ({ providers: stored }));
   vi.mocked(checkAIConnection).mockImplementation(async (connection) => ({ ...connection, verified: true, models: [{ id: 'available-model', name: 'Available model' }], model: 'available-model' }));
   vi.mocked(testProvider).mockResolvedValue({ success: true, message: 'Connection works' });
@@ -129,12 +135,39 @@ describe('AI Providers settings onboarding flow', () => {
   });
 
   // Default/remove operations must retain the existing management functionality and resync the chosen provider.
-  it('changes default and removes providers while promoting the remaining connection', () => {
+  it('changes default and removes providers while promoting the remaining connection', async () => {
     stored = [existing(), { ...existing(), id: 'second', name: 'Other AI', type: 'custom', apiKey: '', model: 'local-model', isDefault: false }];
     const view = render(<Harness />); fire(button(view, 'Make default'), 'click');
     expect(setDefaultProvider).toHaveBeenCalledWith('second'); expect(stored[1].isDefault).toBe(true);
-    fire(view.byLabel('Remove Other AI'), 'click'); expect(stored).toHaveLength(1); expect(stored[0].isDefault).toBe(true);
-    fire(view.byLabel('Remove Existing OpenAI'), 'click'); expect(view.container.textContent).toContain('No AI providers connected'); expect(syncAIProviderToMain).toHaveBeenCalledTimes(3);
+    fire(view.byLabel('Remove Other AI'), 'click'); await settle(); expect(stored).toHaveLength(1); expect(stored[0].isDefault).toBe(true);
+    fire(view.byLabel('Remove Existing OpenAI'), 'click'); await settle(); expect(view.container.textContent).toContain('No AI providers connected'); expect(syncAIProviderToMain).toHaveBeenCalledTimes(3);
+  });
+
+  // Breaks: one click on the bin deletes the saved key and stops all AI, with no question.
+  it('asks before it removes a provider, and says what that costs', async () => {
+    stored = [existing(), { ...existing(), id: 'second', name: 'Other AI', isDefault: false }];
+    requestConfirm.mockResolvedValue(false);
+    const view = render(<Harness />);
+    fire(view.byLabel('Remove Existing OpenAI'), 'click'); await settle();
+    fire(view.byLabel('Remove Other AI'), 'click'); await settle();
+    expect(removeProviderAndEndSignIn).not.toHaveBeenCalled();
+    expect(stored).toHaveLength(2);
+    expect(requestConfirm.mock.calls.map(([options]) => options.message)).toEqual([
+      'Its settings and saved key are deleted. AI goes on with your other provider.',
+      'Its settings and saved key are deleted.',
+    ]);
+    cleanup();
+    stored = [{ ...existing(), name: 'Sarv AI', authMethod: 'oauth' }];
+    fire(render(<Harness />).byLabel('Remove Sarv AI'), 'click'); await settle();
+    expect(requestConfirm.mock.lastCall![0]).toMatchObject({ title: 'Remove Sarv AI?', message: expect.stringMatching(/sign-in is no longer used.*AI stops/) });
+  });
+
+  // Breaks: a strip at the top of the window stays uncovered behind the setup dialog,
+  // whose overlay took the spacing of the box it was in.
+  it('opens the setup dialog outside the spaced box', () => {
+    const view = render(<Harness />);
+    fire(button(view, 'Add provider'), 'click');
+    expect(view.find('[role="dialog"]')!.closest('.space-y-6')).toBeNull();
   });
 
   // CASA 2.2.1: removing the last AI provider on a Sarv sign-in also ends the
@@ -148,7 +181,7 @@ describe('AI Providers settings onboarding flow', () => {
       let finish!: (value: Awaited<ReturnType<typeof removeProviderAndEndSignIn>>) => void;
       vi.mocked(removeProviderAndEndSignIn).mockImplementationOnce((id) => { removeProvider(id); return new Promise((done) => { finish = done; }); });
       const view = render(<Harness />);
-      fire(view.byLabel('Remove Sarv AI'), 'click');
+      fire(view.byLabel('Remove Sarv AI'), 'click'); await settle();
       expect(removeProviderAndEndSignIn).toHaveBeenCalledExactlyOnceWith('sarv-ai');
       expect(view.container.textContent).toContain('No AI providers connected');
       expect(syncAIProviderToMain).toHaveBeenCalledOnce();
@@ -257,15 +290,119 @@ describe('AI Providers settings onboarding flow', () => {
     expect(view.find('[role="status"]')?.textContent).not.toContain('not protected at rest');
   });
 
-  // Older concurrent test results/timers cannot replace the latest provider status.
-  it('tests providers, ignores stale results and clears the latest status after five seconds', async () => {
+  // Older concurrent test results cannot replace the latest provider status. Changed on purpose
+  // (LT-097): the result went away after five seconds, before it was read; it stays until the next action.
+  it('tests providers, ignores stale results and keeps the latest result until the next action', async () => {
     vi.useFakeTimers(); stored = [existing(), { ...existing(), id: 'second', name: 'Second', model: 'custom-model', isDefault: false, authMethod: 'oauth', oauthEmail: 'sarv@example.com', baseUrl: undefined }];
     let firstResolve!: (value: Awaited<ReturnType<typeof testProvider>>) => void;
     vi.mocked(testProvider).mockReturnValueOnce(new Promise((done) => { firstResolve = done; })).mockResolvedValueOnce({ success: false, message: 'Second failed' });
     const view = render(<Harness />); fire(view.byLabel('Test Existing OpenAI'), 'click'); fire(view.byLabel('Test Second'), 'click'); await settle();
     firstResolve({ success: true, message: 'Old result' }); await settle(); expect(view.container.textContent).toContain('Second failed'); expect(view.container.textContent).not.toContain('Old result');
-    await vi.advanceTimersByTimeAsync(5000); await settle(); expect(view.container.textContent).not.toContain('Second failed');
+    await vi.advanceTimersByTimeAsync(10 * 60_000); await settle(); expect(view.container.textContent).toContain('Second failed');
     vi.mocked(testProvider).mockResolvedValueOnce({ success: true, message: 'Healthy' }); fire(view.byLabel('Test Existing OpenAI'), 'click'); await settle(); expect(view.container.textContent).toContain('Healthy');
-    view.unmount(); await vi.advanceTimersByTimeAsync(5000);
+    expect(view.container.textContent).not.toContain('Second failed');
+    fire(view.byLabel('Edit Second'), 'click'); fire(view.byLabel('Close setup'), 'click');
+    expect(view.container.textContent).not.toContain('Healthy');
+  });
+
+  describe('a provider that does not answer the test', () => {
+    /** Answers only when the test is given up, as the real request does. */
+    const silent = () => {
+      const signals: AbortSignal[] = [];
+      vi.mocked(testProvider).mockImplementation((_provider, options) => new Promise((done) => {
+        signals.push(options!.signal!);
+        options!.signal!.addEventListener('abort', () => done({ success: false, message: 'cancelled' }));
+      }));
+      return signals;
+    };
+
+    // Breaks: the button spins for minutes and then says nothing the user can act on (LT-097).
+    it('is given up after a minute, in words that say so', async () => {
+      vi.useFakeTimers(); stored = [existing()]; const signals = silent();
+      const view = render(<Harness />); fire(view.byLabel('Test Existing OpenAI'), 'click');
+      expect(view.byLabel('Test Existing OpenAI')!.textContent).toBe('Testing…');
+      await act(async () => { await vi.advanceTimersByTimeAsync(59_000); });
+      expect(signals[0].aborted).toBe(false);
+      await act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
+      expect(signals[0].aborted).toBe(true);
+      expect(view.find('[role="status"]')!.textContent).toBe('The AI provider did not answer in time. Try again.');
+      expect((view.byLabel('Test Existing OpenAI') as HTMLButtonElement).disabled).toBe(false);
+    });
+
+    // Breaks: a test that hangs cannot be stopped, or a stopped one reports a failure nobody asked about.
+    it('can be cancelled, and says nothing then', async () => {
+      stored = [existing()]; const signals = silent();
+      const view = render(<Harness />); fire(view.byLabel('Test Existing OpenAI'), 'click');
+      fire(view.byLabel('Cancel the test of Existing OpenAI'), 'click'); await settle();
+      expect(signals[0].aborted).toBe(true);
+      expect(view.find('[role="status"]')).toBeNull();
+      expect(view.byLabel('Cancel the test of Existing OpenAI')).toBeNull();
+      expect(view.byLabel('Test Existing OpenAI')!.textContent).toBe('Test');
+    });
+
+    // Breaks: leaving the page leaves the request running for up to a minute.
+    it('ends with the page', async () => {
+      stored = [existing()]; const signals = silent();
+      const view = render(<Harness />); fire(view.byLabel('Test Existing OpenAI'), 'click');
+      view.unmount(); await settle();
+      expect(signals[0].aborted).toBe(true);
+    });
+  });
+});
+
+describe('AI Assist beside the providers (LT-139)', () => {
+  const setConfig = vi.fn(async () => ({ success: true }));
+  const order: string[] = [];
+  beforeEach(() => {
+    order.length = 0;
+    setConfig.mockClear().mockImplementation(async () => { order.push('switch'); return { success: true }; });
+    vi.mocked(syncAIProviderToMain).mockImplementation(async () => { await Promise.resolve(); order.push('provider'); });
+    window.electronAPI = { ...window.electronAPI, agent: { setConfig } } as unknown as typeof window.electronAPI;
+  });
+  const off = (over = {}) => saveAgentSettings({ ...DEFAULT_AGENT_SETTINGS, enabled: false, draftReplies: false, ...over });
+  const line = (view: Mounted) => view.find('[data-testid="ai-assist-off"]');
+
+  // Breaks: "Allow AI to process my email" is ticked and tested, and nothing is ever sorted;
+  // or main gets the switch before the provider and closes the waiting mail as failed.
+  it('goes on when a provider is connected with the box ticked, after the provider reached main', async () => {
+    off(); const view = render(<Harness />); await configure(view);
+    fire(button(view, 'Test model and save provider'), 'click'); await settle();
+    expect(isAIAssistEnabled()).toBe(true);
+    // Every other answer of the user stays as it was.
+    expect(loadAgentSettings().draftReplies).toBe(false);
+    expect(order).toEqual(['provider', 'switch']);
+    expect(setConfig).toHaveBeenCalledWith(expect.objectContaining({ enabled: true, draftReplies: false }));
+    expect(line(view)).toBeNull();
+  });
+
+  // Breaks: the setup was cancelled, or the model test failed, and sorting starts anyway.
+  it('stays off when nothing was connected', async () => {
+    off(); vi.mocked(testProvider).mockResolvedValueOnce({ success: false, message: 'Model unavailable' });
+    const view = render(<Harness />); await configure(view);
+    fire(button(view, 'Test model and save provider'), 'click'); await settle();
+    fire(button(view, 'Cancel'), 'click'); await settle();
+    expect(isAIAssistEnabled()).toBe(false);
+    expect(setConfig).not.toHaveBeenCalled();
+  });
+
+  // Breaks: a new key for a provider switches on the sorting the user had switched off.
+  it('is left alone by an edit, and the page says that it is off, with a button', async () => {
+    off(); stored = [existing()]; const view = render(<Harness />);
+    expect(line(view)!.textContent).toContain('AI Assist is off: new mail is not sorted, and no replies are drafted.');
+    fire(view.byLabel('Edit Existing OpenAI'), 'click'); typeInto(view.find('input[type="password"]'), 'replacement-key');
+    fire(button(view, 'Check connection'), 'click'); await settle();
+    toggle(view.find('input[type="checkbox"]')); fire(button(view, 'Test model and save provider'), 'click'); await settle();
+    expect(isAIAssistEnabled()).toBe(false);
+    fire(button(view, 'Turn on AI Assist'), 'click'); await settle();
+    expect(isAIAssistEnabled()).toBe(true);
+    expect(setConfig).toHaveBeenCalledWith(expect.objectContaining({ enabled: true }));
+    expect(line(view)).toBeNull();
+  });
+
+  // Breaks: a page without a provider talks about a switch that could not do anything.
+  it('is not mentioned while it is on, or without a provider', () => {
+    off(); expect(line(render(<Harness />))).toBeNull(); cleanup();
+    stored = [existing()]; saveAgentSettings({ ...DEFAULT_AGENT_SETTINGS, enabled: true });
+    expect(line(render(<Harness />))).toBeNull();
   });
 });

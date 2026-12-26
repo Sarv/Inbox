@@ -6,7 +6,7 @@
 // preload script. Safe/no-op when Sentry has no DSN configured.
 import '@sentry/electron/preload';
 
-import type { AiAction, AiActionKind, AntivirusSetupStatus, IMAPConfig, SyncEngineOptions, SyncStatus, RealtimeEvent, SMTPConfig, SendEmailOptions, FilterRule, FilterRuleInput, FilterCondition, Label, LabelInput, EmailRecord, ViewFilter , SpamUserVerdict, AvailablePanel, PanelResponse, AccountFollowUp, FirstSplitClearAllResult, FirstSplitGetResult, FirstSplitSaveRequest, FirstSplitSaveResult, SarvCatalogResult } from '@sarvinbox/core';
+import type { AiAction, AiActionKind, AntivirusSetupStatus, IMAPConfig, SyncEngineOptions, SyncStatus, RealtimeEvent, SMTPConfig, SendEmailOptions, FilterRule, FilterRuleInput, FilterCondition, Label, LabelInput, EmailRecord, SearchRange, ViewFilter , SpamUserVerdict, AvailablePanel, PanelResponse, AccountFollowUp, FirstSplitClearAllResult, FirstSplitGetResult, FirstSplitSaveRequest, FirstSplitSaveResult, SarvCatalogResult } from '@sarvinbox/core';
 import { contextBridge, ipcRenderer, webFrame } from 'electron';
 
 import type { DefaultAppsAPI } from '../src/types/default-apps';
@@ -15,10 +15,13 @@ import type { InboxAgentChangeSetRequest } from '../src/types/inbox-assistant-ch
 import type { LocalCalendarAPI, LocalCalendarAvailability, LocalCalendarOpenEvent } from '../src/types/local-calendar';
 import type { LocalDataAPI } from '../src/types/local-data';
 import type { SecureStorageAccessResult, SecureStorageStatus } from '../src/types/secure-storage';
+import type { OpenedUnsentMessage, UnsentMessage, UnsentMessageSummary } from '../src/types/unsent-message';
 import type { AttachmentScannerSummary, ScannerConnectionTest } from '../src/utils/attachment-scan-failures';
+import { clockFromArguments, type SystemClock } from '../src/utils/clock';
 
 
 import type { PgpComposeDefaults, PgpIpcResult } from './ipc/pgp-handlers';
+import type { AccountRemovalImpact } from './services/account-removal-impact';
 import type { AccountRevocation } from './services/account-revocation';
 import type { AiProviderFetchRequest, AiProviderFetchResult } from './services/ai-provider-proxy';
 import type { DomainIdentityRow } from './services/domain-identity-store';
@@ -129,10 +132,24 @@ interface RegistryAccountDTO {
   includeInUnified?: boolean;
   backgroundSync?: boolean;
   notify?: boolean;
+  /** Send-as addresses. Absent from `accounts:list` when they could not be read. */
+  identities?: string[];
 }
+
+// Main asks before the window or the app closes (shutdown-order.ts). Listened to
+// here, so a page with no composer code loaded answers at once too.
+let keepOpenMessages: () => Promise<boolean> = async () => true;
+/** Whether a form in Settings holds typed text that goes with the window ('typed' in the answer). */
+let holdsUnsavedText: () => boolean = () => false;
+ipcRenderer.on('composeJournal:keepNow', (_event, requestId: string) => {
+  void keepOpenMessages().catch(() => false)
+    .then((kept) => ipcRenderer.invoke('composeJournal:keptNow', requestId, kept && holdsUnsavedText() ? 'typed' : kept));
+});
 
 // Expose protected methods that allow the renderer process to use ipcRenderer
 contextBridge.exposeInMainWorld('electronAPI', {
+  /** How this computer writes the time of day (src/utils/clock.ts). */
+  clock: clockFromArguments(process.argv),
   localData: {
     getProfiles: () => ipcRenderer.invoke('localData:getProfiles'),
     erase: (request: Parameters<LocalDataAPI['erase']>[0]) => ipcRenderer.invoke('localData:erase', request),
@@ -162,6 +179,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
     availability: (value: Parameters<LocalCalendarAPI['availability']>[0]) => ipcRenderer.invoke('calendar:availability', value),
     importIcs: (value: Parameters<LocalCalendarAPI['importIcs']>[0]) => ipcRenderer.invoke('calendar:importIcs', value),
     importFileIcs: (value: Parameters<LocalCalendarAPI['importFileIcs']>[0]) => ipcRenderer.invoke('calendar:importFileIcs', value),
+    snoozeReminder: (value: Parameters<LocalCalendarAPI['snoozeReminder']>[0]) => ipcRenderer.invoke('calendar:snoozeReminder', value),
     exportIcs: (value: Parameters<LocalCalendarAPI['exportIcs']>[0]) => ipcRenderer.invoke('calendar:exportIcs', value),
     onChanged: (listener: () => void) => {
       const handler = () => listener();
@@ -203,6 +221,15 @@ contextBridge.exposeInMainWorld('electronAPI', {
     // The Translate menu item: the text and target language only — main builds the address.
     openTranslation: (text: string, targetLanguage: string) =>
       ipcRenderer.invoke('app:openTranslation', text, targetLanguage),
+  },
+  // New Message and Settings… in the application menu (menu/app-commands.ts).
+  appMenu: {
+    takeCommand: () => ipcRenderer.invoke('app:takeMenuCommand'),
+    onCommand: (listener: () => void) => {
+      const handler = () => listener();
+      ipcRenderer.on('app:menuCommand', handler);
+      return () => { ipcRenderer.removeListener('app:menuCommand', handler); };
+    },
   },
 
   // Appearance. The renderer owns the setting (it lives in localStorage, mirrored
@@ -266,6 +293,13 @@ contextBridge.exposeInMainWorld('electronAPI', {
     onUnlock: (callback: () => void) => {
       ipcRenderer.on('system:unlock', () => callback());
     },
+    // The log file could not be written for lack of space (true), or can be
+    // again (false). Repeated every minute while it lasts.
+    onDiskFull: (callback: (full: boolean) => void) => {
+      const handler = (_e: unknown, full: boolean) => callback(full);
+      ipcRenderer.on('system:disk-full', handler);
+      return () => { ipcRenderer.removeListener('system:disk-full', handler); };
+    },
     removeAllListeners: () => {
       ipcRenderer.removeAllListeners('system:suspend');
       ipcRenderer.removeAllListeners('system:resume');
@@ -276,7 +310,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
 
   // IMAP operations
   imap: {
-    connect: (config: IMAPConfig, accountId?: string) => ipcRenderer.invoke('imap:connect', config, accountId),
+    connect: (config: IMAPConfig, accountId?: string, options?: { automatic?: boolean }) => ipcRenderer.invoke('imap:connect', config, accountId, options),
     probeCredentials: (config: IMAPConfig, accountId?: string) => ipcRenderer.invoke('imap:probeCredentials', config, accountId),
     disconnect: () => ipcRenderer.invoke('imap:disconnect'),
     getSavedConfig: () => ipcRenderer.invoke('imap:getSavedConfig'),
@@ -286,8 +320,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
     stopSync: () => ipcRenderer.invoke('imap:stopSync'),
     isConnected: () => ipcRenderer.invoke('imap:isConnected'),
     ensureConnection: () => ipcRenderer.invoke('imap:ensureConnection'),
-    resetAndReconnect: () => ipcRenderer.invoke('imap:resetAndReconnect'),
-    onSyncProgress: (callback: (status: SyncStatus) => void) => {
+    resetAndReconnect: (options?: { networkChanged?: boolean; manual?: boolean }) => ipcRenderer.invoke('imap:resetAndReconnect', options),
+    onSyncProgress: (callback: (status: Omit<SyncStatus, 'lastError'>) => void) => {
       ipcRenderer.on('sync:progress', (_event, status) => callback(status));
     },
     removeSyncProgressListener: () => {
@@ -309,8 +343,9 @@ contextBridge.exposeInMainWorld('electronAPI', {
     // `folderPath`, when present, means main reconciled THAT folder's flags
     // against the server (the non-INBOX sweep — IDLE watches INBOX only), so the
     // renderer must re-run its list query too, not just reload the badges.
-    onFoldersUpdated: (callback: (info: { accountId?: string; folderPath?: string }) => void) => {
-      const handler = (_event: unknown, info: { accountId?: string; folderPath?: string }) => callback(info);
+    // `countedFolders`: folders whose badge main corrected by itself.
+    onFoldersUpdated: (callback: (info: { accountId?: string; folderPath?: string; countedFolders?: string[] }) => void) => {
+      const handler = (_event: unknown, info: { accountId?: string; folderPath?: string; countedFolders?: string[] }) => callback(info);
       ipcRenderer.on('folders:updated', handler);
       return () => ipcRenderer.removeListener('folders:updated', handler);
     },
@@ -353,7 +388,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
 
   // Folder operations
   folders: {
-    list: () => ipcRenderer.invoke('folders:list'),
+    list: (accountId?: string) => ipcRenderer.invoke('folders:list', accountId),
     setSyncPolicy: (folderId: string, policy: { syncEnabled?: boolean; syncMode?: 'full' | 'headers' | null }) =>
       ipcRenderer.invoke('folders:setSyncPolicy', folderId, policy),
   },
@@ -362,8 +397,9 @@ contextBridge.exposeInMainWorld('electronAPI', {
   emails: {
     list: (folderId: string, limit?: number, offset?: number) =>
       ipcRenderer.invoke('emails:list', folderId, limit, offset),
-    get: (emailId: string) => ipcRenderer.invoke('emails:get', emailId),
-    getThread: (threadId: string, accountId?: string) => ipcRenderer.invoke('emails:thread', threadId, accountId),
+    get: (emailId: string, accountId?: string) => ipcRenderer.invoke('emails:get', emailId, accountId),
+    getThread: (threadId: string, accountId?: string, openFolderPath?: string) =>
+      ipcRenderer.invoke('emails:thread', threadId, accountId, openFolderPath),
     repairThreading: (options?: { dryRun?: boolean }) => ipcRenderer.invoke('threads:repair', options || {}),
     search: (query: string) => ipcRenderer.invoke('emails:search', query),
     // Server-side search escalation — pulls the newest server matches the local
@@ -373,8 +409,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
     getAll: (limit?: number, offset?: number) =>
       ipcRenderer.invoke('emails:getAll', limit, offset),
     // Unified Virtual Folder Methods (Single Source of Truth)
-    getImportant: (limit?: number, offset?: number) =>
-      ipcRenderer.invoke('emails:getImportant', limit, offset),
+    getImportant: (limit?: number, offset?: number, priorityFirst?: boolean) =>
+      ipcRenderer.invoke('emails:getImportant', limit, offset, priorityFirst),
     getStarred: (limit?: number, offset?: number) =>
       ipcRenderer.invoke('emails:getStarred', limit, offset),
     getVirtualFolderCounts: (keys?: Array<'all' | 'starred' | 'important' | 'snoozed'>) =>
@@ -399,10 +435,12 @@ contextBridge.exposeInMainWorld('electronAPI', {
       ipcRenderer.on('body-download:progress', listener);
       return () => ipcRenderer.removeListener('body-download:progress', listener);
     },
-    getRawSource: (emailId: string) =>
-      ipcRenderer.invoke('emails:getRawSource', emailId),
-    fetchBodiesBatch: (emailIds: string[]) =>
-      ipcRenderer.invoke('emails:fetchBodiesBatch', emailIds),
+    getRawSource: (emailId: string, accountId?: string) =>
+      ipcRenderer.invoke('emails:getRawSource', emailId, accountId),
+    saveMessage: (emailId: string, accountId?: string) =>
+      ipcRenderer.invoke('emails:saveMessage', emailId, accountId),
+    fetchBodiesBatch: (emailIds: string[], accountId?: string) =>
+      ipcRenderer.invoke('emails:fetchBodiesBatch', emailIds, accountId),
     downloadBodies: (limit?: number) =>
       ipcRenderer.invoke('emails:downloadBodies', limit),
     onBodyFetched: (callback: (email: any) => void) => {
@@ -479,16 +517,16 @@ contextBridge.exposeInMainWorld('electronAPI', {
       ipcRenderer.invoke('emails:restoreFromTrash', emailIds, accountId),
     copyToFolder: (emailId: string, folderId: string, accountId?: string) =>
       ipcRenderer.invoke('emails:copyToFolder', emailId, folderId, accountId),
-    bulkMoveToFolder: (emailIds: string[], folderId: string, accountId?: string) =>
-      ipcRenderer.invoke('emails:bulkMoveToFolder', emailIds, folderId, accountId),
-    bulkCopyToFolder: (emailIds: string[], folderId: string, accountId?: string) =>
-      ipcRenderer.invoke('emails:bulkCopyToFolder', emailIds, folderId, accountId),
+    bulkMoveToFolder: (emailIds: string[], folderId: string, accountId?: string, requestId?: string) =>
+      ipcRenderer.invoke('emails:bulkMoveToFolder', emailIds, folderId, accountId, requestId),
+    bulkCopyToFolder: (emailIds: string[], folderId: string, accountId?: string, requestId?: string) =>
+      ipcRenderer.invoke('emails:bulkCopyToFolder', emailIds, folderId, accountId, requestId),
     getQuota: (accountId?: string) =>
       ipcRenderer.invoke('account:getQuota', accountId),
     moveToTrash: (emailId: string, accountId?: string) =>
       ipcRenderer.invoke('emails:moveToTrash', emailId, accountId),
-    moveToSpam: (emailId: string, accountId?: string) =>
-      ipcRenderer.invoke('emails:moveToSpam', emailId, accountId),
+    moveToSpam: (emailId: string, accountId?: string, wholeConversation?: boolean) =>
+      ipcRenderer.invoke('emails:moveToSpam', emailId, accountId, wholeConversation),
     moveFromSpam: (emailId: string, accountId?: string) =>
       ipcRenderer.invoke('emails:moveFromSpam', emailId, accountId),
     archive: (emailId: string, accountId?: string) =>
@@ -498,6 +536,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
     // instead, answered `{ success: true, movedToTrash: true }`.
     delete: (emailId: string, accountId?: string, allowPermanent?: boolean) =>
       ipcRenderer.invoke('emails:delete', emailId, accountId, allowPermanent),
+    undoDelete: (undoId: string) => ipcRenderer.invoke('emails:undoDelete', undoId),
     bulkAction: (emailIds: string[], action: string, accountId?: string, allowPermanent?: boolean, requestId?: string) =>
       ipcRenderer.invoke('emails:bulkAction', emailIds, action, accountId, allowPermanent, requestId),
     onBulkActionProgress: (callback: (progress: BulkActionProgress) => void) => {
@@ -627,10 +666,11 @@ contextBridge.exposeInMainWorld('electronAPI', {
     update: (id: string, updates: any) => ipcRenderer.invoke('contacts:update', id, updates),
     delete: (id: string) => ipcRenderer.invoke('contacts:delete', id),
     scan: () => ipcRenderer.invoke('contacts:scan'),
+    findNumbers: (contactId: string) => ipcRenderer.invoke('contacts:findNumbers', contactId),
     // v39 enrichment (accountId optional — targets a specific account's DB when
     // enriching a background account; omitted = active account, legacy behavior)
-    recentInbound: (contactId: string, limit?: number, accountId?: string) =>
-      ipcRenderer.invoke('contacts:recentInbound', contactId, limit, accountId),
+    recentInbound: (contactId: string, limit?: number, accountId?: string, background?: boolean) =>
+      ipcRenderer.invoke('contacts:recentInbound', contactId, limit, accountId, background),
     applyEnrichment: (input: any) => ipcRenderer.invoke('contacts:applyEnrichment', input),
     recordEnrichmentWatermark: (contactId: string, throughEmailAt: number, accountId?: string, review?: { version: number; signatureFingerprint?: string }) =>
       ipcRenderer.invoke('contacts:recordEnrichmentWatermark', contactId, throughEmailAt, accountId, review),
@@ -676,6 +716,12 @@ contextBridge.exposeInMainWorld('electronAPI', {
     // Connect a specific account's SMTP on demand (send-as another account).
     connectFor: (accountId: string, config: SMTPConfig) => ipcRenderer.invoke('smtp:connectFor', accountId, config),
     disconnect: () => ipcRenderer.invoke('smtp:disconnect'),
+    // Main connected an account's sending by itself, because mail was due.
+    onConnected: (callback: (event: { accountId: string }) => void) => {
+      const handler = (_e: unknown, event: { accountId: string }) => callback(event);
+      ipcRenderer.on('smtp:connected', handler);
+      return () => { ipcRenderer.removeListener('smtp:connected', handler); };
+    },
     // Persist-first undo-send: enqueue held (durable) → commit when the undo
     // window elapses, or cancel on Undo. See smtp-handlers for the crash-safety.
     sendWithUndo: (options: SendEmailOptions, undoDelayMs: number) => ipcRenderer.invoke('smtp:sendWithUndo', options, undoDelayMs),
@@ -712,13 +758,24 @@ contextBridge.exposeInMainWorld('electronAPI', {
     listContactKeys: () => ipcRenderer.invoke('pgp:listContactKeys'),
     importContactKeys: (armored: string) => ipcRenderer.invoke('pgp:importContactKeys', armored),
     deleteContactKey: (email: string, fingerprint: string) => ipcRenderer.invoke('pgp:deleteContactKey', email, fingerprint),
-    resolveRecipients: (emails: string[]) => ipcRenderer.invoke('pgp:resolveRecipients', emails),
+    confirmContactKey: (email: string, fingerprint: string) => ipcRenderer.invoke('pgp:confirmContactKey', email, fingerprint),
+    resolveRecipients: (emails: string[], retryFailed?: boolean) => ipcRenderer.invoke('pgp:resolveRecipients', emails, retryFailed),
     composeDefaults: (fromEmail: string) => ipcRenderer.invoke('pgp:composeDefaults', fromEmail),
     signingKeyLocked: (fromEmail: string) => ipcRenderer.invoke('pgp:signingKeyLocked', fromEmail),
     open: (emailId: string, accountId?: string) => ipcRenderer.invoke('pgp:open', emailId, accountId),
     openDraft: (emailId: string, accountId?: string) => ipcRenderer.invoke('pgp:openDraft', emailId, accountId),
     saveAttachment: (emailId: string, accountId: string | undefined, index: number) =>
       ipcRenderer.invoke('pgp:saveAttachment', emailId, accountId, index),
+    onUnlocked: (listener: () => void) => {
+      const handler = () => listener();
+      ipcRenderer.on('pgp:unlocked', handler);
+      return () => { ipcRenderer.removeListener('pgp:unlocked', handler); };
+    },
+    onKeysChanged: (listener: () => void) => {
+      const handler = () => listener();
+      ipcRenderer.on('pgp:keysChanged', handler);
+      return () => { ipcRenderer.removeListener('pgp:keysChanged', handler); };
+    },
   },
 
   // Dialog operations
@@ -745,12 +802,13 @@ contextBridge.exposeInMainWorld('electronAPI', {
 
   // Snooze operations
   snooze: {
-    set: (emailId: string, snoozeUntil: number) =>
-      ipcRenderer.invoke('snooze:set', emailId, snoozeUntil),
-    remove: (emailId: string) => ipcRenderer.invoke('snooze:remove', emailId),
-    listEmails: (options?: { limit?: number; offset?: number }) =>
+    set: (emailId: string, snoozeUntil: number, accountId?: string) =>
+      ipcRenderer.invoke('snooze:set', emailId, snoozeUntil, accountId),
+    remove: (emailId: string, accountId?: string) => ipcRenderer.invoke('snooze:remove', emailId, accountId),
+    opened: (emailId: string, accountId?: string) => ipcRenderer.invoke('snooze:opened', emailId, accountId),
+    listEmails: (options?: { limit?: number; offset?: number; accountIds?: string[] }) =>
       ipcRenderer.invoke('snooze:listEmails', options),
-    count: () => ipcRenderer.invoke('snooze:count'),
+    count: (accountIds?: string[]) => ipcRenderer.invoke('snooze:count', accountIds),
     onWakeup: (callback: (data: { count: number; emailIds: string[] }) => void) => {
       ipcRenderer.on('snooze:wakeup', (_event, data) => callback(data));
     },
@@ -761,7 +819,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
 
   // Follow-up reminders ("remind me if nobody replies"). Set on send via
   // SendEmailOptions.followUp; these read and end them. onChanged fires when
-  // the checker marks one due or sees a reply.
+  // one is made, and when the checker marks one due or sees a reply.
   followUps: {
     list: () => ipcRenderer.invoke('followUps:list'),
     dismiss: (id: string, accountId?: string) => ipcRenderer.invoke('followUps:dismiss', id, accountId),
@@ -774,13 +832,15 @@ contextBridge.exposeInMainWorld('electronAPI', {
 
   // AI Box operations
   ai: {
-    getByCategory: (category: string, limit?: number, offset?: number, folderId?: string) =>
-      ipcRenderer.invoke('ai:getByCategory', category, limit, offset, folderId),
+    getByCategory: (category: string, limit?: number, offset?: number, folderId?: string, withTotal?: boolean) =>
+      ipcRenderer.invoke('ai:getByCategory', category, limit, offset, folderId, withTotal),
     getCategoryCounts: (folderId?: string, mode?: 'unread' | 'total') => ipcRenderer.invoke('ai:getCategoryCounts', folderId, mode),
     getCategoryDefinitions: (accountId?: string) => ipcRenderer.invoke('ai:getCategoryDefinitions', accountId),
     setEmailCategory: (emailId: string, slug: string, on: boolean, accountId?: string) =>
       ipcRenderer.invoke('emails:setCategory', emailId, slug, on, accountId),
     getEmailCategoriesBatch: (emailIds: string[], accountId?: string) => ipcRenderer.invoke('ai:getEmailCategoriesBatch', emailIds, accountId),
+    createCategoryDefinition: (def: { name: string; prompt: string; description?: string; icon?: string; color?: string }) => ipcRenderer.invoke('ai:createCategoryDefinition', def),
+    restoreCategoryDefinition: (slug: string) => ipcRenderer.invoke('ai:restoreCategoryDefinition', slug),
     upsertCategoryDefinition: (def: any) => ipcRenderer.invoke('ai:upsertCategoryDefinition', def),
     deleteCategoryDefinition: (slug: string) => ipcRenderer.invoke('ai:deleteCategoryDefinition', slug),
     toggleCategoryDefinition: (slug: string, enabled: boolean) => ipcRenderer.invoke('ai:toggleCategoryDefinition', slug, enabled),
@@ -864,6 +924,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
     setActive: (accountId: string, options?: { adding?: boolean }) => ipcRenderer.invoke('accounts:setActive', accountId, options),
     rekey: (oldId: string, newId: string) => ipcRenderer.invoke('accounts:rekey', oldId, newId),
     remove: (accountId: string) => ipcRenderer.invoke('accounts:remove', accountId),
+    // What a removal deletes, counted for the dialog that confirms it.
+    removalImpact: (accountId: string) => ipcRenderer.invoke('accounts:removalImpact', accountId),
     // Durable DB-backed registry (source of truth). list → hydrate on startup;
     // save → mirror the renderer's snapshot (upsert-only); get/setActivePointer
     // → the persisted active-account id.
@@ -871,7 +933,13 @@ contextBridge.exposeInMainWorld('electronAPI', {
     save: (accounts: any[]) => ipcRenderer.invoke('accounts:save', accounts),
     getActive: () => ipcRenderer.invoke('accounts:getActive'),
     setActivePointer: (accountId: string | null) => ipcRenderer.invoke('accounts:setActivePointer', accountId),
-    // Merged INBOX across accounts (unified "All Inboxes"), rows tagged accountId.
+    // The sections of All Inboxes: emails.listBySection / sectionCounts over the
+    // INBOX of several accounts, rows tagged accountId.
+    unifiedSection: (opts: { accountIds: string[]; filter: string; limit: number; offset: number; viewFilter?: ViewFilter }) =>
+      ipcRenderer.invoke('accounts:unifiedSection', opts),
+    unifiedSectionCounts: (opts: { accountIds: string[]; filters: string[]; viewFilter?: ViewFilter }) =>
+      ipcRenderer.invoke('accounts:unifiedSectionCounts', opts),
+    // One AI category across the accounts' INBOXes, rows tagged accountId.
     unifiedInbox: (opts: { accountIds: string[]; limit?: number; offset?: number; filter?: ViewFilter; aiCategory?: string }) =>
       ipcRenderer.invoke('accounts:unifiedInbox', opts),
     // Merged AI-category counts across accounts for the All-Inboxes category tabs.
@@ -883,6 +951,13 @@ contextBridge.exposeInMainWorld('electronAPI', {
     // Tier B: sync one inactive account's INBOX in the background (renderer-driven).
     backgroundSync: (opts: { accountId: string; config: any }) =>
       ipcRenderer.invoke('accounts:backgroundSync', opts),
+    // An account NOT on screen was refused by its mail server (code), or its
+    // connection came back (code null). The one on screen has its imap:* events.
+    onConnectionRefused: (callback: (event: { accountId: string; code: string | null }) => void) => {
+      const handler = (_e: unknown, event: { accountId: string; code: string | null }) => callback(event);
+      ipcRenderer.on('accounts:connectionRefused', handler);
+      return () => { ipcRenderer.removeListener('accounts:connectionRefused', handler); };
+    },
   },
 
   // Durable global app settings (mirror of localStorage in the core DB).
@@ -933,7 +1008,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
     onInApp: (cb: (data: InAppToast) => void) => {
       const handler = (_e: unknown, data: InAppToast) => cb(data);
       ipcRenderer.on('notifications:in-app', handler);
-      return () => ipcRenderer.removeListener('notifications:in-app', handler);
+      void ipcRenderer.invoke('notifications:inAppListening', true);
+      return () => { ipcRenderer.removeListener('notifications:in-app', handler); void ipcRenderer.invoke('notifications:inAppListening', false); };
     },
     // An OAuth account's token could not be refreshed (revoked/expired refresh
     // token, or persistent failures) — the user must sign in again. Fired by the
@@ -981,14 +1057,14 @@ contextBridge.exposeInMainWorld('electronAPI', {
 
   // User-defined inbox filter rules
   filters: {
-    list: () => ipcRenderer.invoke('filters:list'),
-    create: (input: FilterRuleInput) => ipcRenderer.invoke('filters:create', input),
-    update: (id: string, updates: Partial<FilterRuleInput>) => ipcRenderer.invoke('filters:update', id, updates),
-    delete: (id: string) => ipcRenderer.invoke('filters:delete', id),
-    reorder: (orderedIds: string[]) => ipcRenderer.invoke('filters:reorder', orderedIds),
-    applyToExisting: (id: string) => ipcRenderer.invoke('filters:applyToExisting', id),
-    countMatches: (rule: { matchType: 'all' | 'any'; conditions: FilterCondition[] }) =>
-      ipcRenderer.invoke('filters:countMatches', rule),
+    list: (accountId?: string) => ipcRenderer.invoke('filters:list', accountId),
+    create: (input: FilterRuleInput, accountId?: string) => ipcRenderer.invoke('filters:create', input, accountId),
+    update: (id: string, updates: Partial<FilterRuleInput>, accountId?: string) => ipcRenderer.invoke('filters:update', id, updates, accountId),
+    delete: (id: string, accountId?: string) => ipcRenderer.invoke('filters:delete', id, accountId),
+    reorder: (orderedIds: string[], accountId?: string) => ipcRenderer.invoke('filters:reorder', orderedIds, accountId),
+    applyToExisting: (id: string, accountId?: string) => ipcRenderer.invoke('filters:applyToExisting', id, accountId),
+    countMatches: (rule: { matchType: 'all' | 'any'; conditions: FilterCondition[] }, accountId?: string) =>
+      ipcRenderer.invoke('filters:countMatches', rule, accountId),
   },
 
   // User-defined labels
@@ -999,6 +1075,12 @@ contextBridge.exposeInMainWorld('electronAPI', {
     delete: (id: string) => ipcRenderer.invoke('labels:delete', id),
     setOnEmail: (emailId: string, label: string, on: boolean, accountId?: string) =>
       ipcRenderer.invoke('emails:setLabel', emailId, label, on, accountId),
+    // A label came or went in main, not by this window: the Inbox Agent made it, or took it back.
+    onChanged: (callback: (event: { accountId: string }) => void) => {
+      const handler = (_e: unknown, event: { accountId: string }) => callback(event);
+      ipcRenderer.on('labels:changed', handler);
+      return () => { ipcRenderer.removeListener('labels:changed', handler); };
+    },
   },
 
   // AI Categorization (main process service)
@@ -1028,10 +1110,10 @@ contextBridge.exposeInMainWorld('electronAPI', {
 
   // Draft operations (auto-save to IMAP Drafts)
   drafts: {
-    save: (draft: { to?: string; cc?: string; bcc?: string; subject?: string; body?: string; htmlBody?: string; inReplyTo?: string; threadId?: string; accountEmail?: string; accountId?: string; attachments?: { filename: string; content: string; contentType?: string }[]; pgp?: { encrypt?: boolean }; calendarAvailability?: LocalCalendarAvailability }) =>
+    save: (draft: { to?: string; cc?: string; bcc?: string; subject?: string; body?: string; htmlBody?: string; inReplyTo?: string; threadId?: string; accountId?: string; from?: string; attachments?: { filename: string; content: string; contentType?: string }[]; pgp?: { encrypt?: boolean }; calendarAvailability?: LocalCalendarAvailability; composeId?: string; journalRev?: number }) =>
       ipcRenderer.invoke('drafts:save', draft),
     getCalendarAvailability: (messageId: string, accountId?: string) => ipcRenderer.invoke('drafts:get-calendar-availability', messageId, accountId),
-    delete: (options: { messageId?: string; subject?: string; to?: string; threadId?: string; accountId?: string; savedAt?: number }) =>
+    delete: (options: { messageId?: string; replacedBy?: string; composeId?: string; subject?: string; to?: string; threadId?: string; accountId?: string; savedAt?: number }) =>
       ipcRenderer.invoke('drafts:delete', options),
     findForThread: (messageIds: string[], accountId?: string) =>
       ipcRenderer.invoke('drafts:find-for-thread', messageIds, accountId),
@@ -1043,11 +1125,21 @@ contextBridge.exposeInMainWorld('electronAPI', {
       ipcRenderer.on('drafts:removed', handler);
       return () => ipcRenderer.removeListener('drafts:removed', handler);
     },
-    onSaved: (callback: (data: { messageId: string; threadId?: string }) => void) => {
-      const handler = (_e: unknown, data: { messageId: string; threadId?: string }) => callback(data);
+    onSaved: (callback: (data: { messageId: string; threadId?: string; composeId?: string }) => void) => {
+      const handler = (_e: unknown, data: { messageId: string; threadId?: string; composeId?: string }) => callback(data);
       ipcRenderer.on('drafts:saved', handler);
       return () => ipcRenderer.removeListener('drafts:saved', handler);
     },
+  },
+
+  // Messages being written, kept until they are sent, saved or discarded
+  composeJournal: {
+    keep: (message: UnsentMessage) => ipcRenderer.invoke('composeJournal:keep', message),
+    forget: (composeId: string) => ipcRenderer.invoke('composeJournal:forget', composeId),
+    list: () => ipcRenderer.invoke('composeJournal:list'),
+    open: (composeId: string) => ipcRenderer.invoke('composeJournal:open', composeId),
+    onKeepNow: (keepNow: () => Promise<boolean>) => { keepOpenMessages = keepNow; },
+    onAskUnsavedText: (holds: () => boolean) => { holdsUnsavedText = holds; },
   },
 
   // Email Agent operations (behavior tracking, decisions, learning)
@@ -1056,9 +1148,13 @@ contextBridge.exposeInMainWorld('electronAPI', {
       ipcRenderer.invoke('agent:getActionStats', since),
     getAiActionCounts: () =>
       ipcRenderer.invoke('agent:getAiActionCounts'),
+    listAiMarkedRead: () =>
+      ipcRenderer.invoke('pipeline:listAiMarkedRead'),
+    getAiSpamOpinion: (emailId: string, accountId?: string) =>
+      ipcRenderer.invoke('pipeline:aiSpamOpinion', emailId, accountId),
     // Agent decisions
-    getDecisionHistory: (limit?: number, offset?: number) =>
-      ipcRenderer.invoke('agent:getDecisionHistory', limit, offset),
+    getWaitingDrafts: () =>
+      ipcRenderer.invoke('agent:getWaitingDrafts'),
     // Behavior analysis
     getSenderTiers: () => ipcRenderer.invoke('agent:getSenderTiers'),
     getPeakHours: () => ipcRenderer.invoke('agent:getPeakHours'),
@@ -1125,7 +1221,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
     onExecuteAction: (callback: (data: { emailId: string; action: string; value?: string }) => void) => {
       ipcRenderer.on('agent:execute-action', (_event, data) => callback(data));
     },
-    onDraftReady: (callback: (data: { emailId: string; decisionId: string; draftBody: string }) => void) => {
+    onDraftReady: (callback: (data: { emailId: string; decisionId: string; draftBody: string; sent?: boolean }) => void) => {
       const handler = (_event: any, data: any) => callback(data);
       ipcRenderer.on('agent:draft-ready', handler);
       return () => ipcRenderer.removeListener('agent:draft-ready', handler);
@@ -1208,6 +1304,12 @@ contextBridge.exposeInMainWorld('electronAPI', {
       ipcRenderer.on('extensions:openPanel', listener);
       return () => ipcRenderer.removeListener('extensions:openPanel', listener);
     },
+    // A panel page this window could not load: its frame stays empty.
+    onPanelFailed: (callback: (payload: { extensionId: string }) => void) => {
+      const listener = (_event: unknown, payload: { extensionId: string }) => callback(payload);
+      ipcRenderer.on('extensions:panelFailed', listener);
+      return () => ipcRenderer.removeListener('extensions:panelFailed', listener);
+    },
     onOpenMessage: (
       callback: (payload: { extensionId: string; emailId: string; accountId?: string }) => void,
     ) => {
@@ -1268,6 +1370,8 @@ export interface SpamJudgedRow {
   spamScore: number | null;
   spamReasons: string | null;
   spamUserVerdict: SpamUserVerdict | null;
+  /** Where it is: the `spam` tag stays on mail that was deleted or archived, and does not say. */
+  place: 'spam' | 'inbox' | 'elsewhere';
 }
 
 /** Progress of the header backfill over older mail (see header-backfill.ts). */
@@ -1291,6 +1395,8 @@ export interface BodyDownloadState {
 }
 
 export interface ElectronAPI {
+  /** How this computer writes the time of day, or null when main did not say. */
+  clock: SystemClock | null;
   localData: LocalDataAPI;
   defaultApps: DefaultAppsAPI;
   calendar: LocalCalendarAPI;
@@ -1308,6 +1414,12 @@ export interface ElectronAPI {
      */
     openTranslation: (text: string, targetLanguage: string) => Promise<{ success: boolean; error?: string }>;
   };
+  appMenu: {
+    /** The menu command that waits, if any. It is given out once. */
+    takeCommand: () => Promise<'new-message' | 'settings' | null>;
+    /** Called when one waits. Returns its own disposer. */
+    onCommand: (listener: () => void) => () => void;
+  };
   appearance: {
     setZoomFactor: (factor: number) => void;
     getZoomFactor: () => number;
@@ -1324,8 +1436,8 @@ export interface ElectronAPI {
     setAutoUpdate: (
       enabled: boolean,
     ) => Promise<{ success: boolean; data?: UpdateState; error?: string }>;
-    /** Quit, install the staged update and relaunch. Fails if none is staged. */
-    install: () => Promise<{ success: boolean; error?: string }>;
+    /** Quit, install the staged update and relaunch. Fails if none is staged, or (code CANCELLED) if the user chose to go on writing. */
+    install: () => Promise<{ success: boolean; error?: string; code?: string }>;
     skip: () => Promise<{ success: boolean; data?: UpdateState; error?: string }>;
     /** Snooze prompts until a UTC epoch-SECONDS moment, or for six hours when omitted. */
     remindLater: (
@@ -1340,6 +1452,8 @@ export interface ElectronAPI {
     onResume: (callback: () => void) => void;
     onLock: (callback: () => void) => void;
     onUnlock: (callback: () => void) => void;
+    /** Whether the disk is full, as main found it. Answers an unsubscribe. */
+    onDiskFull: (callback: (full: boolean) => void) => () => void;
     removeAllListeners: () => void;
   };
   imap: {
@@ -1349,7 +1463,9 @@ export interface ElectronAPI {
      *  encrypt; 'CERTIFICATE_UNTRUSTED': its certificate is not approved (main
      *  asked only if the connect was armed with certificates.review). `error`
      *  says what the user can do. */
-    connect: (config: IMAPConfig, accountId?: string) => Promise<{ success: boolean; error?: string; healedAuthMethod?: 'password'; code?: SecurityRefusalCode }>;
+    /** `automatic`: the app started it, not the user; a sign-in the server refused is then held back. */
+    /** `settingsKept`: settings the user changed did not work; the account keeps the ones it had, and its connection. */
+    connect: (config: IMAPConfig, accountId?: string, options?: { automatic?: boolean }) => Promise<{ success: boolean; error?: string; healedAuthMethod?: 'password'; code?: string; settingsKept?: boolean }>;
     /** Verify credentials against the server without touching the active
      *  connection or any stored account. Used to gate account overwrites.
      *  `accountId` is the account these settings are for (or will be), whose
@@ -1360,7 +1476,7 @@ export interface ElectronAPI {
     clearSavedConfig: () => Promise<{ success: boolean; error?: string }>;
     /** `code` 'ALREADY_IN_PROGRESS' (with `alreadyRunning`): another sync is running and this
      *  request was a no-op, not a failure. `error` is a sentence safe to show, never the error's text. */
-    sync: (options?: SyncEngineOptions) => Promise<{ success: boolean; error?: string; code?: string; alreadyRunning?: boolean; timedOut?: boolean }>;
+    sync: (options?: SyncEngineOptions) => Promise<{ success: boolean; error?: string; code?: string; alreadyRunning?: boolean; timedOut?: boolean; incomplete?: boolean }>;
     /** Pull one bounded chunk of older mail for a folder via the background
      *  backfill (used by scroll-to-bottom instead of a growing full sync).
      *  `data` is null when it couldn't run (disconnected / a sync is in flight). */
@@ -1368,15 +1484,16 @@ export interface ElectronAPI {
     stopSync: () => Promise<{ success: boolean; error?: string }>;
     isConnected: () => Promise<{ success: boolean; data?: boolean; error?: string }>;
     ensureConnection: () => Promise<{ success: boolean; data?: { connected: boolean; reconnected: boolean }; error?: string }>;
-    resetAndReconnect: () => Promise<{ success: boolean; data?: { connected: boolean }; error?: string }>;
-    onSyncProgress: (callback: (status: SyncStatus) => void) => void;
+    /** `reconnecting`: not connected, and main's own next try is seconds away. */
+    resetAndReconnect: (options?: { networkChanged?: boolean; manual?: boolean }) => Promise<{ success: boolean; data?: { connected: boolean; reconnecting?: boolean }; error?: string; code?: string }>;
+    onSyncProgress: (callback: (status: Omit<SyncStatus, 'lastError'>) => void) => void;
     removeSyncProgressListener: () => void;
     // IDLE (real-time updates)
     startIdle: (folderPath: string) => Promise<{ success: boolean; data?: boolean; error?: string }>;
     stopIdle: () => Promise<{ success: boolean; error?: string }>;
     onRealtimeEvent: (callback: (event: RealtimeEvent) => void) => void;
     removeRealtimeEventListener: () => void;
-    onFoldersUpdated: (callback: (info: { accountId?: string; folderPath?: string }) => void) => () => void;
+    onFoldersUpdated: (callback: (info: { accountId?: string; folderPath?: string; countedFolders?: string[] }) => void) => () => void;
     removeFoldersUpdatedListener: () => void;
     onDisconnected: (callback: () => void) => void;
     removeDisconnectedListener: () => void;
@@ -1390,19 +1507,24 @@ export interface ElectronAPI {
     removeSecurityErrorListener: () => void;
   };
   folders: {
-    list: () => Promise<{ success: boolean; data?: any[]; error?: string }>;
+    /** One account's folders; without an id, the active account's. */
+    list: (accountId?: string) => Promise<{ success: boolean; data?: any[]; error?: string }>;
     setSyncPolicy: (folderId: string, policy: { syncEnabled?: boolean; syncMode?: 'full' | 'headers' | null }) => Promise<{ success: boolean; error?: string }>;
   };
   emails: {
+    /** One page of a folder's conversations; `total` counts all of them. */
     list: (
       folderId: string,
       limit?: number,
       offset?: number
-    ) => Promise<{ success: boolean; data?: any[]; error?: string }>;
-    get: (emailId: string) => Promise<{ success: boolean; data?: any; error?: string }>;
+    ) => Promise<{ success: boolean; data?: any[]; total?: number; error?: string }>;
+    /** `accountId`: whose mail it is; none means the active account's. */
+    get: (emailId: string, accountId?: string) => Promise<{ success: boolean; data?: any; error?: string }>;
+    /** `openFolderPath`: the account's Trash or Spam, when the thread is opened from there. */
     getThread: (
       threadId: string,
-      accountId?: string
+      accountId?: string,
+      openFolderPath?: string
     ) => Promise<{ success: boolean; data?: any[]; error?: string }>;
     repairThreading: (options?: { dryRun?: boolean }) => Promise<{
       success: boolean;
@@ -1419,11 +1541,13 @@ export interface ElectronAPI {
     search: (query: string) => Promise<{ success: boolean; data?: any[]; error?: string }>;
     searchServer: (params: { query: any; folderId?: string; accountId?: string; maxFetch?: number }) => Promise<{
       success: boolean;
-      data?: { skipped: boolean; matched: number; alreadyLocal: number; inserted: number; folderPath: string };
+      /** `emailIds`: matches to send back as `serverMatchIds`. `more`: the server has older matches this search did not look at. */
+      data?: { skipped: boolean; matched: number; alreadyLocal: number; inserted: number; folderPath: string; emailIds: string[]; more: boolean };
       error?: string;
     }>;
     getAll: (limit?: number, offset?: number) => Promise<{ success: boolean; data?: any[]; error?: string }>;
-    getImportant: (limit?: number, offset?: number) => Promise<{ success: boolean; data?: any[]; error?: string }>;
+    /** Newest first, or by AI score with `priorityFirst`. */
+    getImportant: (limit?: number, offset?: number, priorityFirst?: boolean) => Promise<{ success: boolean; data?: any[]; error?: string }>;
     getStarred: (limit?: number, offset?: number) => Promise<{ success: boolean; data?: any[]; error?: string }>;
     getVirtualFolderCounts: (keys?: Array<'all' | 'starred' | 'important' | 'snoozed'>) => Promise<{ success: boolean; data?: Partial<Record<'important' | 'starred' | 'all' | 'snoozed', number>>; error?: string }>;
     getRecent: (options?: { minutes?: number; limit?: number }) => Promise<{ success: boolean; data?: any[]; error?: string }>;
@@ -1445,8 +1569,11 @@ export interface ElectronAPI {
       Promise<{ success: boolean; data?: BodyDownloadState; error?: string }>;
     /** Subscribe to manual body-download progress. Returns an unsubscribe fn. */
     onBodyDownloadProgress: (cb: (state: BodyDownloadState) => void) => () => void;
-    getRawSource: (emailId: string) => Promise<{ success: boolean; data?: string; error?: string }>;
-    fetchBodiesBatch: (emailIds: string[]) => Promise<{ success: boolean; data?: any[]; error?: string }>;
+    /** The message's source as the mail server holds it, one character per byte. */
+    getRawSource: (emailId: string, accountId?: string) => Promise<{ success: boolean; data?: string; error?: string; code?: string }>;
+    /** Save the message as an .eml file. Main asks where, scans what is inside and writes it. `CANCELLED` when the user changed their mind. */
+    saveMessage: (emailId: string, accountId?: string) => Promise<{ success: boolean; filePath?: string; notScanned?: boolean; error?: string; code?: string }>;
+    fetchBodiesBatch: (emailIds: string[], accountId?: string) => Promise<{ success: boolean; data?: any[]; error?: string }>;
     downloadBodies: (limit?: number) => Promise<{ success: boolean; data?: { downloaded: number }; error?: string }>;
     onBodyFetched: (callback: (email: any) => void) => () => void;
     removeBodyFetchedListener: () => void;
@@ -1475,15 +1602,17 @@ export interface ElectronAPI {
     moveToFolder: (emailId: string, folderId: string, accountId?: string) => Promise<{ success: boolean; error?: string }>;
     restoreFromTrash: (emailIds: string[], accountId?: string) => Promise<{ success: boolean; data?: { restoredIds: string[]; failedIds: string[] }; error?: string }>;
     copyToFolder: (emailId: string, folderId: string, accountId?: string) => Promise<{ success: boolean; error?: string }>;
-    bulkMoveToFolder: (emailIds: string[], folderId: string, accountId?: string) => Promise<{ success: boolean; data?: { moved: number }; error?: string }>;
-    bulkCopyToFolder: (emailIds: string[], folderId: string, accountId?: string) => Promise<{ success: boolean; data?: { copied: number }; error?: string }>;
+    bulkMoveToFolder: (emailIds: string[], folderId: string, accountId?: string, requestId?: string) => Promise<{ success: boolean; data?: { processedIds: string[]; failedIds: string[] }; error?: string }>;
+    bulkCopyToFolder: (emailIds: string[], folderId: string, accountId?: string, requestId?: string) => Promise<{ success: boolean; data?: { processedIds: string[]; failedIds: string[] }; error?: string }>;
     getQuota: (accountId?: string) => Promise<{ success: boolean; data?: { used: number; limit: number } | null; error?: string }>;
-    moveToTrash: (emailId: string, accountId?: string) => Promise<{ success: boolean; error?: string }>;
-    moveToSpam: (emailId: string, accountId?: string) => Promise<{ success: boolean; error?: string }>;
-    moveFromSpam: (emailId: string, accountId?: string) => Promise<{ success: boolean; error?: string }>;
-    archive: (emailId: string, accountId?: string) => Promise<{ success: boolean; error?: string }>;
-    delete: (emailId: string, accountId?: string, allowPermanent?: boolean) => Promise<{ success: boolean; error?: string }>;
-    bulkAction: (emailIds: string[], action: string, accountId?: string, allowPermanent?: boolean, requestId?: string) => Promise<{ success: boolean; data?: { processedIds: string[]; queuedIds?: string[]; failedIds: string[] }; error?: string }>;
+    moveToTrash: (emailId: string, accountId?: string) => Promise<{ success: boolean; error?: string; gone?: boolean; undoId?: string }>;
+    moveToSpam: (emailId: string, accountId?: string, wholeConversation?: boolean) => Promise<{ success: boolean; error?: string; gone?: boolean }>;
+    moveFromSpam: (emailId: string, accountId?: string) => Promise<{ success: boolean; error?: string; gone?: boolean }>;
+    archive: (emailId: string, accountId?: string) => Promise<{ success: boolean; error?: string; gone?: boolean }>;
+    delete: (emailId: string, accountId?: string, allowPermanent?: boolean) => Promise<{ success: boolean; error?: string; gone?: boolean; movedToTrash?: boolean; undoId?: string }>;
+    /** Undo of moveToTrash / delete, by the `undoId` it answered. */
+    undoDelete: (undoId: string) => Promise<{ success: boolean; error?: string }>;
+    bulkAction: (emailIds: string[], action: string, accountId?: string, allowPermanent?: boolean, requestId?: string) => Promise<{ success: boolean; data?: { processedIds: string[]; queuedIds?: string[]; failedIds: string[]; skippedIds?: string[] }; error?: string }>;
     onBulkActionProgress?: (callback: (progress: BulkActionProgress) => void) => () => void;
     allowImagesForSender: (address: string, accountId?: string) => Promise<{ success: boolean; error?: string }>;
     getImageAllowedSenders: (accountId?: string) => Promise<{ success: boolean; data?: string[]; error?: string }>;
@@ -1543,7 +1672,7 @@ export interface ElectronAPI {
     getReputationState: () => Promise<{ success: boolean; data?: SpamReputationState; error?: string }>;
     kickReputation: () => Promise<{ success: boolean; data?: SpamReputationState; error?: string }>;
     listJudged: (limit?: number, accountId?: string) => Promise<{ success: boolean; data?: SpamJudgedRow[]; error?: string }>;
-    setUserVerdict: (emailId: string, verdict: SpamUserVerdict, accountId?: string) => Promise<{ success: boolean; data?: { moved: boolean }; error?: string }>;
+    setUserVerdict: (emailId: string, verdict: SpamUserVerdict, accountId?: string) => Promise<{ success: boolean; data?: { moved: boolean; tags?: string }; error?: string }>;
     /** "Trust this sender": their authenticated mail bypasses the spam filter. */
     trustSender: (address: string, accountId?: string) => Promise<{ success: boolean; error?: string }>;
     listTrustedSenders: (accountId?: string) => Promise<{ success: boolean; data?: Array<{ email: string; createdAt: number }>; error?: string }>;
@@ -1591,9 +1720,11 @@ export interface ElectronAPI {
     rejectAvatar: (contactId: string, accountId?: string) => Promise<{ success: boolean; error?: string }>;
     onAvatarsUpdated: (cb: () => void) => () => void;
     onUpdated: (cb: () => void) => () => void;
-    scan: () => Promise<{ success: boolean; data?: { scanned: boolean; totalContacts: number }; error?: string }>;
-    recentInbound: (contactId: string, limit?: number, accountId?: string) =>
-      Promise<{ success: boolean; data?: Array<{ id: string; date: number; subject: string; cleanBody: string | null; plainBody: string | null; htmlBody: string | null; miningText?: string | null }>; error?: string }>;
+    /** `numbersAdded`: contacts that got a phone number they did not have. */
+    scan: () => Promise<{ success: boolean; data?: { scanned: boolean; totalContacts: number; newContacts?: number; numbersAdded?: number; numbersFailed?: boolean; unreadMailboxes?: number }; error?: string }>;
+    findNumbers: (contactId: string) => Promise<{ success: boolean; data?: { numbersAdded: number }; error?: string }>;
+    recentInbound: (contactId: string, limit?: number, accountId?: string, background?: boolean) =>
+      Promise<{ success: boolean; data?: Array<{ id: string; date: number; subject: string; cleanBody: string | null; plainBody: string | null; htmlBody: string | null; miningText?: string | null }>; none?: 'own_address' | 'awaiting_body' | 'kept_from_ai' | 'unverified_mail' | 'no_inbound_mail'; error?: string }>;
     applyEnrichment: (input: {
       contactId: string;
       accountId?: string;
@@ -1620,10 +1751,12 @@ export interface ElectronAPI {
   smtp: {
     /** `code` 'STARTTLS_UNAVAILABLE': the sending server would not encrypt a
      *  STARTTLS account; 'CERTIFICATE_UNTRUSTED': its certificate is not
-     *  approved. `error` says what the user can do. */
-    connect: (config: SMTPConfig, accountId?: string) => Promise<{ success: boolean; error?: string; code?: SecurityRefusalCode }>;
+     *  approved. `error` says what the user can do. `settingsKept`: settings the
+     *  user changed did not work, and sending goes on with the ones before them. */
+    connect: (config: SMTPConfig, accountId?: string) => Promise<{ success: boolean; error?: string; code?: SecurityRefusalCode; settingsKept?: boolean }>;
     connectFor: (accountId: string, config: SMTPConfig) => Promise<{ success: boolean; error?: string; code?: SecurityRefusalCode }>;
     disconnect: () => Promise<{ success: boolean; error?: string }>;
+    onConnected: (callback: (event: { accountId: string }) => void) => () => void;
     /**
      * `code` 'locked': the send asked to be signed with a key still locked this session; nothing was queued.
      * 'attachment': nothing was queued, and `error` is a plain note saying why — the user declined
@@ -1631,7 +1764,7 @@ export interface ElectronAPI {
      * type), or an attachment carried no file content; it names the file when there is one.
      * `id` is a row of `accountId`'s outbox (decided by main): name that account to commit or cancel it.
      */
-    sendWithUndo: (options: SendEmailOptions, undoDelayMs: number) => Promise<{ success: boolean; id?: number; accountId?: string; error?: string; code?: 'locked' | 'attachment' }>;
+    sendWithUndo: (options: SendEmailOptions, undoDelayMs: number) => Promise<{ success: boolean; id?: number; accountId?: string; messageId?: string; error?: string; code?: 'locked' | 'attachment' }>;
     /**
      * What became of THAT held send: sent/queued/deferred are success; failed, notFound and unavailable are not.
      * Every action on an outbox row names the account whose row it is; none named is refused.
@@ -1661,13 +1794,20 @@ export interface ElectronAPI {
     listContactKeys: () => Promise<PgpIpcResult<ContactKeySummary[]>>;
     importContactKeys: (armored: string) => Promise<PgpIpcResult<ContactKeySummary[]>>;
     deleteContactKey: (email: string, fingerprint: string) => Promise<PgpIpcResult<boolean>>;
-    resolveRecipients: (emails: string[]) => Promise<PgpIpcResult<RecipientKeyStatus[]>>;
+    /** The user compared the key with its owner. */
+    confirmContactKey: (email: string, fingerprint: string) => Promise<PgpIpcResult<boolean>>;
+    /** `retryFailed`: ask again now for an address whose last lookup failed. */
+    resolveRecipients: (emails: string[], retryFailed?: boolean) => Promise<PgpIpcResult<RecipientKeyStatus[]>>;
     composeDefaults: (fromEmail: string) => Promise<PgpIpcResult<PgpComposeDefaults>>;
     /** Whether the key for this From address is locked this session — the composer's unlock prompt re-checks with it. */
     signingKeyLocked: (fromEmail: string) => Promise<PgpIpcResult<boolean>>;
     open: (emailId: string, accountId?: string) => Promise<PgpViewResult>;
     openDraft: (emailId: string, accountId?: string) => Promise<PgpDraftResult>;
     saveAttachment: (emailId: string, accountId: string | undefined, index: number) => Promise<PgpIpcResult<{ saved: boolean; filePath?: string; notScanned?: boolean }>>;
+    /** Some key was unlocked, wherever that was done. Never says which. Returns the unsubscribe. */
+    onUnlocked: (listener: () => void) => () => void;
+    /** A key was added, changed or removed, the user's own or somebody else's. */
+    onKeysChanged: (listener: () => void) => () => void;
   };
   dialog: {
     /** The files to attach: a program, or a file that is not its type, only after the user's yes in main's dialog. */
@@ -1693,17 +1833,19 @@ export interface ElectronAPI {
     onChanged: (cb: (data: { due: number; replied: number }) => void) => () => void;
   };
   snooze: {
-    set: (emailId: string, snoozeUntil: number) => Promise<{ success: boolean; data?: SnoozedEmail; error?: string }>;
-    remove: (emailId: string) => Promise<{ success: boolean; error?: string }>;
-    listEmails: (options?: { limit?: number; offset?: number }) =>
-      Promise<{ success: boolean; data?: any[]; error?: string }>;
-    count: () => Promise<{ success: boolean; data?: number; error?: string }>;
+    set: (emailId: string, snoozeUntil: number, accountId?: string) => Promise<{ success: boolean; error?: string; gone?: boolean }>;
+    remove: (emailId: string, accountId?: string) => Promise<{ success: boolean; error?: string; gone?: boolean }>;
+    opened: (emailId: string, accountId?: string) => Promise<{ success: boolean; error?: string }>;
+    listEmails: (options?: { limit?: number; offset?: number; accountIds?: string[] }) =>
+      Promise<{ success: boolean; data?: any[]; total?: number; failedAccountIds?: string[]; error?: string }>;
+    count: (accountIds?: string[]) => Promise<{ success: boolean; data?: number; error?: string }>;
     onWakeup: (callback: (data: { count: number; emailIds: string[] }) => void) => void;
     removeWakeupListener: () => void;
   };
   ai: {
-    getByCategory: (category: string, limit?: number, offset?: number, folderId?: string) =>
-      Promise<{ success: boolean; data?: any[]; error?: string }>;
+    /** One page of a category's or a label's conversations; with `withTotal`, how many it has in the whole mailbox. */
+    getByCategory: (category: string, limit?: number, offset?: number, folderId?: string, withTotal?: boolean) =>
+      Promise<{ success: boolean; data?: any[]; total?: number; error?: string }>;
     getCategoryCounts: (folderId?: string, mode?: 'unread' | 'total') =>
       Promise<{ success: boolean; data?: Record<string, number>; error?: string }>;
     getCategoryDefinitions: (accountId?: string) =>
@@ -1712,6 +1854,10 @@ export interface ElectronAPI {
       Promise<{ success: boolean; data?: string[]; syncStatus?: 'queued' | 'success' | 'local-only'; error?: string }>;
     getEmailCategoriesBatch: (emailIds: string[], accountId?: string) =>
       Promise<{ success: boolean; data?: Record<string, string[]>; error?: string }>;
+    createCategoryDefinition: (def: { name: string; prompt: string; description?: string; icon?: string; color?: string }) =>
+      Promise<{ success: boolean; data?: any; error?: string }>;
+    restoreCategoryDefinition: (slug: string) =>
+      Promise<{ success: boolean; data?: any; error?: string }>;
     upsertCategoryDefinition: (def: any) =>
       Promise<{ success: boolean; error?: string }>;
     deleteCategoryDefinition: (slug: string) =>
@@ -1755,7 +1901,7 @@ export interface ElectronAPI {
     setBacklogCap: (cap: number) =>
       Promise<{ success: boolean; data?: { cap: number }; error?: string }>;
     search: (searchQuery: SearchQuery) =>
-      Promise<{ success: boolean; data?: any[]; error?: string }>;
+      Promise<{ success: boolean; data?: any[]; range?: SearchRange; error?: string }>;
     searchCount: (searchQuery: SearchQuery) =>
       Promise<{ success: boolean; data?: number; error?: string }>;
     searchSuggest: (partial: string) =>
@@ -1795,8 +1941,8 @@ export interface ElectronAPI {
     get: (id: number, accountId: string | null) => Promise<{ success: boolean; data?: OutboxPreview; error?: string }>;
     counts: () => Promise<{ success: boolean; data?: { pending: number; failed: number }; error?: string }>;
     retry: (id: number, accountId: string | null) => Promise<{ success: boolean; data?: OutboxRetryResult; error?: string; notFound?: boolean }>;
-    retryAll: () => Promise<{ success: boolean; data?: { retried: number; connected: boolean; drained: { sent: number; queued: number; failed: number } }; error?: string }>;
-    delete: (id: number, accountId: string | null) => Promise<{ success: boolean; error?: string }>;
+    retryAll: () => Promise<{ success: boolean; data?: { retried: number; maybeSent?: number; connected: boolean; drained: { sent: number; queued: number; failed: number } }; error?: string }>;
+    delete: (id: number, accountId: string | null) => Promise<{ success: boolean; sending?: boolean; error?: string }>;
     discardAll: () => Promise<{ success: boolean; data?: { removed: number }; error?: string }>;
     onChanged: (callback: () => void) => () => void;
   };
@@ -1822,18 +1968,24 @@ export interface ElectronAPI {
      * provider. Removal itself succeeds whatever it says.
      */
     remove: (accountId: string) => Promise<{ success: boolean; error?: string; revocation?: AccountRevocation }>;
+    removalImpact: (accountId: string) => Promise<{ success: boolean; data?: AccountRemovalImpact; error?: string }>;
     // Durable DB-backed registry. The DTO mirrors the renderer's StoredAccount
     // persisted (non-secret) shape.
     list: () => Promise<{ success: boolean; data?: RegistryAccountDTO[]; error?: string }>;
-    save: (accounts: RegistryAccountDTO[]) => Promise<{ success: boolean; error?: string }>;
+    /** `refused`: the ids main left out because it never saw them sign in. */
+    save: (accounts: RegistryAccountDTO[]) => Promise<{ success: boolean; error?: string; refused?: string[] }>;
     getActive: () => Promise<{ success: boolean; data?: string | null; error?: string }>;
     setActivePointer: (accountId: string | null) => Promise<{ success: boolean; error?: string }>;
-    unifiedInbox: (opts: { accountIds: string[]; limit?: number; offset?: number; filter?: ViewFilter; aiCategory?: string }) => Promise<{ success: boolean; data?: { emails: EmailRecord[]; total: number; hasMore: boolean }; error?: string }>;
+    unifiedSection: (opts: { accountIds: string[]; filter: string; limit: number; offset: number; viewFilter?: ViewFilter }) => Promise<{ success: boolean; data?: EmailRecord[]; /** Accounts whose mail is missing from the answer: they could not be read. */ failedAccountIds?: string[]; error?: string }>;
+    unifiedSectionCounts: (opts: { accountIds: string[]; filters: string[]; viewFilter?: ViewFilter }) => Promise<{ success: boolean; data?: Record<string, number>; failedAccountIds?: string[]; error?: string }>;
+    unifiedInbox: (opts: { accountIds: string[]; limit?: number; offset?: number; filter?: ViewFilter; aiCategory?: string }) => Promise<{ success: boolean; data?: { emails: EmailRecord[]; total: number; hasMore: boolean }; failedAccountIds?: string[]; error?: string }>;
     unifiedCategoryCounts: (accountIds: string[], mode?: 'unread' | 'total') => Promise<{ success: boolean; data?: Record<string, number>; error?: string }>;
-    unifiedSearch: (opts: { accountIds: string[]; searchQuery: any; limit?: number; offset?: number }) => Promise<{ success: boolean; data?: EmailRecord[]; total?: number; error?: string }>;
+    unifiedSearch: (opts: { accountIds: string[]; searchQuery: any; limit?: number; offset?: number }) => Promise<{ success: boolean; data?: EmailRecord[]; total?: number; range?: SearchRange; /** Accounts whose mail is missing from the answer: they could not be searched. */ failedAccountIds?: string[]; error?: string }>;
     unreadSummary: (accountIds: string[]) => Promise<{ success: boolean; data?: Array<{ accountId: string; unread: number }>; error?: string }>;
-    /** `code` with `retryable: false`: refused before any credential was sent (an untrusted certificate, a STARTTLS refusal, None to a remote server). */
-    backgroundSync: (opts: { accountId: string; config: any }) => Promise<{ success: boolean; data?: { unread: number; skipped?: boolean }; error?: string; retryable?: boolean; code?: SecurityRefusalCode }>;
+    /** `code` with `retryable: false`: refused before any credential was sent (an untrusted certificate, a STARTTLS refusal, None to a remote server), or the sign-in itself (`AUTH_REFUSED`). */
+    backgroundSync: (opts: { accountId: string; config: any }) => Promise<{ success: boolean; data?: { unread: number; skipped?: boolean }; error?: string; retryable?: boolean; code?: string }>;
+    /** An account not on screen was refused (`code`), or its connection came back (null). Answers an unsubscribe. */
+    onConnectionRefused: (callback: (event: { accountId: string; code: string | null }) => void) => () => void;
   };
   appSettings: {
     /** SYNCHRONOUS — every managed setting as { localStorageKey: rawStringValue }. */
@@ -1880,21 +2032,25 @@ export interface ElectronAPI {
     fetch: (request: AiProviderFetchRequest) => Promise<AiProviderFetchResult>;
     abort: (requestId: string) => Promise<void>;
   };
+  /** Each account has its own filters; without an id, those of the active one. */
   filters: {
-    list: () => Promise<{ success: boolean; data?: FilterRule[]; error?: string }>;
-    create: (input: FilterRuleInput) => Promise<{ success: boolean; data?: FilterRule; error?: string }>;
-    update: (id: string, updates: Partial<FilterRuleInput>) => Promise<{ success: boolean; data?: FilterRule; error?: string }>;
-    delete: (id: string) => Promise<{ success: boolean; error?: string }>;
-    reorder: (orderedIds: string[]) => Promise<{ success: boolean; error?: string }>;
-    applyToExisting: (id: string) => Promise<{ success: boolean; data?: { count: number }; error?: string }>;
-    countMatches: (rule: { matchType: 'all' | 'any'; conditions: FilterCondition[] }) => Promise<{ success: boolean; data?: { count: number }; error?: string }>;
+    list: (accountId?: string) => Promise<{ success: boolean; data?: FilterRule[]; error?: string }>;
+    create: (input: FilterRuleInput, accountId?: string) => Promise<{ success: boolean; data?: FilterRule; error?: string }>;
+    update: (id: string, updates: Partial<FilterRuleInput>, accountId?: string) => Promise<{ success: boolean; data?: FilterRule; error?: string }>;
+    delete: (id: string, accountId?: string) => Promise<{ success: boolean; error?: string }>;
+    reorder: (orderedIds: string[], accountId?: string) => Promise<{ success: boolean; error?: string }>;
+    /** `count`: emails that match and are as the filter wants them; `failed`: left as they were. Both also on a partial failure. */
+    applyToExisting: (id: string, accountId?: string) => Promise<{ success: boolean; data?: { count: number; failed: number }; error?: string }>;
+    countMatches: (rule: { matchType: 'all' | 'any'; conditions: FilterCondition[] }, accountId?: string) => Promise<{ success: boolean; data?: { count: number }; error?: string }>;
   };
   labels: {
     list: (accountId?: string) => Promise<{ success: boolean; data?: Label[]; error?: string }>;
     create: (input: LabelInput, accountId?: string) => Promise<{ success: boolean; data?: Label; error?: string }>;
-    update: (id: string, updates: Partial<LabelInput>) => Promise<{ success: boolean; data?: Label; error?: string }>;
+    /** `notice`: something the user should know about a name that was changed. */
+    update: (id: string, updates: Partial<LabelInput>) => Promise<{ success: boolean; data?: Label; error?: string; notice?: string }>;
     delete: (id: string) => Promise<{ success: boolean; error?: string }>;
     setOnEmail: (emailId: string, label: string, on: boolean, accountId?: string) => Promise<{ success: boolean; error?: string }>;
+    onChanged: (callback: (event: { accountId: string }) => void) => () => void;
   };
   aiCategorization: {
     start: (config: any, mode: string, options?: any) => Promise<{ success: boolean; error?: string }>;
@@ -1905,21 +2061,31 @@ export interface ElectronAPI {
     onLog: (callback: (data: { level: 'info' | 'warn' | 'error'; message: string; ts: number }) => void) => void;
     removeListeners: () => void;
   };
+  composeJournal: {
+    /** What main has run before the window or the app closes; false when a message could not be kept. */
+    onKeepNow: (keepNow: () => Promise<boolean>) => void;
+    /** Asked with it: whether typed text that was not saved goes with the window. */
+    onAskUnsavedText: (holds: () => boolean) => void;
+    keep: (message: UnsentMessage) => Promise<{ success: boolean; error?: string; code?: string }>;
+    forget: (composeId: string) => Promise<{ success: boolean; error?: string }>;
+    list: () => Promise<{ success: boolean; data?: UnsentMessageSummary[]; error?: string }>;
+    open: (composeId: string) => Promise<{ success: boolean; data?: OpenedUnsentMessage; error?: string }>;
+  };
   drafts: {
-    save: (draft: { to?: string; cc?: string; bcc?: string; subject?: string; body?: string; htmlBody?: string; inReplyTo?: string; threadId?: string; accountEmail?: string; accountId?: string; attachments?: { filename: string; content: string; contentType?: string }[]; pgp?: { encrypt?: boolean }; calendarAvailability?: LocalCalendarAvailability }) =>
+    save: (draft: { to?: string; cc?: string; bcc?: string; subject?: string; body?: string; htmlBody?: string; inReplyTo?: string; threadId?: string; accountId?: string; from?: string; attachments?: { filename: string; content: string; contentType?: string }[]; pgp?: { encrypt?: boolean }; calendarAvailability?: LocalCalendarAvailability; composeId?: string; journalRev?: number }) =>
       Promise<{ success: boolean; folderPath?: string; messageId?: string; error?: string }>;
     getCalendarAvailability: (messageId: string, accountId?: string) => Promise<{ success: true; data?: LocalCalendarAvailability } | { success: false; error: string }>;
-    delete: (options: { messageId?: string; subject?: string; to?: string; threadId?: string; accountId?: string; savedAt?: number }) =>
+    delete: (options: { messageId?: string; replacedBy?: string; composeId?: string; subject?: string; to?: string; threadId?: string; accountId?: string; savedAt?: number }) =>
       Promise<{ success: boolean; error?: string }>;
     debug: (event: string, data?: Record<string, unknown>) => Promise<{ success: boolean }>;
     onRemoved: (callback: (data: { threadId: string; messageIds: string[] }) => void) => () => void;
-    onSaved: (callback: (data: { messageId: string; threadId?: string }) => void) => () => void;
+    onSaved: (callback: (data: { messageId: string; threadId?: string; composeId?: string }) => void) => () => void;
     findForThread: (messageIds: string[], accountId?: string) => Promise<{
       success: boolean;
       data?: {
         id: string; messageId: string; threadId: string; subject: string;
-        fromAddress: string; toAddress: string; ccAddress: string;
-        date: number; cleanBody: string; rawBody: string;
+        fromAddress: string; toAddress: string; ccAddress: string; bccAddress?: string;
+        date: number; cleanBody: string; rawBody: string; contentType?: string;
         inReplyTo: string; tags: string;
         attachmentNames?: string | null; attachmentSizes?: string | null;
         pgpStatus?: 'encrypted' | 'signed' | null;
@@ -1933,7 +2099,12 @@ export interface ElectronAPI {
     /** What the AI did in the active account: by kind, emails it touched, and emails it categorized. */
     getAiActionCounts: () =>
       Promise<{ success: boolean; data?: { byKind: Record<AiActionKind, number>; emails: number; categorized: number }; error?: string }>;
-    getDecisionHistory: (limit?: number, offset?: number) =>
+    /** Whether the AI thought this email is spam, while neither the user nor the spam filter has decided it. */
+    getAiSpamOpinion: (emailId: string, accountId?: string) => Promise<{ success: boolean; data?: boolean; error?: string }>;
+    /** Mail in the active account that the AI marked as read by itself and that is still read. */
+    listAiMarkedRead: () =>
+      Promise<{ success: boolean; data?: { total: number; emails: Array<{ id: string; subject: string; fromName: string; fromAddress: string; markedAt: number }> }; error?: string }>;
+    getWaitingDrafts: () =>
       Promise<{ success: boolean; data?: any[]; error?: string }>;
     getSenderTiers: () =>
       Promise<{ success: boolean; data?: { vip: string[]; noise: string[]; regular: string[] }; error?: string }>;
@@ -1957,7 +2128,7 @@ export interface ElectronAPI {
       Promise<{ success: boolean; data?: { total: number; approved: number; rejected: number; accuracy: number }; error?: string }>;
     onNewProposal: (callback: (proposal: any) => void) => void;
     onExecuteAction: (callback: (data: { emailId: string; action: string; value?: string }) => void) => void;
-    onDraftReady: (callback: (data: { emailId: string; decisionId: string; draftBody: string }) => void) => (() => void);
+    onDraftReady: (callback: (data: { emailId: string; decisionId: string; draftBody: string; sent?: boolean }) => void) => (() => void);
     onPipelineStats: (callback: (data: { extractionPending?: number; agentPending?: number }) => void) => (() => void);
     removeAgentListeners: () => void;
     // Methods exposed at runtime via the agent block of contextBridge
@@ -1968,8 +2139,8 @@ export interface ElectronAPI {
     getCategoryReadiness: () => Promise<{ success: boolean; data?: any; error?: string }>;
     undoAction: (actionId: string) => Promise<{ success: boolean; error?: string }>;
     setCategoryLabels: (cfg: { enabled: boolean; folderMode: 'copy' | 'move' }) => Promise<{ success: boolean; error?: string }>;
-    syncCategoryLabels: (limit?: number) => Promise<{ success: boolean; data?: { accounts: number; labeled: number }; error?: string }>;
-    removeCategoryLabels: () => Promise<{ success: boolean; data?: { accounts: number; removed: number }; error?: string }>;
+    syncCategoryLabels: (limit?: number) => Promise<{ success: boolean; data?: { accounts: number; labeled: number; connected: number }; error?: string }>;
+    removeCategoryLabels: () => Promise<{ success: boolean; data?: { accounts: number; removed: number; movedToInbox: number; kept: Array<{ account: string; folders: string[] }>; notReached: string[]; failed: string[] }; error?: string }>;
     clearAIConfig: () => Promise<{ success: boolean }>;
     setAIConfig: (config: {
       type: string;
@@ -1982,7 +2153,7 @@ export interface ElectronAPI {
       oauthProvider?: 'sarv';
       oauthEmail?: string;
     }) => Promise<{ success: boolean; error?: string }>;
-    onEmailProcessed: (callback: (data: { emailId: string; categories?: string[] }) => void) => () => void;
+    onEmailProcessed: (callback: (data: { emailId: string; categories?: string[]; aiAnswered?: boolean }) => void) => () => void;
     onPipelineAIStatus: (callback: (data: { available: boolean; reason: string }) => void) => () => void;
   };
   oauth: {
@@ -2024,7 +2195,8 @@ export interface ElectronAPI {
     enable: (extensionId: string) => Promise<{ success: boolean; error?: string }>;
     disable: (extensionId: string) => Promise<{ success: boolean; error?: string }>;
     uninstall: (extensionId: string) => Promise<{ success: boolean; error?: string }>;
-    selectAndInstall: () => Promise<{ success: boolean; data?: InstalledExtension; error?: string }>;
+    /** `code: 'CANCELLED'` when no folder was picked: nothing failed. */
+    selectAndInstall: () => Promise<{ success: boolean; data?: InstalledExtension; error?: string; code?: string }>;
     browse: (options?: { force?: boolean }) =>
       Promise<{ success: boolean; data?: MarketplaceCatalog; error?: string }>;
     registryDetail: (extensionId: string) =>
@@ -2045,6 +2217,7 @@ export interface ElectronAPI {
     onNotify: (callback: (card: ExtensionNotificationCard) => void) => () => void;
     onDismiss: (callback: (payload: { id: string; extensionId: string }) => void) => () => void;
     onOpenPanel: (callback: (payload: { extensionId: string; panelId: string }) => void) => () => void;
+    onPanelFailed: (callback: (payload: { extensionId: string }) => void) => () => void;
     onOpenMessage: (
       callback: (payload: { extensionId: string; emailId: string; accountId?: string }) => void,
     ) => () => void;
@@ -2168,7 +2341,9 @@ export interface SearchQuery {
   textQuery?: string;
   labels?: string[];
   folderId?: string;  // Restrict search to specific folder
+  range?: 'folder' | 'all'; // What the user chose beside the search box
   aiCategory?: string; // Restrict search to AI category
+  listed?: boolean; // The page of a category tab, not a search: without snoozed mail
 }
 
 /**
@@ -2231,6 +2406,8 @@ export interface OutboxSend {
   /** The account whose outbox row this is (null before any account is active): name it on every action on the row. */
   accountId: string | null;
   to: string;
+  cc?: string;
+  bcc?: string;
   subject: string;
   status: string; // 'pending' | 'executing' | 'failed'
   retryCount: number;
@@ -2269,6 +2446,8 @@ export interface CommitSendResult {
   outcome?: 'sent' | 'queued' | 'failed' | 'deferred';
   /** The outbox still has it and will send it; releasing the hold failed. */
   deferred?: boolean;
+  /** With `sent`: recipients the server refused. The message waits in the Outbox for them. */
+  refused?: string[];
   /** 1 when the send was refused for good (it waits in the Outbox as failed). */
   failed?: number;
   /** No such send in that account's outbox: nothing was released. */
@@ -2292,7 +2471,16 @@ export interface FailedOperation {
   id: number;
   /** The account whose operation row this is (null before any account is active): name it on every action on the row. */
   accountId: string | null;
+  /** A row of an account other than the active one, and that account's address (display only). */
+  otherAccount?: boolean;
+  accountEmail?: string;
   type: string;
+  /** The email it is about, when that is on this computer. */
+  subject?: string;
+  sender?: string;
+  /** The folder it is in, and the folder or label it was to go to, as the app names them. */
+  folderName?: string;
+  destinationName?: string;
   folderPath: string;
   uid: number;
   status: string;
@@ -2404,6 +2592,8 @@ export interface MarketplaceCatalogItem {
   sourceUrl: string;
   state: 'available' | 'installed' | 'update-available' | 'incompatible';
   installedVersion?: string;
+  /** The installed copy has a file missing: installing this version again puts it right. */
+  incomplete?: boolean;
   enabled?: boolean;
   incompatibleReason?: string;
 }
@@ -2447,6 +2637,8 @@ export interface ExtensionInfo {
   enabled: boolean;
   path: string;
   error?: string;
+  /** Running, but its own code kept failing: how often since it started, and when last. */
+  problems?: { count: number; lastAt: number };
   activatedAt?: number;
   workflowIds: string[];
 }

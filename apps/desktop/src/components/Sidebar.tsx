@@ -1,3 +1,6 @@
+import { errorDiagnostic } from '@sarvinbox/core/error-diagnostic';
+import { labelFolderPaths } from '@sarvinbox/core/label-folders';
+import { createLogger } from '@sarvinbox/core/logger';
 import {
   Layers,
   Send,
@@ -18,31 +21,36 @@ import {
 import { useEffect, useState, type JSX } from 'react';
 
 import {
+  classifyFolder,
   shouldHideFolder,
   isAiLabelFolder,
   hideableSystemCategories,
   isSarvHost,
   isSystemCategoryFolder,
   type KnownCategoryRef,
-  classifyFolder,
-  findFolderByType,
   folderDisplayName,
+  folderPathNames,
+  repeatsSystemFolder,
+  sidebarSystemFolders,
   VIRTUAL_FOLDERS,
   type VirtualFolder,
 } from '../config/folder-mapping';
 import { getShortcutHints, getGotoShortcutHints } from '../config/keyboard-shortcuts';
 import { useAppVersion } from '../hooks/useAppVersion';
+import { useActiveSignInRefusal } from '../hooks/useRefusedAccounts';
 import { useEmailStore } from '../store/email-store';
 import { countDue, subscribeFollowUps, useFollowUpsStore } from '../store/follow-ups-store';
+import { isInboxView, snoozedAccountIds } from '../store/inbox-scope';
 // Folder mapping configuration (browser-safe local copy)
 
 import { AccountSwitcher } from './AccountSwitcher';
-import { getConnectionBarStatus } from './connection-status';
+import { getConnectionBarStatus, isNotConnected } from './connection-status';
 import { FolderIcon } from './FolderIcon';
 import { quotaRowState } from './quota-format';
 import { SidebarLabels } from './SidebarLabels';
 import { Tooltip } from './Tooltip';
 
+const log = createLogger('Sidebar');
 
 // Mark + wordmark lockup. The app rail to the left carries the Sarv "S" (it
 // links out to sarv.com), so the SarvInbox medallion belongs here, in front of
@@ -59,7 +67,6 @@ import { Tooltip } from './Tooltip';
 const logoMark = './icon.svg';
 const logoLarge = './wordmark.svg';
 const logoLargeDark = './wordmark-dark.svg';
-
 
 export function Sidebar() {
   const {
@@ -97,6 +104,7 @@ export function Sidebar() {
   // Active account's IMAP host — decides whether the bare-named category
   // mailboxes below are ours to hide or the user's own folders.
   const activeHost = useEmailStore((s) => s.imapConfig?.host as string | undefined);
+  const signInRefusal = useActiveSignInRefusal();
 
   // On our own host the webmail team creates the system categories as real
   // mailboxes named after the category ("Promotions"). The top bar already
@@ -137,9 +145,12 @@ export function Sidebar() {
   const followUpsDue = useFollowUpsStore((s) => countDue(s.items));
   useEffect(() => subscribeFollowUps(), []);
 
-  // Outbox badge count (pending + failed sends), refreshed periodically.
+  // Outbox badge count (pending + failed sends, failed server actions), refreshed periodically. Not
+  // before there is an account: the sidebar is drawn behind the first-run setup.
+  const hasAccount = useEmailStore((s) => !!s.activeAccountId);
   const [outboxCount, setOutboxCount] = useState(0);
   useEffect(() => {
+    if (!hasAccount) return;
     let cancelled = false;
     const fetchCount = async () => {
       try {
@@ -155,7 +166,10 @@ export function Sidebar() {
     const off = window.electronAPI?.outbox?.onChanged?.(fetchCount);
     const t = window.setInterval(fetchCount, 60000);
     return () => { cancelled = true; window.clearInterval(t); off?.(); };
-  }, []);
+  }, [hasAccount]);
+
+  // While the start is still opening the mailbox, "not readable" only means "not yet".
+  const isUnreadable = useEmailStore((s) => s.foldersUnreadable && !s.checkingConnection);
 
   // Show syncing state for both full sync and single-folder sync
   const isSyncing = syncing || syncingFolders.size > 0;
@@ -170,40 +184,45 @@ export function Sidebar() {
   // reappear at every refresh on such an account.
   const quotaAnswered = useEmailStore((s) => !!s.activeAccountId && s.activeAccountId in s.quotaByAccount);
   const [expandedLabels, setExpandedLabels] = useState<Set<string>>(new Set());
+  // The number beside Snoozed, for the accounts that view would list. Folder
+  // counts are read again after every change to mail, a snooze included.
   const [snoozedCount, setSnoozedCount] = useState(0);
-
-  // Initial load and setup
+  const [wakeups, setWakeups] = useState(0);
+  const snoozedOf = useEmailStore((s) => JSON.stringify([snoozedAccountIds(s), s.activeAccountId]));
   useEffect(() => {
-    loadFolders();
+    if (!hasAccount) { setSnoozedCount(0); return undefined; }
+    let current = true;
+    const [accountIds] = JSON.parse(snoozedOf) as [string[] | null, string | null];
+    window.electronAPI.snooze.count(accountIds ?? undefined).then((result) => {
+      // A count that could not be read is no count: the last one stays.
+      if (current && result.success && result.data !== undefined) setSnoozedCount(result.data);
+    }).catch((error: unknown) => log.warn('snoozed count failed:', errorDiagnostic(error)));
+    return () => { current = false; };
+  }, [hasAccount, snoozedOf, folders, wakeups]);
 
-    // Fetch snoozed count
-    const loadSnoozedCount = async () => {
-      const result = await window.electronAPI.snooze.count();
-      if (result.success && result.data !== undefined) {
-        setSnoozedCount(result.data);
-      }
-    };
-    loadSnoozedCount();
+  // Before there is an account there is nothing to ask for, and main would log it as a failure.
+  useEffect(() => { if (hasAccount) void loadFolders(); }, [hasAccount, loadFolders]);
 
+  useEffect(() => {
     // Listen for snooze wakeup events
-    window.electronAPI.snooze.onWakeup((data) => {
-      console.log(`[Snooze] ${data.count} emails unsnoozed`);
-      loadSnoozedCount();
+    window.electronAPI.snooze.onWakeup(() => {
+      setWakeups((count) => count + 1);
       // Refresh current view so unsnoozed emails appear as unread
       const state = useEmailStore.getState();
       if (state.viewingSnoozed) {
-        state.loadSnoozedEmails();
+        // The page the user is on, around the mail that is open.
+        void state.goToEmailPage(state.emailsPage);
       } else if (state.viewingAICategory) {
         // On an AI-category tab: bump so the category list re-fetches unsnoozed mail.
         useEmailStore.setState({ aiCategoryCountsLastUpdate: Date.now() });
+      } else if (isInboxView(state)) {
+        void state.refreshInboxView();
       } else if (state.selectedVirtualFolder) {
-        const vfType = state.selectedVirtualFolder.replace('virtual-', '') as 'all' | 'starred' | 'important' | 'snoozed' | 'unified';
+        const vfType = state.selectedVirtualFolder.replace('virtual-', '') as 'all' | 'starred' | 'important' | 'snoozed';
         state.refreshVirtualFolder(vfType);
       } else if (state.selectedFolderId) {
         state.mergeNewEmails(state.selectedFolderId);
       }
-      // Notify EmailList to refresh snoozed view
-      document.dispatchEvent(new CustomEvent('sarvinbox:snooze-wakeup', { detail: data }));
     });
 
     return () => {
@@ -215,16 +234,16 @@ export function Sidebar() {
     try {
       await syncEmails();
     } catch (error) {
-      console.error('Sync failed:', error);
+      log.error('Sync failed:', errorDiagnostic(error));
     }
   };
 
   const handleStopSync = async () => {
     try {
       await window.electronAPI.imap.stopSync();
-      console.log('Stop sync requested');
+      log.info('Stop sync requested');
     } catch (error) {
-      console.error('Failed to stop sync:', error);
+      log.error('Failed to stop sync:', errorDiagnostic(error));
     }
   };
 
@@ -232,39 +251,25 @@ export function Sidebar() {
     openCompose('new');
   };
 
-  // Categorize folders into system and user-defined (labels) using the shared
-  // core classifier (SPECIAL-USE → exact path → name heuristic). This correctly
-  // recognizes provider-specific spam names like "Junk"/"INBOX.Junk" and the
-  // \Junk special-use flag, which the old hard-coded substring list missed —
-  // so the Spam/Junk folder lands in System instead of falling into Labels.
-  const SYSTEM_FOLDER_ORDER = ['sent', 'drafts', 'archive', 'spam', 'trash'] as const;
-  const SYSTEM_FOLDER_TYPES = new Set<string>(SYSTEM_FOLDER_ORDER);
+  // System folders by their role (SPECIAL-USE, then known path, then name), the
+  // user's own below them. What is left out is the provider's own copies of mail
+  // and second names of a system folder: every other folder must be here, or its
+  // mail can be found only by a search.
   const categorizedFolders = () => {
-    // Filter out hidden provider folders (All Mail, Important, Starred)
-    const visibleFolders = folders.filter(f => !shouldHideFolder(f.path));
+    const visibleFolders = folders.filter(f => !shouldHideFolder(f));
 
     const inbox = visibleFolders.filter((f) => f.path === 'INBOX');
-    // Collapse each system role to ONE canonical folder. A provider can expose
-    // two mailboxes for the same role (e.g. Gmail's "[Gmail]/Sent Mail" plus a
-    // stray "Sent" label); findFolderByType prefers the SPECIAL-USE-flagged one,
-    // and we drop the duplicates so only a single Sent / Drafts / Trash / … shows.
-    // On Gmail all sent mail already lives in that canonical folder, so nothing
-    // is lost by hiding the duplicate.
-    const systemFolders = SYSTEM_FOLDER_ORDER
-      .map((type) => findFolderByType(visibleFolders, type))
-      .filter((f): f is (typeof visibleFolders)[number] => f !== null);
+    const systemFolders = sidebarSystemFolders(folders);
     const systemFolderIds = new Set(systemFolders.map((f) => f.id));
     // A user label that was mirrored to the server (synced_to_server) surfaces
     // here as a folder too; hide those so the label shows only under Labels.
-    const syncedLabelPaths = new Set(
-      (labels ?? []).filter((l) => l.syncedToServer).map((l) => l.name.toLowerCase()),
-    );
+    const syncedLabelPaths = labelFolderPaths(folders, (labels ?? []).filter((l) => l.syncedToServer).map((l) => l.name));
     const userFolders = visibleFolders.filter(
       (f) =>
         f.path !== 'INBOX' &&
-        !SYSTEM_FOLDER_TYPES.has(classifyFolder(f) ?? '') &&
         !systemFolderIds.has(f.id) &&
-        !syncedLabelPaths.has(f.path.toLowerCase()) &&
+        !repeatsSystemFolder(f, systemFolders) &&
+        !syncedLabelPaths.has(f.path) &&
         // Our own AI-category labels ("Sarv Inbox/…") are shown at the top of
         // the app, not in the sidebar — only real user folders belong here.
         !isAiLabelFolder(f.path) &&
@@ -293,6 +298,8 @@ export function Sidebar() {
   const buildFolderTree = (folderList: typeof folders): FolderTreeNode[] => {
     const root: FolderTreeNode[] = [];
     const nodeMap = new Map<string, FolderTreeNode>();
+    // A name of one part loses the server's prefix ("INBOX.Clients"), as in every other list of folders.
+    const names = folderPathNames(folders);
 
     for (const folder of folderList) {
       // Split path by / to get hierarchy
@@ -310,7 +317,7 @@ export function Sidebar() {
 
         if (!existingNode) {
           existingNode = {
-            name: part.replace(/^\[|\]$/g, ''), // Remove brackets from [Gmail] etc
+            name: ((parts.length === 1 && names.get(folder.id)) || part).replace(/^\[|\]$/g, ''), // Remove brackets from [Gmail] etc
             path: currentPath,
             folder: isLast ? folder : null, // Only leaf nodes have actual folder
             children: [],
@@ -439,6 +446,8 @@ export function Sidebar() {
   const renderFolder = (folder: typeof folders[0]) => {
     const gotoHints = getFolderGotoHints(folder.path);
     const displayName = folderDisplayName(folder);
+    // A draft is never unread mail: what waits in Drafts is every one of them.
+    const badge = classifyFolder(folder) === 'drafts' ? folder.totalCount : folder.unreadCount;
     const btn = (
       <button
         key={folder.id}
@@ -462,9 +471,9 @@ export function Sidebar() {
             {displayName}
           </div>
         </div>
-        {folder.unreadCount > 0 && (
+        {badge > 0 && (
           <div className="text-xs text-muted-foreground tabular-nums">
-            {folder.unreadCount}
+            {badge}
           </div>
         )}
       </button>
@@ -538,8 +547,10 @@ export function Sidebar() {
                 <Loader2 className="h-4 w-4 animate-spin" />
                 Fetching your folders...
               </span>
+            ) : isUnreadable ? (
+              'The mailbox of this account could not be opened on this computer.'
             ) : (
-              'No folders yet. Click sync below to fetch emails.'
+              'No folders yet. They appear after the first sync.'
             )}
           </div>
         ) : (
@@ -761,6 +772,7 @@ export function Sidebar() {
           idleActive,
           syncStatus,
           syncTrouble,
+          signInRefusal,
         );
         return (
           <div className="relative border-t border-border overflow-hidden">
@@ -785,9 +797,12 @@ export function Sidebar() {
                     barStatus.pulse ? 'animate-pulse' : ''
                   }`}
                 />
-                <span className="text-xs text-muted-foreground truncate">
-                  {barStatus.label}
-                </span>
+                {/* Cut off in a narrow sidebar, and never said in full anywhere else. */}
+                <Tooltip content={barStatus.detail ?? barStatus.label} position="top" className="min-w-0">
+                  <span className="block text-xs text-muted-foreground truncate">
+                    {barStatus.label}
+                  </span>
+                </Tooltip>
 
                 {connectionStatus === 'reconnecting' ? (
                   <RefreshCw className="h-4 w-4 shrink-0 animate-spin text-yellow-600 dark:text-yellow-500" />
@@ -799,7 +814,7 @@ export function Sidebar() {
                   >
                     <Square className="h-4 w-4 fill-current" />
                   </button>
-                ) : connectionStatus === 'disconnected' ? (
+                ) : isNotConnected(connectionStatus) ? (
                   <button
                     onClick={reconnect}
                     title="Reconnect"

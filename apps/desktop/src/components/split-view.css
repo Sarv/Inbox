@@ -1,0 +1,25 @@
+/*
+ * Vertical split: the list, and beside it the open mail.
+ *
+ * The list is 24rem wide and gives way down to 20rem, so that the mail keeps
+ * 20rem of its own beside the rail of the extension panels (2.5rem). Where not
+ * even that fits, there is one of them at a time, as without a split: the list,
+ * or the mail once one is open. Its first button leads back.
+ *
+ * A list that has given way has room for the number of ticked rows beside the
+ * buttons, but not for the word "selected"; a screen reader still says it.
+ */
+.split-view { container: split-view / inline-size; }
+.split-view .split-list { width: 24rem; min-width: 20rem; border-right: 1px solid hsl(var(--border)); }
+.split-view .split-reader { flex: 1 1 0%; min-width: 22.5rem; }
+
+@container split-view (42.5rem <= width < 46.5rem) {
+  .split-list .bulk-count-word { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+}
+
+@container split-view (width < 42.5rem) {
+  .split-view .split-list { flex: 1 1 0%; border-right: 0; }
+  .split-view .split-reader { min-width: 0; }
+  .split-view[data-reading] .split-list,
+  .split-view:not([data-reading]) .split-reader { display: none; }
+}

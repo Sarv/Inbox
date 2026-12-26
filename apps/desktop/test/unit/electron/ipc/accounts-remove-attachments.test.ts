@@ -26,6 +26,8 @@ const h = vi.hoisted(() => ({
   dbSweepFails: false,
   cookiesFail: false,
   dataWipeFails: false,
+  /** Folders of accounts the list may have lost; null = that cannot be read. */
+  kept: [] as string[] | null,
 }));
 
 vi.mock('electron', () => ({
@@ -74,10 +76,17 @@ vi.mock('../../../../electron/services/accounts-runtime', () => ({
   accountInboxUnread: async () => 0,
   rekeyAccount: async () => {},
   legacyDbExists: () => false,
+  keptAttachmentFolders: () => {
+    if (!h.kept) throw new Error('core DB unreadable');
+    return h.kept;
+  },
+}));
+vi.mock('../../../../electron/services/core-db', () => ({
+  backupCoreDb: ({ forgetOlder }: { forgetOlder?: boolean }) => { h.calls.push(`core-backup:forget-older=${String(forgetOlder)}`); return true; },
 }));
 vi.mock('../../../../electron/services/attachment-cache', () => ({
-  cleanupOrphanedAttachmentStores: async (keep: string[], options?: { staleAfterMs?: number }) => {
-    h.calls.push(`attachments-sweep:${keep.join(',')}:stale=${String(options?.staleAfterMs)}`);
+  cleanupOrphanedAttachmentStores: async (keep: string[], options?: { staleAfterMs?: number; keepFolders?: string[] }) => {
+    h.calls.push(`attachments-sweep:${keep.join(',')}:stale=${String(options?.staleAfterMs)}${options?.keepFolders?.length ? `:kept=${options.keepFolders.join(',')}` : ''}`);
     if (h.sweepFails) throw new Error('EBUSY');
     return 0;
   },
@@ -123,6 +132,7 @@ beforeEach(() => {
   h.dbSweepFails = false;
   h.cookiesFail = false;
   h.dataWipeFails = false;
+  h.kept = [];
   registerAccountsHandlers();
 });
 
@@ -147,9 +157,30 @@ describe('accounts:remove — cached attachments', () => {
       'db-sweep:a1,a3',
       'attachments-sweep:a1,a3:stale=0',
       'ai-revalidate',
+      // Added deliberately: the backups of the core DB must not bring it back.
+      'core-backup:forget-older=true',
       'content-clear',
     ]);
     expect(h.calls).not.toContain('attachments-remove-all');
+  });
+
+  // Breaks (data loss): after the account list was restored from an older backup,
+  // removing any account deletes the attachments of the accounts the list lost,
+  // the only copies of their unsynced drafts' files included.
+  it('spares the folders of accounts the list may have lost, also when none is left on it', async () => {
+    h.kept = ['f1'];
+    h.registry = [password('a1'), password('a2')];
+    await expect(remove('a2')).resolves.toEqual({ success: true });
+    await expect(remove('a1')).resolves.toEqual({ success: true });
+    expect(attachmentCalls()).toEqual(['attachments-sweep:a1:stale=0:kept=f1']);
+  });
+
+  it('deletes no attachments when it cannot be read which folders are kept', async () => {
+    h.kept = null;
+    h.registry = [password('a1'), password('a2')];
+    await expect(remove('a2')).resolves.toEqual({ success: true });
+    await expect(remove('a1')).resolves.toEqual({ success: true });
+    expect(attachmentCalls()).toEqual([]);
   });
 
   // Breaks (CASA M-7): removing the last account leaves every cached attachment
@@ -256,7 +287,7 @@ describe('accounts:remove — email-content cookies and cache', () => {
     h.registry = [password('a1'), password('a2')];
     h.cookiesFail = true;
     await expect(remove('a1')).resolves.toEqual({ success: true });
-    expect(h.calls.slice(-2)).toEqual(['ai-revalidate', 'content-clear']);
+    expect(h.calls.slice(-3)).toEqual(['ai-revalidate', 'core-backup:forget-older=true', 'content-clear']);
   });
 
   // The data goes first: the clear must never run for a removal that failed.

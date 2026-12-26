@@ -42,6 +42,7 @@ afterEach(async () => {
 });
 
 const { PhishingWarningBanner, clearAfterTrust } = await import('../../../../../src/components/email-detail/PhishingWarningBanner');
+const { useEmailStore } = await import('../../../../../src/store/email-store');
 
 const PASS = JSON.stringify({ spf: 'pass', dkim: 'pass', dmarc: 'pass', overall: 'pass' });
 const FAIL = JSON.stringify({ spf: 'fail', dkim: 'fail', dmarc: 'fail', overall: 'fail' });
@@ -186,5 +187,172 @@ describe('clearAfterTrust', () => {
     await clearAfterTrust({ isInSpam: false, handleNotSpam }, 'e2', 'acct');
     expect(window.electronAPI.spam.setUserVerdict).toHaveBeenCalledWith('e2', 'ham', 'acct');
     expect(handleNotSpam).toHaveBeenCalledTimes(1);
+  });
+
+  // THE regression (EXT-S10): the open mail keeps the spam tag that main has taken off, so its
+  // pictures stay blocked until it is opened again.
+  it('shows the tags the message has now, and none when the verdict was not saved', async () => {
+    const applyPersistedTags = vi.spyOn(useEmailStore.getState(), 'applyPersistedTags').mockImplementation(() => {});
+    const setUserVerdict = window.electronAPI.spam.setUserVerdict as ReturnType<typeof vi.fn>;
+    const ctx = { isInSpam: false, handleNotSpam: vi.fn(async () => {}) };
+    setUserVerdict.mockResolvedValueOnce({ success: true, data: { moved: false, tags: '|INBOX|read|' } });
+    await clearAfterTrust(ctx, 'e2', 'acct');
+    expect(applyPersistedTags.mock.calls).toEqual([['e2', '|INBOX|read|']]);
+    setUserVerdict.mockResolvedValueOnce({ success: false, error: 'busy' });
+    await clearAfterTrust(ctx, 'e2', 'acct');
+    setUserVerdict.mockRejectedValueOnce(new Error('gone'));
+    await clearAfterTrust(ctx, 'e2', 'acct');
+    expect(applyPersistedTags).toHaveBeenCalledTimes(1);
+    applyPersistedTags.mockRestore();
+  });
+});
+
+describe('PhishingWarningBanner — what the headline says', () => {
+  const blocked = async (over: Record<string, unknown>) => {
+    const { reloadLinkRules } = await import('../../../../../src/utils/security-rules');
+    (window.electronAPI.security as unknown as Record<string, unknown>).listLinkRules = async () => ({
+      success: true, data: [{ id: 1, senderDomain: 'example.net', shownDomain: 'example.net', actualDomain: 'evil.example', verdict: 'block', createdAt: 1 }],
+    });
+    await reloadLinkRules();
+    const m = render(banner({
+      fromName: 'Alice', fromAddress: 'alice@example.net', spamScore: 0, spamReasons: '[]',
+      html: '<a href="https://evil.example/x">https://example.net</a>', ...over,
+    }));
+    await flush();
+    return m.container.textContent;
+  };
+  afterEach(async () => {
+    const { reloadLinkRules } = await import('../../../../../src/utils/security-rules');
+    (window.electronAPI.security as unknown as Record<string, unknown>).listLinkRules = async () => ({ success: true, data: [] });
+    await reloadLinkRules();
+  });
+
+  // THE regression (EXT-S9): a mail that passed every sender check "may not be from who it claims to be".
+  it('names the blocked link when that is all that is wrong', async () => {
+    const text = await blocked({});
+    expect(text).toContain('This message contains a link you blocked');
+    expect(text).not.toContain('may not be from who it claims');
+  });
+
+  // Breaks: a forged mail is announced as one with a blocked link only.
+  it('still says so when the sender check failed too', async () => {
+    expect(await blocked({ authStatus: FAIL })).toContain('This message may not be from who it claims to be');
+  });
+});
+
+describe('PhishingWarningBanner — the AI thinks this is spam', () => {
+  const harmless = { fromName: 'Alice', fromAddress: 'alice@example.net', spamScore: 0, spamReasons: '[]', html: '<p>Hi</p>' };
+  const opinion = vi.fn(async (_emailId: string, _accountId?: string): Promise<{ success: boolean; data?: boolean }> => ({ success: true, data: true }));
+  const setUserVerdict = vi.fn(async (): Promise<{ success: boolean }> => ({ success: true }));
+  let processed: ((done: { emailId: string }) => void) | null = null;
+  const offProcessed = vi.fn();
+  const button = (m: ReturnType<typeof render>, label: string) => m.all('button').find((b) => b.textContent?.includes(label))!;
+
+  beforeEach(() => {
+    opinion.mockReset().mockResolvedValue({ success: true, data: true });
+    setUserVerdict.mockReset().mockResolvedValue({ success: true });
+    Object.assign(window.electronAPI, {
+      agent: { getAiSpamOpinion: opinion, onEmailProcessed: (cb: typeof processed) => { processed = cb; return offProcessed; } },
+    });
+    Object.assign(window.electronAPI.spam, { setUserVerdict });
+  });
+
+  // Breaks: the model's opinion is dropped without a word now that it no longer files mail.
+  it('says so above a message nothing else warns about, asking for its own account', async () => {
+    const m = render(banner({ ...harmless, accountId: 'acct-b' }));
+    await flush();
+    expect(opinion).toHaveBeenCalledWith('e1', 'acct-b');
+    expect(m.container.textContent).toContain('AI thinks this may be spam.');
+    expect(m.container.querySelector('[role="alert"]')).toBeNull();
+  });
+
+  // Breaks: "Not spam" is not remembered (the hint is back next time), or a failed save
+  // looks like a saved one.
+  it('remembers "Not spam" for the message, and keeps the hint when that fails', async () => {
+    setUserVerdict.mockResolvedValueOnce({ success: false }).mockRejectedValueOnce(new Error('gone'));
+    const m = render(banner({ ...harmless, accountId: 'acct-b' }));
+    await flush();
+    for (let i = 0; i < 2; i++) {
+      await act(async () => { button(m, 'Not spam').click(); });
+      await flush();
+      expect(m.container.textContent).toContain('Could not save your answer. Try again.');
+    }
+    await act(async () => { button(m, 'Not spam').click(); });
+    await flush();
+    expect(setUserVerdict).toHaveBeenLastCalledWith('e1', 'ham', 'acct-b');
+    expect(m.container.textContent).toBe('');
+  });
+
+  // Breaks: "Move to Spam" does nothing, or moves it here only.
+  it('moves the message through the same action as Report spam', async () => {
+    const { useEmailStore } = await import('../../../../../src/store/email-store');
+    const moveToSpam = vi.fn(async () => {});
+    useEmailStore.setState({ moveToSpam });
+    const m = render(banner(harmless));
+    await flush();
+    await act(async () => { button(m, 'Move to Spam').click(); });
+    expect(moveToSpam).toHaveBeenCalledExactlyOnceWith('e1');
+  });
+
+  // Breaks: an unreadable or missing answer shows a spam warning on good mail.
+  it.each([[{ success: true, data: false }], [{ success: false }]])('shows nothing for %j', async (answer) => {
+    opinion.mockResolvedValue(answer);
+    const m = render(banner(harmless));
+    await flush();
+    expect(m.container.textContent).toBe('');
+  });
+
+  it('shows nothing when the question fails', async () => {
+    opinion.mockRejectedValue(new Error('not ready'));
+    const m = render(banner(harmless));
+    await flush();
+    expect(m.container.textContent).toBe('');
+  });
+
+  // Breaks: the verdict that arrives while the email is open shows only after reopening it.
+  it('appears when the AI finishes this message while it is open', async () => {
+    opinion.mockResolvedValue({ success: true, data: false });
+    const m = render(banner(harmless));
+    await flush();
+    opinion.mockResolvedValue({ success: true, data: true });
+    await act(async () => { processed!({ emailId: 'another' }); });
+    await flush();
+    expect(m.container.textContent).toBe('');
+    await act(async () => { processed!({ emailId: 'e1' }); });
+    await flush();
+    expect(m.container.textContent).toContain('AI thinks this may be spam.');
+    cleanup();
+    expect(offProcessed).toHaveBeenCalled();
+  });
+
+  // Breaks: a long chat adds a listener to the app for every message in it, and never takes
+  // them away; or one message that closes silences the others.
+  it('listens once, however many messages are open, until the last one closes', async () => {
+    cleanup();
+    opinion.mockResolvedValue({ success: true, data: false });
+    const listen = vi.fn((cb: typeof processed) => { processed = cb; return offProcessed; });
+    Object.assign(window.electronAPI.agent, { onEmailProcessed: listen });
+    offProcessed.mockClear();
+    const [first, second] = ['e1', 'e2'].map((emailId) => render(banner({ ...harmless, emailId })));
+    await flush();
+    expect(listen).toHaveBeenCalledTimes(1);
+    first!.unmount();
+    expect(offProcessed).not.toHaveBeenCalled();
+    opinion.mockResolvedValue({ success: true, data: true });
+    await act(async () => { processed!({ emailId: 'e2' }); });
+    await flush();
+    expect(second!.container.textContent).toContain('AI thinks this may be spam.');
+    second!.unmount();
+    expect(offProcessed).toHaveBeenCalledTimes(1);
+    render(banner(harmless));
+    expect(listen).toHaveBeenCalledTimes(2);
+  });
+
+  // Breaks: in a conversation the hint shows only on the one message with the security warning.
+  it('shows for a message whose security warning is on another one', async () => {
+    const m = render(banner({ showWarning: false }));
+    await flush();
+    expect(m.container.textContent).toContain('AI thinks this may be spam.');
+    expect(m.container.textContent).not.toContain('may not be from who it claims');
   });
 });

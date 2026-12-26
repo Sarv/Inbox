@@ -159,13 +159,15 @@ describe('Inbox Agent background workspace', () => {
     await settle();
     expect(view.byLabel('Show running AI chat')?.textContent).toContain('Downloading original email');
     expect(view.find('[data-assistant-layout]')?.getAttribute('data-assistant-layout')).toBe('hidden');
+    // Changed on purpose: the chip used to go with the work, so nobody saw that the answer was there.
     await act(async () => { complete(ok(exchange())); }); await settle();
-    expect(view.find('.assistant-launcher')).toBeNull();
+    expect(view.byLabel('Show AI answer')?.textContent).toContain('Answer ready');
     // Startup and completion both fetch the active chat, including its durable run accounting.
     expect(api.chat.mock.calls.map(([id]) => id)).toEqual(['chat-1', 'chat-1']);
     expect(api.ask).toHaveBeenCalledTimes(1);
     expect(api.cancel).not.toHaveBeenCalled();
     fire(view.all('button').find(button => button.textContent === 'Open AI test')!, 'click'); await settle();
+    expect(view.find('.assistant-launcher')).toBeNull();
     expect(view.find('#inbox-assistant-question')).toBe(input);
     expect(view.container.textContent).toContain('You sent a revised quote');
     fire(view.byLabel('Inbox + AI split view'), 'click'); await settle();
@@ -244,6 +246,85 @@ describe('Inbox Agent', () => {
     expect(view.byLabel('Answer sources')).not.toBeNull();
     expect(view.byLabel('Related emails')).toBeNull();
     expect(view.byLabel('Answer reading status')).toBeNull();
+  });
+
+  // Breaks: what the AI made up reads like an answer from the user's mail; or a checked
+  // answer carries the same mark, so the mark means nothing.
+  it.each([[true, true], [undefined, false]])('marks text the AI wrote without a source (unsourced=%s)', async (unsourced, marked) => {
+    const own = exchange();
+    own.answer = { ...own.answer, text: 'Your next flight is confirmed.', sources: [], ...(unsourced ? { unsourced } : {}) };
+    api.chat.mockImplementation(async id => ok(chat(id, [own])));
+    const view = await mount();
+    // The AI may have said "Ich habe die Mail gesendet": what the app did is said in the same line, whatever the language.
+    expect(view.container.textContent!.includes('Not from your mail: the AI wrote this without a source. Nothing in your mail was changed or sent with it.')).toBe(marked);
+  });
+
+  // Breaks: "Done, I added the label" stands above a card that only waits; the user reads
+  // that it is done, never approves it, and nothing happens. Or the line stays when it is done.
+  it.each([['pending', true], ['applied', false]] as const)('says beside the answer that a waiting change did nothing yet (%s)', async (status, waits) => {
+    const own = changeExchange(status);
+    own.answer = { ...own.answer, text: 'Done, I added the label Travel.', sources: [], unsourced: true };
+    api.chat.mockImplementation(async id => ok(chat(id, [own])));
+    const view = await mount();
+    expect(view.container.textContent!.includes('What waits for your approval below has not changed anything yet.')).toBe(waits);
+    // Changed on purpose: a true line about the card ("I prepared this change") was called unfounded,
+    // but words the AI made up beside a card must still not pass for checked ones.
+    expect(view.container.textContent).toContain('The text above is the AI\u2019s own. The cards below show what was really done.');
+    expect(view.container.textContent).not.toContain('without a source');
+  });
+
+  // Breaks: Approve of a new card lies behind the question box, because the card got its height
+  // after the last scroll; or reading an older message is interrupted by a jump to the end.
+  it('keeps the end in view while cards take their size, until the user scrolls', async () => {
+    const sizes: Array<{ run: () => void; seen: Element[]; gone: boolean }> = [];
+    vi.stubGlobal('ResizeObserver', class {
+      own = { run: () => {}, seen: [] as Element[], gone: false };
+      constructor(run: () => void) { this.own.run = run; sizes.push(this.own); }
+      observe(element: Element) { this.own.seen.push(element); }
+      disconnect() { this.own.gone = true; }
+    });
+    try {
+      const own = changeExchange('pending');
+      api.chat.mockImplementation(async id => ok(chat(id, [own])));
+      const view = await mount();
+      const pane = view.byLabel('Conversation messages') as HTMLElement;
+      const height = vi.spyOn(pane, 'scrollHeight', 'get').mockReturnValue(900);
+      const grow = () => { for (const { run } of sizes.filter(value => !value.gone && value.seen.includes(pane.firstElementChild!) && value.seen.includes(pane))) run(); };
+      grow();
+      expect(pane.scrollTop).toBe(900);
+      height.mockReturnValue(1200); grow();
+      expect(pane.scrollTop).toBe(1200);
+      fire(pane, 'wheel'); pane.scrollTop = 300; height.mockReturnValue(1500); grow();
+      expect(pane.scrollTop).toBe(300);
+      // The next question is followed again.
+      submit(view, 'And now?'); await settle(); grow();
+      expect(pane.scrollTop).toBe(1500);
+    } finally { vi.unstubAllGlobals(); }
+  });
+
+  // Breaks: Enter does nothing while the agent works, and nobody says why.
+  it('says that a question typed while the agent works can be sent afterwards', async () => {
+    api.ask.mockImplementationOnce(() => new Promise(() => {}));
+    const view = await mount();
+    submit(view, 'Find the invoice'); await settle();
+    const hint = 'You can send this when the answer is ready.';
+    expect(view.container.textContent).not.toContain(hint);
+    typeInto(view.find('textarea'), 'And the one before');
+    expect(view.container.textContent).toContain(hint);
+    fire(view.byLabel('Stop answering'), 'click'); await settle();
+    expect(view.container.textContent).not.toContain(hint);
+  });
+
+  // Breaks: "only my work account" is quietly forgotten by New conversation, and the next
+  // question searches, and shows the AI, the other accounts too.
+  it('keeps the chosen accounts for a new conversation', async () => {
+    const view = await mount();
+    fire(button(view, 'All accounts (2)'), 'click');
+    toggle(view.all('input[type="checkbox"]')[0]!);
+    fire(button(view, 'New conversation'), 'click'); await settle();
+    expect(view.find('button[aria-controls="assistant-account-picker"]')?.textContent).toContain('1 of 2 accounts');
+    submit(view, 'Find my latest invoice.'); await settle();
+    expect(api.ask).toHaveBeenLastCalledWith(expect.objectContaining({ chatId: 'chat-new', accountIds: ['other'] }));
   });
 
   it('shows actual account and search-limit gaps even when the cited facts are verified', async () => {
@@ -351,7 +432,7 @@ describe('Inbox Agent', () => {
     fire(view.byLabel('Stop answering'), 'click');
     expect((view.byLabel('Stopping request') as HTMLButtonElement).disabled).toBe(true);
     expect(view.byLabel('View stopping activity')?.textContent).toContain('Stopping…');
-    expect((view.find('#inbox-assistant-question') as HTMLTextAreaElement).readOnly).toBe(true);
+    expect((view.find('#inbox-assistant-question') as HTMLTextAreaElement).readOnly).toBe(false);
     fire(view.find('form'), 'submit');
     expect(api.ask).toHaveBeenCalledOnce();
     emit(activity(2, 'Stale quote source', { requestId }));
@@ -378,7 +459,7 @@ describe('Inbox Agent', () => {
     fire(view.byLabel('Stop answering'), 'click');
     await settle();
     expect(view.find('[role="alert"]')?.textContent).toContain('Could not acknowledge Stop.');
-    expect((view.find('#inbox-assistant-question') as HTMLTextAreaElement).readOnly).toBe(true);
+    expect((view.find('#inbox-assistant-question') as HTMLTextAreaElement).readOnly).toBe(false);
     fire(view.find('form'), 'submit');
     expect(api.ask).toHaveBeenCalledOnce();
     fire(view.byLabel('Retry stop'), 'click');
@@ -513,7 +594,7 @@ describe('Inbox Agent', () => {
     const choices = [
       ['Review unread', 'Review my unread emails and mark low-value conversations as read.'],
       ['Review uncategorized', 'Review my uncategorized unread emails.'],
-      ['Find an answer', 'What quote did I send to TCS?'],
+      ['Find an answer', 'How much was the last invoice I received?'],
       ['Find what needs a reply', 'Which recent customer emails need a response?'],
     ];
     for (const [title, question] of choices) {
@@ -744,6 +825,28 @@ describe('Inbox Agent', () => {
     expect(api.changeSet).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ chatId: 'chat-1', exchangeId: 'exchange-change', changeSetId: 'set-1', decision: 'approve', itemIds: ['c1-1'] }));
     expect(api.ask).not.toHaveBeenCalled();
     expect(api.updateChat).not.toHaveBeenCalled();
+  });
+
+  it('confirms and processes only the 31 selected emails in a filtered 43-email proposal', async () => {
+    const proposal = changeExchange('pending', 'trash');
+    const card = proposal.changeSets![0]!;
+    card.summary = 'Move 43 emails to Trash';
+    card.items = Array.from({ length: 43 }, (_, i) => ({
+      ...card.items[0]!, id: `c1-${i + 1}`, emailId: `m${i}`, subject: i < 12 ? 'Keep' : 'Sale',
+    }));
+    api.chat.mockImplementation(async id => ok(chat(id, id === 'chat-1' ? [proposal] : [])));
+    api.changeSet.mockImplementationOnce(() => new Promise(() => {}));
+    const view = await mount();
+    expect(view.all('input[aria-label^="Include:"]')).toHaveLength(43);
+    typeInto(view.byLabel('Search emails in this change'), 'Keep');
+    fire(button(view, 'Deselect all matches'), 'click');
+    fire(button(view, 'Move 31 emails to Trash'), 'click');
+    await settle();
+    expect(confirm.mock.calls[0]![0].message).toContain('Move 31 emails to Trash? Only 31 of 43');
+    expect(api.changeSet).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ itemIds: card.items.slice(12).map(item => item.id) }));
+    expect(view.byLabel('Current agent work')?.textContent).toContain('Move 31 emails to Trash');
+    expect(view.container.textContent).toContain('Processing 31 of 43');
+    expect(view.container.textContent).not.toContain(card.summary);
   });
 
   // Breaks: declining the Trash confirmation still moves mail, or resets the rows the user chose.

@@ -152,7 +152,7 @@ describe('saveDraftToIMAP with attachments', () => {
     const appendMessage = vi.fn(async () => 11);
     vi.mocked(resolveNamedOrActiveAccountTarget).mockResolvedValue({
       storage: storageOver(draftsDb()),
-      syncEngine: { isConnected: () => true, getClient: () => ({ appendMessage }) },
+      syncEngine: { isConnected: () => true, onSpareConnection: (work: any) => work({ appendMessage }) },
     } as any);
 
     await saveDraftToIMAP({ to: 'a@x.com', htmlBody: '<p>see attached</p>', accountEmail: 'me@x.com', attachments: [invoice] });

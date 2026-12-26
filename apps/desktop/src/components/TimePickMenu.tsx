@@ -37,6 +37,8 @@ export interface TimePickMenuProps<T> {
    *  the right edge of its container needs `right`, or the menu runs off the
    *  screen. */
   align?: 'left' | 'right';
+  /** The menu is the content of an {@link AnchoredMenu}, which places and frames it. */
+  anchored?: boolean;
   /** Accessible names of the custom pane's two inputs, and its confirm button. */
   dateLabel?: string;
   timeLabel?: string;
@@ -62,6 +64,7 @@ export function TimePickMenu<T>({
   onDraftChange,
   direction = 'up',
   align = 'left',
+  anchored = false,
   dateLabel = 'Delivery date',
   timeLabel = 'Delivery time',
   confirmLabel = 'Schedule',
@@ -103,7 +106,12 @@ export function TimePickMenu<T>({
   const alignClass = align === 'left' ? 'left-0' : 'right-0';
 
   return (
-    <div className={`absolute ${alignClass} ${positionClass} z-[100] bg-popover text-popover-foreground border border-border rounded-lg shadow-lg py-1 w-72`}>
+    <div
+      // While a dialog or a menu is open, a mail key does not act on the mail under it
+      // (utils/keyboard-scope.ts). An anchored one is inside AnchoredMenu's dialog.
+      {...(anchored ? {} : { role: 'dialog', 'aria-label': heading })}
+      className={anchored ? '' : `absolute ${alignClass} ${positionClass} z-[100] bg-popover text-popover-foreground border border-border rounded-lg shadow-lg py-1 w-72`}
+    >
       <div className="px-3 py-1.5 text-xs font-semibold text-muted-foreground uppercase">{heading}</div>
       {options.map((option) => (
         <button

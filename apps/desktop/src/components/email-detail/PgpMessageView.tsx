@@ -1,7 +1,8 @@
 import { PGP_FAILURE_MESSAGE } from '@sarvinbox/core/pgp-failure';
-import { Download, Loader2, Lock, RotateCw, ShieldAlert, ShieldCheck, ShieldQuestion } from 'lucide-react';
-import { useEffect, useState, type ReactNode } from 'react';
+import { Download, Loader2, Lock, Paperclip, RotateCw, ShieldAlert, ShieldCheck, ShieldQuestion } from 'lucide-react';
+import { useEffect, useMemo, useState, type ReactNode } from 'react';
 
+import { isOptimisticSentId, type JustSent } from '../../utils/optimistic-sent';
 import { messageAccountOf } from '../../utils/pane-account';
 import { remoteImageFactsOf } from '../../utils/remote-images';
 import { UnscannedAttachmentNotice } from '../attachment-viewer/AttachmentDownloadStatus';
@@ -11,6 +12,7 @@ import { SandboxedEmailBody } from '../SandboxedEmailBody';
 import { Tooltip } from '../Tooltip';
 
 import { pgpBadge, pgpFailureView, type PgpBadge, type PgpViewResult } from './pgp-view-model';
+import { PlainTextBody } from './PlainTextBody';
 
 export interface PgpMessageViewProps {
   email: {
@@ -20,7 +22,7 @@ export interface PgpMessageViewProps {
     fromAddress?: string;
     tags?: string | null;
     authStatus?: string | null;
-  };
+  } & JustSent;
   /** Account stamped on the reading pane when a thread row has none. */
   paneAccountId?: string | null;
   /** The stored body — what an unencrypted (or only signed) message shows. */
@@ -52,6 +54,64 @@ function PgpBadgeChip({ badge, encrypted }: { badge: PgpBadge; encrypted: boolea
   );
 }
 
+/** Encrypted, and nothing known about a signature: said of a message before main can be asked. */
+const SENT_ENCRYPTED = pgpBadge(true, { status: 'none', fromMatches: false })!;
+
+/**
+ * What a message sent encrypted a moment ago says about itself: the mark, and
+ * the names of the files that went inside it. There is nothing to save yet: main
+ * has no such message until its Sent copy is written.
+ */
+export function JustSentEncrypted({ sentFiles = [] }: JustSent) {
+  return (
+    <div className="flex max-w-full flex-wrap items-center gap-1.5">
+      <PgpBadgeChip badge={SENT_ENCRYPTED} encrypted />
+      {sentFiles.map((file, at) => (
+        <span key={at} className="inline-flex max-w-xs items-center gap-1.5 rounded-md border border-border bg-card px-2 py-0.5 text-xs">
+          <Paperclip className="h-3.5 w-3.5 flex-shrink-0 text-muted-foreground" />
+          <span className="truncate">{file.filename ?? file.name}</span>
+          <span className="flex-shrink-0 text-muted-foreground">{formatSize(file.size)}</span>
+        </span>
+      ))}
+    </div>
+  );
+}
+
+/**
+ * Opens one message, once for everybody who asks at the same time. A passphrase
+ * that fits several keys announces each of them, and the form asks as well: the
+ * message was decrypted for every one of them. Asked while it is being opened,
+ * a message that stays locked is opened once more, because the key may have
+ * been unlocked after that opening began. Opened, it is not opened again.
+ */
+function sharedOpening(emailId: string, accountId: string | undefined): () => Promise<PgpViewResult> {
+  let running: Promise<PgpViewResult> | null = null;
+  let askedAgain = false;
+  let opened = false;
+  const open = async (): Promise<PgpViewResult> => {
+    for (;;) {
+      askedAgain = false;
+      try {
+        const view = await window.electronAPI.pgp.open(emailId, accountId);
+        opened = view.ok;
+        if (view.ok || view.code !== 'locked' || !askedAgain) return view;
+      } catch (error) {
+        if (!askedAgain) throw error;
+      }
+    }
+  };
+  return () => {
+    if (running) askedAgain = true;
+    else {
+      const mine = open();
+      running = mine;
+      const over = () => { if (!opened) running = null; };
+      mine.then(over, over);
+    }
+    return running!;
+  };
+}
+
 /**
  * The reader for OpenPGP mail. An encrypted message's stored body is only a
  * placeholder, so this opens it from the message source (in the main process)
@@ -59,27 +119,56 @@ function PgpBadgeChip({ badge, encrypted }: { badge: PgpBadge; encrypted: boolea
  * written anywhere. A signed message shows its stored body with a badge.
  */
 export function PgpMessageView({ email, paneAccountId, children }: PgpMessageViewProps) {
-  const status = email.pgpStatus ?? null;
+  // A message sent a moment ago has its text in its row, in this window only: main has nothing to open.
+  const justSent = isOptimisticSentId(email.id);
+  const status = justSent ? null : email.pgpStatus ?? null;
   const accountId = messageAccountOf(email, paneAccountId) ?? undefined;
   const [state, setState] = useState<OpenState>({ phase: 'opening' });
   const [attempt, setAttempt] = useState(0);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [unscannedSave, setUnscannedSave] = useState<{ emailId: string; accountId?: string; index: number }>();
 
+  const open = useMemo(() => sharedOpening(email.id, accountId), [email.id, accountId]);
   useEffect(() => {
     if (!status) return undefined;
     let current = true;
     setState({ phase: 'opening' });
-    window.electronAPI.pgp
-      .open(email.id, accountId)
+    open()
       .then((view) => current && setState({ phase: 'done', view }))
       // A rejected bridge reads like any other failure to open — never the rejection's own text.
       .catch(() => current && setState({ phase: 'done', view: { ok: false, code: 'failed', error: PGP_FAILURE_MESSAGE } }));
     return () => {
       current = false;
     };
-  }, [email.id, accountId, status, attempt]);
+  }, [open, status, attempt]);
 
+  // Unlocked elsewhere (the composer, Settings, another message): open this one
+  // too. The passphrase form stays as it is while that key did not open it.
+  const locked = state.phase === 'done' && !state.view.ok && state.view.code === 'locked';
+  useEffect(() => {
+    if (!locked) return undefined;
+    let current = true;
+    const unsubscribe = window.electronAPI.pgp.onUnlocked(() => {
+      open()
+        .then((view) => {
+          if (current) setState({ phase: 'done', view });
+        })
+        .catch(() => { /* still locked as far as this screen knows; the form is there */ });
+    });
+    return () => {
+      current = false;
+      unsubscribe();
+    };
+  }, [locked, open]);
+
+  if (justSent && email.pgpStatus === 'encrypted') {
+    return (
+      <>
+        <div className="mb-3"><JustSentEncrypted sentFiles={email.sentFiles} /></div>
+        {children}
+      </>
+    );
+  }
   if (!status) return <>{children}</>;
 
   const view = state.phase === 'done' ? state.view : null;
@@ -114,7 +203,7 @@ export function PgpMessageView({ email, paneAccountId, children }: PgpMessageVie
     // the form says so (the one sentence) and stays for another try; anything
     // else is what the reader shows now. Never a count of keys unlocked.
     const recheckOpen = async () => {
-      const reopened = await window.electronAPI.pgp.open(email.id, accountId);
+      const reopened = await open();
       if (!reopened.ok && reopened.code === 'locked') return false;
       setState({ phase: 'done', view: reopened });
       return true;
@@ -152,7 +241,7 @@ export function PgpMessageView({ email, paneAccountId, children }: PgpMessageVie
         {view.contentType === 'html' ? (
           <SandboxedEmailBody html={view.body} remoteImagesFrom={remoteImageFactsOf(email, paneAccountId)} />
         ) : (
-          <div className="whitespace-pre-wrap font-sans leading-relaxed text-foreground">{view.body}</div>
+          <PlainTextBody text={view.body} />
         )}
       </div>
       {view.attachments.length > 0 && (

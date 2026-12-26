@@ -32,6 +32,8 @@ import {
 import { toolbarButtonClass } from '../email-detail/toolbar-button-view';
 import { Tooltip } from '../Tooltip';
 
+import { SettingRow, SettingsSection as Section } from './SettingRow';
+
 const THEME_MODES: AppearanceChoice<ThemeMode>[] = [
   { id: 'light', label: 'Light', hint: 'Always light, whatever the OS is set to.' },
   { id: 'dark', label: 'Dark', hint: 'Always dark, whatever the OS is set to.' },
@@ -42,24 +44,7 @@ const THEME_ICONS: Record<ThemeMode, typeof Sun> = { light: Sun, dark: Moon, sys
 
 /** The two-column row the rest of the Settings screen uses. */
 function Row({ title, description, children }: { title: string; description: string; children?: ReactNode }) {
-  return (
-    <div className="grid grid-cols-[26rem_auto] items-center justify-between gap-6 py-3">
-      <div>
-        <div className="font-medium">{title}</div>
-        <div className="text-sm text-muted-foreground">{description}</div>
-      </div>
-      {children}
-    </div>
-  );
-}
-
-function Section({ title, children }: { title: string; children: ReactNode }) {
-  return (
-    <div className="border-b border-border pb-6">
-      <h3 className="text-sm font-semibold mb-4 text-muted-foreground uppercase tracking-wider">{title}</h3>
-      {children}
-    </div>
-  );
+  return <SettingRow title={title} help={description}>{children}</SettingRow>;
 }
 
 /**
@@ -300,7 +285,7 @@ export function AppearanceTab() {
           />
           {appearance.theme === 'system' && (
             <div className="text-sm text-muted-foreground mt-3">
-              Your OS is currently asking for <span className="font-medium text-foreground">{resolved}</span>.
+              Your computer is set to <span className="font-medium text-foreground">{resolved}</span>.
             </div>
           )}
 
@@ -308,8 +293,8 @@ export function AppearanceTab() {
             title="Dark email bodies"
             description={
               resolved === 'dark'
-                ? 'Re-colour the message itself for dark mode. Off, messages show on the white page their sender wrote them for.'
-                : 'Re-colour the message itself for dark mode. Takes effect when the theme is dark.'
+                ? 'Show the message itself in dark colors. Off, messages show on the white page their sender wrote them for.'
+                : 'Show the message itself in dark colors. Takes effect when the theme is dark.'
             }
           >
             <Switch
@@ -320,16 +305,16 @@ export function AppearanceTab() {
           </Row>
           {appearance.darkenEmails && (
             <div className="text-sm text-muted-foreground">
-              Senders style their mail for a white page, so this is a best effort on their
-              markup: a message that already has a dark design is left alone, and images keep
-              their own colours.
+              Most mail is designed for a white page, so some messages may look different from
+              what the sender meant. A message that is already dark is left alone, and images
+              keep their own colors.
             </div>
           )}
         </Section>
 
-        <Section title="Accent Colour">
-          <Row title="Accent" description="Used for the Compose button, links, selection and focus rings.">
-            <div className="flex items-center gap-2" role="radiogroup" aria-label="Accent colour">
+        <Section title="Accent Color">
+          <Row title="Accent" description="Used for the Compose button, links and what is selected.">
+            <div className="flex items-center gap-2" role="radiogroup" aria-label="Accent color">
               {ACCENTS.map((accent) => {
                 const active = appearance.accent === accent.id;
                 const tokens = resolved === 'dark' ? accent.dark : accent.light;
@@ -358,7 +343,7 @@ export function AppearanceTab() {
             </div>
           </Row>
 
-          <Row title="Gradient accents" description="Paint the primary action with a gradient instead of a flat fill.">
+          <Row title="Gradient accents" description="Shade the main buttons from one color into another.">
             <Switch
               label="Gradient accents"
               checked={appearance.gradientAccents}
@@ -370,7 +355,7 @@ export function AppearanceTab() {
         <Section title="Text Size">
           <Row
             title="Interface zoom"
-            description="Scales the whole app, exactly like Cmd/Ctrl + and −  — which now change this setting, so the size survives a restart."
+            description="Makes everything in the app larger or smaller, like pressing Cmd or Ctrl with + or −."
           >
             <PercentStepper
               label="Interface zoom"
@@ -386,7 +371,7 @@ export function AppearanceTab() {
 
           <Row
             title="Message text"
-            description="Scales the message body only, leaving the list and the rest of the app where they are."
+            description="Makes only the message you read larger or smaller."
           >
             <PercentStepper
               label="Message text size"
@@ -443,8 +428,8 @@ export function AppearanceTab() {
             </select>
           </Row>
           <div className="text-sm text-muted-foreground">
-            The reading font applies to plain-text mail and to messages that name no font of
-            their own. A sender who styles their mail keeps their own typography.
+            The reading font is used for plain-text mail, and for messages that do not choose a
+            font of their own.
           </div>
         </Section>
 
@@ -498,7 +483,7 @@ export function AppearanceTab() {
 
         <div className="flex items-center justify-between gap-4">
           <span className="text-sm text-muted-foreground">
-            Appearance changes apply and save immediately — no need to press Save Changes.
+            Appearance changes apply and save immediately.
           </span>
           <button
             type="button"

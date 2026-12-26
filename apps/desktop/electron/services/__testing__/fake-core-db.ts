@@ -159,6 +159,11 @@ export function backupCoreDb(): void {
   state.backups += 1;
 }
 
+/** Counted at once, like `backupCoreDb`: the wait is core-db's own. */
+export function backupCoreDbSoon(): void {
+  backupCoreDb();
+}
+
 /** The strict read (core-db's `readMeta`); fails under the 'meta-read' fail point. */
 export function readMeta(key: string): string | null {
   if (state.fail.has('meta-read')) boom('meta-read');

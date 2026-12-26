@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 
+import { isTypingTarget } from '../utils/frame-key-forwarding';
 import { isModalAlertOpen } from '../utils/modal-alert';
 
 /**
@@ -18,9 +19,12 @@ export function useGalleryNavigation({
   initialIndex = 0,
   onClose,
   onNavigate,
+  leaveTyping = false,
 }: {
   count: number;
   initialIndex?: number;
+  /** With no overlay on screen: a key typed into a field belongs to that field. */
+  leaveTyping?: boolean;
   onClose: () => void;
   onNavigate?: (index: number) => void;
 }): { index: number; goTo: (next: number) => void } {
@@ -44,6 +48,7 @@ export function useGalleryNavigation({
       // cannot prevent this earlier listener from navigating or closing beneath it.
       // Check the modal itself, including when focus has stayed in the background.
       if (isModalAlertOpen()) return;
+      if (leaveTyping && isTypingTarget(event.target)) return;
       if (event.key === 'Escape') {
         event.preventDefault();
         event.stopPropagation();
@@ -62,7 +67,7 @@ export function useGalleryNavigation({
     };
     document.addEventListener('keydown', onKey, true);
     return () => document.removeEventListener('keydown', onKey, true);
-  }, [onClose, goTo, index, count]);
+  }, [onClose, goTo, index, count, leaveTyping]);
 
   return { index, goTo };
 }

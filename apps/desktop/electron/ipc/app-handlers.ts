@@ -10,6 +10,7 @@ import { join } from 'path';
 import { createLogger, errorDiagnostic, translationUrl, valueShapeForLog } from '@sarvinbox/core';
 import { ipcMain } from 'electron';
 
+import { TAKE_APP_COMMAND_CHANNEL, takeAppCommand } from '../menu/app-commands';
 import { crashReportChoice, setCrashReportsEnabled } from '../sentry';
 import {
   forgetRememberedLinkHosts,
@@ -100,6 +101,9 @@ export function registerAppHandlers(): void {
    */
   ipcMain.handle('app:openExternal', async (event, url: unknown): Promise<OpenExternalResult> =>
     OPEN_EXTERNAL_RESULTS[await openExternalUrl(url, windowOfSender(event))]);
+
+  // The application menu's New Message or Settings…, fetched by the window (once).
+  ipcMain.handle(TAKE_APP_COMMAND_CHANNEL, () => takeAppCommand());
 
   /**
    * The Translate menu item. The renderer sends only WHAT to translate (the

@@ -2,6 +2,7 @@ import { ATTACHMENT_CONTENT_MISMATCH_MESSAGE, attachmentViewerKind } from '@sarv
 import { FAILURE_CODES } from '@sarvinbox/core/user-facing-error';
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 
+import { useGalleryNavigation } from '../../hooks/useGalleryNavigation';
 import { NO_APP_TO_OPEN_MESSAGE } from '../../utils/attachment-open-failures';
 
 import { AttachmentActionsContext } from './attachment-actions-context';
@@ -18,10 +19,23 @@ interface PreviewRequest {
   autoOpen: boolean;
   url?: string;
   preparedAt?: number;
+  /** Asked for inside the viewer (the next file, a retry), not from the mail. */
+  fromViewer: boolean;
+  /** Main would not prepare this file. Its viewer says why. */
+  refused?: boolean;
 }
 
 // Host leases last five minutes. Re-open conservatively before that boundary.
 const REOPEN_PREVIEW_AFTER_MS = 4 * 60_000;
+
+/**
+ * While the next file is prepared the viewer is off the screen. Its keys stay
+ * with it: an arrow pressed twice goes two files on, not to another mail.
+ */
+function PagingKeys({ request, onClose, onNavigate }: { request: AttachmentPreviewRequest; onClose: () => void; onNavigate: (index: number) => void }) {
+  useGalleryNavigation({ count: request.attachments.length, initialIndex: request.initialIndex, onClose, onNavigate, leaveTyping: true });
+  return null;
+}
 
 /** Owns transfers and clean preview leases independently of the currently open mail. */
 export function AttachmentTransferProvider({ children, resolveAccountId }: { children: ReactNode; resolveAccountId?: (emailId: string) => string | undefined }) {
@@ -55,14 +69,14 @@ export function AttachmentTransferProvider({ children, resolveAccountId }: { chi
     release(current?.url);
   }, [release]);
 
-  const requestPreview = useCallback((request: AttachmentPreviewRequest) => {
+  const requestPreview = useCallback((request: AttachmentPreviewRequest, fromViewer = false) => {
     const attachment = request.attachments[request.initialIndex];
     if (!attachment) return;
     request = { ...request, accountId: resolveTarget({ emailId: request.emailId, accountId: request.accountId, filename: attachment.name }).accountId };
     const key = attachmentKey(request.emailId, attachment.name, request.accountId);
     const previous = pending.current;
     const leaseCurrent = previous?.url && previous.preparedAt !== undefined && Date.now() - previous.preparedAt < REOPEN_PREVIEW_AFTER_MS;
-    if (previous?.key === key && !previous.controller.signal.aborted && (!previous.url || leaseCurrent)) {
+    if (previous?.key === key && !previous.controller.signal.aborted && !previous.refused && (!previous.url || leaseCurrent)) {
       previous.autoOpen = true;
       if (previous.url || attachmentViewerKind(attachment.name) === 'unsupported') setExpanded(true);
       // Restore this request's notification without reviving dismissed history.
@@ -78,7 +92,7 @@ export function AttachmentTransferProvider({ children, resolveAccountId }: { chi
     previous?.controller.abort();
     release(previous?.url);
     const current: PreviewRequest = { id: ++sequence.current, key, request,
-      controller: new AbortController(), autoOpen: true };
+      controller: new AbortController(), autoOpen: true, fromViewer };
     pending.current = current;
     setPreview(current);
     setExpanded(false);
@@ -88,7 +102,15 @@ export function AttachmentTransferProvider({ children, resolveAccountId }: { chi
     }
     void preparePreview({ emailId: request.emailId, accountId: request.accountId, filename: attachment.name }, current.controller.signal).then(url => {
       if (!url) {
-        if (pending.current === current) { pending.current = undefined; setPreview(undefined); setExpanded(false); }
+        if (pending.current !== current) return;
+        // Paging reached a file that is refused: the reader is looking at files,
+        // so the viewer comes back with the reason and with Next and Previous.
+        // Opened from the mail, the panel beside the mail says why instead.
+        const inViewer = current.fromViewer && current.autoOpen;
+        current.refused = true;
+        if (!inViewer) pending.current = undefined;
+        setPreview(inViewer ? { ...current } : undefined);
+        setExpanded(inViewer);
         return;
       }
       if (pending.current !== current || current.controller.signal.aborted) { release(url); return; }
@@ -99,17 +121,23 @@ export function AttachmentTransferProvider({ children, resolveAccountId }: { chi
     });
   }, [controller.transfers, preparePreview, release, resolveTarget]);
 
-  const actions = useMemo(() => ({ ...controller, requestPreview }), [controller, requestPreview]);
+  const actions = useMemo(() => ({ ...controller, requestPreview: (request: AttachmentPreviewRequest) => requestPreview(request) }), [controller, requestPreview]);
+  // One file is previewed at a time, so only the newest preview is news: the
+  // rows of the files before it lay over the mail until each was dismissed.
+  const newestPreview = controller.transfers.find(item => item.operation === 'preview');
   const minimize = useCallback(() => {
     if (pending.current) pending.current.autoOpen = false;
+    setPreview(held => held && { ...held, autoOpen: false });
     setExpanded(false);
   }, []);
+  // Closing the viewer ends every preview, not only the last file's: that one
+  // may have no row of its own (no viewer for a .zip), and then the panel came
+  // back with the file seen before it.
   const finishPreview = () => {
-    const key = pending.current?.key;
     setDismissed(previous => {
       const next = new Set(previous);
       for (const item of controller.transfers) {
-        if (item.operation === 'preview' && item.key === key && item.status !== 'active') next.add(item.id);
+        if (item.operation === 'preview' && (item.status !== 'active' || item.cancelling)) next.add(item.id);
       }
       return next;
     });
@@ -173,7 +201,7 @@ export function AttachmentTransferProvider({ children, resolveAccountId }: { chi
 
   return <AttachmentActionsContext.Provider value={actions}>
     {children}
-    <AttachmentTransferPopup transfers={controller.transfers.filter(item => !dismissed.has(item.id))}
+    <AttachmentTransferPopup transfers={controller.transfers.filter(item => !dismissed.has(item.id) && (item.operation !== 'preview' || item === newestPreview))}
       onCancel={id => {
         const item = controller.transfers.find(transfer => transfer.id === id);
         if (!item) return;
@@ -187,8 +215,10 @@ export function AttachmentTransferProvider({ children, resolveAccountId }: { chi
       onOpenFile={id => { void savedAction(id, 'open'); }} onShowFolder={id => { void savedAction(id, 'reveal'); }} />
     {preview && expanded && <AttachmentViewer key={preview.id} emailId={preview.request.emailId}
       accountId={preview.request.accountId} attachments={preview.request.attachments} initialIndex={preview.request.initialIndex}
-      actions={actions} preparedUrl={preview.url} onClose={finishPreview} onMinimize={minimize}
-      onRetryPreview={() => { const request = preview.request; closePreview(); requestPreview(request); }}
-      onNavigate={index => requestPreview({ ...preview.request, initialIndex: index })} />}
+      actions={actions} preparedUrl={preview.url} refused={preview.refused} onClose={finishPreview} onMinimize={minimize}
+      onRetryPreview={() => { const request = preview.request; closePreview(); requestPreview(request, true); }}
+      onNavigate={index => requestPreview({ ...preview.request, initialIndex: index }, true)} />}
+    {preview && !expanded && preview.fromViewer && preview.autoOpen && !preview.url && <PagingKeys key={preview.id} request={preview.request}
+      onClose={closePreview} onNavigate={index => requestPreview({ ...preview.request, initialIndex: index }, true)} />}
   </AttachmentActionsContext.Provider>;
 }

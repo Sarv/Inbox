@@ -249,6 +249,8 @@ export type SandboxToHostMessage =
       extensionId: string;
       level: 'debug' | 'info' | 'warn' | 'error';
       message: string;
+      /** Nothing in the extension caught this error: a timer that threw, a promise nobody awaited. */
+      uncaught?: true;
     }
   /** The answer to `ping`, echoing its nonce. */
   | { type: 'pong'; nonce: number }

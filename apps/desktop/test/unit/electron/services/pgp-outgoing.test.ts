@@ -192,6 +192,32 @@ describe('pgpOutgoingTransform', () => {
 
   // Changed deliberately (CASA 4.1.4): the log line used to carry the thrown text.
   // Breaks: an openpgp failure mid-wrap (bad key material) escaped as a transient error and was retried.
+  // Breaks (EXT-P5): the message Bob gets lists the key of somebody in Bcc.
+  it('does not tell the others about somebody in Bcc', async () => {
+    const hidden = await generateKeyPair({ name: 'Hidden', email: 'hidden@example.org' });
+    const known: Record<string, string> = { 'bob@example.org': bob.armoredPublicKey, 'hidden@example.org': hidden.armoredPublicKey };
+    const transform = pgpOutgoingTransform(fakeKeyring({
+      encryptionKeysFor: async (_from, recipients) => ({
+        keys: [...await Promise.all(recipients.map((r) => readAnyKey(known[r]!))), await readAnyKey(me.armoredPublicKey)], missing: [],
+      }),
+    }), { request: { encrypt: true, sign: false }, preferEncrypt: false });
+    const sealed = await transform(raw, { ...context(['bob@example.org', 'Hidden <hidden@example.org>']), hiddenRecipients: ['Hidden <hidden@example.org>'] });
+    const text = sealed.toString('latin1');
+    const message = await openpgp.readMessage({ armoredMessage: text.slice(text.indexOf('-----BEGIN PGP MESSAGE'), text.indexOf('-----END PGP MESSAGE-----') + 25) });
+    const ids = message.getEncryptionKeyIDs().map((id) => id.toHex());
+    const hiddenIds = (await readAnyKey(hidden.armoredPublicKey)).getKeys().map((key) => key.getKeyID().toHex());
+    // Bob, the sender (once), and one that is not named.
+    expect(ids).toHaveLength(3);
+    expect(ids.filter((id) => hiddenIds.includes(id))).toEqual([]);
+    await expect(openPgpMime(sealed, await keysFor(hidden))).resolves.toMatchObject({ wasEncrypted: true });
+  });
+
+  // Breaks: somebody in Bcc without a key is left out without a word.
+  it('refuses when somebody in Bcc has no key', async () => {
+    const transform = pgpOutgoingTransform(fakeKeyring(), { request: { encrypt: true, sign: false }, preferEncrypt: false });
+    await expect(transform(raw, { ...context(['bob@example.org', 'x@example.org']), hiddenRecipients: ['x@example.org'] })).rejects.toMatchObject({ transient: false });
+  });
+
   it('wraps unexpected failures as permanent', async () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     const transform = pgpOutgoingTransform(

@@ -1,13 +1,21 @@
-import { resolveConnectionSecurity, type ConnectionSecurity } from '@sarvinbox/core/connection-security';
+import { resolveConnectionSecurity, type ConnectionSecurity, type SecurityResolvable } from '@sarvinbox/core/connection-security';
 import { Mail, Loader2, Check, X, Trash2, Send, Pencil, Plus, ChevronRight, AlertTriangle, LogIn } from 'lucide-react';
-import { useState, useEffect, useRef } from 'react';
+import { useState, useEffect, useEffectEvent, useRef, type ReactNode } from 'react';
 
+import { useBackdropClose } from '../../hooks/useBackdropClose';
+import { useEscapeToClose } from '../../hooks/useEscapeToClose';
 import { useOAuthSignIn } from '../../hooks/useOAuthSignIn';
 import { useReauthSessions } from '../../hooks/useReauthSessions';
+import { useRefusedAccounts } from '../../hooks/useRefusedAccounts';
+import { confirmDiscardText, holdsUnsavedText, useUnsavedText } from '../../hooks/useUnsavedText';
 import { aiProvidersUsingSignIn, endUncheckedSignIn } from '../../services/ai-service';
 import { useEmailStore } from '../../store/email-store';
 import { accountHost, accountMailboxChangeRefusal, findAccountByEmailHost, isAccountEmailDuplicated, effectiveSmtpConfig, SERVER_FIXED_HINT } from '../../store/helpers';
+import { ALL_INBOXES, isInboxView } from '../../store/inbox-scope';
+import type { StoredAccount } from '../../store/types';
+import { signInRefusalLabel } from '../../utils/background-security';
 import { allowCertificateReview } from '../../utils/certificate-review';
+import { openMailScreen, returnHomeBeforeMail } from '../../utils/open-mail-screen';
 import { findReauthSession } from '../../utils/reauth-sessions';
 import { savedAccountSecurity } from '../../utils/saved-account-security';
 import { AddAccountModal } from '../AddAccountModal';
@@ -18,9 +26,16 @@ import { Tooltip } from '../Tooltip';
 import { TrustedCertificate } from '../TrustedCertificate';
 import { VaultPasswordField } from '../VaultPasswordField';
 
+import { receivingStatus, sendingStatus, STATUS_CARD, STATUS_TEXT } from './account-status';
+import { AccountOptions } from './AccountOptions';
 import { OAUTH_PROVIDER_LABELS, RemovalAccessNote } from './AccountRemovalNotes';
+import { AccountsToAdd } from './AccountsToAdd';
 import { AliasEditor } from './AliasEditor';
+import { ProfileSection } from './ProfileSection';
+import { RemovalImpactNote } from './RemovalImpactNote';
+import { SenderNameField } from './SenderNameField';
 import type { SettingsTabProps } from './types';
+import { useRemovalImpact } from './useRemovalImpact';
 import { useSignInEndingNotices } from './useSignInEndingNotices';
 
 // Providers whose purpose is 'email' or 'both' — i.e. the ones this tab lists.
@@ -29,12 +44,31 @@ import { useSignInEndingNotices } from './useSignInEndingNotices';
 // the sign-in-required state is most often reporting.
 type EmailOAuthProviderId = 'gmail' | 'microsoft' | 'yahoo' | 'sarv';
 
+/** A form without a word on whether it was changed: anything typed in it counts while it is open. */
+function UnsavedForm({ children }: { children: ReactNode }) {
+  const [isTyped, setIsTyped] = useState(false);
+  useUnsavedText(isTyped);
+  return <div onInput={() => setIsTyped(true)}>{children}</div>;
+}
 
-export function AccountsTab({ settings, updateSetting, openAddAccount, onAddAccountConsumed }: SettingsTabProps & { openAddAccount?: boolean; onAddAccountConsumed?: () => void }) {
+export function AccountsTab({ settings, updateSetting, openAddAccount, addAgainId, onAddAccountConsumed, onAccountAdded, onAddAccountCancelled }: SettingsTabProps & {
+  openAddAccount?: boolean;
+  /** With `openAddAccount`: the account the app lost that is added again. */
+  addAgainId?: string;
+  onAddAccountConsumed?: () => void;
+  /** An add that was started on another page (`openAddAccount`) succeeded. */
+  onAccountAdded?: () => void;
+  /** Its form was closed without that. */
+  onAddAccountCancelled?: () => void;
+}) {
   // IMAP Account settings
-  const { connected, imapConfig, connect, addAccount, disconnect, connectionStatus, smtpConfigured, smtpConfig, accounts, activeAccountId, selectAccount, removeAccountById, removeSmtp, setAccountIdentities, deletingAccountIds, accountActionError } = useEmailStore();
+  const { connected, imapConfig, connect, addAccount, disconnect, connectionStatus, reconnect, syncTrouble, smtpConfigured, smtpConfig, smtpConnected, smtpError, connectSmtp, accounts, activeAccountId, selectAccount, removeAccountById, removeSmtp, updateAccount, showOutbox, deletingAccountIds, accountActionError } = useEmailStore();
   const [showSmtpForm, setShowSmtpForm] = useState(false);
   const [showAddAccount, setShowAddAccount] = useState(false);
+  // The account the open wizard is filled in for, when it is one the app lost.
+  const [addingAgain, setAddingAgain] = useState<StoredAccount | undefined>(undefined);
+  // The open wizard was asked for on another page, which it goes back to.
+  const [addStartedElsewhere, setAddStartedElsewhere] = useState(false);
   const [showRemoveConfirm, setShowRemoveConfirm] = useState(false);
   // An account was removed but its provider did not confirm the revocation, or
   // main could not read the account list, so its sign-in is still active.
@@ -46,34 +80,82 @@ export function AccountsTab({ settings, updateSetting, openAddAccount, onAddAcco
   // async switch (which updates imapConfig/connected) is still in flight —
   // otherwise it briefly shows the previously-active account.
   const [detailsAccountId, setDetailsAccountId] = useState<string | null>(null);
+  // The account a switch is under way to, and the one whose sending is being checked.
+  const [openingId, setOpeningId] = useState<string | null>(null);
+  const [checkingSendingOf, setCheckingSendingOf] = useState<string | null>(null);
 
   // Auto-open the add-account wizard when navigated here with that intent (the
   // sidebar switcher / mailbox empty state route through Settings → Accounts so
   // every "Add account" entry behaves identically).
   useEffect(() => {
     if (openAddAccount) {
+      setAddingAgain(useEmailStore.getState().accountsToAdd?.find((row) => row.id === addAgainId));
       setShowAddAccount(true);
+      setAddStartedElsewhere(true);
       onAddAccountConsumed?.();
     }
-  }, [openAddAccount, onAddAccountConsumed]);
+  }, [openAddAccount, addAgainId, onAddAccountConsumed]);
 
   // Inspecting an account here opens its details popup, which switches the
   // active account so the popup shows live status and the SMTP form edits the
   // right account. But that must NOT change which mailbox the HOMEPAGE shows:
   // remember the account active when this tab opened and restore it on leave,
   // so "check another account's connection" never hijacks your home mailbox.
-  // (Switching is instant via adopt, so the restore is seamless.)
-  const homeAccountRef = useRef<string | null>(null);
+  // (Switching is instant via adopt, so the restore is seamless.) Once: a click
+  // that leaves for a message in another account restores it first, and then
+  // decides which account is on screen (utils/open-mail-screen.ts).
+  // All Inboxes is restored too: a switch closes it, and so does the removal of
+  // the account it was opened over.
+  const homeRef = useRef<string | null>(null);
+  const isHomeAllInboxes = useRef(false);
+  const accountsAtFirst = useRef<ReadonlySet<string>>(new Set());
   useEffect(() => {
-    homeAccountRef.current = useEmailStore.getState().activeAccountId;
-    return () => {
+    const atFirst = useEmailStore.getState();
+    homeRef.current = atFirst.activeAccountId;
+    isHomeAllInboxes.current = atFirst.selectedVirtualFolder === ALL_INBOXES;
+    accountsAtFirst.current = new Set(atFirst.accounts.map((a) => a.id));
+    const returnHome = () => {
       const s = useEmailStore.getState();
-      const home = homeAccountRef.current;
-      if (home && s.activeAccountId !== home && s.accounts.some((a) => a.id === home)) {
-        void s.selectAccount(home);
-      }
+      const to = homeRef.current;
+      homeRef.current = null;
+      const switched = to && s.activeAccountId !== to && s.accounts.some((a) => a.id === to) ? s.selectAccount(to) : undefined;
+      const reopens = isHomeAllInboxes.current;
+      isHomeAllInboxes.current = false;
+      if (!reopens || (!switched && s.selectedVirtualFolder === ALL_INBOXES)) return switched;
+      return Promise.resolve(switched).then(() => {
+        // Not over a folder or a search the user opened meanwhile, and not for
+        // one account, whose list of folders has no All Inboxes.
+        const now = useEmailStore.getState();
+        if (now.accounts.length > 1 && isInboxView(now) && !now.searchQuery && !now.viewingAICategory) now.selectUnifiedInbox();
+      });
     };
+    const forget = returnHomeBeforeMail(returnHome);
+    return () => { forget(); void returnHome(); };
   }, []);
+  // An account just added was not merely looked at: Mail shows it from now on, or
+  // All Inboxes as before. Going back to the old one would take both off the screen.
+  // Closed without an account, the form goes back to its page as well.
+  const [addEnded, setAddEnded] = useState<'added' | 'cancelled' | null>(null);
+  const handleAccountAdded = () => {
+    homeRef.current = useEmailStore.getState().activeAccountId;
+    if (addStartedElsewhere) setAddEnded('added');
+  };
+  // Once the form is off the screen: what was typed in it is in use, not unsaved.
+  const reportAddEnded = useEffectEvent((how: 'added' | 'cancelled') => { if (how === 'added') onAccountAdded?.(); else onAddAccountCancelled?.(); });
+  useEffect(() => {
+    if (!addEnded || showAddAccount) return;
+    setAddEnded(null);
+    reportAddEnded(addEnded);
+  }, [addEnded, showAddAccount]);
+  const closeAddAccount = () => {
+    // Closed while its sending did not work yet: the account is there all the same.
+    const active = useEmailStore.getState().activeAccountId;
+    if (active && !accountsAtFirst.current.has(active)) homeRef.current = active;
+    if (addStartedElsewhere) setAddEnded((how) => how ?? 'cancelled');
+    setShowAddAccount(false);
+    setAddStartedElsewhere(false);
+    setAddingAgain(undefined);
+  };
   const [imapForm, setImapForm] = useState<{ host: string; port: string; username: string; password: string; security: ConnectionSecurity }>({
     host: '',
     port: '993',
@@ -83,10 +165,22 @@ export function AccountsTab({ settings, updateSetting, openAddAccount, onAddAcco
   });
   const [imapLoading, setImapLoading] = useState(false);
   const [imapError, setImapError] = useState('');
+  // Something in the IMAP form is the user's own and not saved yet. Until it is
+  // saved or dropped, nothing refills the form or swaps it for another one: a
+  // failed try or a dropped connection used to throw away what was typed.
+  const [imapTyped, setImapTyped] = useState(false);
+  useUnsavedText(imapTyped);
+  const typeImap = (change: Partial<typeof imapForm>) => { setImapTyped(true); setImapForm((prev) => ({ ...prev, ...change })); };
+  // Which opening of the account window a connect was started from. One that
+  // ends after the window closed or moved to another account reports nothing there.
+  const detailsVisit = useRef(0);
   const [imapSuccess, setImapSuccess] = useState(false);
   // Inline "edit IMAP" form on the active account's card — updates the password
   // (and port) and reconnects, persisting the new secret to the vault.
   const [showImapEdit, setShowImapEdit] = useState(false);
+  // Goes up each time the form is asked for by "Enter the current password":
+  // the field for it, drawn anew, then takes the focus. 0: it does not.
+  const [passwordAskedFor, setPasswordAskedFor] = useState(0);
 
   const handleSaveImap = async () => {
     if (!imapConfig) return;
@@ -108,21 +202,54 @@ export function AccountsTab({ settings, updateSetting, openAddAccount, onAddAcco
       setImapError(refusal ?? 'Choose the account to edit first.');
       return;
     }
+    const visit = detailsVisit.current;
     setImapLoading(true);
     try {
       // The user asked to reconnect: this connect may ask (in main) about an
       // untrusted certificate — armed for the account id the connect runs as.
       allowCertificateReview(editing.id, 'imap');
       await connect(config, { accountId: editing.id });
-      setShowImapEdit(false);
-      setImapForm((prev) => ({ ...prev, password: '' }));
+      if (visit === detailsVisit.current) leaveImapEdit();
     } catch (err) {
-      setImapError((err as Error).message || 'Failed to update IMAP');
+      if (visit === detailsVisit.current) setImapError((err as Error).message || 'Failed to update IMAP');
     } finally {
-      setImapLoading(false);
+      if (visit === detailsVisit.current) setImapLoading(false);
     }
   };
-  const [oauthProviders, setOauthProviders] = useState<Array<{ id: EmailOAuthProviderId; label: string; configured: boolean }>>([]);
+  // Open the form with the account's saved settings, and close it dropping
+  // whatever was typed and any error it showed.
+  const openImapEdit = (config: SecurityResolvable & { host?: string; port?: number }) => {
+    setImapError('');
+    setImapTyped(false);
+    setImapForm((prev) => ({ ...prev, host: String(config.host || ''), port: String(config.port || 993), password: '', security: resolveConnectionSecurity(config) }));
+    setShowImapEdit(true);
+  };
+  const enterCurrentPassword = (config: Parameters<typeof openImapEdit>[0]) => {
+    if (!showImapEdit) openImapEdit(config);
+    setPasswordAskedFor((times) => times + 1);
+  };
+  const leaveImapEdit = () => {
+    setShowImapEdit(false);
+    setPasswordAskedFor(0);
+    setImapTyped(false);
+    setImapError('');
+    setImapForm((prev) => ({ ...prev, password: '' }));
+  };
+  // Reconnect with the saved settings: the same action as the status bar's.
+  const [reconnecting, setReconnecting] = useState(false);
+  const [reconnectFailure, setReconnectFailure] = useState('');
+  const handleReconnect = async () => {
+    const visit = detailsVisit.current;
+    setReconnectFailure('');
+    setReconnecting(true);
+    await reconnect();
+    if (visit !== detailsVisit.current) return;
+    setReconnecting(false);
+    const now = useEmailStore.getState();
+    // A refused password has its own words and its own way out in this window.
+    if (!now.connected && !now.needsReauth) setReconnectFailure(now.connectionSecurityIssue ?? 'Could not connect to the mail server. The app keeps trying in the background.');
+  };
+  const [oauthProviders, setOauthProviders] = useState<Array<{ id: EmailOAuthProviderId; label: string }>>([]);
   // Sign-in state lives in the shared hook: a flow the user abandoned by
   // closing the browser tab never settles, so the spinner needs a way out that
   // does not depend on the flow answering. `cancel` is that way out.
@@ -131,12 +258,16 @@ export function AccountsTab({ settings, updateSetting, openAddAccount, onAddAcco
   // the list happily reported "Connected" for an account whose refresh token
   // was dead — the state the user had come here to check.
   const reauthSessions = useReauthSessions();
+  // Accounts whose server refused the saved sign-in: 'Password rejected', or
+  // 'Sign in again' for one that signs in through the browser.
+  const refusedAccounts = useRefusedAccounts();
   // A saved-but-not-connected account (e.g. a wrong port refuses the socket, so
   // `connected` is false). Surfacing it lets the user fix the port + reconnect
   // instead of the panel reading "No account connected" and forcing a re-setup.
   const [savedAccount, setSavedAccount] = useState<any | null>(null);
 
-  // Load OAuth provider list — scoped to email-purpose providers only.
+  // Load OAuth provider list — scoped to email-purpose providers only, and to
+  // those this build can sign in with: a button that cannot work helps nobody.
   // Sarv (llm-purpose) lives in the AI Providers settings tab.
   useEffect(() => {
     (async () => {
@@ -145,8 +276,8 @@ export function AccountsTab({ settings, updateSetting, openAddAccount, onAddAcco
         if (res.success && res.data) {
           setOauthProviders(
             res.data
-              .filter((p) => p.purpose === 'email' || p.purpose === 'both')
-              .map((p) => ({ id: p.id as EmailOAuthProviderId, label: p.label, configured: p.configured })),
+              .filter((p) => p.configured && (p.purpose === 'email' || p.purpose === 'both'))
+              .map((p) => ({ id: p.id as EmailOAuthProviderId, label: p.label })),
           );
         }
       } catch {
@@ -208,7 +339,7 @@ export function AccountsTab({ settings, updateSetting, openAddAccount, onAddAcco
 
   // Load IMAP config into form when available
   useEffect(() => {
-    if (imapConfig) {
+    if (imapConfig && !imapTyped && !showImapEdit) {
       setImapForm({
         host: imapConfig.host || 'imap.gmail.com',
         port: String(imapConfig.port || 993),
@@ -217,16 +348,14 @@ export function AccountsTab({ settings, updateSetting, openAddAccount, onAddAcco
         security: resolveConnectionSecurity(imapConfig),
       });
     }
-  }, [imapConfig]);
+  }, [imapConfig, imapTyped, showImapEdit]);
 
   // When there's no live connection, pull the encrypted saved account (main
   // process) so a disconnected account stays visible and editable rather than
-  // vanishing. Cleared once connected so the live panel takes over.
+  // vanishing. Only read while there is no connection: the live panel shows
+  // otherwise, unless something typed here is not saved yet.
   useEffect(() => {
-    if (connected) {
-      setSavedAccount(null);
-      return;
-    }
+    if (connected) return;
     let cancelled = false;
     (async () => {
       try {
@@ -241,7 +370,7 @@ export function AccountsTab({ settings, updateSetting, openAddAccount, onAddAcco
 
   // Seed the editable form from the saved account (so the port can be fixed).
   useEffect(() => {
-    if (savedAccount) {
+    if (savedAccount && !imapTyped && !showImapEdit) {
       setImapForm({
         host: savedAccount.host || '',
         port: String(savedAccount.port || 993),
@@ -253,13 +382,14 @@ export function AccountsTab({ settings, updateSetting, openAddAccount, onAddAcco
     // imapConfig only fills in a choice an older saved file lacks; re-seeding
     // on its every change would overwrite what the user is typing.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [savedAccount]);
+  }, [savedAccount, imapTyped, showImapEdit]);
 
   // Reconnect the saved account with the (possibly corrected) port. Spreads the
   // saved config so OAuth accounts keep authMethod/oauthProvider and the main
   // process refreshes their token.
   const handleReconnectSaved = async () => {
     if (!savedAccount) return;
+    const visit = detailsVisit.current;
     setImapError('');
     setImapLoading(true);
     setImapSuccess(false);
@@ -281,24 +411,27 @@ export function AccountsTab({ settings, updateSetting, openAddAccount, onAddAcco
       // untrusted certificate — armed for the account id the connect runs as.
       if (savedAccount.authMethod !== 'oauth2') allowCertificateReview(editing.id, 'imap');
       await connect(config, { accountId: editing.id });
-      setImapForm((prev) => ({ ...prev, password: '' }));
+      if (visit !== detailsVisit.current) return;
+      leaveImapEdit();
       setImapSuccess(true);
       setTimeout(() => setImapSuccess(false), 3000);
     } catch (err) {
-      setImapError((err as Error).message || 'Failed to reconnect');
+      if (visit === detailsVisit.current) setImapError((err as Error).message || 'Failed to reconnect');
     } finally {
-      setImapLoading(false);
+      if (visit === detailsVisit.current) setImapLoading(false);
     }
   };
 
-  // Forget the saved account and fall back to the sign-in / manual UI.
-  const handleForgetSaved = async () => {
-    try {
-      await window.electronAPI.imap.clearSavedConfig();
-    } catch {
-      // best-effort; still drop it from the UI
-    }
-    setSavedAccount(null);
+  // "Check sending": ask the outgoing server now, with the saved settings. How
+  // it ended is in the store (smtpConnected / smtpError), read by the status line.
+  const handleCheckSending = async () => {
+    if (!activeAccountId) return;
+    setCheckingSendingOf(activeAccountId);
+    // The user asked for this connect: it may ask (in main) about an untrusted
+    // certificate. Never for a browser sign-in, which has none to approve.
+    if (!dIsOAuth) allowCertificateReview(activeAccountId, 'smtp');
+    await connectSmtp().catch(() => { /* the status line says why */ });
+    setCheckingSendingOf(null);
   };
 
   const handleImapDisconnect = async () => {
@@ -322,6 +455,17 @@ export function AccountsTab({ settings, updateSetting, openAddAccount, onAddAcco
     }
   };
 
+  // What the removal deletes, counted while its confirmation is open.
+  const removalAccountId = showRemoveConfirm ? detailsAccountId || activeAccountId : null;
+  const removalImpact = useRemovalImpact(removalAccountId);
+
+  // From that confirmation to the Outbox, to see (or send) what would be lost.
+  const openOutbox = () => {
+    setShowRemoveConfirm(false);
+    // Only once the way there is clear: it asks first when text here is not saved.
+    openMailScreen(() => { setDetailsOpen(false); showOutbox(); });
+  };
+
   // Disambiguate the same address connected via different providers (sarv vs
   // gmail IMAP): show the IMAP host when an email appears more than once. Shared
   // helpers (store/helpers) — single source, consistent with everywhere else.
@@ -334,11 +478,40 @@ export function AccountsTab({ settings, updateSetting, openAddAccount, onAddAcco
   // account immediately even before the async switch lands.
   const openDetails = (id: string) => {
     setDetailsAccountId(id);
-    if (id !== activeAccountId) selectAccount(id);
-    setShowSmtpForm(false);
+    if (id !== activeAccountId) {
+      setOpeningId(id);
+      void Promise.resolve(selectAccount(id)).catch(() => { /* shown as not opened */ })
+        .finally(() => setOpeningId((opening) => (opening === id ? null : opening)));
+    }
+    leaveDetailForms();
     setDetailsOpen(true);
   };
-  const closeDetails = () => { setDetailsOpen(false); setShowSmtpForm(false); };
+  const closeDetails = async () => {
+    const visit = detailsVisit.current;
+    if (holdsUnsavedText() && !(await confirmDiscardText())) return;
+    if (visit !== detailsVisit.current) return;
+    setDetailsOpen(false);
+    leaveDetailForms();
+  };
+  // An edit, its error and its spinner belong to the account they were made for.
+  const leaveDetailForms = () => {
+    detailsVisit.current++;
+    leaveImapEdit();
+    setImapLoading(false);
+    setReconnecting(false);
+    setReconnectFailure('');
+    setShowSmtpForm(false);
+  };
+
+  // A click beside the account window closes it, unless a form in it is open
+  // with something to lose; Escape and its Close button ask then. Escape
+  // closes the window on top first.
+  const detailsBackdrop = useBackdropClose(() => { if (!holdsUnsavedText() && !showSmtpForm) void closeDetails(); });
+  const removeBackdrop = useBackdropClose(() => setShowRemoveConfirm(false));
+  const smtpRemoveBackdrop = useBackdropClose(() => setShowSmtpRemoveConfirm(false));
+  useEscapeToClose(showRemoveConfirm, () => setShowRemoveConfirm(false));
+  useEscapeToClose(showSmtpRemoveConfirm, () => setShowSmtpRemoveConfirm(false));
+  useEscapeToClose(detailsOpen && !showRemoveConfirm && !showSmtpRemoveConfirm && !showAddAccount, () => void closeDetails());
 
   // The account the popup is showing, and whether we have its LIVE (active +
   // connected) state yet. Until the switch lands we render its stored config.
@@ -353,6 +526,7 @@ export function AccountsTab({ settings, updateSetting, openAddAccount, onAddAcco
   const detailIsActive = !!detailAccount && detailAccount.id === activeAccountId;
   const detailLive = detailIsActive && connected && !!imapConfig;
   const detailReauth = reauthFor(detailAccount);
+  const detailRefusal = detailReauth ? null : signInRefusalLabel(refusedAccounts.get(detailsAccountId ?? ''));
   const dImap: any = detailLive ? imapConfig : detailAccount?.imapConfig ?? null;
   // Show the EFFECTIVE sending config: OAuth accounts always resolve to their
   // provider's SMTP (smtp.gmail.com), never a stale/crossed stored password
@@ -368,10 +542,43 @@ export function AccountsTab({ settings, updateSetting, openAddAccount, onAddAcco
   const dOauthProvider: string | undefined = dImap?.oauthProvider;
   const dIsOAuth = dImap?.authMethod === 'oauth2' || !!dOauthProvider;
   const dOauthLabel = dOauthProvider ? (OAUTH_PROVIDER_LABELS[dOauthProvider] ?? 'OAuth') : 'OAuth';
+  const receiving = receivingStatus({
+    active: detailIsActive, opening: openingId === detailsAccountId, connected, connectionStatus, syncTrouble,
+    refusal: detailReauth ? 'Sign-in required' : detailRefusal,
+  });
+  const sending = sendingStatus({
+    active: detailIsActive, opening: openingId === detailsAccountId, checking: checkingSendingOf === detailsAccountId, connected: smtpConnected, error: smtpError,
+  });
+  const receivingCard = STATUS_CARD[receiving.tone];
+  // `connected` alone outlasts a drop: main is trying again behind it.
+  const isReceiving = connected && connectionStatus === 'connected';
+  const sendingCard = STATUS_CARD[dSmtpConfigured ? sending.tone : 'busy'];
+
+  // The account's own details: they need no connection, so they are there without one too.
+  const accountOwnDetails = detailAccount && (
+    <div className="border-t border-border pt-6 space-y-6">
+      {/* The name in From, and send-as aliases. */}
+      <SenderNameField
+        key={detailAccount.id}
+        address={detailAccount.email}
+        name={detailAccount.name}
+        fullName={settings.profileName}
+        onChange={(name) => updateAccount(detailAccount.id, { name })}
+      />
+      <AliasEditor
+        accountEmail={detailAccount.email}
+        identities={detailAccount.identities}
+        onChange={(identities) => updateAccount(detailAccount.id, { identities })}
+      />
+      <AccountOptions account={detailAccount} accounts={accounts} onChange={(changes) => updateAccount(detailAccount.id, changes)} />
+    </div>
+  );
   const authBadge = dIsOAuth ? `Signed in with ${dOauthLabel}` : 'Password sign-in';
 
   return (
     <div className="w-full min-w-0 space-y-6">
+      {/* Every layer over the window in here carries `!m-0`: `space-y-6` gives
+          a fixed one its margin too, which left a bright strip above it. */}
       {/* Top action: add another mailbox via the 3-step wizard */}
       <div className="flex items-center justify-between">
         <h2 className="text-base font-semibold">Accounts</h2>
@@ -387,18 +594,26 @@ export function AccountsTab({ settings, updateSetting, openAddAccount, onAddAcco
           </button>
         </div>
       </div>
-      {showAddAccount && <AddAccountModal onClose={() => setShowAddAccount(false)} />}
+      {showAddAccount && (
+        <AddAccountModal
+          onClose={closeAddAccount}
+          onAdded={handleAccountAdded}
+          again={addingAgain}
+        />
+      )}
       {signInNotices.notices}
+      <AccountsToAdd onAddAgain={(account) => { setAddingAgain(account); setShowAddAccount(true); }} />
 
       {/* Remove-account confirmation — destructive, so confirm first and spell
           out that sending (SMTP) + locally cached mail go with it. */}
       {showRemoveConfirm && (
-        <div className="fixed inset-0 z-[210] flex items-center justify-center bg-black/50 p-4" role="dialog" aria-modal="true" onClick={() => setShowRemoveConfirm(false)}>
-          <div className="w-full max-w-sm rounded-lg border border-border bg-background p-6 shadow-xl" onClick={(e) => e.stopPropagation()}>
+        <div className="fixed inset-0 !m-0 z-[210] flex items-center justify-center bg-black/50 p-4" role="dialog" aria-modal="true" {...removeBackdrop}>
+          <div className="w-full max-w-sm rounded-lg border border-border bg-background p-6 shadow-xl">
             <h2 className="text-lg font-semibold mb-2">Remove account?</h2>
             <p className="text-sm text-muted-foreground mb-3">
-              This disconnects <span className="font-medium text-foreground">{detailAccount?.email || imapConfig?.username}</span> and removes its sending (SMTP) settings. Locally cached mail for this account will be cleared. You can add it again anytime.
+              This removes <span className="font-medium text-foreground">{detailAccount?.email || imapConfig?.username}</span> from Sarv Inbox, with its settings and the copy of its mail on this computer. The mail on its server stays. You can add the account again at any time.
             </p>
+            {removalAccountId && <RemovalImpactNote impact={removalImpact} onOpenOutbox={openOutbox} />}
             <RemovalAccessNote
               oauthProvider={dIsOAuth ? (dOauthProvider ?? 'oauth') : undefined}
               powersAI={!!dOauthProvider && !!detailAccount?.email && aiProvidersUsingSignIn(dOauthProvider, detailAccount.email).length > 0}
@@ -407,7 +622,7 @@ export function AccountsTab({ settings, updateSetting, openAddAccount, onAddAcco
               <button onClick={() => setShowRemoveConfirm(false)} className="px-3 py-1.5 text-sm rounded-md border border-border hover:bg-muted/50">Cancel</button>
               <button
                 onClick={() => { setShowRemoveConfirm(false); setDetailsOpen(false); handleImapDisconnect(); }}
-                disabled={deletingAccountIds.includes(detailsAccountId || activeAccountId || '')}
+                disabled={deletingAccountIds.includes(detailsAccountId || activeAccountId || '') || (!!removalAccountId && removalImpact === 'counting')}
                 className="flex items-center gap-1.5 px-3 py-1.5 text-sm font-medium bg-destructive text-white rounded-md hover:bg-destructive/90 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
               >
                 <Trash2 className="h-4 w-4" /> Remove
@@ -419,8 +634,8 @@ export function AccountsTab({ settings, updateSetting, openAddAccount, onAddAcco
 
       {/* Remove-SMTP confirmation — destructive, so confirm first. */}
       {showSmtpRemoveConfirm && (
-        <div className="fixed inset-0 z-[210] flex items-center justify-center bg-black/50 p-4" role="dialog" aria-modal="true" onClick={() => setShowSmtpRemoveConfirm(false)}>
-          <div className="w-full max-w-sm rounded-lg border border-border bg-background p-6 shadow-xl" onClick={(e) => e.stopPropagation()}>
+        <div className="fixed inset-0 !m-0 z-[210] flex items-center justify-center bg-black/50 p-4" role="dialog" aria-modal="true" {...smtpRemoveBackdrop}>
+          <div className="w-full max-w-sm rounded-lg border border-border bg-background p-6 shadow-xl">
             <h2 className="text-lg font-semibold mb-2">Remove sending (SMTP)?</h2>
             <p className="text-sm text-muted-foreground mb-5">
               <span className="font-medium text-foreground">{detailAccount?.email}</span> will keep receiving mail, but you won't be able to send until you set up SMTP again. Any outgoing messages wait in the Outbox.
@@ -447,7 +662,7 @@ export function AccountsTab({ settings, updateSetting, openAddAccount, onAddAcco
             </div>
             <div>
               <div className="font-medium">No account connected</div>
-              <div className="text-sm text-muted-foreground">Sign in with your provider, or use "Add account".</div>
+              <div className="text-sm text-muted-foreground">{oauthProviders.length > 0 ? 'Sign in with your provider, or use "Add account".' : 'Use "Add account" to connect one.'}</div>
             </div>
           </div>
           <div className="space-y-2 max-w-md">
@@ -458,15 +673,12 @@ export function AccountsTab({ settings, updateSetting, openAddAccount, onAddAcco
                   // Deliberately NOT disabled while a flow is pending: closing the
                   // browser tab never settles the flow, so a button that waits for
                   // it would sit on "Opening…" for the full five-minute timeout.
-                  disabled={!p.configured}
-                  title={p.configured ? '' : 'Not configured — see OAUTH_SETUP.md'}
                   className="w-full flex items-center justify-center gap-2 px-4 py-2.5 bg-background border border-input rounded-md hover:bg-accent disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
                 >
                   {oauthLoading === p.id ? <Loader2 className="h-4 w-4 animate-spin" /> : <Mail className="h-4 w-4" />}
                   <span className="text-sm font-medium">
                     {oauthLoading === p.id ? `Opening ${p.label}…` : `Sign in with ${p.label}`}
                   </span>
-                  {!p.configured && <span className="text-xs text-muted-foreground">(not configured)</span>}
                 </button>
                 {p.id === 'gmail' && <GmailPrivacyNotice />}
               </div>
@@ -514,6 +726,7 @@ export function AccountsTab({ settings, updateSetting, openAddAccount, onAddAcco
               // A dead refresh token does not close the connection, so nothing
               // else in this row would tell the user the account is broken.
               const needsSignIn = !isDeleting && !!reauthFor(a);
+              const signInRefusal = isDeleting || needsSignIn ? null : signInRefusalLabel(refusedAccounts.get(a.id));
               return (
                 <button
                   key={a.id}
@@ -536,6 +749,8 @@ export function AccountsTab({ settings, updateSetting, openAddAccount, onAddAcco
                       <span className="block truncate text-[11px] text-destructive">{removeError}</span>
                     ) : needsSignIn ? (
                       <span className="block truncate text-[11px] text-destructive">Sign-in required</span>
+                    ) : signInRefusal ? (
+                      <span className="block truncate text-[11px] text-destructive">{signInRefusal}</span>
                     ) : isDupEmail(a) && (
                       <span className="block truncate text-[11px] text-muted-foreground">{hostOf(a)}</span>
                     )}
@@ -545,6 +760,7 @@ export function AccountsTab({ settings, updateSetting, openAddAccount, onAddAcco
                   ) : (
                     <>
                       {needsSignIn && <AlertTriangle className="h-4 w-4 shrink-0 text-destructive" aria-label="Sign-in required" />}
+                      {signInRefusal && <AlertTriangle className="h-4 w-4 shrink-0 text-destructive" aria-label={signInRefusal} />}
                       <ChevronRight className={`h-4 w-4 shrink-0 ${isOpen ? 'text-primary' : 'text-muted-foreground'}`} />
                     </>
                   )}
@@ -564,33 +780,34 @@ export function AccountsTab({ settings, updateSetting, openAddAccount, onAddAcco
       {/* Account details popup — IMAP + SMTP side by side; widens when the SMTP
           edit form is open so everything fits without a page scroll. */}
       {detailsOpen && (
-        <div className="fixed inset-0 z-[200] flex items-center justify-center bg-black/50 p-4" role="dialog" aria-modal="true" onClick={closeDetails}>
+        <div className="fixed inset-0 !m-0 z-[200] flex items-center justify-center bg-black/50 p-4" role="dialog" aria-modal="true" {...detailsBackdrop}>
           <div
             className={`w-full ${showSmtpForm ? 'max-w-5xl' : 'max-w-3xl'} rounded-lg border border-border bg-background p-6 shadow-xl max-h-[85vh] overflow-y-auto transition-[max-width] duration-200`}
-            onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-center justify-between mb-5">
               <h2 className="text-lg font-semibold truncate">{detailAccount?.email || 'Account'}</h2>
-              <button type="button" onClick={closeDetails} aria-label="Close" className="p-1 rounded hover:bg-muted/60 text-muted-foreground hover:text-foreground">
+              <button type="button" onClick={() => void closeDetails()} aria-label="Close" className="p-1 rounded hover:bg-muted/60 text-muted-foreground hover:text-foreground">
                 <X className="h-4 w-4" />
               </button>
             </div>
 
-            {detailIsActive && !connected && savedAccount && savedAccount.username === detailAccount?.email ? (
+            {detailIsActive && (!connected || imapTyped) && !showImapEdit && !showSmtpForm && savedAccount && savedAccount.username === detailAccount?.email ? (
               /* Active account currently disconnected — fix port + reconnect.
                  Gated on the saved config MATCHING the viewed account so the
                  legacy single-account savedAccount can't render another
-                 account's host/username here. */
+                 account's host/username here. Never in place of a form that is
+                 open below, and it stays while something typed here is unsaved. */
+              <div className="space-y-6">
               <div className="space-y-4 max-w-md">
                 <div className="flex items-center gap-3 p-4 bg-yellow-500/10 border border-yellow-500/20 rounded-lg">
                   <div className="p-2 bg-yellow-500/20 rounded-full"><Mail className="h-5 w-5 text-yellow-600 dark:text-yellow-400" /></div>
                   <div className="flex-1 min-w-0">
                     <div className="font-medium text-yellow-700 dark:text-yellow-400">
-                      {connectionStatus === 'reconnecting' ? 'Reconnecting…' : 'Disconnected'}
+                      {isReceiving ? 'Connected with the saved settings' : receiving.label}
                     </div>
                     <div className="text-sm text-muted-foreground truncate">{savedAccount.username}</div>
                   </div>
-                  <button onClick={handleForgetSaved} className="flex items-center gap-2 px-3 py-1.5 text-sm text-destructive hover:bg-destructive/10 rounded-md transition-colors">
+                  <button onClick={() => setShowRemoveConfirm(true)} className="flex items-center gap-2 px-3 py-1.5 text-sm text-destructive hover:bg-destructive/10 rounded-md transition-colors">
                     <Trash2 className="h-4 w-4" /> Remove
                   </button>
                 </div>
@@ -612,7 +829,7 @@ export function AccountsTab({ settings, updateSetting, openAddAccount, onAddAcco
                     <input
                       type="number"
                       value={imapForm.port}
-                      onChange={(e) => setImapForm(prev => ({ ...prev, port: e.target.value }))}
+                      onChange={(e) => typeImap({ port: e.target.value })}
                       placeholder="993"
                       className="w-full px-3 py-2 bg-background border border-input rounded-md focus:outline-none focus:ring-2 focus:ring-ring"
                     />
@@ -621,15 +838,16 @@ export function AccountsTab({ settings, updateSetting, openAddAccount, onAddAcco
                 <ConnectionSecuritySelect
                   server="imap"
                   host={imapForm.host}
+                  port={imapForm.port}
                   value={imapForm.security}
-                  onChange={(security, port) => setImapForm(prev => ({ ...prev, security, port: String(port) }))}
+                  onChange={(security, port) => typeImap({ security, port })}
                   className="w-full px-3 py-2 bg-background border border-input rounded-md focus:outline-none focus:ring-2 focus:ring-ring"
                 />
                 <VaultPasswordField
                   accountId={detailsAccountId}
                   kind="imap"
                   value={imapForm.password}
-                  onChange={(v) => setImapForm(prev => ({ ...prev, password: v }))}
+                  onChange={(password) => typeImap({ password })}
                   label="Password"
                   firstTimeHint="Enter a new password if it changed or expired; leave blank to reuse the saved one."
                 />
@@ -647,6 +865,8 @@ export function AccountsTab({ settings, updateSetting, openAddAccount, onAddAcco
                   {imapLoading ? <><Loader2 className="h-4 w-4 animate-spin" /> Reconnecting…</> : 'Reconnect'}
                 </button>
               </div>
+              {accountOwnDetails}
+              </div>
             ) : dImap ? (
               /* Details for the CLICKED account (dImap/dSmtp*). Config shows
                  immediately from the registry; live status + editing light up
@@ -656,8 +876,8 @@ export function AccountsTab({ settings, updateSetting, openAddAccount, onAddAcco
                 {/* IMAP (Incoming) */}
                 <div className="space-y-3">
                   <h3 className="text-sm font-semibold text-muted-foreground uppercase tracking-wider">IMAP (Incoming)</h3>
-                  <div className="flex items-center gap-3 p-4 bg-green-500/10 border border-green-500/20 rounded-lg">
-                    <div className="p-2 bg-green-500/20 rounded-full"><Mail className="h-5 w-5 text-green-500" /></div>
+                  <div className={`flex items-center gap-3 p-4 border rounded-lg ${receivingCard.card}`}>
+                    <div className={`p-2 rounded-full ${receivingCard.circle}`}><Mail className={`h-5 w-5 ${receivingCard.icon}`} /></div>
                     <div className="flex-1 min-w-0">
                       <div className="font-medium truncate">{dImap.username}</div>
                       <div className="text-xs text-muted-foreground truncate">{authBadge}</div>
@@ -667,7 +887,7 @@ export function AccountsTab({ settings, updateSetting, openAddAccount, onAddAcco
                       {!dIsOAuth && (
                         <Tooltip content="Edit incoming (IMAP port / security / password)" delayMs={40}>
                           <button
-                            onClick={() => { setImapError(''); setImapForm((prev) => ({ ...prev, host: String(dImap.host || ''), port: String(dImap.port || 993), password: '', security: resolveConnectionSecurity(dImap) })); setShowImapEdit((v) => !v); }}
+                            onClick={() => { if (showImapEdit) leaveImapEdit(); else openImapEdit(dImap); }}
                             disabled={!detailIsActive}
                             aria-label="Edit incoming (IMAP)"
                             className="p-1.5 text-primary hover:bg-primary/10 rounded-md transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
@@ -707,7 +927,7 @@ export function AccountsTab({ settings, updateSetting, openAddAccount, onAddAcco
                           <input
                             type="number"
                             value={imapForm.port}
-                            onChange={(e) => setImapForm((prev) => ({ ...prev, port: e.target.value }))}
+                            onChange={(e) => typeImap({ port: e.target.value })}
                             placeholder="993"
                             className="w-full px-3 py-2 bg-background border border-input rounded-md focus:outline-none focus:ring-2 focus:ring-ring"
                           />
@@ -716,15 +936,18 @@ export function AccountsTab({ settings, updateSetting, openAddAccount, onAddAcco
                       <ConnectionSecuritySelect
                         server="imap"
                         host={imapForm.host}
+                        port={imapForm.port}
                         value={imapForm.security}
-                        onChange={(security, port) => setImapForm((prev) => ({ ...prev, security, port: String(port) }))}
+                        onChange={(security, port) => typeImap({ security, port })}
                         className="w-full px-3 py-2 bg-background border border-input rounded-md focus:outline-none focus:ring-2 focus:ring-ring"
                       />
                       <VaultPasswordField
+                        key={passwordAskedFor}
+                        autoFocus={passwordAskedFor > 0}
                         accountId={detailsAccountId}
                         kind="imap"
                         value={imapForm.password}
-                        onChange={(v) => setImapForm((prev) => ({ ...prev, password: v }))}
+                        onChange={(password) => typeImap({ password })}
                         label="New password"
                         firstTimeHint="Enter your mailbox (IMAP) password."
                       />
@@ -741,7 +964,7 @@ export function AccountsTab({ settings, updateSetting, openAddAccount, onAddAcco
                         >
                           {imapLoading ? <><Loader2 className="h-4 w-4 animate-spin" /> Saving…</> : 'Save & reconnect'}
                         </button>
-                        <button onClick={() => setShowImapEdit(false)} className="px-3 py-1.5 text-sm text-muted-foreground hover:text-foreground hover:bg-accent rounded-md">Cancel</button>
+                        <button onClick={leaveImapEdit} className="px-3 py-1.5 text-sm text-muted-foreground hover:text-foreground hover:bg-accent rounded-md">Cancel</button>
                       </div>
                     </div>
                   )}
@@ -752,10 +975,33 @@ export function AccountsTab({ settings, updateSetting, openAddAccount, onAddAcco
                     </div>
                     <div className="flex items-center justify-between py-1">
                       <span className="text-sm text-muted-foreground">Status</span>
-                      <span className={`text-sm font-medium ${detailReauth ? 'text-destructive' : detailLive ? 'text-green-500' : 'text-muted-foreground'}`}>
-                        {detailReauth ? 'Sign-in required' : detailLive ? 'Connected' : 'Connecting…'}
-                      </span>
+                      <span className={`text-sm font-medium ${STATUS_TEXT[receiving.tone]}`}>{receiving.label}</span>
                     </div>
+                    {/* The way back whenever the account is not connected: it uses
+                        the saved settings, whatever the form above holds. */}
+                    {detailIsActive && !isReceiving && !detailReauth && (
+                      <button
+                        type="button"
+                        onClick={() => void handleReconnect()}
+                        disabled={reconnecting}
+                        className="justify-self-start flex items-center gap-2 text-sm text-primary underline underline-offset-2 hover:text-primary/80 disabled:opacity-50 disabled:no-underline"
+                      >
+                        {reconnecting ? <><Loader2 className="h-3.5 w-3.5 animate-spin" /> Reconnecting…</> : 'Reconnect'}
+                      </button>
+                    )}
+                    {reconnectFailure && detailIsActive && !isReceiving && <p role="alert" className="text-xs text-destructive">{reconnectFailure}</p>}
+                    {detailRefusal && detailIsActive && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (dIsOAuth) void handleOAuthSignIn(dOauthProvider as EmailOAuthProviderId);
+                          else enterCurrentPassword(dImap);
+                        }}
+                        className="justify-self-start text-sm text-primary underline underline-offset-2 hover:text-primary/80"
+                      >
+                        {dIsOAuth ? 'Sign in through the browser' : 'Enter the current password'}
+                      </button>
+                    )}
                   </div>
                   {/* The certificate approved for this server, if any (never for OAuth). */}
                   {!dIsOAuth && detailAccount && (
@@ -766,7 +1012,7 @@ export function AccountsTab({ settings, updateSetting, openAddAccount, onAddAcco
                       <AlertTriangle className="h-4 w-4 mt-0.5 shrink-0 text-destructive" />
                       <div className="flex-1 min-w-0 space-y-2">
                         <p className="text-xs text-destructive">
-                          {detailReauth.reason || 'The saved sign-in for this account expired. New mail will not arrive until you sign in again.'}
+                          The saved sign-in for this account ended. New mail will not arrive until you sign in again.
                         </p>
                         <div className="flex items-center gap-2">
                           <button
@@ -794,16 +1040,16 @@ export function AccountsTab({ settings, updateSetting, openAddAccount, onAddAcco
                 {/* SMTP (Sending) */}
                 <div className="space-y-3">
                   <h3 className="text-sm font-semibold text-muted-foreground uppercase tracking-wider">SMTP (Sending)</h3>
-                  <div className={`flex items-center gap-3 p-4 rounded-lg border ${dSmtpConfigured ? 'bg-green-500/10 border-green-500/20' : 'bg-yellow-500/10 border-yellow-500/20'}`}>
-                    <div className={`p-2 rounded-full ${dSmtpConfigured ? 'bg-green-500/20' : 'bg-yellow-500/20'}`}>
-                      <Send className={`h-5 w-5 ${dSmtpConfigured ? 'text-green-500' : 'text-yellow-600 dark:text-yellow-400'}`} />
+                  <div className={`flex items-center gap-3 p-4 rounded-lg border ${sendingCard.card}`}>
+                    <div className={`p-2 rounded-full ${sendingCard.circle}`}>
+                      <Send className={`h-5 w-5 ${sendingCard.icon}`} />
                     </div>
                     <div className="flex-1 min-w-0">
                       <div className="font-medium truncate">{dSmtpConfig?.from || dSmtpConfig?.username || dImap.username || ''}</div>
                       {dIsOAuth ? (
                         <div className="text-xs text-muted-foreground truncate">{authBadge}</div>
                       ) : !dSmtpConfigured && (
-                        <div className="text-sm text-muted-foreground truncate">Outgoing mail stays queued until you set this up.</div>
+                        <div className="text-sm text-muted-foreground">Outgoing mail stays queued until you set this up.</div>
                       )}
                     </div>
                     <div className="shrink-0 flex items-center gap-1">
@@ -865,10 +1111,19 @@ export function AccountsTab({ settings, updateSetting, openAddAccount, onAddAcco
                       </div>
                       <div className="flex items-center justify-between py-1">
                         <span className="text-sm text-muted-foreground">Status</span>
-                        <span className={`text-sm font-medium ${detailLive ? 'text-green-500' : 'text-muted-foreground'}`}>
-                          {detailLive ? 'Connected' : 'Connecting…'}
-                        </span>
+                        <span className={`text-sm font-medium ${STATUS_TEXT[sending.tone]}`}>{sending.label}</span>
                       </div>
+                      {sending.label === 'Cannot send' && <p className="text-xs text-destructive">{smtpError}</p>}
+                      {detailIsActive && (
+                        <button
+                          type="button"
+                          onClick={() => void handleCheckSending()}
+                          disabled={checkingSendingOf !== null}
+                          className="justify-self-start text-sm text-primary underline underline-offset-2 hover:text-primary/80 disabled:opacity-50"
+                        >
+                          Check sending
+                        </button>
+                      )}
                     </div>
                   )}
                   {dSmtpConfigured && !showSmtpForm && !dIsOAuth && detailAccount && dSmtpConfig && (
@@ -878,22 +1133,13 @@ export function AccountsTab({ settings, updateSetting, openAddAccount, onAddAcco
                       transient connection flicker (connected→reconnecting) would
                       unmount the form mid-entry and wipe what you typed. */}
                   {showSmtpForm && detailIsActive && (
-                    <div>
+                    <UnsavedForm>
                       <SmtpConfigForm onVerified={() => setShowSmtpForm(false)} submitLabel="Verify & Save" />
-                    </div>
+                    </UnsavedForm>
                   )}
                 </div>
               </div>
-              {/* Send-as aliases — full width below IMAP/SMTP. */}
-              {detailAccount && (
-                <div className="border-t border-border pt-6">
-                  <AliasEditor
-                    accountEmail={detailAccount.email}
-                    identities={detailAccount.identities}
-                    onChange={(aliases) => setAccountIdentities(detailAccount.id, aliases)}
-                  />
-                </div>
-              )}
+              {accountOwnDetails}
               </div>
             ) : (
               <div className="flex items-center gap-2 text-sm text-muted-foreground p-4">
@@ -904,72 +1150,7 @@ export function AccountsTab({ settings, updateSetting, openAddAccount, onAddAcco
         </div>
       )}
 
-      {/* Profile Information */}
-      <div className="pb-6">
-        <h3 className="text-sm font-semibold mb-4 text-muted-foreground uppercase tracking-wider">
-          Profile Information
-        </h3>
-        <p className="text-sm text-muted-foreground mb-4">
-          This information is used by AI to personalize your emails
-        </p>
-
-        <div className="space-y-4 max-w-md">
-          <div>
-            <label className="block text-sm font-medium mb-1">Full Name</label>
-            <input
-              type="text"
-              value={settings.profileName}
-              onChange={(e) => updateSetting('profileName', e.target.value)}
-              placeholder="John Doe"
-              className="w-full px-3 py-2 bg-background border border-input rounded-md focus:outline-none focus:ring-2 focus:ring-ring"
-            />
-          </div>
-
-          <div>
-            <label className="block text-sm font-medium mb-1">Job Title</label>
-            <input
-              type="text"
-              value={settings.profileTitle}
-              onChange={(e) => updateSetting('profileTitle', e.target.value)}
-              placeholder="Software Engineer"
-              className="w-full px-3 py-2 bg-background border border-input rounded-md focus:outline-none focus:ring-2 focus:ring-ring"
-            />
-          </div>
-
-          <div>
-            <label className="block text-sm font-medium mb-1">Company</label>
-            <input
-              type="text"
-              value={settings.profileCompany}
-              onChange={(e) => updateSetting('profileCompany', e.target.value)}
-              placeholder="Acme Inc."
-              className="w-full px-3 py-2 bg-background border border-input rounded-md focus:outline-none focus:ring-2 focus:ring-ring"
-            />
-          </div>
-
-          <div>
-            <label className="block text-sm font-medium mb-1">Email</label>
-            <input
-              type="email"
-              value={settings.profileEmail}
-              onChange={(e) => updateSetting('profileEmail', e.target.value)}
-              placeholder="john@example.com"
-              className="w-full px-3 py-2 bg-background border border-input rounded-md focus:outline-none focus:ring-2 focus:ring-ring"
-            />
-          </div>
-
-          <div>
-            <label className="block text-sm font-medium mb-1">Phone</label>
-            <input
-              type="tel"
-              value={settings.profilePhone}
-              onChange={(e) => updateSetting('profilePhone', e.target.value)}
-              placeholder="+1 (555) 123-4567"
-              className="w-full px-3 py-2 bg-background border border-input rounded-md focus:outline-none focus:ring-2 focus:ring-ring"
-            />
-          </div>
-        </div>
-      </div>
+      <ProfileSection settings={settings} updateSetting={updateSetting} account={accounts.find((a) => a.id === activeAccountId)} />
     </div>
   );
 }

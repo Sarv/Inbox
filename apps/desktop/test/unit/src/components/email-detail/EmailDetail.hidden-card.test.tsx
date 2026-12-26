@@ -136,8 +136,8 @@ const loopedIn = (id: string, over: Partial<EmailRecord> = {}): EmailRecord => (
 });
 
 let mounted: Mounted | undefined;
-const open = async (single: EmailRecord) => {
-  state = readerStoreState(single);
+const open = async (single: EmailRecord, answers: EmailRecord[] = []) => {
+  state = { ...readerStoreState(single), threadEmails: [single, ...answers] };
   mounted = render(<EmailDetail />);
   for (let i = 0; i < 3; i++) await settle();
   return mounted;
@@ -198,7 +198,11 @@ describe('EmailDetail — the card behind the chat', () => {
   // Breaks: an encrypted message is decrypted behind the chat for a card that
   // never shows it.
   it('does not decrypt the hidden card’s message while the chat is shown', async () => {
-    const view = await open(loopedIn('hidden-pgp', { pgpStatus: 'encrypted' } as Partial<EmailRecord>));
+    // As it is stored: no text to split, so an answer to it is what makes this a
+    // chat. Both unread, which opens both cards of the List.
+    const secret = loopedIn('hidden-pgp', { tags: '|INBOX|', pgpStatus: 'encrypted', rawBody: 'Encrypted message', cleanBody: 'Encrypted message', contentType: 'text' });
+    const answer = { ...replyChain(1, { idPrefix: 'answer' })[0], threadId: secret.threadId, date: secret.date + 60, tags: '|INBOX|' };
+    const view = await open(secret, [answer]);
 
     expect(chatShown(view)).toBe(true);
     expect(pgpOpen).not.toHaveBeenCalled();

@@ -6,6 +6,7 @@ vi.mock('../../../../electron/services/core-db', () => ({ getCoreDb: () => { thr
 import { createInboxAssistantHistoryStore } from '../../../../electron/services/inbox-assistant-history';
 import { InboxAssistantService } from '../../../../electron/services/inbox-assistant-service';
 import { LocalCalendarService } from '../../../../electron/services/local-calendar-service';
+import type { InboxAssistantRunDiagnostics } from '../../../../src/types/inbox-assistant';
 import type { LocalCalendarEventInput } from '../../../../src/types/local-calendar';
 import { wallClockToInstant } from '../../../../src/utils/local-calendar';
 
@@ -22,14 +23,14 @@ beforeEach(() => {
 });
 afterEach(() => { db.close(); vi.useRealTimers(); });
 
-function setup(question = 'What quote did I send to TCS?') {
+function setup(question = 'What quote did I send to TCS?', diagnostics?: InboxAssistantRunDiagnostics) {
   const calendar = new LocalCalendarService(db, () => Date.now());
   calendar.savePreferences({ ...calendar.getPreferences(), timeZone: ZONE, workingDays: [1, 2, 3, 4, 5], workingStart: '09:00', workingEnd: '18:00', minimumNoticeMinutes: 0, bufferBeforeMinutes: 0, bufferAfterMinutes: 0, durationMinutes: 30, slotIntervalMinutes: 15 });
   const range = { startMs: NOW, endMs: NOW + 86_400_000 };
   const local = calendar.snapshot(range).calendars[0]!;
   const history = createInboxAssistantHistoryStore(() => db);
   const chat = history.create();
-  history.writeChat({ ...chat, exchanges: [{ id: 'question-1', chatId: chat.id, question, accountIds: ['work'], createdAt: NOW,
+  history.writeChat({ ...chat, exchanges: [{ id: 'question-1', chatId: chat.id, question, accountIds: ['work'], createdAt: NOW, ...(diagnostics ? { diagnostics } : {}),
     answer: { text: 'The latest quote was INR 250000 excluding GST.', warnings: [], coverage: [], sources: [{ id: 'S1', kind: 'message', accountId: 'work', accountEmail: account.email, emailId: 'quote-1', subject: 'TCS quote', from: account.email, to: ['buyer@tcs.example'], date: Math.floor(NOW / 1000), folder: 'Sent', sent: true, excerpt: 'Quote INR 250000 excluding GST.' }] } }] });
   const callAI = vi.fn(async (prompt: string) => JSON.stringify({ to: ['buyer@tcs.example'], cc: [], subject: 'Quotation follow-up', body: prompt.includes('VERIFIED_LOCAL_AVAILABILITY_JSON') ? 'Hello,\n\nThank you for considering our quotation.\n\n[MEETING_AVAILABILITY]\n\nRegards' : 'Hello,\n\nFollowing up on our quotation.\n\nRegards' }));
   const preferences = vi.fn(() => calendar.getPreferences());
@@ -77,6 +78,112 @@ describe('local calendar evidence in Inbox Agent meeting drafts', () => {
     const draft = await f.service.draftEmail({ ...f.request, instructions: 'Draft a polite reply.' });
     expect(draft.calendarAvailability?.durationMinutes).toBe(60);
     expect(draft.calendarAvailability?.slots).toEqual([expect.objectContaining({ startMs: wallClockToInstant('2026-10-27T15:00', ZONE), endMs: wallClockToInstant('2026-10-27T16:00', ZONE) })]);
+  });
+
+  // Breaks: a thank-you written after a question about meetings is refused, or its subject
+  // is replaced; or a real proposal offers 09:00, 09:15 and 09:30.
+  it('writes an ordinary mail after a meeting question, and offers separate times when asked to', async () => {
+    const f = setup('What meetings do I have with Rahul?');
+    f.callAI.mockImplementation(async () => JSON.stringify({ to: ['buyer@tcs.example'], cc: [], subject: 'Thank you', body: 'Hello,\n\nthank you for your help with the contract.' }));
+    const thanks = await f.service.draftEmail({ ...f.request, instructions: 'Say thanks for the help with the contract' });
+    expect(thanks).toMatchObject({ subject: 'Thank you', body: expect.stringContaining('help with the contract') });
+    expect(thanks.calendarAvailability).toBeUndefined();
+    f.callAI.mockImplementation(async () => JSON.stringify({ to: ['buyer@tcs.example'], cc: [], subject: 'Contract meeting', body: 'Hello,\n\n[MEETING_AVAILABILITY]\n\nRegards' }));
+    const proposal = await f.service.draftEmail({ ...f.request, requestId: 'draft-two', instructions: 'Ask for a meeting next week' });
+    expect(proposal.subject).toBe('Contract meeting');
+    const slots = proposal.calendarAvailability!.slots;
+    expect(slots).toHaveLength(3);
+    slots.slice(1).forEach((slot, index) => expect(slot.startMs).toBeGreaterThanOrEqual(slots[index]!.endMs));
+    expect(new Set(slots.map(slot => slot.label.slice(0, 10))).size).toBe(3);
+  });
+
+  // Breaks: after a question about a meeting, "suggest three times next week" or "Reply to Rahul"
+  // offers times on a day the user is busy: no check, no banner, no check before sending.
+  it.each(['Reply to Rahul and suggest three times next week', 'Offer him two slots', 'Reply to Rahul', 'Tell Rahul I am free on Tuesday', 'Schreibe eine kurze Antwort'])('never offers an unchecked time after a meeting question: %s', async instructions => {
+    const f = setup('When can I meet Rahul next Tuesday?');
+    f.event('2026-10-27T00:00', '2026-10-28T00:00');
+    f.callAI.mockImplementation(async () => JSON.stringify({ to: ['buyer@tcs.example'], cc: [], subject: 'Our talk', body: 'Hello,\n\nI am free on Tuesday 27 October at 10:00 or 15:00.' }));
+    await expect(f.service.draftEmail({ ...f.request, instructions })).rejects.toThrow('was not checked against your calendar');
+    expect(f.history.load(f.chat.id).runs?.at(-1)?.draft).toBeUndefined();
+    // Told how, the AI leaves the times to the app: they are read from the calendar, and checked again.
+    f.callAI.mockImplementation(async prompt => JSON.stringify({ to: ['buyer@tcs.example'], cc: [], subject: 'Our talk', body: prompt.includes('VERIFIED_LOCAL_AVAILABILITY_JSON') ? 'Hello,\n\n[MEETING_AVAILABILITY]' : 'Hello' }));
+    const draft = await f.service.draftEmail({ ...f.request, requestId: 'again', instructions });
+    expect(draft.calendarAvailability).toBeDefined();
+    expect(draft.calendarAvailability!.slots.some(slot => slot.label.startsWith('Tue, 27 Oct'))).toBe(false);
+    expect(draft.body).toContain(draft.calendarAvailability!.slots[0]?.label ?? 'could not find a suitable opening');
+  });
+
+  // Breaks: the draft offers times the AI made up, with no warning, because the question before
+  // it said "free" or "calls", or was not in English: the calendar was asked, not the word.
+  it.each([
+    ['When am I free next week?'], ['Do I have any calls on Monday?'], ['\u092E\u0947\u0930\u0940 \u0905\u0917\u0932\u0940 \u092E\u0940\u091F\u093F\u0902\u0917 \u0915\u092C \u0939\u0948?'], ['Wann ist mein n\u00E4chster Termin?'],
+    ['Quand est-ce que je vois Rahul ?', { agent: { mode: 'native', steps: 2, toolCalls: { list_events: 1 }, toolErrors: {} } }],
+  ] as Array<[string, Partial<InboxAssistantRunDiagnostics>?]>)('never offers a made-up time after "%s"', async (question, diagnostics) => {
+    const f = setup(question, diagnostics as InboxAssistantRunDiagnostics | undefined);
+    f.callAI.mockImplementation(async () => JSON.stringify({ to: ['buyer@tcs.example'], cc: [], subject: 'Our talk', body: 'Hello,\n\nwould Monday at 10:00 or Tuesday at 14:30 work for you?' }));
+    await expect(f.service.draftEmail({ ...f.request, instructions: 'Offer him two slots' })).rejects.toThrow('was not checked against your calendar');
+    f.callAI.mockImplementation(async () => JSON.stringify({ to: ['buyer@tcs.example'], cc: [], subject: 'Our talk', body: 'Hello,\n\n[MEETING_AVAILABILITY]' }));
+    const draft = await f.service.draftEmail({ ...f.request, requestId: 'again', instructions: 'Offer him two slots' });
+    expect(draft.calendarAvailability!.slots.length).toBeGreaterThan(0);
+    // A mail that names no time is written as before.
+    f.callAI.mockImplementation(async () => JSON.stringify({ to: ['buyer@tcs.example'], cc: [], subject: 'Thank you', body: 'Hello, thank you.' }));
+    expect((await f.service.draftEmail({ ...f.request, requestId: 'thanks', instructions: 'Say thanks, and feel free to be short' })).body).toBe('Hello, thank you.');
+  });
+
+  // Breaks: after a question about something else, "Offer him two slots" sends two times the AI
+  // made up, with nothing on screen to say that no calendar was read (LT-030).
+  it('checks the calendar for instructions that ask for times after a question about something else', async () => {
+    const f = setup('Which lunch place does Tom like?');
+    f.callAI.mockImplementation(async () => JSON.stringify({ to: ['buyer@tcs.example'], cc: [], subject: 'Lunch', body: 'Hello,\n\nwould Monday at 10:00 or Tuesday at 14:30 work for you?' }));
+    await expect(f.service.draftEmail({ ...f.request, instructions: 'Offer him two slots' })).rejects.toThrow('was not checked against your calendar');
+    // Worded in a way that is not recognised, or not asked for at all: the hours are still made up.
+    await expect(f.service.draftEmail({ ...f.request, requestId: 'other', instructions: 'See when it suits him' })).rejects.toThrow('is in neither this conversation nor your instructions');
+    expect(f.history.load(f.chat.id).runs?.some(run => run.draft)).toBe(false);
+    f.callAI.mockImplementation(async () => JSON.stringify({ to: ['buyer@tcs.example'], cc: [], subject: 'Lunch', body: 'Hello,\n\n[MEETING_AVAILABILITY]' }));
+    const draft = await f.service.draftEmail({ ...f.request, requestId: 'again', instructions: 'Offer him two slots' });
+    expect(draft.calendarAvailability!.slots.length).toBeGreaterThan(0);
+    expect(draft.body).toContain(draft.calendarAvailability!.slots[0]!.label);
+  });
+
+  // Breaks: a thank-you fails because no calendar is chosen, or a time is offered although the
+  // calendar could not be read; or Stop is taken for a calendar problem and the draft goes on.
+  it('needs the calendar only for a draft that names a time', async () => {
+    const f = setup('When can I meet Rahul next Tuesday?');
+    f.calendar.saveCalendar({ id: f.local.id, name: f.local.name, color: f.local.color, visible: true, blocksAvailability: false, isDefault: true });
+    const write = (body: string) => f.callAI.mockImplementation(async () => JSON.stringify({ to: ['buyer@tcs.example'], cc: [], subject: 'Hello', body }));
+    write('Thank you for your help.');
+    expect((await f.service.draftEmail({ ...f.request, instructions: 'Thank Rahul for his help' })).body).toBe('Thank you for your help.');
+    expect(f.callAI.mock.calls[0]![0]).toContain('The calendar was not checked');
+    write('I am free on Tuesday.');
+    await expect(f.service.draftEmail({ ...f.request, requestId: 'two', instructions: 'Reply to Rahul' })).rejects.toThrow('Choose at least one calendar');
+    f.preferences.mockImplementation(() => { throw new Error('SQLITE_CORRUPT: secret detail'); });
+    await expect(f.service.draftEmail({ ...f.request, requestId: 'three', instructions: 'Reply to Rahul' })).rejects.toThrow('Your calendar could not be read');
+    f.preferences.mockImplementation(() => f.calendar.getPreferences());
+    const calls = f.callAI.mock.calls.length;
+    f.availability.mockImplementation(() => { void f.service.cancel('stopped'); return new Promise<never>(() => {}) as never; });
+    await expect(f.service.draftEmail({ ...f.request, requestId: 'stopped', instructions: 'Reply to Rahul' })).rejects.toThrow(/cancelled|stopped/i);
+    expect(f.callAI).toHaveBeenCalledTimes(calls);
+  });
+
+  // Breaks: "next week, in the afternoon" offers three times on Monday and no other day.
+  it('offers different days when several windows have room', async () => {
+    const f = setup();
+    const draft = await f.service.draftEmail({ ...f.request, instructions: 'Offer a meeting next week in the afternoons' });
+    expect(draft.calendarAvailability!.slots.map(slot => slot.label.slice(0, 11))).toEqual(['Mon, 26 Oct', 'Tue, 27 Oct', 'Wed, 28 Oct']);
+  });
+
+  // Breaks: the mail that is sent, the agent's activity and the AI's instructions call the
+  // user's zone "Asia/Calcutta", a name nobody uses.
+  it('names the zone the way people write it today', async () => {
+    const f = setup();
+    const old = f.availability.getMockImplementation()!;
+    f.availability.mockImplementation(request => ({ ...old(request), timeZone: 'Asia/Calcutta' }));
+    const details: string[] = [];
+    const draft = await f.service.draftEmail({ ...f.request, instructions: 'Offer a meeting tomorrow' }, value => details.push(value.detail ?? ''));
+    expect(draft.body).toContain('30-minute meeting (Asia/Kolkata)?');
+    expect(f.callAI.mock.calls[0]![0]).toContain('"timeZone":"Asia/Kolkata"');
+    expect(details).toContain('Asia/Kolkata · Local calendars only');
+    expect(JSON.stringify([draft.body, details, f.callAI.mock.calls])).not.toContain('Calcutta');
   });
 
   // Breaks: the AI's subject line confirms a meeting time the calendar never verified.

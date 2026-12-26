@@ -33,7 +33,7 @@ vi.mock('../../../../../src/components/attachment-viewer/AttachmentViewer', () =
 const opened = (over: Partial<Extract<PgpViewResult, { ok: true }>> = {}): PgpViewResult => ({
   ok: true,
   wasEncrypted: true,
-  signature: { status: 'valid', signerEmails: ['gee@example.org'], fromMatches: true },
+  signature: { status: 'valid', signerEmails: ['gee@example.org'], fromMatches: true, signerTrust: 'vouched' },
   contentType: 'html',
   body: '<p>the secret plan</p>',
   attachments: [{ index: 0, name: 'plan.pdf', contentType: 'application/pdf', size: 13 }],
@@ -45,6 +45,13 @@ const api = {
   saveAttachment: vi.fn(),
   listOwnKeys: vi.fn(),
   unlock: vi.fn(),
+  onUnlocked: vi.fn(),
+};
+/** What main sends when a key was unlocked anywhere in the app. */
+const listeners = new Set<() => void>();
+const keyUnlockedElsewhere = async () => {
+  await act(async () => { for (const listener of listeners) listener(); });
+  await settle();
 };
 
 let mounted: Mounted | null = null;
@@ -60,6 +67,8 @@ const mount = async (pgpStatus: 'encrypted' | 'signed' | null) => {
 
 beforeEach(() => {
   Object.values(api).forEach((fn) => fn.mockReset());
+  listeners.clear();
+  api.onUnlocked.mockImplementation((listener: () => void) => { listeners.add(listener); return () => listeners.delete(listener); });
   (window as unknown as { electronAPI: unknown }).electronAPI = { pgp: api };
 });
 afterEach(() => {
@@ -73,6 +82,43 @@ describe('PgpMessageView', () => {
     const view = await mount(null);
     expect(view.find('[data-stored]')).not.toBeNull();
     expect(api.open).not.toHaveBeenCalled();
+  });
+
+  // Breaks: an encrypted message sent a moment ago shows an error instead of
+  // what the user wrote: main has no such row yet.
+  it('shows a message sent a moment ago from its own row', async () => {
+    mounted = render(
+      <PgpMessageView email={{ id: 'sent-1798050558438-abc123xyz', accountId: 'acct', pgpStatus: 'encrypted', fromAddress: 'me@example.org' }}>
+        <div data-stored>what I wrote</div>
+      </PgpMessageView>,
+    );
+    await settle();
+    expect(mounted.find('[data-stored]')?.textContent).toBe('what I wrote');
+    expect(api.open).not.toHaveBeenCalled();
+  });
+
+  // Breaks: an answer that just went out encrypted looks like an ordinary mail
+  // without its file, and the user thinks both were sent in the clear, or not at all.
+  it('marks a message sent encrypted a moment ago, and names its files', async () => {
+    mounted = render(
+      <PgpMessageView email={{ id: 'sent-1798050558438-abc123xyz', pgpStatus: 'encrypted', sentFiles: [{ filename: 'plan.txt', size: 12, type: 'attachment' }, { name: 'map.png', size: 30, type: 'attachment' }] }}>
+        <div data-stored>what I wrote</div>
+      </PgpMessageView>,
+    );
+    await settle();
+    expect(mounted.find('[data-pgp-badge="good"]')?.textContent).toBe('Encrypted');
+    expect(mounted.container.textContent).toBe('Encryptedplan.txt12 Bmap.png30 Bwhat I wrote');
+    // Nothing to press: main has no such message to save a file from yet.
+    expect(mounted.find('button')).toBeNull();
+  });
+
+  // Breaks: an ordinary answer is marked as encrypted for a moment.
+  it('says nothing about a message sent in the clear a moment ago', async () => {
+    mounted = render(
+      <PgpMessageView email={{ id: 'sent-1798050558438-abc123xyz', pgpStatus: null }}><div data-stored>what I wrote</div></PgpMessageView>,
+    );
+    await settle();
+    expect(mounted.container.textContent).toBe('what I wrote');
   });
 
   // Breaks: the core of decrypt-on-view — the placeholder shows instead of the plaintext.
@@ -297,6 +343,114 @@ describe('PgpMessageView', () => {
     await act(async () => view.find('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })));
     await settle();
     expect(view.find('[role="alert"]')?.textContent).toBe(`Encrypted message${PGP_FAILURE_MESSAGE}${PGP_FAILURE_HINT}Try again`);
+  });
+
+  // Breaks: after the key was unlocked in the composer, the mail above it still asks for the passphrase.
+  it('opens by itself when the key is unlocked elsewhere, and stops listening then', async () => {
+    api.open.mockResolvedValueOnce({ ok: false, code: 'locked', error: PGP_FAILURE_MESSAGE }).mockResolvedValue(opened());
+    const view = await mount('encrypted');
+    expect(view.byLabel('Key passphrase')).not.toBeNull();
+    await keyUnlockedElsewhere();
+    expect(view.find('[data-sandboxed]')).not.toBeNull();
+    expect(listeners.size).toBe(0);
+  });
+
+  // Breaks: unlocking some other key, or a failed look, closes the form and loses the passphrase being typed.
+  it('keeps the form and what is typed in it while the message stays locked', async () => {
+    api.open.mockResolvedValue({ ok: false, code: 'locked', error: PGP_FAILURE_MESSAGE });
+    const view = await mount('encrypted');
+    typeInto(view.byLabel('Key passphrase'), 'half typ');
+    await keyUnlockedElsewhere();
+    api.open.mockRejectedValueOnce(new Error('IPC gone'));
+    await keyUnlockedElsewhere();
+    expect((view.byLabel('Key passphrase') as HTMLInputElement).value).toBe('half typ');
+    expect(view.container.textContent).not.toContain('Decrypting');
+  });
+
+  // Breaks: the text of one encrypted message appears under another that was opened meanwhile.
+  it('drops a late answer for a message that is no longer shown', async () => {
+    api.open.mockResolvedValue({ ok: false, code: 'locked', error: PGP_FAILURE_MESSAGE });
+    const view = await mount('encrypted');
+    let answer!: (result: PgpViewResult) => void;
+    api.open.mockReturnValueOnce(new Promise((resolve) => { answer = resolve; }));
+    await keyUnlockedElsewhere();
+    view.rerender(<PgpMessageView email={{ id: 'e2', accountId: 'acct', pgpStatus: 'encrypted' }}><div /></PgpMessageView>);
+    await settle();
+    await act(async () => answer(opened()));
+    expect(view.find('[data-sandboxed]')).toBeNull();
+    expect(view.byLabel('Key passphrase')).not.toBeNull();
+  });
+
+  /** One passphrase for two locked keys, for a message that needs `need`: A is unlocked, then B while the message is being opened for A. */
+  const unlockBoth = async (need: 'A' | 'B') => {
+    const unlocked = new Set<string>();
+    const opening: (() => void)[] = [];
+    const answerAll = async () => { while (opening.length > 0) { await act(async () => opening.shift()!()); await settle(); } };
+    api.open.mockImplementation(() => {
+      const result: PgpViewResult = unlocked.has(need) ? opened() : { ok: false, code: 'locked', error: PGP_FAILURE_MESSAGE };
+      return new Promise((resolve) => { opening.push(() => resolve(result)); });
+    });
+    api.listOwnKeys.mockResolvedValue({ success: true, data: ['A', 'B'].map((fingerprint) => ({ fingerprint, unlocked: false })) });
+    let unlockB!: () => void;
+    const announce = (fingerprint: string) => { unlocked.add(fingerprint); for (const listener of listeners) listener(); };
+    api.unlock.mockImplementation(async (fingerprint: string) => {
+      if (fingerprint === 'B') await new Promise<void>((resolve) => { unlockB = resolve; });
+      announce(fingerprint);
+      return { success: true };
+    });
+    const view = await mount('encrypted');
+    await answerAll();
+    api.open.mockClear();
+    typeInto(view.byLabel('Key passphrase'), 'both');
+    await act(async () => view.find('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })));
+    await settle();
+    await act(async () => unlockB());
+    await settle();
+    await answerAll();
+    return view;
+  };
+
+  // THE regression (EXT-P9): one passphrase for two keys opened, and decrypted, the mail three
+  // times: for each key announced and once for the form. A large mail kept the window waiting.
+  it('opens the message once for a passphrase that unlocks several keys', async () => {
+    const view = await unlockBoth('A');
+    expect(view.find('[data-sandboxed]')).not.toBeNull();
+    expect(api.open).toHaveBeenCalledTimes(1);
+  });
+
+  // Breaks: the key this message needs is unlocked while it is being opened for another one, and the
+  // reader keeps asking for a passphrase that was just given.
+  it('opens it once more when the right key came after that opening began', async () => {
+    const view = await unlockBoth('B');
+    expect(view.find('[data-sandboxed]')).not.toBeNull();
+    expect(view.find('form')).toBeNull();
+    expect(api.open).toHaveBeenCalledTimes(2);
+  });
+
+  // Breaks: one failed look, shared by the form, says the passphrase opened nothing.
+  it('asks again when the shared opening failed, and says so when it fails for everybody', async () => {
+    api.open.mockResolvedValue({ ok: false, code: 'locked', error: PGP_FAILURE_MESSAGE });
+    api.listOwnKeys.mockResolvedValue({ success: true, data: [{ fingerprint: 'A', unlocked: false }] });
+    api.unlock.mockImplementation(async () => { for (const listener of listeners) listener(); return { success: true }; });
+    const view = await mount('encrypted');
+    const submit = async () => {
+      typeInto(view.byLabel('Key passphrase'), 'pass');
+      await act(async () => view.find('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })));
+      await settle();
+    };
+    // Both ask before the first answer: the announcement, and the form right after it.
+    const gone = () => new Promise<PgpViewResult>((_resolve, reject) => { failing.push(() => reject(new Error('IPC gone'))); });
+    const failing: (() => void)[] = [];
+    const failAll = async () => { while (failing.length > 0) { await act(async () => failing.shift()!()); await settle(); } };
+    api.open.mockReset().mockImplementation(gone);
+    await submit();
+    await failAll();
+    expect(view.find('form')?.textContent).toContain(PGP_FAILURE_MESSAGE);
+    expect(view.container.textContent).not.toContain('IPC gone');
+    api.open.mockReset().mockImplementationOnce(gone).mockResolvedValue(opened());
+    await submit();
+    await failAll();
+    expect(view.find('[data-sandboxed]')).not.toBeNull();
   });
 
   // Changed deliberately (CASA 4.1.4): a rejected key list used to show its own text ("bridge down").

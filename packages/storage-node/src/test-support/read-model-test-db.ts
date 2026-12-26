@@ -24,7 +24,8 @@ const READ_MODEL_DDL = `
     tags TEXT NOT NULL DEFAULT '||', date INTEGER NOT NULL,
     has_attachments INTEGER NOT NULL DEFAULT 0, priority_score INTEGER,
     from_name TEXT, from_address TEXT NOT NULL, subject TEXT,
-    updated_at INTEGER NOT NULL DEFAULT 0
+    updated_at INTEGER NOT NULL DEFAULT 0,
+    snooze_until INTEGER, snooze_original_tags TEXT
   );
   CREATE TABLE threads (
     id TEXT PRIMARY KEY, subject TEXT NOT NULL,

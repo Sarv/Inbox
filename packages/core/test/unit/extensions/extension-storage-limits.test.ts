@@ -21,6 +21,7 @@ import {
 import { MAX_MESSAGE_BYTES } from '../../../src/extensions/runtime/flood-budget';
 import { createEventBus } from '../../../src/pipeline/event-bus';
 import { heavyTestTimeout } from '../../../src/test-support/heavy-test-timeout';
+import { isUserFacingError } from '../../../src/utils/user-facing-error';
 
 let base: string;
 let store: ExtensionStorageBackend;
@@ -68,6 +69,18 @@ describe('extension storage limits', () => {
 
   it('refuses a key over the limit', async () => {
     await expect(store.set('ext', 'k'.repeat(STORAGE_MAX_KEY_LENGTH + 1), 1)).rejects.toThrow('a key may be at most');
+  });
+
+  // Breaks: a refused write reaches the extension as the general "could not
+  // complete this request" (extension-bridge.ts passes on only sentences marked
+  // as the app's own), so its author never learns there is a limit.
+  it('marks each limit as a sentence the extension may be told', async () => {
+    const refusals = await Promise.all([
+      store.set('ext', 'big', 'x'.repeat(MAX_MESSAGE_BYTES + 1)),
+      store.set('ext', 'big', 'x'.repeat(STORAGE_MAX_VALUE_BYTES + 1)),
+      store.set('ext', 'k'.repeat(STORAGE_MAX_KEY_LENGTH + 1), 1),
+    ].map((write) => write.then(() => 'stored', (error: unknown) => isUserFacingError(error))));
+    expect(refusals).toEqual([true, true, true]);
   });
 
   // Many values each under the limit: the total is what costs on every read.

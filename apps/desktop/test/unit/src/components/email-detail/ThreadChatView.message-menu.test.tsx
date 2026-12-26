@@ -31,6 +31,7 @@ const view$ = {
     | undefined,
   onOpenLink: undefined as ((url: string) => void) | undefined,
   mounts: 0,
+  locale: undefined as string | undefined,
 };
 
 // A stand-in for the chat library: its bubbles, the per-bubble actions slot
@@ -44,13 +45,16 @@ vi.mock('@sarv-in/email-chat-view', async (importOriginal) => ({
     onMessageMenu,
     onOpenLink,
     renderActions,
+    locale,
   }: {
+    locale?: string;
     messages: readonly { id: string }[];
     onMessageMenu?: typeof view$.onMessageMenu;
     onOpenLink?: (url: string) => void;
     renderActions?: (message: { id: string }) => ReactNode;
   }) => {
     view$.messages = messages;
+    view$.locale = locale;
     view$.onMessageMenu = onMessageMenu;
     view$.onOpenLink = onOpenLink;
     useEffect(() => {
@@ -232,6 +236,16 @@ const choose = (label: string) =>
   toggle([...document.querySelectorAll('[role="menuitem"]')].find((el) => el.textContent === label) ?? null);
 const nameOf = (mail: EmailRecord) =>
   `${mail.fromName}, ${format(new Date(mail.date * 1000), 'MMM d, h:mm a')}`;
+
+// THE regression (R-34): on a computer with a 24-hour clock the chat wrote
+// "0:20" where the list and the header of the same mail said "12:20 AM".
+it('writes a time the way the rest of the app does', () => {
+  mount(<ThreadChatView ctx={context([OPENER, ANSWER])} />);
+  // As the library writes it, from the locale it was given.
+  const inChat = new Date(TEN_AM * 1000).toLocaleTimeString(view$.locale, { hour: 'numeric', minute: '2-digit' });
+  expect(view$.locale).toBe('en-US');
+  expect(inChat.replace(/\s/g, ' ')).toBe(format(new Date(TEN_AM * 1000), 'h:mm a'));
+});
 
 describe('ThreadChatView — the right-click menu', () => {
   // The feature: a right-click on a bubble opens its message's menu with the

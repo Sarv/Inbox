@@ -122,6 +122,18 @@ describe('a search that was broadened', () => {
   });
 });
 
+describe('an event question searched at every date', () => {
+  // Breaks: the panel does not say that a meeting question found nothing in the
+  // weeks around its date and was searched at every date, so a late answer, or
+  // a "not found", cannot be traced to where the search looked.
+  it('is said in the panel and carried in the report', () => {
+    const widened = { ...exchange, diagnostics: { ...diagnostics, searchBroadened: ['event_dates' as const] } };
+    expect(inboxAssistantDiagnosticsSummary(widened)).toContain('Nothing matched in the weeks around the event\'s date, so mail of every date was searched.');
+    expect(JSON.parse(inboxAssistantDiagnosticsReport(widened))).toMatchObject({ searchBroadened: ['event_dates'] });
+    expect(inboxAssistantDiagnosticsSummary(exchange).join(' ')).not.toContain('every date');
+  });
+});
+
 describe('the plain-language summary in the activity panel', () => {
   // Breaks: the panel shows reason codes, or says nothing about why an answer
   // was weak, so the user cannot tell a search problem from an AI problem.
@@ -238,5 +250,16 @@ describe('a run of the agent loop', () => {
     ]);
     expect(inboxAssistantDiagnosticsSummary({ diagnostics: { ...changed, agent: { ...changed.agent!, changes: { sets: 2, messages: 4, autoApplied: 0 } } } })[1])
       .toBe('It prepared 2 changes to 4 emails.');
+  });
+});
+
+describe('company mail that read as no meeting', () => {
+  // Breaks: closest matches shown for a meeting question look in the panel
+  // like mail about the meeting, and the widening cannot be traced.
+  it('is said in the panel and carried in the report', () => {
+    const widened = { ...exchange, diagnostics: { ...diagnostics, searchBroadened: ['event_dates' as const, 'meeting_words' as const] } };
+    expect(inboxAssistantDiagnosticsSummary(widened)).toContain('Mail about the subject read as no meeting, call or invitation, so the closest matches were shown.');
+    expect(JSON.parse(inboxAssistantDiagnosticsReport(widened))).toMatchObject({ searchBroadened: ['event_dates', 'meeting_words'] });
+    expect(inboxAssistantDiagnosticsSummary(exchange).join(' ')).not.toContain('closest matches');
   });
 });

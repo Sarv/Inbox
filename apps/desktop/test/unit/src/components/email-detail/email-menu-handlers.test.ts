@@ -299,3 +299,33 @@ describe('buildEmailMenuHandlers — a conversation menu answers the latest mess
     }
   });
 });
+
+describe('buildEmailMenuHandlers — what the items are called', () => {
+  const labels = (ctx: object, scope: 'thread' | 'message', email: object = MAIL) =>
+    buildEmailMenuHandlers({ ...newContext(), ...ctx } as EmailMenuContext, email as never, { forward: 'popup', scope }).labels;
+  const whole = {
+    Delete: 'Delete conversation', Archive: 'Archive conversation',
+    'Mark as unread': 'Mark conversation as unread', 'Report spam': 'Report conversation as spam',
+  };
+
+  // Breaks: "Delete" on the first card of a conversation reads as "delete this message" and takes all of them.
+  it('says "conversation" where the item takes the whole conversation', () => {
+    expect(labels({ threadMessageTotal: 3 }, 'thread')).toEqual(whole);
+    expect(labels({ threadMessageTotal: 3 }, 'message')).toEqual({});
+    expect(labels({ threadMessageTotal: 1 }, 'thread')).toEqual({});
+  });
+
+  // Breaks: with a draft open, "Delete conversation" is offered for an item that takes the draft alone.
+  it('does not say it for an open draft', () => {
+    expect(labels({ threadMessageTotal: 3, selectedEmail: { id: 'd', tags: '|Drafts|draft|' } }, 'thread')).toEqual({});
+    expect(labels({ threadMessageTotal: 3, selectedEmail: { id: 'm1', tags: '|INBOX|' } }, 'thread')).toEqual(whole);
+  });
+
+  // Breaks: the menu in Trash says "Delete" where it deletes for good.
+  it('says "Delete forever" for mail in Trash, by the message where the menu is for one message', () => {
+    expect(labels({ threadMessageTotal: 1, isInTrash: true }, 'thread')).toEqual({ Delete: 'Delete forever' });
+    expect(labels({ threadMessageTotal: 3, isInTrash: true }, 'thread').Delete).toBe('Delete forever');
+    expect(labels({}, 'message', { id: 'm1', tags: '|Trash|read|' })).toEqual({ Delete: 'Delete forever' });
+    expect(labels({ isInTrash: true }, 'message', { id: 'm1', tags: '|INBOX|' })).toEqual({});
+  });
+});
